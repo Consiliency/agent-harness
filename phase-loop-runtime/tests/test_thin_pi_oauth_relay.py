@@ -46,9 +46,10 @@ def test_toolkit_stage_checks_contents_and_excludes_caller_proxy(tmp_path, monke
         relay.stage_relay(toolkit, scratch)
 
 
+@pytest.mark.parametrize("workdir", ["/work", "/sandbox"])
 @pytest.mark.parametrize("forward_ready", [True, False])
-def test_stock_relay_orders_exec_forward_and_caller(tmp_path, monkeypatch, forward_ready):
-    sandbox = "pl-pi-" + "a" * 32
+def test_stock_relay_orders_exec_forward_and_caller(tmp_path, monkeypatch, forward_ready, workdir):
+    sandbox = "pl-pi-" + "a" * 13
     script = tmp_path / "fake-openshell"
     script.write_text(f"""#!{sys.executable}
 import sys, time
@@ -56,6 +57,13 @@ from pathlib import Path
 with Path({str(tmp_path / "trace")!r}).open("a") as trace:
     trace.write(sys.argv[1] + "\\n")
 if sys.argv[1] == "sandbox":
+    args = sys.argv[2:]
+    assert args[:10] == ["exec", "-n", "{sandbox}", "--no-tty", "--no-login-shell",
+                        "--timeout", "3", "--workdir", {workdir!r}, "--"]
+    assert args[10:13] == ["sh", "-eu", "-c"]
+    assert 'tar -xf "$2/phase-loop-relay.tar"' in args[13]
+    assert 'rm "$2/phase-loop-relay.tar"' in args[13]
+    assert args[14:] == ["phase-loop-relay", "3", {workdir!r}]
     print("phase-loop OAuth: listening 127.0.0.1:19581", flush=True)
 elif {forward_ready!r} and sys.argv[1] == "forward":
     assert sys.argv[2:] == ["service", "{sandbox}", "--target-port", "19581", "--local", "127.0.0.1:0", "--color", "never"]
@@ -74,6 +82,7 @@ config = json.loads(Path(sys.argv[3]).read_text())
 assert config["route"] == "openai" and config["port"] == 12345
 assert 0 < config["handshakeReplyTimeoutMs"] <= 3000
 assert config["argv"] == ["sh", "run-pi"]
+assert config["guestCwd"] == {workdir!r}
 assert "OPENAI_API_KEY" not in os.environ and "XAI_API_KEY" not in os.environ
 with (Path(config["scratch"]) / "trace").open("a") as trace:
     trace.write("caller\\n")
@@ -81,7 +90,7 @@ with (Path(config["scratch"]) / "trace").open("a") as trace:
     node.chmod(0o700)
     monkeypatch.setenv("OPENAI_API_KEY", "fake-key-must-stay-out")
     monkeypatch.setattr(relay, "trusted_host_executable", lambda name: str(node))
-    gateway = SimpleNamespace(oauth_route="openai", pi_package_root=tmp_path, pi_agent_dir=tmp_path)
+    gateway = SimpleNamespace(oauth_route="openai", pi_package_root=tmp_path, pi_agent_dir=tmp_path, guest_workdir=workdir)
     kwargs = dict(seconds=3, env=os.environ.copy(), command=lambda gateway, *args: [str(script), *args],
                   check_cancel=lambda: None)
     if forward_ready:
@@ -134,6 +143,8 @@ def loopback(tmp_path):
     run_dir.mkdir()
     archive = relay.stage_relay(Path(toolkit), run_dir)
     guest = tmp_path / "guest"
+    workdir = tmp_path / "sandbox"
+    workdir.mkdir()
     guest.mkdir(mode=0o700)
     with tarfile.open(archive) as bundle:
         bundle.extractall(guest, filter="data")
@@ -159,7 +170,7 @@ export const ModelRuntime = { create: async ({authPath}) => {
         proxy_port = sock.getsockname()[1]
     config = {
         "toolkit": str(run_dir / "toolkit"), "scratch": str(run_dir), "guestRelay": str(guest),
-        "guestScratch": str(guest), "guestCwd": str(guest),
+        "guestScratch": str(guest), "guestCwd": str(workdir),
         "route": "openai", "proxyPort": proxy_port, "piPackageRoot": str(pi), "agentDir": str(agent),
         "handshakeReplyTimeoutMs": relay._CALLER_REPLY_TIMEOUT_MS,
         "argv": ["/bin/true"], "env": {
@@ -370,6 +381,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 provider, suffix, rejected, output, flag, actual_provider = sys.argv[1:]
 assert (flag, actual_provider) == ("--provider", provider)
+assert Path.cwd() == Path(output).parent / "sandbox"
 settings = Path(os.environ["PI_CODING_AGENT_DIR"])
 base = json.loads((settings / "models.json").read_text())["providers"][provider]["baseUrl"]
 base = base.split("/" + provider + "/", 1)[0] + rejected if rejected else base + suffix
@@ -449,7 +461,7 @@ Path(result).write_text(str(status))
 
 @pytest.mark.parametrize("failure", ["forward", "caller"])
 def test_link_failure_tears_down_process_groups(tmp_path, monkeypatch, failure):
-    sandbox = "pl-pi-" + "a" * 32
+    sandbox = "pl-pi-" + "a" * 13
     script = tmp_path / "fake-child"
     script.write_text(f"""#!{sys.executable}
 import os, subprocess, sys, time
@@ -479,7 +491,7 @@ time.sleep(1.2)
 """)
     script.chmod(0o700)
     monkeypatch.setattr(relay, "trusted_host_executable", lambda name: str(script))
-    gateway = SimpleNamespace(oauth_route="openai", pi_package_root=tmp_path, pi_agent_dir=tmp_path)
+    gateway = SimpleNamespace(oauth_route="openai", pi_package_root=tmp_path, pi_agent_dir=tmp_path, guest_workdir="/sandbox")
     parsed = "link" if failure == "forward" else "auth"
 
     def launch():

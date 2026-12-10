@@ -8,6 +8,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Thin OpenShell Pi lanes name sandboxes within OpenShell v0.1.12's 19-character
+  limit, and pass a model to Pi: the lane's own selection, else the profile's new
+  optional `pi_model`. A lane with neither is refused before Pi starts.
+- Thin OpenShell Pi profiles can set `guest_workdir` to `/sandbox` on VM
+  gateways where the sandbox user cannot write to `/work`. The default
+  remains `/work`.
 - T3 Codex lanes accept T3 builds that omit per-provider `runtimeModes`: the
   provider check then uses the mode the client was granted at sign-in, which
   must be `auto-accept-edits`. A listed `runtimeModes` still has to include it.

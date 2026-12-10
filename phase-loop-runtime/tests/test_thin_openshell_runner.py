@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import dataclasses
 import json
 import math
 import os
@@ -93,9 +94,9 @@ elif args[0] == "upload":
     if scenario == "upload-error":
         sys.exit(1)
     _, name, archive, guest, option = args
-    assert guest in {"/work/phase-loop-input.tar", "/work/phase-loop-relay.tar"} and option == "--no-git-ignore"
+    assert Path(guest).name in {"phase-loop-input.tar", "phase-loop-relay.tar"} and option == "--no-git-ignore"
     shutil.copyfile(archive, root / name / Path(guest).name)
-    if guest == "/work/phase-loop-input.tar":
+    if Path(guest).name == "phase-loop-input.tar":
         with tarfile.open(archive) as tar:
             (root / "upload.json").write_text(json.dumps(tar.getnames()))
 elif args[0] == "exec":
@@ -113,10 +114,13 @@ elif args[0] == "exec":
         shutil.copyfile(os.environ["FAKE_PATCH"], root / name / "phase-loop.patch")
     else:
         tail = args[args.index("--") + 1:]
-        tail[3] = tail[3].replace("/work", str(root / name)).replace(
+        tail[3] = tail[3].replace(
             "/tmp/phase-loop-pi", str(root / name / "home"),
         )
-        tail[-1] = tail[-1].replace("/work", str(root / name))
+        workdir = args[args.index("--workdir") + 1]
+        assert tail[5] == workdir and tail[-1] == f"@{workdir}/prompt.txt"
+        tail[5] = str(root / name)
+        tail[-1] = f"@{root / name}/prompt.txt"
         sys.exit(subprocess.run(tail).returncode)
 elif args[0] == "download":
     _, name, guest, dest = args
@@ -158,7 +162,7 @@ def lane(tmp_path, monkeypatch):
     entry = {"max_sandboxes": 1, "image": "zot/pi-runner@sha256:" + "a" * 64,
              "policy": policy.name, "oauth_route": "openai", "supervised": True,
              "toolkit_sandbox": "toolkit", "pi_package_root": "pi-package", "pi_agent_dir": "pi-agent",
-             "pi_argv": [str(helper)]}
+             "pi_argv": [str(helper)], "pi_model": "gpt-test"}
     cfg.write_text(json.dumps({name: entry for name in ("ai-test", "full", "offline")}))
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -184,7 +188,7 @@ def lane(tmp_path, monkeypatch):
 
         status = thin._cli(
             gateway, "exec", "-n", name, "--no-tty", "--no-login-shell", "--timeout", str(math.ceil(seconds)),
-            "--workdir", "/work", "--", *argv, timeout=seconds, cancelled=cancelled,
+            "--workdir", gateway.guest_workdir, "--", *argv, timeout=seconds, cancelled=cancelled,
         ).returncode
         if status:
             raise thin.thin_pi_oauth.RelayFailure("exit")
@@ -222,7 +226,20 @@ def lane(tmp_path, monkeypatch):
     )
 
 
-def test_v012_arguments_ttl_snapshot_stdin_and_patch_round_trip(lane):
+def _set_guest_workdir(lane, workdir, writable):
+    entries = json.loads(lane.cfg.read_text())
+    entries["ai-test"]["guest_workdir"] = workdir
+    lane.cfg.write_text(json.dumps(entries))
+    policy = yaml.safe_load(lane.policy.read_text())
+    policy["filesystem_policy"]["read_write"] = writable
+    lane.policy.write_text(yaml.safe_dump(policy))
+
+
+@pytest.mark.parametrize("configured_workdir", [None, "/sandbox"])
+def test_v012_arguments_ttl_snapshot_stdin_and_patch_round_trip(lane, configured_workdir):
+    workdir = configured_workdir or "/work"
+    if configured_workdir is not None:
+        _set_guest_workdir(lane, configured_workdir, [workdir, "/tmp"])
     before = time.time()
     saved_stdin = os.dup(0)
     read_fd, write_fd = os.pipe()
@@ -245,6 +262,7 @@ def test_v012_arguments_ttl_snapshot_stdin_and_patch_round_trip(lane):
     listing, create, upload, relay, execute, output, patch, delete = [call["args"] for call in lane.calls()]
     assert listing == ["list", "--all-workspaces", "-o", "json"]
     name = create[create.index("--name") + 1]
+    assert len(name) <= 19 and thin._SANDBOX_NAME.fullmatch(name)  # OpenShell v0.1.12 name limit
     owner, expires = (create[index + 1] for index, value in enumerate(create) if value == "--label")
     assert owner.startswith("phase-loop-runner=")
     assert int(expires.split("=")[1]) >= int(before) + 80 + 315
@@ -254,18 +272,35 @@ def test_v012_arguments_ttl_snapshot_stdin_and_patch_round_trip(lane):
         "--timeout", "60", "--create-retry-timeout", "10", "--", "sleep", "315",
     ]
     assert upload[:2] == ["upload", name] and Path(upload[2]).name == "input.tar"
-    assert upload[3:] == ["/work/phase-loop-input.tar", "--no-git-ignore"]
-    assert relay[:2] == ["upload", name] and relay[3:] == ["/work/phase-loop-relay.tar", "--no-git-ignore"]
-    assert execute[:9] == ["exec", "-n", name, "--no-tty", "--no-login-shell", "--timeout", "5", "--workdir", "/work"]
+    assert upload[3:] == [f"{workdir}/phase-loop-input.tar", "--no-git-ignore"]
+    assert relay[:2] == ["upload", name] and relay[3:] == [f"{workdir}/phase-loop-relay.tar", "--no-git-ignore"]
+    assert execute[:9] == ["exec", "-n", name, "--no-tty", "--no-login-shell", "--timeout", "5", "--workdir", workdir]
     assert execute[9:13] == ["--", "sh", "-eu", "-c"]
     assert execute[14:] == [
-        "phase-loop-pi", str(lane.helper), "--print", "--no-session", "--no-extensions", "--thinking", "medium", "@/work/prompt.txt",
+        "phase-loop-pi", workdir, str(lane.helper), "--print", "--no-session", "--no-extensions", "--model", "gpt-test", "--thinking", "medium", f"@{workdir}/prompt.txt",
     ]
     for command, filename in ((output, "phase-loop-result.txt"), (patch, "phase-loop.patch")):
-        assert command[:3] == ["download", name, f"/work/{filename}"]
+        assert command[:3] == ["download", name, f"{workdir}/{filename}"]
         assert Path(command[3]).name == filename
     assert delete == ["delete", name]
     assert not lane.local_calls
+
+
+@pytest.mark.parametrize("workdir", [
+    None, 42, "", "sandbox", "/", "/sandbox/", "//sandbox", "/sandbox//lane",
+    "/sandbox/./lane", "/sandbox/../lane", "/sandbox/. ", "/sandbox\x00", "/sandbox\n",
+])
+def test_invalid_guest_workdir_is_refused(lane, workdir):
+    _set_guest_workdir(lane, workdir, [workdir, "/tmp"])
+    with pytest.raises(thin._Refused, match="guest_workdir"):
+        thin._configured_gateways()
+
+
+@pytest.mark.parametrize("writable", [["/work", "/tmp"], ["/sandbox"]])
+def test_policy_requires_guest_workdir_and_tmp(lane, writable):
+    _set_guest_workdir(lane, "/sandbox", writable)
+    with pytest.raises(thin._Refused, match="write access to /sandbox and /tmp"):
+        thin._configured_gateways()
 
 
 def test_placement_uses_order_and_all_capacity_pages(lane):
@@ -615,3 +650,59 @@ def test_provisioning_failures_surface_once(lane, monkeypatch, failure):
     assert result.returncode == 1 and result.output == expected[failure]
     assert not lane.local_calls
     assert [call["args"][0] for call in lane.calls()].count("list") == 1
+
+
+def test_sandbox_names_fit_openshell_name_limit():
+    # OpenShell v0.1.12 refuses names longer than 19 characters ("name exceeds maximum length").
+    for _ in range(64):
+        name = "pl-pi-" + __import__("uuid").uuid4().hex[:thin._SANDBOX_NAME_HEX]
+        assert len(name) <= 19 and thin._SANDBOX_NAME.fullmatch(name)
+
+
+def _set_pi_model(value):
+    path = Path(os.environ[thin.CONFIG_ENV])
+    entries = json.loads(path.read_text())
+    for entry in entries.values():
+        if value is None:
+            entry.pop("pi_model", None)
+        else:
+            entry["pi_model"] = value
+    path.write_text(json.dumps(entries))
+
+
+@pytest.mark.parametrize("value", ["", 42, "gpt 5", "a" * 129, "gpt-5;rm"])
+def test_invalid_pi_model_is_refused(lane, value):
+    _set_pi_model(value)
+    with pytest.raises(thin._Refused, match="invalid OpenShell gateway settings"):
+        thin._configured_gateways()
+
+
+def test_pi_oauth_lane_without_any_model_refuses_before_provisioning(lane):
+    _set_pi_model(None)
+    result = lane.launch()
+    assert result.returncode == 1
+    assert "needs a model" in result.output
+    assert not any(verb in call["args"] for call in lane.calls() for verb in ("create", "upload", "exec"))
+
+
+def test_lane_selected_model_overrides_pi_model(lane):
+    _set_pi_model("gpt-test")
+    spec = dataclasses.replace(lane.spec, selected_model="lane-model")
+    assert "status: complete" in lane.launch(spec=spec).output
+    flat = [str(call["args"]) for call in lane.calls()]
+    assert any("lane-model" in call for call in flat) and not any("gpt-test" in call for call in flat)
+
+
+def test_configured_pi_model_is_passed_when_lane_selects_auto(lane):
+    _set_pi_model("gpt-test")
+    assert "status: complete" in lane.launch().output
+    assert any("--model" in call and "gpt-test" in call for call in map(str, lane.calls()))
+
+
+def test_missing_model_diagnostic_when_no_profile_matches(lane):
+    lane.candidates[:] = [SimpleNamespace(name="unconfigured", host="unconfigured", scheme="openshell")]
+    result = lane.launch()
+    assert result.returncode == 1
+    assert "needs a model" in result.output
+    assert not any(verb in call["args"] for call in lane.calls() for verb in ("create", "upload", "exec"))
+

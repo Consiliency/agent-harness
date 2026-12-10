@@ -50,29 +50,33 @@ _MAX_PATCH_BYTES = 8 * 1024 * 1024
 _MAX_RESULT_BYTES = 4 * 1024 * 1024
 _WORKSPACE = "default"
 _OWNER_LABEL = "phase-loop-runner"
-_SANDBOX_NAME = re.compile(r"pl-pi-[0-9a-f]{32}")
+# OpenShell v0.1.12 caps sandbox names at 19 characters: "pl-pi-" plus 13 hex digits (52 random bits).
+_SANDBOX_NAME_HEX = 13
+_SANDBOX_NAME = re.compile(r"pl-pi-[0-9a-f]{%d}" % _SANDBOX_NAME_HEX)
 
 # The first exec prepares Git, runs Pi and packages the outputs. The main
 # sandbox process is only a timer, including when a create finishes late.
 _RUN_PI = """\
 umask 077
+workdir=$1
+shift
 export HOME=/tmp/phase-loop-pi
 mkdir -p "$HOME"
-tar -xf /work/phase-loop-input.tar -C /work
-cd /work/repo
+tar -xf "$workdir/phase-loop-input.tar" -C "$workdir"
+cd "$workdir/repo"
 git init -q
 git add -f -A
 git -c user.name=PhaseLoop -c user.email=phase-loop@localhost commit -qm baseline --allow-empty
 baseline=$(git rev-parse HEAD)
-if "$@" > /work/phase-loop-result.txt; then
+if "$@" > "$workdir/phase-loop-result.txt"; then
     :
 else
     status=$?
-    cat /work/phase-loop-result.txt
+    cat "$workdir/phase-loop-result.txt"
     exit "$status"
 fi
 git add -A
-git diff --cached --binary --no-ext-diff --no-textconv --no-renames "$baseline" -- > /work/phase-loop.patch
+git diff --cached --binary --no-ext-diff --no-textconv --no-renames "$baseline" -- > "$workdir/phase-loop.patch"
 """
 
 
@@ -95,6 +99,8 @@ class _Gateway:
     toolkit_sandbox: Path
     pi_package_root: Path
     pi_agent_dir: Path
+    guest_workdir: str
+    pi_model: str | None = None
 
 
 @dataclass
@@ -138,6 +144,8 @@ def _gateways(config_path: Path) -> Iterator[_Gateway]:
             toolkit = entry["toolkit_sandbox"]
             pi_package_root = entry["pi_package_root"]
             pi_agent_dir = entry["pi_agent_dir"]
+            guest_workdir = entry.get("guest_workdir", "/work")
+            pi_model = entry.get("pi_model")
             pi = entry.get("pi_argv", ["pi"])
             valid = (
                 type(limit) is int and limit > 0
@@ -147,23 +155,33 @@ def _gateways(config_path: Path) -> Iterator[_Gateway]:
                 and entry.get("supervised") is True and "provider" not in entry
                 and all(isinstance(value, str) and value for value in (toolkit, pi_package_root, pi_agent_dir))
                 and isinstance(pi, list) and pi and all(isinstance(arg, str) and arg for arg in pi)
+                and (pi_model is None or (isinstance(pi_model, str)
+                                          and re.fullmatch(r"[A-Za-z0-9._:/-]{1,128}", pi_model) is not None))
             )
         except (AttributeError, KeyError, TypeError):
             valid = False
         if not valid:
             raise _Refused("invalid OpenShell gateway settings")
+        if (
+            not isinstance(guest_workdir, str)
+            or not re.fullmatch(r"/[A-Za-z0-9._/-]+", guest_workdir)
+            or any(part in {"", ".", ".."} for part in guest_workdir[1:].split("/"))
+        ):
+            raise _Refused("guest_workdir must be a normalized absolute POSIX path")
+        policy_error = f"OpenShell policy must grant write access to {guest_workdir} and /tmp"
         policy_path = (config_path.parent / policy).resolve()
         try:
             policy_document = yaml.safe_load(policy_path.read_text(encoding="utf-8"))
             writable = policy_document["filesystem_policy"]["read_write"]
         except (KeyError, TypeError, yaml.YAMLError) as exc:
-            raise _Refused("OpenShell policy must grant write access to /work and /tmp") from exc
-        if not isinstance(writable, list) or not all(path in writable for path in ("/work", "/tmp")):
-            raise _Refused("OpenShell policy must grant write access to /work and /tmp")
+            raise _Refused(policy_error) from exc
+        if not isinstance(writable, list) or not all(path in writable for path in (guest_workdir, "/tmp")):
+            raise _Refused(policy_error)
         if policy_document.get("network_policies") != {}:
             raise _Refused("OpenShell Pi OAuth requires an empty network policy")
         yield _Gateway(profile, limit, image, policy_path, route, tuple(pi),
-                       *((config_path.parent / value).resolve() for value in (toolkit, pi_package_root, pi_agent_dir)))
+                       *((config_path.parent / value).resolve() for value in (toolkit, pi_package_root, pi_agent_dir)),
+                       guest_workdir=guest_workdir, pi_model=pi_model)
 
 
 def _configured_gateways() -> list[_Gateway]:
@@ -420,11 +438,19 @@ def _apply_patch(repo: Path, snapshot: Path, base: str, owned: tuple[str, ...],
     apply("--whitespace=nowarn")
 
 
+_NO_MODEL = "OpenShell Pi OAuth lane needs a model: select one or set pi_model"
+
+
+def _lane_model(spec: LaunchSpec) -> str | None:
+    model = spec.selected_model
+    return None if model in (None, "", "auto") else model
+
+
 def _attempt(gateway: _Gateway, spec: LaunchSpec, repo: Path, prepare: Callable[[], tuple[Path, str]],
              owner: str, seconds: int, deadline: float, cancelled: Callable[[], bool]) -> LaunchResult | _Admission:
     from .launcher import LaunchResult
 
-    name = "pl-pi-" + uuid.uuid4().hex
+    name = "pl-pi-" + uuid.uuid4().hex[:_SANDBOX_NAME_HEX]
     ttl = seconds + _EXEC_GRACE + 4 * _TRANSFER_TIMEOUT + _TTL_SLACK
     created = False
     creating = False
@@ -463,8 +489,9 @@ def _attempt(gateway: _Gateway, spec: LaunchSpec, repo: Path, prepare: Callable[
         if create.returncode:
             return LaunchResult(spec.command, 1, "OpenShell sandbox create failed")
         created = True
+        workdir = gateway.guest_workdir
         for source, destination in (
-            (bundle, "/work/phase-loop-input.tar"), (relay_archive, "/work/phase-loop-relay.tar"),
+            (bundle, f"{workdir}/phase-loop-input.tar"), (relay_archive, f"{workdir}/phase-loop-relay.tar"),
         ):
             uploaded = _cli(gateway, "upload", name, str(source), destination, "--no-git-ignore",
                             timeout=budget(_TRANSFER_TIMEOUT), cancelled=cancelled)
@@ -472,21 +499,23 @@ def _attempt(gateway: _Gateway, spec: LaunchSpec, repo: Path, prepare: Callable[
                 return LaunchResult(spec.command, 1, "OpenShell sandbox upload failed")
         if cancelled():
             raise _Cancelled
-        model = spec.selected_model
-        model_args = ["--model", model] if model and model != "auto" else []
+        model = _lane_model(spec) or gateway.pi_model
+        if not model:  # run_lane only offers eligible profiles; keep the guard fail-closed.
+            return LaunchResult(spec.command, 1, _NO_MODEL)
+        model_args = ["--model", model]
 
         def check_cancel():
             if cancelled():
                 raise _Cancelled
 
-        argv = ["sh", "-eu", "-c", _RUN_PI, "phase-loop-pi", *gateway.pi_argv,
+        argv = ["sh", "-eu", "-c", _RUN_PI, "phase-loop-pi", workdir, *gateway.pi_argv,
                 "--print", "--no-session", "--no-extensions", *model_args,
-                "--thinking", spec.selected_effort or "off", "@/work/prompt.txt"]
+                "--thinking", spec.selected_effort or "off", f"@{workdir}/prompt.txt"]
         thin_pi_oauth.run(gateway, name, argv, relay_dir, seconds=budget(seconds),
                           env=_cli_env(), command=_command, check_cancel=check_cancel)
         for file in ("phase-loop-result.txt", "phase-loop.patch"):
             try:
-                downloaded = _cli(gateway, "download", name, f"/work/{file}", str(bundle.parent / file),
+                downloaded = _cli(gateway, "download", name, f"{workdir}/{file}", str(bundle.parent / file),
                                   timeout=budget(_TRANSFER_TIMEOUT), cancelled=cancelled)
             except subprocess.TimeoutExpired:
                 return LaunchResult(spec.command, 1, "OpenShell download timed out")
@@ -541,6 +570,14 @@ def run_lane(spec: LaunchSpec, *, cancel_event, run_tmp_dir: Path | None) -> Lau
         gateways = _configured_gateways()
     except (OSError, ValueError) as exc:
         return LaunchResult(spec.command, 1, f"OpenShell configuration refused: {exc}")
+    # Pi refuses --provider without --model, and the relay always selects the OAuth provider.
+    # Decide model eligibility before any sandbox is provisioned: without a lane model, only
+    # profiles that configure pi_model can take the lane.
+    if _lane_model(spec) is None:
+        eligible = [gateway for gateway in gateways if gateway.pi_model]
+        if not eligible:
+            return LaunchResult(spec.command, 1, _NO_MODEL)
+        gateways = eligible
     seconds = spec.launch_timeout_seconds or _DEFAULT_EXEC_TIMEOUT
     deadline = time.monotonic() + seconds
     owner = hashlib.sha256(f"{socket.gethostname()}:{os.getuid()}".encode()).hexdigest()[:16]

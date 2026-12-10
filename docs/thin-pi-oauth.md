@@ -19,6 +19,7 @@ beside the configuration file.
     "max_sandboxes": 1,
     "image": "registry.example/pi-runner@sha256:<digest>",
     "policy": "pi-lane-policy.yaml",
+    "guest_workdir": "/sandbox",
     "supervised": true,
     "oauth_route": "openai",
     "toolkit_sandbox": "/opt/agent-toolkit/harnesses/pi/sandbox",
@@ -28,8 +29,13 @@ beside the configuration file.
 }
 ```
 
-Use a policy that grants writes to `/work` and `/tmp` and specifies
-`network_policies: {}`. Keep policy approval manual and deny requests for
+The optional `guest_workdir` defaults to `/work`. Set it to `/sandbox` for
+OpenShell v0.1.12 VM gateways with a non-root driver. The driver extracts
+the image layers as its host user, which can leave `/work` unwritable by the
+guest. Guest initialization assigns `/sandbox` to the sandbox user (UID 10001).
+The path must be absolute and normalized, with only ASCII letters, digits,
+dots, underscores, hyphens and slashes. Use a policy that grants writes to
+the configured guest directory and `/tmp` and specifies `network_policies: {}`. Keep policy approval manual and deny requests for
 additional egress. Pin the agent-toolkit relay contents to
 `275079f96e87539332c7a4bf94c99ea309cf3462`. The runner checks the hashes before
 uploading the guest closure. You can set an explicit Pi executable or
@@ -56,3 +62,10 @@ gateway `provider` field must be migrated.
 
 The live gateway smoke and xAI OAuth through the loopback model URL still
 require owner-approved qualification.
+
+Set `pi_model` to the Pi model the lane should use when the lane itself selects
+`auto` or no model. Pi refuses `--provider` without `--model`, so an OAuth lane
+without either is refused before Pi starts. Choose a model the signed-in
+subscription can use: a ChatGPT sign-in rejects API-only models with
+`model_not_in_accessible_catalog`. OpenShell v0.1.12 limits sandbox names to 19
+characters; the runner's names fit.
