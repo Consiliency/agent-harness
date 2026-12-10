@@ -192,10 +192,6 @@ class VisualAvatarEvidenceValidatorTest(unittest.TestCase):
         obs = VisualEvidenceObservation(non_black_pixels=0, pixel_min=0, pixel_max=0)
         self.assertFalse(obs.is_valid())
 
-    def test_varied_frame_is_valid(self):
-        obs = VisualEvidenceObservation(non_black_pixels=19200, pixel_min=0, pixel_max=255)
-        self.assertTrue(obs.is_valid())
-
     def test_camel_case_observation_parses(self):
         obs = VisualEvidenceObservation.from_mapping({"nonBlackPixels": 19200, "pixelMin": 0, "pixelMax": 255})
         self.assertIsNotNone(obs)
@@ -232,7 +228,7 @@ class VisualAvatarEvidenceValidatorTest(unittest.TestCase):
         self.assertTrue(obs.is_valid())
 
     def test_unknown_total_pixels_keeps_legacy_semantics(self):
-        # A self-reported observation with no total_pixels (the pre-round-6
+        # A varied self-reported observation with no total_pixels (the pre-round-6
         # shape) must still parse and pass under the ORIGINAL
         # non_black_pixels>0 + pixel_min!=pixel_max semantics -- the
         # coverage-floor checks are skipped entirely when total_pixels is
@@ -304,11 +300,12 @@ class VisualAvatarEvidenceValidatorTest(unittest.TestCase):
 
     def test_varied_frame_evidence_is_clean(self):
         pytest.importorskip("PIL")
-        # round-3 (codex CR): a repo_root=None caller can prove neither
+        # round-3 (codex CR) / Fix 4: a repo_root=None caller can prove neither
         # containment nor decode the artifact, so it now fails closed (see
         # test_missing_repo_root_still_finds_even_with_good_self_report below)
         # -- this test supplies a real repo_root + a REAL, varied, decodable
-        # PNG so the DERIVED observation (not the self-report) makes it clean.
+        # PNG (a magic-header-only fake is UNDECODABLE and fails closed) so the
+        # DERIVED observation (not the self-report) makes it clean.
         plan = _write_plan(self._td.name, VISIBLE_AVATAR_PLAN)
         artifact = Path(self._td.name) / "shots" / "frame.png"
         write_varied_png(artifact)
@@ -511,26 +508,8 @@ class VisualAvatarEvidenceValidatorTest(unittest.TestCase):
         )
 
     # --- Fix 4: artifact must EXIST inside the repo when a repo root is known ---
-
-    def test_repo_root_valid_artifact_is_clean(self):
-        pytest.importorskip("PIL")
-        plan = _write_plan(self._td.name, VISIBLE_AVATAR_PLAN)
-        artifact = Path(self._td.name) / "shots" / "frame.png"
-        # agent-harness#91 round-3 (codex CR): the gate now DERIVES pixel stats
-        # from the DECODED image, so this must be a REAL, varied (non-blank)
-        # PNG -- a magic-header-only fake is now UNDECODABLE and fails closed.
-        write_varied_png(artifact)
-        ctx = _ctx(
-            plan,
-            changed_paths=["tests/fixtures/avatar_call.html"],
-            repo_root=self._td.name,
-            terminal={
-                "verification_status": "passed",
-                "visual_evidence_path": "shots/frame.png",
-                "visual_evidence_observed": {"nonBlackPixels": 19200, "pixelMin": 0, "pixelMax": 255},
-            },
-        )
-        self.assertEqual(visual_avatar_evidence_validator(ctx), [])
+    # (Positive containment + valid PNG decode with self-report is covered by
+    # test_varied_frame_evidence_is_clean above.)
 
     def test_repo_root_nonexistent_artifact_still_finds(self):
         plan = _write_plan(self._td.name, VISIBLE_AVATAR_PLAN)
@@ -620,23 +599,6 @@ class VisualAvatarEvidenceValidatorTest(unittest.TestCase):
             },
         )
         self.assertEqual(len(visual_avatar_evidence_validator(ctx)), 1)
-
-    def test_valid_png_header_artifact_is_clean(self):
-        pytest.importorskip("PIL")
-        plan = _write_plan(self._td.name, VISIBLE_AVATAR_PLAN)
-        artifact = Path(self._td.name) / "shots" / "frame.png"
-        write_varied_png(artifact)
-        ctx = _ctx(
-            plan,
-            changed_paths=["tests/fixtures/avatar_call.html"],
-            repo_root=self._td.name,
-            terminal={
-                "verification_status": "passed",
-                "visual_evidence_path": "shots/frame.png",
-                "visual_evidence_observed": {"nonBlackPixels": 19200, "pixelMin": 0, "pixelMax": 255},
-            },
-        )
-        self.assertEqual(visual_avatar_evidence_validator(ctx), [])
 
     def test_pixel_min_greater_than_max_still_finds(self):
         # codex probe: {"nonBlackPixels": 1, "pixelMin": 0, "pixelMax": ...} with
@@ -788,23 +750,6 @@ class VisualAvatarEvidenceValidatorTest(unittest.TestCase):
             findings = visual_avatar_evidence_validator(ctx)
         self.assertEqual(findings, [])
 
-    def test_varied_real_image_is_clean(self):
-        pytest.importorskip("PIL")
-        # A real VARIED decoded image genuinely passes.
-        plan = _write_plan(self._td.name, VISIBLE_AVATAR_PLAN)
-        artifact = Path(self._td.name) / "shots" / "frame.png"
-        write_varied_png(artifact)
-        ctx = _ctx(
-            plan,
-            changed_paths=["tests/fixtures/avatar_call.html"],
-            repo_root=self._td.name,
-            terminal={
-                "verification_status": "passed",
-                "visual_evidence_path": "shots/frame.png",
-            },
-        )
-        self.assertEqual(visual_avatar_evidence_validator(ctx), [])
-
     # --- round-4 (codex CR): a fully-transparent image with varied HIDDEN
     # RGB must not fail-open. `derive_visual_observation` previously
     # converted straight to grayscale, ignoring alpha, so the invisible RGB
@@ -921,8 +866,9 @@ class VisualAvatarEvidenceValidatorTest(unittest.TestCase):
 
     def test_opaque_varied_image_still_valid_after_alpha_fix(self):
         pytest.importorskip("PIL")
-        # Keep the genuinely-visible (opaque, varied) path passing -- the
-        # alpha-composite fix must not regress a real non-transparent frame.
+        # Keep the genuinely-visible (opaque, varied) path passing without any
+        # self-reported observation -- both direct image-only derivation and the
+        # alpha-composite fix must keep a real non-transparent frame clean.
         plan = _write_plan(self._td.name, VISIBLE_AVATAR_PLAN)
         artifact = Path(self._td.name) / "shots" / "frame.png"
         write_varied_png(artifact)
