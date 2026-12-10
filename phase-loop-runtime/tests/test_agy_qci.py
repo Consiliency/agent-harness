@@ -470,9 +470,12 @@ def test_directory_contract_mutants_turn_guard_red(tmp_path, monkeypatch, case, 
 @pytest.mark.parametrize(("field", "expected"), [("model", "preregistered_model"), ("model_probe", "model_probe")])
 def test_duplicate_receipt_checks_detect_joint_removal(tmp_path, monkeypatch, field, expected):
     fields = ", ".join(f'"{key}"' for key in ("model", "qci", "model_probe") if key != field)
-    _source_mutant(monkeypatch, q, "validate_directory", '("model", "qci", "model_probe")', f"({fields})")
-    assert guard_holds(tmp_path)  # the redundant record check still rejects the mismatch
+    keys = '("model", "qci", "model_probe")'
+    with monkeypatch.context() as directory_only:
+        _source_mutant(directory_only, q, "validate_directory", keys, f"({fields})")
+        assert guard_holds(tmp_path)  # the redundant record check still rejects the mismatch
     _source_mutant(monkeypatch, q, "validate_records", f'require(record["{field}"] == {expected})', "pass")
+    _source_mutant(monkeypatch, q, "validate_directory", keys, f"({fields})")
     assert not guard_holds(tmp_path)
 
 

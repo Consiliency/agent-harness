@@ -393,7 +393,8 @@ def test_validate_records_rejects_a_changed_pass_predicate_for_each_operation(
             raise PredicateWasAccepted
 
     record = {"schema": "gemini_heartbeat_qualification.v2", "operation": operation,
-              "source_sha256": SourceSentinel(), "model": q.QUALIFICATION_MODEL, "qci": q.seat_qci()}
+              "source_sha256": SourceSentinel(), "model": q.QUALIFICATION_MODEL, "qci": q.seat_qci(),
+              "model_probe": q._model_probe_metadata(q.QUALIFICATION_MODEL)}
     with pytest.raises(PredicateWasAccepted):
         q.validate_records(
             record, preregistered_model=q.QUALIFICATION_MODEL,
