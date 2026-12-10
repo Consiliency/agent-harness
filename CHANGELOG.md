@@ -8,8 +8,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 ### Added
 
 - Seat isolation qualification can store host-local passes by verified boundary
-  layout and import reconstructable v2 evidence while retaining exact executable
-  checks for each launch.
+  layout while retaining exact executable checks for each launch. Existing v2
+  passes remain available to historical readers and require first use in the new store.
 
 ## [0.7.61] - 2026-12-10
 

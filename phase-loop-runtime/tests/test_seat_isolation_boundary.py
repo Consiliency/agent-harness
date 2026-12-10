@@ -1,6 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import fields, replace
-import hashlib
+from dataclasses import replace
 import json
 import os
 from types import SimpleNamespace
@@ -17,9 +16,11 @@ from phase_loop_runtime.executable_dependency import ExecutableDependencyError
 from phase_loop_runtime.executable_dependency_startup import (
     DependencyRequirement, ExecutableRequirementIdentity,
 )
-from phase_loop_runtime.seat_codex_runtime import CODEX_RUNTIME_FILES, CODEX_RUNTIME_ROOT
+from phase_loop_runtime.seat_codex_runtime import (
+    CODEX_RUNTIME_FILES, CODEX_RUNTIME_ROOT, open_runtime,
+)
 from phase_loop_runtime.seat_isolation_boundary import boundary_for_launch
-from phase_loop_runtime.seat_isolation_pass import LegacyBoundaryProof, ensure_boundary_pass, read_pass
+from phase_loop_runtime.seat_isolation_pass import ensure_boundary_pass, read_pass, require_launch_binding
 from phase_loop_runtime.seat_jail_qualification import QualificationError
 from phase_loop_runtime.seat_profiles import profile_for
 
@@ -41,7 +42,8 @@ def identified(document, field):
 
 
 def release(tmp_path, name, *, binary=b"codex", companion=b"helper",
-            wrong_role=False, companion_mode=0o755):
+            wrong_role=False, companion_mode=0o755, leg="codex",
+            directory_uid=None, directory_gid=None, link=None):
     """Build a canonical authority with the producer's Codex projection layout."""
     root = tmp_path / "releases" / name
     vendor = root / "npm/vendor"
@@ -53,7 +55,9 @@ def release(tmp_path, name, *, binary=b"codex", companion=b"helper",
         (vendor / dirname).chmod(0o755)
         entries.append(dict(
             kind="directory", destination=f"{CODEX_RUNTIME_ROOT}/{dirname}", source=None,
-            uid=uid, gid=gid, mode="0755", size=None, sha256=None, nlink=None,
+            uid=directory_uid if directory_uid is not None else uid,
+            gid=directory_gid if directory_gid is not None else gid,
+            mode="0755", size=None, sha256=None, nlink=None,
             link_text=None, target=None,
         ))
     for directory in (root, vendor.parent, vendor):
@@ -78,13 +82,19 @@ def release(tmp_path, name, *, binary=b"codex", companion=b"helper",
         else:
             entries.append(dict(row, link_text=None, target=None))
 
+    if link is not None:
+        entries.append(dict(
+            kind="symlink", destination=f"{CODEX_RUNTIME_ROOT}/runtime-link", source=None,
+            uid=uid, gid=gid, mode="0777", size=len(link), sha256=None, nlink=1,
+            link_text=link, target=f"{CODEX_RUNTIME_ROOT}/{link}",
+        ))
     adapter = {"id": "phase-loop-seat", "version": "1"}
-    base_digest = seat_jail.jail_profile_digest("codex")
+    base_digest = seat_jail.jail_profile_digest(leg)
     exclusions_digest = sha256(rfc8785.dumps([]))
     base = dict(base_profile_sha256=base_digest, exclusions_sha256=exclusions_digest)
     declaration = identified(dict(
         schema="org.agent-harness.executable-dependency-declaration.v1",
-        adapter=adapter, policy=adapter, provider="codex", subject=subject_row, entries=entries,
+        adapter=adapter, policy=adapter, provider=leg, subject=subject_row, entries=entries,
         base_system=dict(base, exclusions=[]),
     ), "declaration_id")
     declaration_path = root / "declaration.json"
@@ -92,11 +102,13 @@ def release(tmp_path, name, *, binary=b"codex", companion=b"helper",
     declaration_path.chmod(0o644)
     authority = identified(dict(
         schema="org.agent-harness.executable-dependency-authority.v1", authority_version=1,
-        adapter=adapter, subject=dict(provider="codex", executable=file_identity(subject)),
+        adapter=adapter, subject=dict(provider=leg, executable=file_identity(subject)),
         declaration=file_identity(declaration_path), source_roots=[directory_identity(root)],
         destination_policy=dict(provider_destination=subject_row["destination"],
                                 allowed_roots=[CODEX_RUNTIME_ROOT]),
-        owner_mode_policy=dict(allowed_uids=[uid], allowed_gids=[gid], file_modes=["0644", "0755"],
+        owner_mode_policy=dict(allowed_uids=sorted({uid, directory_uid if directory_uid is not None else uid}),
+                               allowed_gids=sorted({gid, directory_gid if directory_gid is not None else gid}),
+                               file_modes=["0644", "0755"],
                                directory_modes=["0755"], symlink_mode="0777", single_link_files=True),
         limits=dict(authority_bytes=131072, declaration_bytes=16777216, entry_count=1024,
                     file_bytes=536870912, aggregate_file_bytes=2147483648,
@@ -112,7 +124,7 @@ def release(tmp_path, name, *, binary=b"codex", companion=b"helper",
     authority_path.write_bytes(raw)
     authority_path.chmod(0o600)
     requirement = DependencyRequirement(
-        provider="codex", selected_executable=ExecutableRequirementIdentity(
+        provider=leg, selected_executable=ExecutableRequirementIdentity(
             path=str(subject), kind="file", mode=subject_row["mode"],
             size=subject_row["size"], sha256=subject_row["sha256"],
         ),
@@ -121,7 +133,7 @@ def release(tmp_path, name, *, binary=b"codex", companion=b"helper",
         policy_id=adapter["id"], policy_version=adapter["version"],
         base_profile_sha256=base_digest,
     )
-    return seat_subject.SeatSubject("codex", "managed_release", subject, name, requirement), authority_path
+    return seat_subject.SeatSubject(leg, "managed_release", subject, name, requirement), authority_path
 
 
 def verifier(monkeypatch, subject, authority):
@@ -129,7 +141,7 @@ def verifier(monkeypatch, subject, authority):
     monkeypatch.setattr(seat_subject, "open_managed_authority", lambda value: (
         os.open(authority, os.O_RDONLY | os.O_CLOEXEC), value.requirement.expected_authority_sha256,
     ))
-    return lambda: seat_route._projection_for_launch(profile_for("codex"), {}, boundary_variant=None)
+    return lambda: seat_route._projection_for_launch(profile_for(subject.leg), {}, boundary_variant=None)
 
 
 def test_runtime_and_vendor_updates_reuse_pass(tmp_path, monkeypatch):
@@ -144,13 +156,13 @@ def test_runtime_and_vendor_updates_reuse_pass(tmp_path, monkeypatch):
 
     first = verifier(monkeypatch, *a)
     original = first()
-    record = ensure_boundary_pass(first, qualify=qualify)
+    record, _ = ensure_boundary_pass(first, qualify=qualify)
     for selected in (b, c):
         verify = verifier(monkeypatch, *selected)
         live = verify()
         assert live.projection_digest != original.projection_digest
         assert live.boundary == original.boundary
-        assert ensure_boundary_pass(verify, qualify=qualify) == record
+        assert ensure_boundary_pass(verify, qualify=qualify) == (record, live)
     assert calls == [original]
 
     with pytest.raises(ExecutableDependencyError, match="authority_invalid"):
@@ -198,59 +210,120 @@ def test_companion_permissions_change_projection_layout(tmp_path, monkeypatch):
     assert first.boundary.digest != second.boundary.digest
 
 
-def test_each_boundary_dimension_changes_key(tmp_path, monkeypatch):
-    binding = verifier(monkeypatch, *release(tmp_path, "a"))()
-    boundary = binding.boundary
-    for field in fields(boundary):
-        value = getattr(boundary, field.name)
-        changed = not value if isinstance(value, bool) else f"{value}-changed"
-        assert replace(boundary, **{field.name: changed}).digest != boundary.digest, field.name
-
-
-@pytest.mark.parametrize("case", [
-    "valid", "missing_proof", "invalid_evidence", "different_projection", "different_boundary",
-    "different_evidence", "failed",
+@pytest.mark.parametrize("mutation", [
+    {"directory_uid": 42001}, {"directory_gid": 42001},
+    {"link": CODEX_RUNTIME_FILES[1]}, {"link": None},
 ])
-def test_v2_import_preserves_legacy_bytes(tmp_path, monkeypatch, case):
+def test_verified_projection_dimensions_change_key(tmp_path, monkeypatch, mutation):
+    options = {"leg": "claude", "link": CODEX_RUNTIME_FILES[2]}
+    previous = verifier(monkeypatch, *release(tmp_path, "a", **options))()
+    changed = verifier(monkeypatch, *release(tmp_path, "b", **(options | mutation)))()
+    assert previous.boundary.projection_layout != changed.boundary.projection_layout
+    assert previous.boundary.digest != changed.boundary.digest
+
+
+def test_live_egress_mode_and_allowlist_change_key(monkeypatch):
+    def verify(mode):
+        return boundary_for_launch(profile_for("gemini"), variant=None, projection=None, egress_mode=mode)
+
+    private = verify("private-proxy")
+    assert verify("authenticated-proxy").boundary.digest != private.boundary.digest
+    monkeypatch.setattr(seat_egress_proxy, "allowlist_ref", lambda _: SimpleNamespace(content_digest="allow-b"))
+    assert verify("private-proxy").boundary.digest != private.boundary.digest
+
+
+def test_v2_pass_is_a_miss_and_legacy_bytes_are_preserved(tmp_path, monkeypatch):
     old = verifier(monkeypatch, *release(tmp_path, "old"))()
     new = verifier(monkeypatch, *release(tmp_path, "new"))
-    evidence = dict(
-        result="fail" if case == "failed" else "pass", profile_digest=old.boundary.profile_digest,
+    legacy = seat_jail_qualification._record_pass(dict(
+        result="pass", profile_digest=old.boundary.profile_digest,
         host_identity=old.boundary.host_identity, falsifier_layout=old.legacy_layout,
-    )
-    legacy = seat_jail_qualification._record_pass(evidence, old.legacy_key())
+    ), old.legacy_key())
     raw = legacy.read_bytes()
-    record = json.loads(raw)
-    source = legacy.parent / record["evidence"]
-    if case == "invalid_evidence":
-        source.write_bytes(b"{}")
+    source = legacy.parent / json.loads(raw)["evidence"]
     source_bytes = source.read_bytes()
-    retained = old
-    if case == "different_projection":
-        retained = replace(old, projection_digest="f" * 64)
-    if case == "different_boundary":
-        retained = replace(old, boundary=replace(old.boundary, probe_contract="different"))
-    proof = LegacyBoundaryProof(
-        retained,
-        "f" * 64 if case == "different_evidence" else record["evidence_sha256"],
-    ) if case != "missing_proof" else None
+    assert seat_jail.execfind_pass_recorded(old.legacy_key())
     calls = []
 
     def qualify(binding):
         calls.append(binding)
         return binding, {"result": "pass"}
 
-    result = ensure_boundary_pass(new, qualify=qualify, retained=proof)
-    assert read_pass(new()) == result
-    assert len(calls) == (0 if case == "valid" else 1)
+    record, binding = ensure_boundary_pass(new, qualify=qualify)
+    assert calls == [binding]
+    assert ensure_boundary_pass(new, qualify=qualify) == (record, binding)
+    assert calls == [binding]
     assert legacy.read_bytes() == raw
     assert source.read_bytes() == source_bytes
-    published = (legacy.parent.parent / "seat-isolation-passes"
-                 / f"{result['evidence_sha256']}.evidence.json").read_bytes()
-    assert hashlib.sha256(published).hexdigest() == result["evidence_sha256"]
-    assert json.loads(published).get("legacy_evidence_sha256") == (
-        record["evidence_sha256"] if case == "valid" else None
-    )
+
+
+def test_launch_revalidation_rejects_a_changed_exact_binding(tmp_path, monkeypatch):
+    original = verifier(monkeypatch, *release(tmp_path, "a"))
+    qualified = ensure_boundary_pass(original, qualify=lambda live: (live, {"result": "pass"}))
+    assert require_launch_binding(qualified, original) == qualified[0]
+    changed = verifier(monkeypatch, *release(tmp_path, "b", companion=b"updated companion"))
+    assert changed().boundary == qualified[1].boundary
+    with pytest.raises(QualificationError, match="binding changed"):
+        require_launch_binding(qualified, changed)
+
+
+def test_first_pass_creates_missing_state_ancestors(monkeypatch, tmp_path):
+    monkeypatch.setattr(seat_jail, "state_home", lambda: tmp_path / "nested/state")
+    def verify():
+        return boundary_for_launch(profile_for("claude"), variant="tui", projection=None)
+
+    record, binding = ensure_boundary_pass(verify, qualify=lambda live: (live, {"result": "pass"}))
+    assert read_pass(binding) == record
+
+
+def test_standalone_codex_update_reuses_boundary(tmp_path):
+    from test_seat_codex_runtime_1952 import _make_target
+
+    a = _make_target(tmp_path / "version-a")
+    b = _make_target(tmp_path / "version-b")
+    (b / CODEX_RUNTIME_FILES[0]).write_bytes(b"\x7fELF-new-vendor-binary")
+    (b / CODEX_RUNTIME_FILES[1]).write_bytes(b"\x7fELF-new-vendor-companion")
+    with open_runtime(a / CODEX_RUNTIME_FILES[0]) as first, open_runtime(b / CODEX_RUNTIME_FILES[0]) as second:
+        before = boundary_for_launch(profile_for("codex"), variant=None, projection=first)
+        after = boundary_for_launch(profile_for("codex"), variant=None, projection=second)
+        original, _ = ensure_boundary_pass(
+            lambda: boundary_for_launch(profile_for("codex"), variant=None, projection=first),
+            qualify=lambda live: (live, {"result": "pass"}),
+        )
+        reused, _ = ensure_boundary_pass(
+            lambda: boundary_for_launch(profile_for("codex"), variant=None, projection=second),
+            qualify=lambda _: pytest.fail("probe"),
+        )
+    assert reused == original
+    assert before.projection_digest != after.projection_digest
+    assert before.boundary == after.boundary
+
+
+def test_network_probe_source_changes_boundary(monkeypatch):
+    def verify():
+        return boundary_for_launch(profile_for("claude"), variant="tui", projection=None)
+
+    def updated_probe(_shape):
+        raise AssertionError("source-only test")
+
+    before = verify()
+    monkeypatch.setattr(seat_jail_qualification, "_probe_network", updated_probe)
+    assert verify().boundary.digest != before.boundary.digest
+
+
+def test_missing_probe_source_refuses_before_lookup(monkeypatch):
+    from phase_loop_runtime import seat_isolation_boundary, seat_isolation_pass
+
+    def unavailable(_obj):
+        raise OSError("compiled-only installation")
+
+    monkeypatch.setattr(seat_isolation_boundary.inspect, "getsource", unavailable)
+    monkeypatch.setattr(seat_isolation_pass, "read_pass", lambda _: pytest.fail("pass lookup"))
+    with pytest.raises(ExecutableDependencyError, match="boundary_probe_source_unavailable"):
+        ensure_boundary_pass(
+            lambda: boundary_for_launch(profile_for("claude"), variant="tui", projection=None),
+            qualify=lambda _: pytest.fail("probe"),
+        )
 
 
 def test_failed_or_mismatched_driver_never_commits():

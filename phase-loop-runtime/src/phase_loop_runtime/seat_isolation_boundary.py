@@ -18,20 +18,32 @@ from .seat_route_contract import EnvInputs, JailProfile, QualificationKey
 BOUNDARY_SCHEMA = "org.agent-harness.seat-isolation-boundary.v1"
 
 
-def probe_contract_identity() -> str:
-    """Bind the active probe program, staging, checks, and pass reduction."""
-    from . import seat_jail_qualification as qualification
+def _source(obj) -> str:
+    try:
+        return inspect.getsource(obj)
+    except (OSError, TypeError) as exc:
+        raise ExecutableDependencyError("boundary_probe_source_unavailable") from exc
 
+
+def _falsifier_layout() -> str:
+    try:
+        return seat_jail.falsifier_layout_identity()
+    except (OSError, TypeError) as exc:
+        raise ExecutableDependencyError("boundary_probe_source_unavailable") from exc
+
+
+def probe_contract_identity() -> str:
+    """Bind the source of the probes, verdicts, and enforcement they exercise."""
+    from . import seat_jail_qualification as qualification, seat_profile_grok
     return _digest({
         "schema": "org.agent-harness.seat-isolation-probe.v1",
-        "layout": seat_jail.falsifier_layout_identity(),
+        "layout": _falsifier_layout(),
+        "source": [_source(module) for module in (
+            qualification, sandbox_egress, seat_egress_proxy, seat_profile_grok,
+        )],
         "sentinel": qualification._SENTINEL_SOURCE,
         "probe": qualification._PROBE_SOURCE,
-        "verdict": inspect.getsource(qualification.qualify),
-        "probe_driver": inspect.getsource(qualification._run_probe_in_jail),
-        "sentinel_staging": inspect.getsource(qualification._sentinel_repo),
-        "outcome": inspect.getsource(qualification._find_host_pid),
-        "sentinel_node": qualification._SENTINEL_NODE,
+        "network_setup": _source(qualification._probe_network),
     })
 
 
@@ -156,10 +168,16 @@ def boundary_for_launch(
     elif (isinstance(projection, AdmittedStandaloneRuntime)
           and profile.leg == "codex" and profile.projection == "optional"):
         projection.revalidate()
+        if any(
+            Path(item.source) != projection.runtime.target / item.relpath
+            for item in projection.runtime.files
+        ):
+            raise ExecutableDependencyError("boundary_projection_invalid", "standalone source role")
         layout = _digest({
             "kind": "standalone-codex",
             "entries": [
-                [entry.kind, entry.destination, entry.mode, item.source,
+                [entry.kind, entry.destination, entry.mode,
+                 item.relpath,
                  item.stat_identity[2], item.stat_identity[3]]
                 for entry, item in zip(projection.entries, projection.runtime.files, strict=True)
             ],
@@ -197,7 +215,7 @@ def boundary_for_launch(
         projection_layout=layout, allowlist_id=allowlist,
         allowlist_digest=seat_egress_proxy.allowlist_ref(allowlist).content_digest if allowlist else None,
         egress_mode=egress_mode,
-        egress_policy=_digest([inspect.getsource(rule) for rule in rules]),
+        egress_policy=_digest([_source(rule) for rule in rules]),
         credential_channel=profile.credential.channel, token_fd=profile.token_fd,
         credential_environment=_digest(dict(environment)),
         variant=variant, host_identity=host, seat_uid_available=seat_uid.seat_uid_available(),
@@ -207,5 +225,5 @@ def boundary_for_launch(
     )
     return VerifiedBoundary(
         boundary, projection.projection_digest if projection is not None else None,
-        seat_jail.falsifier_layout_identity(),
+        _falsifier_layout(),
     )
