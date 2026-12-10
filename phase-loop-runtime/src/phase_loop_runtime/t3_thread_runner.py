@@ -166,11 +166,16 @@ def _check_project(project: dict, host: Host) -> str:
 
 def _check_provider(client: T3Client, host: Host, budget) -> None:
     result = client.call("orchestrator_capabilities", {"search": host.model}, budget(5))
+    # Older T3 builds list each provider's runtimeModes. Current builds omit that list and
+    # report only the mode this client was granted at sign-in, which caps every launch.
+    granted = result.get("runtimeMode")
     for provider in result["providers"]:
+        modes = provider.get("runtimeModes")
+        mode_ok = _MODE in modes if isinstance(modes, list) else granted == _MODE
         if (provider["providerInstanceId"] == host.instance_id and provider["driverKind"] == "codex"
                 and provider["canRunChildTask"] is True
                 and any(model["id"] == host.model for model in provider["models"])
-                and _MODE in provider.get("runtimeModes", [])):
+                and mode_ok):
             return
     raise T3Refused("configured Codex provider or model is unavailable on this T3 host")
 

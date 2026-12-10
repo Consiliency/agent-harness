@@ -709,3 +709,33 @@ def test_ssh_port_is_optional_validated_and_passed_to_ssh(lane, monkeypatch, por
     argv, = sent
     assert argv[argv.index("-p") + 1] == str(port)
     assert argv.index("-p") < argv.index("--")
+
+
+@pytest.mark.parametrize("provider_modes, granted, accepted", [
+    (["auto-accept-edits"], None, True),
+    (["approval-required"], "auto-accept-edits", False),
+    (None, "auto-accept-edits", True),
+    (None, "approval-required", False),
+    (None, None, False),
+])
+def test_provider_check_uses_granted_mode_when_t3_omits_provider_modes(provider_modes, granted, accepted):
+    provider = {"providerInstanceId": "seat", "driverKind": "codex", "models": [{"id": "model"}],
+                "canRunChildTask": True}
+    if provider_modes is not None:
+        provider["runtimeModes"] = provider_modes
+    result = {"providers": [provider]}
+    if granted is not None:
+        result["runtimeMode"] = granted
+
+    class Client:
+        def call(self, name, args, timeout):
+            assert name == "orchestrator_capabilities"
+            return result
+
+    host = SimpleNamespace(instance_id="seat", model="model")
+    if accepted:
+        remote._check_provider(Client(), host, lambda ceiling: ceiling)
+    else:
+        with pytest.raises(remote.T3Refused, match="provider or model is unavailable"):
+            remote._check_provider(Client(), host, lambda ceiling: ceiling)
+
