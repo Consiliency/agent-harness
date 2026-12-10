@@ -11,7 +11,9 @@ import sys
 
 import pytest
 
-from test_jevdrill_adapter import test_real_runner_construction_sites_reach_bridge
+from test_jevdrill_adapter import (
+    test_real_runner_construction_sites_reach_bridge as _run_real_runner_construction_sites_reach_bridge,
+)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX shell stub on PATH")
@@ -29,5 +31,5 @@ def test_real_runner_main_bridge_ignores_host_path_single_cli(tmp_path, monkeypa
     )
     fake_opencode.chmod(0o755)
     monkeypatch.setenv("PATH", str(fake_bin))
-    test_real_runner_construction_sites_reach_bridge(tmp_path / "work", monkeypatch, "main")
+    _run_real_runner_construction_sites_reach_bridge(tmp_path / "work", monkeypatch, "main")
     assert not probe_marker.exists()
