@@ -472,12 +472,13 @@ def _cli(monkeypatch, tmp_path, up, argv, *, result=None, under_claude_code=Fals
     minted: list[object] = []
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     for name in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"):
         monkeypatch.delenv(name, raising=False)
     if under_claude_code:
         monkeypatch.setenv("CLAUDECODE", "1")
     monkeypatch.setattr(composition, "compose_review_board",
-                        lambda: _REAL_COMPOSE(is_available=lambda vendor: vendor in up))
+                        lambda **kwargs: _REAL_COMPOSE(is_available=lambda vendor: vendor in up, **kwargs))
     monkeypatch.setattr(backing, "prepare_review_isolation_authorization",
                         lambda *a, **k: minted.append(a) or None)
 
@@ -494,6 +495,138 @@ def _cli(monkeypatch, tmp_path, up, argv, *, result=None, under_claude_code=Fals
 
 THREE = {"grok", "claude", "codex"}
 FOUR = THREE | {"gemini"}
+
+
+@pytest.mark.parametrize("tier", ("tests_only", "docs_only"))
+@pytest.mark.parametrize(("available", "selected"), [(FOUR, "claude"), (FOUR - {"claude"}, "codex")])
+def test_grounded_tier_invokes_one_seat_in_ladder_order(monkeypatch, tmp_path, tier, available, selected):
+    rc, invoked, _ = _cli(monkeypatch, tmp_path, available, ["--landing-tier", tier, "--json"])
+    assert rc == 0
+    call, = invoked
+    assert [seat.harness for seat in call["board"].seats] == [selected]
+    assert call["landing_tier"] == tier
+    assert "president_invoke" not in call
+
+
+def test_grounded_composition_stops_at_first_authenticated_seat():
+    probed = []
+
+    def auth_ok(vendor):
+        probed.append(vendor)
+        return vendor != "claude"
+
+    report = composition.compose_review_board_report(
+        is_available=lambda _vendor: True, auth_ok=auth_ok, landing_tier="tests_only",
+    )
+    assert probed == ["claude", "codex"]
+    assert [seat.harness for seat in report.board.seats] == ["codex"]
+    assert [seat.code for seat in report.excluded] == [composition.SEAT_UNAUTHENTICATED]
+
+
+@pytest.mark.parametrize("tier", ("tests_only", "docs_only"))
+def test_grounded_tier_skips_held_grok(monkeypatch, tmp_path, capsys, tier):
+    from phase_loop_runtime import grok_jail_surface
+
+    monkeypatch.setattr(grok_jail_surface, "precondition_code", lambda: grok_jail_surface.REFUSED)
+    rc, invoked, _ = _cli(
+        monkeypatch, tmp_path, {"grok", "gemini"}, ["--landing-tier", tier, "--json"],
+    )
+    assert rc == 0
+    call, = invoked
+    assert [seat.harness for seat in call["board"].seats] == ["gemini"]
+    exclusions = json.loads(capsys.readouterr().out)["composition"]["excluded"]
+    assert {entry["vendor"]: entry["code"] for entry in exclusions}["grok"] == grok_jail_surface.REFUSED
+
+
+@pytest.mark.parametrize("tier", ("tests_only", "docs_only"))
+def test_grounded_tier_refuses_when_no_vendor_is_available(monkeypatch, tmp_path, capsys, tier):
+    rc, invoked, minted = _cli(monkeypatch, tmp_path, set(), ["--landing-tier", tier, "--json"])
+    assert rc == 2
+    assert invoked == minted == []
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["refusal"]["code"] == "review_board_no_grounded_seat"
+    assert payload["composition"]["seats"] == []
+    excluded = payload["composition"]["excluded"]
+    assert [entry["vendor"] for entry in excluded] == ["claude", "codex", "grok", "gemini"]
+    assert all(entry["seat_key"] and entry["fix"] for entry in excluded)
+
+
+@pytest.mark.parametrize(
+    ("status", "review", "expected_rc"),
+    [("UNAVAILABLE", "", 1), ("OK", "Needs changes.\nDISAGREE", 0)],
+)
+def test_grounded_tier_uses_only_the_selected_seat(monkeypatch, tmp_path, capsys, status, review, expected_rc):
+    seat = next(seat for seat in DEFAULT_BOARD.seats if seat.harness == "claude")
+    result = PanelResult(legs=(PanelLegResult(
+        leg="claude", status=status, text=review, seat_key=seat.seat_key,
+        detail="seat_jail_qualification_failed" if status == "UNAVAILABLE" else None,
+    ),))
+    rc, invoked, _ = _cli(monkeypatch, tmp_path, FOUR, ["--landing-tier", "tests_only", "--json"], result=result)
+    assert rc == expected_rc
+    call, = invoked
+    assert [seat.harness for seat in call["board"].seats] == ["claude"]
+    assert json.loads(capsys.readouterr().out)["legs"][0]["text"] == review
+
+
+@pytest.mark.parametrize(("age_s", "selected"), [(10, "codex"), (70, "claude")])
+def test_grounded_composition_honors_qualification_retry_window(monkeypatch, tmp_path, capsys, age_s, selected):
+    import time
+    from phase_loop_runtime import seat_jail, seat_jail_autoqualify, seat_profiles, seat_route
+    from phase_loop_runtime.seat_qualification_key import key_for_launch
+    from phase_loop_runtime.seat_route_contract import key_digest
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv(seat_jail_autoqualify.RETRY_ENV, "60")
+    monkeypatch.setattr(seat_route, "_projection_for_launch", lambda *_args: None)
+    monkeypatch.setattr(seat_route, "_allowlist_digest_for_launch", lambda _profile: None)
+    monkeypatch.setattr(seat_jail, "pass_record_verdict", lambda _key: (False, "no_record"))
+    profile = seat_profiles.profile_for("claude")
+    variant = profile.variant({})[0]
+    key = key_for_launch(profile, variant=variant, allowlist_digest=None, projection=None)
+    monkeypatch.delenv("PHASE_LOOP_PANEL_CLAUDE_ROUTE", raising=False)
+    seat_jail_autoqualify._record_failure(key_digest(key), "falsifiers_failed", time.time() - age_s)
+    assert (seat_jail_autoqualify.failure_dir() / f"{key_digest(key)}.json").is_file()
+
+    rc, invoked, _ = _cli(monkeypatch, tmp_path, FOUR, ["--landing-tier", "tests_only", "--json"])
+    assert rc == 0
+    call, = invoked
+    assert [seat.harness for seat in call["board"].seats] == [selected]
+    exclusions = json.loads(capsys.readouterr().out)["composition"]["excluded"]
+    assert [(entry["vendor"], entry["code"]) for entry in exclusions] == (
+        [("claude", "seat_jail_qualification_failed")] if selected == "codex" else []
+    )
+
+
+def test_grounded_composition_refuses_missing_ladder_seat(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(panel_invoker, "PRESIDENT_LADDER", ("fable", "missing"))
+    rc, invoked, minted = _cli(monkeypatch, tmp_path, FOUR, ["--landing-tier", "tests_only", "--json"])
+    assert rc == 2
+    assert invoked == minted == []
+    refusal = json.loads(capsys.readouterr().out)["refusal"]
+    assert refusal["code"] == "review_board_grounded_ladder_invalid"
+    assert "missing" in refusal["detail"]
+
+
+def test_grounded_tier_rejects_unreadable_pointer_brief(monkeypatch, tmp_path, capsys):
+    from phase_loop_runtime.seat_preflight import POINTER_BRIEF_UNREADABLE, SeatPreflightNotice
+
+    board = _REAL_COMPOSE(
+        is_available=lambda vendor: vendor == "codex", auth_ok=lambda _vendor: True,
+        landing_tier="tests_only",
+    )
+    seat, = board.seats
+    leg = PanelLegResult(leg="codex", status="OK", text="fine\nAGREE", seat_key=seat.seat_key)
+    panel_invoker.attach_seat_preflight_notices(
+        (leg,), (SeatPreflightNotice(POINTER_BRIEF_UNREADABLE, seat.seat_key, "codex", 0),),
+    )
+    result = PanelResult(legs=(leg,))
+    rc, invoked, _ = _cli(
+        monkeypatch, tmp_path, {"codex"}, ["--landing-tier", "tests_only", "--pointer-brief", "--json"],
+        result=result,
+    )
+    assert len(invoked) == 1
+    assert rc == 1
+    assert json.loads(capsys.readouterr().out)["grounded_seats"] == 0
 
 
 @pytest.mark.parametrize("tier", PRESIDENT_TIERS)
@@ -558,6 +691,8 @@ def test_the_default_composition_satisfies_each_president_tiers_own_policy(monke
     assert "refused at composition" not in captured.err
     assert len(invoked) == 1 and invoked[0]["landing_tier"] == tier
     board = invoked[0]["board"]
+    assert len(board.seats) == 4
+    assert callable(invoked[0]["president_invoke"])
     panel_invoker._validate_review_board_policy(board, panel_invoker.review_policy_for_tier(tier), None)
     assert rc in (0, 1)
 

@@ -453,6 +453,41 @@ def _projection_for_launch(profile, env: Mapping[str, str]):
         os.close(descriptor)
 
 
+def cached_qualification_failure(leg: str, env: Mapping[str, str]) -> str | None:
+    """Read the retry-window failure for the same qualification key used at launch."""
+    import time
+
+    from . import seat_jail_autoqualify
+    from .executable_dependency import ExecutableDependencyError
+    from .seat_egress_proxy import EgressLayerUnavailable
+    from .seat_profiles import profile_for
+    from .seat_qualification_key import key_for_launch
+    from .seat_route_contract import key_digest
+
+    profile = profile_for(leg)
+    if profile is None:
+        return None
+    try:
+        variant, refusal = profile.variant(env) if profile.variant is not None else (None, None)
+        if refusal is not None:
+            return None
+        key = key_for_launch(
+            profile, variant=variant, allowlist_digest=_allowlist_digest_for_launch(profile),
+            projection=_projection_for_launch(profile, env),
+        )
+    except (OSError, ValueError, ExecutableDependencyError, EgressLayerUnavailable,
+            seat_jail.SeatSandboxRefused):
+        # An unresolved identity cannot prove a matching cached failure. Launch
+        # still applies its own route checks and reports the actual refusal.
+        return None
+    reason = seat_jail_autoqualify.cached_failure(
+        key_digest(key), now=time.time(), retry_after_s=seat_jail_autoqualify.retry_s(env),
+    )
+    if reason is not None and not seat_jail.pass_record_verdict(key)[0]:
+        return reason
+    return None
+
+
 def resolve(
     request: RouteRequest,
     *,

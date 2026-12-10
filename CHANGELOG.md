@@ -6,6 +6,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+### Fixed
+
+- `advisor-board --landing-tier tests_only` and `docs_only` compose one eligible
+  reviewer in president-ladder order and require one usable source-grounded review
+  (agent-harness#2617).
+
 ## [0.7.61] - 2026-12-10
 
 ### Fixed

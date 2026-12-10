@@ -1403,7 +1403,10 @@ def build_parser() -> argparse.ArgumentParser:
         help=("Run the board under this review landing tier. plan/production_code require a president "
               "ruling: the Fable rung is filled natively when this process runs under Claude Code and "
               "elsewhere through a brokered headless `claude -p` session "
-              "(PHASE_LOOP_PANEL_CLAUDE_ROUTE=tui selects the self-PTY adapter)."),
+              "(PHASE_LOOP_PANEL_CLAUDE_ROUTE=tui selects the self-PTY adapter). "
+              "tests_only/docs_only require one source-grounded reviewer with no president. "
+              "Exit 0 means the review is usable, including a DISAGREE verdict. "
+              "Read the verdict in legs[].text with --json."),
     )
     advisor_board_sub.add_argument(
         "--native-president", dest="native_president", default=None, metavar="FILL.json",
@@ -2603,7 +2606,10 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
         consume_capture_environment,
         write_private_board,
     )
-    from .panel_invoker import _mode_instructions, _preflight_gemini_heartbeat, invoke_board
+    from .panel_invoker import (
+        _mode_instructions, _preflight_gemini_heartbeat, _validate_review_board_policy,
+        invoke_board, review_policy_for_tier, ReviewLandingTier,
+    )
     from .panel_invoker import (
         BrokerTransportControlCharacterError,
         NativeFillRefusalError,
@@ -2705,8 +2711,15 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
                 return 2
             except (OSError, UnicodeError):
                 raw_artifact_text = None
+    landing_tier_arg = getattr(args, "landing_tier", None)
+    landing_policy = review_policy_for_tier(landing_tier_arg) if landing_tier_arg is not None else None
+    grounded_tier = (
+        not capture_requested
+        and landing_tier_arg in (ReviewLandingTier.TESTS_ONLY, ReviewLandingTier.DOCS_ONLY)
+    )
     try:
-        _preflight_gemini_heartbeat(DEFAULT_BOARD, monitoring_policy)
+        if not grounded_tier:
+            _preflight_gemini_heartbeat(DEFAULT_BOARD, monitoring_policy)
     except ValueError as exc:
         return _emit_monitoring_policy_refusal(exc)
     # PRESROUTE: a usage error is refused before any availability/auth probe.
@@ -2847,7 +2860,15 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
     # CLIs before the staged inputs and provider authorities exist.  Ordinary
     # non-capture invocation retains the auth-aware production composer.
     try:
-        board = DEFAULT_BOARD if capture is not None or monitoring_policy == "heartbeat_only" else compose_review_board()
+        if grounded_tier:
+            board = compose_review_board(landing_tier=landing_tier_arg)
+        elif capture is not None or monitoring_policy == "heartbeat_only":
+            board = DEFAULT_BOARD
+        else:
+            board = compose_review_board()
+    except PresidentPolicyError as exc:
+        _print_composition_refusal(args, exc.code, str(exc), {"seats": [], "excluded": []})
+        return 2
     finally:
         # A pre-composition authority is operation-local even when a caller has
         # replaced the composer with a hermetic callback.
@@ -2864,19 +2885,18 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
     }
     if not board.seats:
         _print_composition_refusal(
-            args, "review_board_no_seats",
-            "no vendor is both available and authenticated — nothing to compose.",
+            args, "review_board_no_grounded_seat" if grounded_tier else "review_board_no_seats",
+            ("no eligible grounded reviewer; follow the fix for an excluded seat and re-run."
+             if grounded_tier else "no vendor is both available and authenticated — nothing to compose."),
             composition_json,
         )
         return 2
-    if capture is None and getattr(args, "landing_tier", None) is not None:
+    if capture is None and landing_policy is not None:
         # The board never presents a lineup its own tier policy will refuse: the policy is
         # checked on the composed board NOW, before a native-fill request is emitted, a
         # fill is preflighted or anything is staged or launched.
-        from .panel_invoker import _validate_review_board_policy, review_policy_for_tier
-
         try:
-            _validate_review_board_policy(board, review_policy_for_tier(args.landing_tier), None)
+            _validate_review_board_policy(board, landing_policy, None)
         except PresidentPolicyError as exc:
             _print_composition_refusal(
                 args, exc.code,
@@ -2885,6 +2905,11 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
                 composition_json,
             )
             return 2
+    if grounded_tier:
+        try:
+            _preflight_gemini_heartbeat(board, monitoring_policy)
+        except ValueError as exc:
+            return _emit_monitoring_policy_refusal(exc)
     # REVIEWTRUTH early slice (EC-REVIEWTRUTH-14): the emit arm — stage the request for the
     # claude seat the driving Claude Code session fills natively; spend nothing.
     if bool(getattr(args, "emit_native_request", False)):
@@ -3080,16 +3105,14 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
     # PRESROUTE: a president-tier board binds the president seam to THIS driving process
     # (so the Fable rung defers natively under Claude Code) and a durable stream dir the
     # deferral and the --native-president resume share.
-    landing_tier_arg = getattr(args, "landing_tier", None)
     president_kwargs: dict[str, object] = {}
-    if landing_tier_arg is not None:
-        from .panel_invoker import review_policy_for_tier as _policy_for_tier
+    if landing_policy is not None:
         from .president_adapter import build_president_invoke as _build_president_invoke
         from .seat_host_namespace import operator_private_dir
         from .seat_jail import SeatSandboxRefused
 
         president_ladder = None
-        if _policy_for_tier(landing_tier_arg).requires_president:
+        if landing_policy.requires_president:
             from .advisor_board.config import BoardConfigError as _LadderConfigError
             from .advisor_board.config import load_president_ladder as _load_president_ladder
 
@@ -3305,13 +3328,15 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
     # --pointer-brief no seat is marked, so this equals ``usable_count``.
     from .seat_preflight import grounded_usable_legs
     grounded_count = len(grounded_usable_legs(result))
-    # A runnable review command must signal when the result is NOT a usable review.
-    # Tie the exit code to the board's own contract: it targets 4 independent
-    # reviewers with a HARD FLOOR of ``FLOOR_SEATS`` (3). If fewer than the floor of
-    # legs returned an OK verdict with text (the rest DEGRADED / ERROR / TIMEOUT /
-    # EMPTY / UNAVAILABLE — e.g. the claude leg deferring under Claude Code is one
-    # expected non-OK), the board is below its independence floor → exit nonzero.
-    usable = grounded_count >= FLOOR_SEATS
+    # The full board has an independence floor. Grounded tiers require one usable
+    # reviewer who received the inline sources or could read the pointer brief's files.
+    if grounded_tier:
+        from .agy_qualification import counts_toward_landing
+        from .seat_preflight import counts_as_grounded_vote
+
+        usable = any(counts_as_grounded_vote(leg, counts_toward_landing) for leg in result.legs)
+    else:
+        usable = grounded_count >= FLOOR_SEATS
     exit_code = 0 if usable else 1
     # PRESROUTE: a president-tier board that the president ruled BLOCKING is not a
     # usable landing; say so and exit nonzero.
@@ -3524,8 +3549,10 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
         grounded = (f" ({grounded_count} source-grounded)" if grounded_count != usable_count
                     else "")
         print(
-            f"advisor-board: only {usable_count} usable review leg(s){grounded} < floor {FLOOR_SEATS} "
-            "— below the board's independence floor, not a usable board.",
+            ("advisor-board: no usable source-grounded leg qualified to count for landing."
+             if grounded_tier else
+             f"advisor-board: only {usable_count} usable review leg(s){grounded} < floor {FLOOR_SEATS} "
+             "— below the board's independence floor, not a usable board."),
             file=sys.stderr,
         )
         # agent-harness#1244: a seat refused before it ran (a route that is not jailed, or
