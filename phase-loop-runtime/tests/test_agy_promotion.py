@@ -69,7 +69,7 @@ def _qci():
 
 
 def _record(version, image_sha256, asset_sha256, *, qci=None, help_sha256="e" * 64):
-    record = json.loads((REPO / "plans/evidence/agy-1.5.3-linux-x64-qualification.json").read_text())
+    record = json.loads((REPO / "plans/evidence/agy-1.5.28-linux-x64-qualification.json").read_text())
     url = f"https://github.com/{policy.UPSTREAM_REPO}/releases/tag/{version}"
     record.update(release_version=version, image_sha256=image_sha256, help_sha256=help_sha256,
                   upstream_asset_sha256=asset_sha256, upstream_release_url=url, qci=qci or _qci(),

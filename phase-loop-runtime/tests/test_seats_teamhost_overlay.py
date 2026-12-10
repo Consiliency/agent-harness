@@ -117,11 +117,20 @@ def test_agy_qualification_run_uses_the_resolved_subject(tmp_path, monkeypatch, 
         source="subject",
         close=lambda: closed.append(True),
     )
-    monkeypatch.setattr(agy_qualification, "Store", _Store)
+
+    def get_qualified(image, help_digest, host, qci):
+        assert (image, help_digest, host, qci) == ("a" * 64, "b" * 64, "linux-x64", agy_qualification.seat_qci())
+        return {"model": agy_qualification.QUALIFICATION_MODEL}
+
+    monkeypatch.setattr(agy_qualification, "Store", lambda: SimpleNamespace(get_qualified=get_qualified))
+    monkeypatch.setattr(agy_qualification, "_host", lambda: "linux-x64")
     monkeypatch.setattr(
         agy_qualification,
         "_panel",
-        lambda: SimpleNamespace(_broker_subscription_env=lambda: {"PATH": str(tmp_path)}),
+        lambda: SimpleNamespace(
+            _broker_subscription_env=lambda: {"PATH": str(tmp_path)},
+            _broker_agy_settings_bytes=lambda: b"synthetic settings",
+        ),
     )
     monkeypatch.setattr(
         seat_subject,
@@ -140,6 +149,7 @@ def test_agy_qualification_run_uses_the_resolved_subject(tmp_path, monkeypatch, 
     out = json.loads(capsys.readouterr().out)
     assert out["image_sha256"] == "a" * 64
     assert out["source"] == "subject"
+    assert out["model"] == agy_qualification.QUALIFICATION_MODEL
 
 
 def _unresolved(monkeypatch, tmp_path, error):

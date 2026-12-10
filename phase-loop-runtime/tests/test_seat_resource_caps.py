@@ -1554,7 +1554,7 @@ def test_only_ruled_nonseat_callers_select_the_uncapped_probe_context():
         ProbeUseVisitor(path.stem).visit(ast.parse(path.read_text(encoding="utf-8")))
 
     assert counts == Counter({
-        ("agy_qualification", "_run_help"): 1,
+        ("agy_qualification", "_run_image_probe"): 1,
         ("legible_evidence", "_invoke_reviewtruth_fable_adapter"): 2,
         ("skill_eval_runner", "verify_executable"): 1,
         ("panel_invoker", "_uncapped_nonseat_probe"): 1,

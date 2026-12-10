@@ -1414,7 +1414,7 @@
     "role": "host-io"
   },
   {
-    "count": 6,
+    "count": 7,
     "function": "validate_directory",
     "module": "agy_qualification",
     "primitive": "io.read_text",
@@ -1428,14 +1428,14 @@
     "role": "host-io"
   },
   {
-    "count": 1,
+    "count": 2,
     "function": "worker",
     "module": "agy_qualification",
     "primitive": "io.read_text",
     "role": "host-io"
   },
   {
-    "count": 1,
+    "count": 2,
     "function": "write_failure",
     "module": "agy_qualification",
     "primitive": "io.read_text",

@@ -663,6 +663,7 @@ def _qualification_worker(fixture_cli, tmp_path, monkeypatch):
     root.mkdir(mode=0o700)
     (root / "artifact.md").write_text("synthetic qualification artifact\n")
     (root / "brief.md").write_text("synthetic qualification brief\n")
+    (root / "preregistration.json").write_text(json.dumps({"model": q.QUALIFICATION_MODEL}))
     base = tmp_path / "authorities"
     base.mkdir(mode=0o700)
     monkeypatch.setattr(q, "_authority_bases", lambda: [base])
@@ -1671,7 +1672,12 @@ def _qualification_profile():
 
 def _qualification_record(operation):
     """Synthetic format/integrity fixture; never proof of a real qualification."""
-    argv = ["/dev/phase-loop-agy/agy", "--model", "gemini-3.8-flash-high",
+    q = importlib.import_module("phase_loop_runtime.agy_qualification")
+    model = q.QUALIFICATION_MODEL
+    listing = f"{model}\tCarbon High\n"
+    model_probe = {"raw_output": listing, "output_sha256": sha256(listing.encode()).hexdigest(),
+                   "advertised_ids": [model]}
+    argv = ["/dev/phase-loop-agy/agy", "--model", model,
             "--sandbox", "--mode", "plan", "--disable-slash-commands",
             "--input-format", "stream-json", "--output-format", "stream-json",
             "--print=", "--print-timeout", "0"]
@@ -1741,7 +1747,8 @@ def _qualification_record(operation):
         monitor["terminal_reason"] = None
         observer["kill_event"] = {"target": "invoker", "pid": 100001, "start": "1", "signal": 9}
     record = {
-        "schema": "gemini_heartbeat_qualification.v1", "operation": operation,
+        "schema": "gemini_heartbeat_qualification.v2", "operation": operation,
+        "model": model, "qci": q.seat_qci(), "model_probe": model_probe,
         "invocation": "fixture-operation", "source_sha256": {"panel_invoker.py": "a" * 64},
         "image_sha256": "c" * 64, "help_sha256": "d" * 64,
         "profile": _qualification_profile(), "profile_sha256": _digest_record(_qualification_profile()),
@@ -1759,10 +1766,12 @@ def _rebind_record(record):
 
 
 def _validate_record(record):
+    baseline = _qualification_record(record["operation"])
     return _qualification_validator()(
         record, expected_source_sha256={"panel_invoker.py": "a" * 64},
         expected_image_sha256="c" * 64, expected_help_sha256="d" * 64,
         expected_profile_sha256=_digest_record(_qualification_profile()),
+        preregistered_model=baseline["model"], model_probe=baseline["model_probe"],
     )
 
 
@@ -1939,7 +1948,9 @@ def _qualification_directory(root):
         admission = {**record["observer"], "monitoring": {**record["monitoring"], "terminal_reason": None}, "kill_event": None}
         (folder / "admission-observation.json").write_text(json.dumps(admission))
         prereg = {k: record[k] for k in ("operation", "source_sha256", "image_sha256", "help_sha256", "profile", "profile_sha256", "request")}
+        prereg.update({key: record[key] for key in ("model", "qci", "model_probe")})
         prereg["attempt_limit"] = 1
+        (folder / "agy-models.json").write_text(json.dumps(record["model_probe"]))
         (folder / "preregistration.json").write_text(json.dumps(prereg))
         (folder / "qualification.json").write_text(json.dumps(record))
         if operation != "owner-loss":
