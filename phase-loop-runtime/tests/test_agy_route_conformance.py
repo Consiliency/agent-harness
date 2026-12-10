@@ -437,8 +437,8 @@ def test_degraded_worker_receipt_is_refused_after_real_cleanup(driver, monkeypat
     assert len(observed_cleanup) == 1
     assert observed_cleanup[0]["owned_fds_closed"] and observed_cleanup[0]["home_removed"]
     assert run["receipts"] == {}
-    assert failure["worker_terminal"] == {"status": "DEGRADED", "detail": "leg_exec_record_unavailable"}
     assert failure["exception_type"] == "ValueError"
+    assert failure["worker_terminal"] == {"status": "DEGRADED", "detail": "leg_exec_record_unavailable"}
     assert failure["exception_message"] == "qualification worker terminal monitoring evidence is absent"
     assert failure["traceback"] and all(set(frame) == {"file", "line"} for frame in failure["traceback"])
     assert run["outcome"] == {"status": "transient", "operation": "completion", "failure_class": "harness_fault"}
