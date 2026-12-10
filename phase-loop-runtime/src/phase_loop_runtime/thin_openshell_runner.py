@@ -575,7 +575,7 @@ def run_lane(spec: LaunchSpec, *, cancel_event, run_tmp_dir: Path | None) -> Lau
     # profiles that configure pi_model can take the lane.
     if _lane_model(spec) is None:
         eligible = [gateway for gateway in gateways if gateway.pi_model]
-        if gateways and not eligible:
+        if not eligible:
             return LaunchResult(spec.command, 1, _NO_MODEL)
         gateways = eligible
     seconds = spec.launch_timeout_seconds or _DEFAULT_EXEC_TIMEOUT

@@ -698,3 +698,11 @@ def test_configured_pi_model_is_passed_when_lane_selects_auto(lane):
     assert "status: complete" in lane.launch().output
     assert any("--model" in call and "gpt-test" in call for call in map(str, lane.calls()))
 
+
+def test_missing_model_diagnostic_when_no_profile_matches(lane):
+    lane.candidates[:] = [SimpleNamespace(name="unconfigured", host="unconfigured", scheme="openshell")]
+    result = lane.launch()
+    assert result.returncode == 1
+    assert "needs a model" in result.output
+    assert not any(verb in call["args"] for call in lane.calls() for verb in ("create", "upload", "exec"))
+
