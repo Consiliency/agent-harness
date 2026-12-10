@@ -208,7 +208,7 @@ def summarize(tree: Path, series: Path, asset, image_sha256: str, help_sha256: s
         return value
 
     shapes = {row["operation"]: row for row in template["records"]}
-    rows, sources = [], set()
+    rows, sources, models = [], set(), set()
     for operation in sorted(OPERATIONS):
         raw = (series / operation / "qualification.json").read_bytes()
         receipt = _loads_strict(raw)
@@ -221,7 +221,17 @@ def summarize(tree: Path, series: Path, asset, image_sha256: str, help_sha256: s
                 row[key] = receipt["request"]
             else:
                 row[key] = restrict(receipt.get(key), shapes[operation][key])
+        if receipt.get("schema") == "gemini_heartbeat_qualification.v2":
+            if (receipt["qci"], receipt["image_sha256"], receipt["help_sha256"]) != (
+                    qci, image_sha256, help_sha256):
+                raise ValueError("agy watch receipt differs from the candidate identity")
+            row["model"] = receipt["model"]
+        else:
+            row.pop("model", None)
+        models.add(row.get("model"))
         rows.append(row)
+    if len(models) != 1:
+        raise ValueError("agy watch receipts disagree on the qualification model")
     if len(sources) != 1:
         raise ValueError("agy watch receipts disagree on source pins")
     release_url = f"https://github.com/{agy_provenance.REPO}/releases/tag/{asset.version}"

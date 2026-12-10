@@ -1,6 +1,26 @@
 {
  "records": [
   {
+   "id": "carbon_exact",
+   "operation": "completion",
+   "v2_only": true,
+   "expect": "pass"
+  },
+  {
+   "id": "carbon_thinking_rejected",
+   "operation": "completion",
+   "v2_only": true,
+   "expect": "reject",
+   "set": [[["observer", "argv", 2], "gemini-4-carbon-thinking"]]
+  },
+  {
+   "id": "admitted_argv_disagrees_with_preregistration",
+   "operation": "completion",
+   "v2_only": true,
+   "expect": "reject",
+   "set": [[["observer", "argv", 2], "gemini-4-neon-high"]]
+  },
+  {
    "id": "completion_conforming",
    "operation": "completion",
    "expect": "pass",
@@ -355,6 +375,7 @@
   },
   {
    "id": "shared_argv",
+   "v2_expect": "reject",
    "operation": "cancel",
    "expect": "raise:ValueError",
    "set": [
@@ -581,6 +602,7 @@
   },
   {
    "id": "owner_loss_foreign_model",
+   "v2_expect": "reject",
    "operation": "owner-loss",
    "expect": "raise:ValueError",
    "set": [

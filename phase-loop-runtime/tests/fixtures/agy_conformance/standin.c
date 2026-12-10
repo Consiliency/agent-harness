@@ -85,7 +85,7 @@ int main(int argc, char **argv) {
         }
     }
     if (argc > 1 && strcmp(argv[1], "models") == 0) {
-        emit("gemini-conformance\tConformance stand-in\n");
+        emit("gemini-4-carbon-high\tConformance stand-in\n");
         return 0;
     }
     if (AGY_STANDIN_MODE == IGNORES_CANCEL) {

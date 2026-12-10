@@ -100,7 +100,7 @@ def _qualify(tmp_path, monkeypatch, failure, status=None, error_class=None, *,
 
     monkeypatch.setattr(q, "run_operation", run_operation)
     store = SimpleNamespace(host_dir=tmp_path)
-    return q.qualify_image(object(), b"help", store=store, _store_locked=True)
+    return q.qualify_image(object(), b"help", store=store, _store_locked=True, model=q.QUALIFICATION_MODEL)
 
 
 @pytest.mark.parametrize("error_class,expected", [
@@ -150,7 +150,7 @@ def test_driver_cancellations_have_a_failure_class(tmp_path, monkeypatch, when):
 
     monkeypatch.setattr(q, "run_operation", run_operation)
     store = SimpleNamespace(host_dir=tmp_path)
-    assert q.qualify_image(object(), b"help", cancel_event=cancel_event, store=store, _store_locked=True) == {
+    assert q.qualify_image(object(), b"help", cancel_event=cancel_event, store=store, _store_locked=True, model=q.QUALIFICATION_MODEL) == {
         "status": "cancelled", "failure_class": "cancelled",
     }
     assert calls == ([] if when == "before" else ["completion"])
@@ -201,7 +201,7 @@ def test_attempt_status_is_a_lookup_that_reports_unknown_when_it_cannot_read(sto
     monkeypatch.setattr(q, "_read_subject",
                         lambda path, resolved: SimpleNamespace(sha256=IMAGE, close=lambda: closed.append(1)))
     monkeypatch.setattr(q, "_host", lambda: HOST)
-    profile = q.agy_profile_digest()
+    profile = q.seat_qci()
     assert q.attempt_status(subject, store=store) == {"state": "none"}
     store.note_transient(IMAGE, HOST, profile, failure_class="provider_transient")
     assert q.attempt_status(subject, store=store) == {

@@ -13,7 +13,6 @@ with the standard library alone (``scripts/verify_qualified_agy_image.py`` impor
 import argparse
 import contextlib
 import ctypes
-from dataclasses import replace
 from enum import StrEnum
 from hashlib import sha256
 import hmac
@@ -74,6 +73,10 @@ OPERATIONS_CONTRACT: tuple[Operation, ...] = (
     Operation("cancel", _HEARTBEAT_ARGV, _HEARTBEAT_ENV_NAMES, "explicit_cancel_v1"),
     Operation("owner-loss", _HEARTBEAT_ARGV, _HEARTBEAT_ENV_NAMES, "owner_loss_cleanup_v1"),
 )
+QUALIFICATION_MODEL = "gemini-4-carbon-high"
+QUALIFICATION_MODELS = (QUALIFICATION_MODEL, "gemini-4-neon-high")
+_OPERATION_RECEIPT_SCHEMA = "gemini_heartbeat_qualification.v2"
+
 OPERATIONS = tuple(operation.operation_id for operation in OPERATIONS_CONTRACT)
 _PASS_PREDICATES = {
     "completion": "terminal_agreement_v1",
@@ -181,7 +184,8 @@ def digest(value):
 
 
 def validate_records(record, *, expected_source_sha256, expected_image_sha256,
-                     expected_help_sha256, expected_profile_sha256, expected_helper_sha256=None):
+                     expected_help_sha256, expected_profile_sha256, expected_helper_sha256=None,
+                     preregistered_model=None):
     """Require external input pins and cross-record facts, not self-hashes alone."""
     def require(condition):
         if not condition:
@@ -191,7 +195,11 @@ def validate_records(record, *, expected_source_sha256, expected_image_sha256,
         require(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None)
 
     try:
-        require(record["schema"] == "gemini_heartbeat_qualification.v1")
+        legacy = QUALIFICATION_VALIDATOR == "agy_validator_v1"
+        require(record["schema"] == ("gemini_heartbeat_qualification.v1" if legacy else _OPERATION_RECEIPT_SCHEMA))
+        if not legacy:
+            require(preregistered_model in QUALIFICATION_MODELS and record["model"] == preregistered_model)
+            require(record["qci"] == seat_qci())
         operation = record["operation"]
         require(operation in ("completion", "cancel", "owner-loss"))
         require(_operation(operation).pass_predicate_id == _PASS_PREDICATES[operation])
@@ -258,7 +266,7 @@ def validate_records(record, *, expected_source_sha256, expected_image_sha256,
         argv = observer["argv"]
         require(isinstance(argv, list) and len(argv) == 14)
         require(argv == render_operation_argv(
-            operation, _harden_subscription_model("gemini", argv[2], None)))
+            operation, _harden_subscription_model("gemini", argv[2], None) if legacy else preregistered_model))
         request = record["request"]
         for key in ("artifact_sha256", "instructions_sha256", "provider_input_sha256", "provider_transport_sha256"):
             hash_value(request[key])
@@ -372,6 +380,8 @@ def validate_directory(root, **expected):
     if {path.parent for path in registered} != {path.parent for path in receipts}:
         raise QualificationFailure("qualification registered attempt set is incomplete")
     operations = []
+    models = set()
+    legacy = QUALIFICATION_VALIDATOR == "agy_validator_v1"
     for path in registered:
         preregistration = json.loads(path.read_text())
         record = json.loads(path.with_name("qualification.json").read_text())
@@ -407,8 +417,17 @@ def validate_directory(root, **expected):
                 raise QualificationFailure("qualification owner-loss retains a fabricated terminal record")
         elif json.loads(terminal_path.read_text()) != {key: record[key] for key in ("monitoring", "broker", "result")}:
             raise QualificationFailure("qualification terminal records differ from the receipt")
-        validate_records(record, **expected)
+        model = None
+        if not legacy:
+            for key in ("model", "qci"):
+                if key not in preregistration or preregistration[key] != record.get(key):
+                    raise QualificationFailure("qualification receipt differs from its preregistration")
+            model = preregistration["model"]
+        validate_records(record, preregistered_model=model, **expected)
+        models.add(model)
         operations.append(record["operation"])
+    if len(models) != 1:
+        raise QualificationFailure("qualification series used more than one model")
     if len(set(operations)) != len(operations):
         raise QualificationFailure("qualification repeats a registered operation")
     return {"validated": len(receipts), "operations": operations,
@@ -911,12 +930,14 @@ def _worker_terminal(root):
 
 
 def run_operation(operation, root, help_evidence, extra_helpers=(), *, image, expected_help_sha256,
-                  cancel_event=None, _launch_class=_LaunchClass.QUALIFICATION):
+                  model=QUALIFICATION_MODEL, cancel_event=None, _launch_class=_LaunchClass.QUALIFICATION):
     """External observer survives owner loss; no provider adapter is replaced.
 
     ``image`` is a VerifiedImage: the worker receives an independent read of its sealed
     memfd as an inherited fd and re-proves the seals itself; no path is opened.
     """
+    if model not in QUALIFICATION_MODELS:
+        raise QualificationFailure("qualification model is not admitted")
     subscription_env = _panel()._broker_subscription_env()
     try:
         gh._local_capabilities()
@@ -953,6 +974,7 @@ def run_operation(operation, root, help_evidence, extra_helpers=(), *, image, ex
                "provider_input_sha256": sha256(prompt.encode()).hexdigest(),
                "provider_transport_sha256": sha256(transport.encode()).hexdigest()}
     preregistration = {"operation": operation, "attempt_limit": 1, "source_sha256": sources,
+                       "model": model, "qci": seat_qci(),
                        "helper_sha256": registered_helpers,
                        "image_sha256": image_sha256, "help_sha256": help_sha256,
                        "profile": profile, "profile_sha256": digest(profile), "request": request,
@@ -1110,7 +1132,7 @@ def run_operation(operation, root, help_evidence, extra_helpers=(), *, image, ex
                         credential_target_regular_after=credential.is_file(),
                         init_exited=bool(select.select([held[(observer["init_pid"], observer["init_start"])]], [], [], 0)[0]),
                         live_namespace_members=live, **cleanup_observations(observer, held))
-        record = {**preregistration, "schema": "gemini_heartbeat_qualification.v1", "invocation": monitor["invocation"],
+        record = {**preregistration, "schema": _OPERATION_RECEIPT_SCHEMA, "invocation": monitor["invocation"],
                   "monitoring": monitor, "broker": broker, "observer": observer, "result": result}
         record["record_sha256"] = {name: digest(record[name]) for name in ("monitoring", "broker", "observer", "result")}
         stage = "validation"
@@ -1118,7 +1140,7 @@ def run_operation(operation, root, help_evidence, extra_helpers=(), *, image, ex
             raise QualificationFailure("qualification runtime changed during observation")
         validate_records(record, expected_source_sha256=sources, expected_image_sha256=image_sha256,
                          expected_help_sha256=help_sha256, expected_profile_sha256=digest(profile),
-                         expected_helper_sha256=registered_helpers)
+                         expected_helper_sha256=registered_helpers, preregistered_model=model)
         completed = True
     except BaseException as exc:
         write_failure(root, exc, stage, helpers, observed_processes,
@@ -1201,7 +1223,7 @@ def agy_profile_digest() -> str:
 # (``validate_records``, ``validate_directory``, ``_classify_failure``) or anything they reach,
 # transitively -- ``panel_invoker.terminal_verdict`` and its prompt and stream helpers
 # included -- can change. tests/test_agy_qci.py pins the verdict vector per value.
-QUALIFICATION_VALIDATOR = "agy_validator_v1"
+QUALIFICATION_VALIDATOR = "agy_validator_v2"
 
 
 def seat_qci() -> str:
@@ -1219,7 +1241,7 @@ def qualification_key(image_sha256: str, help_sha256: str, host: str) -> dict[st
         "platform": host,
         "profile_id": gh.PROFILE_ID,
         "help_sha256": help_sha256,
-        "agy_profile_digest": agy_profile_digest(),
+        "agy_profile_digest": seat_qci(),
     }
 
 
@@ -1871,7 +1893,7 @@ def has_record(image_sha256: str, *, store: Store | None = None) -> bool:
         host = _host()
     except ValueError:
         return False
-    profile_digest = agy_profile_digest()
+    profile_digest = seat_qci()
     return (store.get_failed(image_sha256, host, profile_digest) is not None
             or store.get_provenance(image_sha256, host, profile_digest) is not None)
 
@@ -1902,7 +1924,7 @@ def _admit_last_known_good(env, *, store=None, faults: list[str] | None = None):
                 faults.append("store_unsafe")
             return None
         host = _host()
-        profile_digest = agy_profile_digest()
+        profile_digest = seat_qci()
         failed_state, _ = store._failed_entry(image.sha256, host, profile_digest)
         if failed_state == "valid":
             return None
@@ -2062,7 +2084,7 @@ def admission_verdict(env, subject_path: Path | None, *, execute: bool) -> AgyVe
         return AgyVerdict("refuses", "agy_image_unqualified", "host_unknown")
     if store_state != "ok":
         return _refuse("no_qualification_record")
-    profile_digest = agy_profile_digest()
+    profile_digest = seat_qci()
     store_fault = False
     failed_state, _ = store._failed_entry(image_sha256, host, profile_digest)
     if failed_state == "valid":
@@ -2132,7 +2154,7 @@ def requalify_once(env, *, cancel_event=None, heartbeat=None, subject_path=None)
             image_sha256 = sha256(gh._read_image(path)).hexdigest()
         except (OSError, ValueError):
             image_sha256 = "<provider-unreadable>"
-    key = (str(store.host_dir), agy_profile_digest(), image_sha256)
+    key = (str(store.host_dir), seat_qci(), image_sha256)
     with _REQUALIFIED_LOCK:
         first = key not in _REQUALIFIED
         _REQUALIFIED.add(key)
@@ -2170,12 +2192,27 @@ def _run_help(image, env, *, cancel_event=None):
     ``cancel_event`` is the caller's cancellation (the hold passes its own). The run's monitor
     carries it, so the existing liveness path stops the run when it is set, and a run
     stopped that way is ``CANCELLED``, never a failed measurement."""
+    return _probe_image(image, env, "--help", cancel_event=cancel_event)
+
+
+def qualification_model(image, env, *, cancel_event=None):
+    """Choose the first exact ID advertised by this image and subscription."""
+    models = _probe_image(image, env, "models", cancel_event=cancel_event)
+    advertised = set(re.findall(rb"(?<![\w.-])gemini-[a-z0-9.-]+(?![\w.-])", models))
+    for model in QUALIFICATION_MODELS:
+        if model.encode() in advertised:
+            return model
+    raise QualificationUnavailable(ProviderErrorClass.MODEL_ERROR)
+
+
+def _probe_image(image, env, argument, *, cancel_event=None):
     panel = _panel()
     admission = gh.Admission(gh.VerifiedImage(image.reopen(), image.sha256), None, "qualification_candidate")
     cancel = cancel_event if cancel_event is not None else threading.Event()
+    probe_name = "agy-help" if argument == "--help" else "agy-models"
     try:
-        with tempfile.TemporaryDirectory(prefix="agy-help-") as scratch:
-            monitor = panel._ReviewMonitor(Path(scratch) / "monitor.json", "agy-help", 0, cancel)
+        with tempfile.TemporaryDirectory(prefix=probe_name + "-") as scratch:
+            monitor = panel._ReviewMonitor(Path(scratch) / "monitor.json", probe_name, 0, cancel)
             home = env.get("HOME") or str(Path.home())
             with gh.owned_profile(env, settings_bytes=panel._broker_agy_settings_bytes(),
                                   credential_path=Path(home) / ".gemini/antigravity-cli/antigravity-oauth-token",
@@ -2183,8 +2220,8 @@ def _run_help(image, env, *, cancel_event=None):
                 with panel._uncapped_nonseat_probe():
                     try:
                         proc = panel._run_leg_with_liveness(
-                            [profile.executable, "--help"], cwd=scratch, env=profile.env,
-                            deadline_s=panel._MAX_LEG_TIMEOUT_S, input_text=None,
+                            [profile.executable, argument], cwd=scratch, env=profile.env,
+                            deadline_s=15 if argument == "models" else panel._MAX_LEG_TIMEOUT_S, input_text=None,
                             review_monitor=monitor, gemini_profile=profile,
                         )
                     except panel._ReviewOperationCancelled as exc:
@@ -2259,7 +2296,7 @@ def lookup(env, data, path, *, store=None, allow_lkg=True):
             _with_verdict_reason(miss, "host_unknown")
             handed_off = True
             raise miss from None
-        profile_digest = agy_profile_digest()
+        profile_digest = seat_qci()
         miss_reason: str | None = None
         if store_state == "ok":
             failed_state, _ = store._failed_entry(image.sha256, host, profile_digest)
@@ -2691,7 +2728,7 @@ def _hold_predicates(env, *, subject_sha256, store, measure, cancel_event=None):
     if cfg_state == "error":
         _record_hold_fault("admission_error")
     local = store_ok and host is not None and cfg_state == "enabled"
-    profile_digest = agy_profile_digest()
+    profile_digest = seat_qci()
 
     def cache_version(digest, member_version):
         if digest in excluded:
@@ -2859,7 +2896,7 @@ def _first_use_subject(env, image, path, *, cancel_event=None, heartbeat=None, s
         wait_started = time.time()
         with store.lock(cancel_event, heartbeat):
             _reap_dead_seats(_LaunchClass.QUALIFICATION)
-            profile_digest = agy_profile_digest()
+            profile_digest = seat_qci()
             if store.get_failed(image.sha256, host, profile_digest) is not None:
                 raise ValueError(SELF_QUALIFICATION_FAILED)
             last = store.last_transient_at(image.sha256, host, profile_digest)
@@ -3031,7 +3068,7 @@ def attempt_status(subject_path, *, store=None) -> dict:
             subject_sha256 = subject.sha256
         finally:
             subject.close()
-        return store.counted_transient_attempts(subject_sha256, _host(), agy_profile_digest())
+        return store.counted_transient_attempts(subject_sha256, _host(), seat_qci())
     except Exception:  # noqa: BLE001 - a status lookup reports unknown, it never raises
         return {"state": "unknown"}
 
@@ -3049,7 +3086,8 @@ def _sweep_qualification_seats(store):
 
 
 def qualify_image(image, help_bytes, *, cancel_event=None, heartbeat=None, store=None,
-                  _launch_class=_LaunchClass.QUALIFICATION, _store_locked=False):
+                  _launch_class=_LaunchClass.QUALIFICATION, _store_locked=False,
+                  model=None):
     """Run the three live operations for ``image`` (already provenance-verified) and
     validate them with the release path's own validator (I2)."""
     store = store or Store()
@@ -3061,6 +3099,19 @@ def qualify_image(image, help_bytes, *, cancel_event=None, heartbeat=None, store
     help_path = series / "agy-help.txt"
     help_path.write_bytes(help_bytes)
     help_sha256 = sha256(help_bytes).hexdigest()
+    if _cancelled(cancel_event):
+        return {"status": "cancelled", "failure_class": "cancelled"}
+    if model is None:
+        try:
+            model = qualification_model(image, _panel()._broker_subscription_env(),
+                                        cancel_event=cancel_event)
+        except (OSError, ValueError) as exc:
+            if str(exc) == CANCELLED or _cancelled(cancel_event):
+                return {"status": "cancelled", "failure_class": "cancelled"}
+            outcome = {"status": "transient", "failure_class": "model_probe_unavailable"}
+            if isinstance(exc, QualificationUnavailable):
+                outcome["provider_error_class"] = exc.error_class.value
+            return outcome
     for operation in OPERATIONS:
         if cancel_event is not None and cancel_event.is_set():
             return {"status": "cancelled", "failure_class": "cancelled"}
@@ -3068,7 +3119,7 @@ def qualify_image(image, help_bytes, *, cancel_event=None, heartbeat=None, store
             heartbeat(f"agy_qualification_{operation}")
         try:
             run_operation(operation, series / operation, help_path, image=image,
-                          expected_help_sha256=help_sha256, cancel_event=cancel_event,
+                          expected_help_sha256=help_sha256, model=model, cancel_event=cancel_event,
                           _launch_class=_launch_class)
         except Exception as exc:  # noqa: BLE001 - classified below; never escapes the preflight
             if str(exc) == CANCELLED or (cancel_event is not None and cancel_event.is_set()):
@@ -3249,7 +3300,7 @@ def provenance_gate(image_sha256, *, store=None):
     except agy_provenance.ProvenanceError:
         return False
     store = store or Store()
-    return store.get_provenance(image_sha256, host, agy_profile_digest()) is not None
+    return store.get_provenance(image_sha256, host, seat_qci()) is not None
 
 
 def _set_parent_death_signal():
@@ -3261,6 +3312,16 @@ def _set_parent_death_signal():
             raise OSError(ctypes.get_errno(), "prctl")
     except (OSError, AttributeError) as exc:
         raise QualificationFailure("qualification worker cannot bind to its owner") from exc
+
+
+def _qualification_board(model):
+    from .advisor_board.schema import Board, Seat
+
+    if model not in QUALIFICATION_MODELS:
+        raise QualificationFailure("qualification model is not admitted")
+    seat = Seat(model=model.removesuffix("-high"), effort="high",
+                harness="gemini", lens="alternative-approach")
+    return Board(name="gemini-heartbeat-qualification", purpose="premerge-review", seats=(seat,))
 
 
 def worker(root, image_fd=None, parent_pid=None, authority=None, launch_class=None):
@@ -3281,14 +3342,13 @@ def worker(root, image_fd=None, parent_pid=None, authority=None, launch_class=No
     if launch_class not in _WORKER_LAUNCH_CLASSES:
         raise QualificationFailure("qualification worker requires a valid launch class")
     gh._CANDIDATE = image
-    from .advisor_board.fixtures import DEFAULT_BOARD
     panel = _panel()
     cancel = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: cancel.set())
     signal.signal(signal.SIGINT, lambda *_: cancel.set())
-    board = replace(DEFAULT_BOARD, name="gemini-heartbeat-qualification",
-                    seats=tuple(s for s in DEFAULT_BOARD.seats if s.harness == "gemini"))
     root = Path(root).absolute()
+    model = json.loads((root / "preregistration.json").read_text())["model"]
+    board = _qualification_board(model)
     # The board reviews the coordinator's authority, never the inherited cwd; the chdir
     # gives any remaining cwd reader the same directory. Not ``canonical_repo_authority``:
     # that would make the request governed and demand a pre-minted authorization. The
@@ -3301,6 +3361,7 @@ def worker(root, image_fd=None, parent_pid=None, authority=None, launch_class=No
             repo_dir=authority, mode="review", monitoring_policy="heartbeat_only",
             stream_dir=root / "stream", cancel_event=cancel,
             review_policy=panel.ReviewLandingPolicy(("gemini",), False),
+            review_seat_aliases={board.seats[0].model: "gemini"},
             _seat_launch_class=launch_class,
         )
         leg, = result.legs
@@ -3399,7 +3460,8 @@ def main(argv=None):
             image = release_image_from_path(_panel()._broker_subscription_env())
         _sweep_qualification_seats(Store())
         run_operation(args.operation, args.output.resolve(), args.help_evidence, args.helper_image,
-                      image=image, expected_help_sha256=gh.QUALIFIED_IMAGES[image.sha256])
+                      image=image, expected_help_sha256=gh.QUALIFIED_IMAGES[image.sha256],
+                      model=qualification_model(image, _panel()._broker_subscription_env()))
     return 0
 
 
@@ -3429,7 +3491,7 @@ def cli_main(args):
             verdict = admission_verdict(env, subject_path, execute=True)
         print(json.dumps({"store": str(store.host_dir), "store_status": store.status(),
                           "entries": store.entries(), "self_qualification": self_qualification_enabled(),
-                          "key": agy_profile_digest(), "written_under": __version__,
+                          "key": seat_qci(), "written_under": __version__,
                           "verdict": verdict._asdict(), "hold": hold_status(env, subject_path),
                           "counted_transient_attempts": attempt_status(subject_path, store=store)},
                          sort_keys=True))

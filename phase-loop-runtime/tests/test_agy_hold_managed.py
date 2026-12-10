@@ -376,7 +376,7 @@ def test_real_admission_through_the_1602_seam_is_refused_on_the_managed_route(
     digest = _sha(HELD)
     store = q.Store()
     store.create()
-    key = q.agy_profile_digest()
+    key = q.seat_qci()
     asset = SimpleNamespace(name=HOST.asset, version="1.5.3", digest="sha256:" + "0" * 64)
     store.put_provenance(SimpleNamespace(image_sha256=digest, platform=HOST.name, asset=asset), key)
     store.put_qualified(digest, _sha(HELP), HOST, key, "1.5.3")

@@ -59,7 +59,7 @@ def _seed(image: bytes, *, version="9.9.9") -> q.Store:
     store = q.Store()
     store.create()
     asset = SimpleNamespace(name=HOST.asset, version=version, digest="sha256:" + "0" * 64)
-    key = q.agy_profile_digest()
+    key = q.seat_qci()
     store.put_provenance(SimpleNamespace(image_sha256=digest, platform=HOST.name, asset=asset), key)
     store.put_qualified(digest, sha256(HELP).hexdigest(), HOST, key, version)
     return store
@@ -94,7 +94,7 @@ def test_record_survives_version_and_release_set_edits(tmp_path, monkeypatch):
     image = b"#!/bin/sh\necho qualified\n"
     path = _subject(tmp_path, "agy", image)
     store = _seed(image)
-    before = store.get_provenance(sha256(image).hexdigest(), HOST, q.agy_profile_digest())
+    before = store.get_provenance(sha256(image).hexdigest(), HOST, q.seat_qci())
     monkeypatch.setattr(q, "__version__", "999.0")
     monkeypatch.setattr(gh, "QUALIFIED_IMAGES", {"f" * 64: "e" * 64})
     monkeypatch.setattr(q, "_run_help", lambda *_: HELP)
@@ -392,20 +392,21 @@ def test_validate_records_rejects_a_changed_pass_predicate_for_each_operation(
         def __eq__(self, _other):
             raise PredicateWasAccepted
 
-    record = {"schema": "gemini_heartbeat_qualification.v1", "operation": operation,
-              "source_sha256": SourceSentinel()}
+    record = {"schema": "gemini_heartbeat_qualification.v2", "operation": operation,
+              "source_sha256": SourceSentinel(), "model": q.QUALIFICATION_MODEL, "qci": q.seat_qci()}
     with pytest.raises(PredicateWasAccepted):
         q.validate_records(
-            record, expected_source_sha256={}, expected_image_sha256="a" * 64,
+            record, preregistered_model=q.QUALIFICATION_MODEL, expected_source_sha256={}, expected_image_sha256="a" * 64,
             expected_help_sha256="b" * 64, expected_profile_sha256="c" * 64)
     contract = tuple(
         item._replace(pass_predicate_id="changed_predicate")
         if item.operation_id == operation else item
         for item in q.OPERATIONS_CONTRACT)
     monkeypatch.setattr(q, "OPERATIONS_CONTRACT", contract)
+    record["qci"] = q.seat_qci()
     with pytest.raises(q.QualificationFailure, match="record rejected"):
         q.validate_records(
-            record, expected_source_sha256={}, expected_image_sha256="a" * 64,
+            record, preregistered_model=q.QUALIFICATION_MODEL, expected_source_sha256={}, expected_image_sha256="a" * 64,
             expected_help_sha256="b" * 64, expected_profile_sha256="c" * 64)
 
 
@@ -438,7 +439,7 @@ def test_last_known_good_needs_a_subject_with_no_record(tmp_path, monkeypatch):
     digest = sha256(subject.read_bytes()).hexdigest()
     store.put_provenance(
         SimpleNamespace(image_sha256=digest, platform=HOST.name, asset=asset),
-        q.agy_profile_digest())
+        q.seat_qci())
     with pytest.raises(ValueError, match=gh._CAPABILITY):
         gh.admit({"PATH": str(tmp_path)}, subject_path=subject)
 
@@ -741,7 +742,7 @@ def test_verdict_refusal_reasons_cover_doctor_and_execute_branches(tmp_path, mon
         sha256(image).hexdigest(),
         sha256(HELP).hexdigest(),
         HOST,
-        q.agy_profile_digest(),
+        q.seat_qci(),
         "completion",
         "canary_failed",
     )
@@ -1155,7 +1156,7 @@ def test_verdict_refusal_reasons_hardening_r3(tmp_path, monkeypatch):
         sha256(lkg_bytes).hexdigest(),
         sha256(HELP).hexdigest(),
         HOST,
-        q.agy_profile_digest(),
+        q.seat_qci(),
         "completion",
         "old_failure",
     )
@@ -1418,7 +1419,7 @@ def test_verdict_refusal_reasons_hardening_r5(tmp_path, monkeypatch):
     asset_low = SimpleNamespace(name=HOST.asset, version="9.9.8", digest="sha256:" + "1" * 64)
     store.put_provenance(
         SimpleNamespace(image_sha256=prov_only_digest, platform=HOST.name, asset=asset_low),
-        q.agy_profile_digest(),
+        q.seat_qci(),
     )
     prov_only_img = gh.VerifiedImage.from_bytes(prov_only_bytes, prov_only_path)
     try:
@@ -1468,7 +1469,7 @@ def test_verdict_refusal_reasons_hardening_r5(tmp_path, monkeypatch):
     )
     store.put_provenance(
         SimpleNamespace(image_sha256=huge_ver_digest, platform=HOST.name, asset=huge_asset),
-        q.agy_profile_digest(),
+        q.seat_qci(),
     )
     huge_img = gh.VerifiedImage.from_bytes(huge_ver_bytes, huge_ver_path)
     try:

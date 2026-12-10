@@ -6,6 +6,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+### Changed
+
+- Antigravity qualification preregisters Gemini Carbon High or an advertised
+  Gemini Neon High fallback and checks the exact model used by every operation.
+  Local qualification reads and writes use the validator's qualification
+  contract identity. Shipped agy v2 qualification evidence is pending.
+
 ## [0.7.61] - 2026-12-10
 
 ### Fixed

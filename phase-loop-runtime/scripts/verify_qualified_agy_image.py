@@ -164,7 +164,7 @@ def contract(*, catalog_text=None, record_paths=None):
     """``--contract``: the records of every member, bound to this tree's seat QCI.
     ``catalog_text`` and ``record_paths`` (record name -> path) stand in for the shipped
     catalog and records, for a catalog built but not yet committed (``--intake``)."""
-    from phase_loop_runtime.agy_qualification import seat_qci
+    from phase_loop_runtime.agy_qualification import QUALIFICATION_MODELS, QUALIFICATION_VALIDATOR, seat_qci
     qci = seat_qci()
     records, requalify = [], []
     for member in catalog_members(catalog_text):
@@ -177,6 +177,10 @@ def contract(*, catalog_text=None, record_paths=None):
         validate_record(member, record)
         if record["qci"] != qci or member["qci"] != qci:
             requalify.append(member["release_version"])
+        elif QUALIFICATION_VALIDATOR == "agy_validator_v2":
+            models = [row.get("model") for row in record["records"]]
+            require(models[0] in QUALIFICATION_MODELS and all(model == models[0] for model in models),
+                    f"member {member['release_version']} qualification model missing or inconsistent")
         records.append(record)
     if requalify:
         raise RequalifyRequired(requalify)

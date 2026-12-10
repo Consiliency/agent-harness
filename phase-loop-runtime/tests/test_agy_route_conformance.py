@@ -208,7 +208,7 @@ def _qualify(mode: str, base: Path, monkeypatch: pytest.MonkeyPatch, *,
             "0.0.0-conformance", host.asset,
             f"https://github.com/google-antigravity/antigravity-cli/releases/download/0.0.0/{host.asset}",
             "0" * 64)
-        store.put_provenance(agy_provenance.Provenance(image.sha256, host.name, asset), q.agy_profile_digest())
+        store.put_provenance(agy_provenance.Provenance(image.sha256, host.name, asset), q.seat_qci())
         help_bytes = q._run_help(image, q._panel()._broker_subscription_env())
         outcome = q.qualify_image(image, help_bytes, store=store, _launch_class=launch_class)
         series, = (store.host_dir / "runs").iterdir()
@@ -266,12 +266,11 @@ def test_conformance_sweep_failure_is_advisory(tmp_path_factory, monkeypatch, ca
 @pytest.mark.real_seat_caps
 def test_qualification_worker_keeps_same_key_board_live(conformance_base, monkeypatch):
     from dataclasses import replace
-    from phase_loop_runtime.advisor_board.fixtures import DEFAULT_BOARD
     from phase_loop_runtime.file_lock import acquire_exclusive
 
     require_prerequisites(prerequisite_gap(), strict=STRICT)
     caps = seat_resource_caps
-    seat, = (seat for seat in DEFAULT_BOARD.seats if seat.harness == "gemini")
+    seat, = q._qualification_board(q.QUALIFICATION_MODEL).seats
     key = str(seat.seat_key)
     board_caps = replace(caps.DEFAULT_CAPS, memory_max_bytes=64 << 20)
     monkeypatch.setattr(caps, "load_caps", lambda: board_caps)
@@ -360,6 +359,8 @@ def test_obligation(obligation, driver, monkeypatch):
     if obligation == "op_completion":
         record = receipts["completion"]
         assert record["result"]["status"] == "OK"
+        assert record["model"] == q.QUALIFICATION_MODEL
+        assert record["qci"] == q.seat_qci()
         assert q._panel().terminal_verdict(record["result"]["text"]) == "AGREE"
     elif obligation in ("op_cancel", "pos_ignores_cancel"):
         record = receipts["cancel"]

@@ -41,18 +41,20 @@ CONVERTER = Path(__file__).resolve().parents[1] / "scripts" / "convert_agy_recor
 #: The verdict vector each validator literal means. A bump adds a row; it never edits one.
 VERDICT_VECTOR_SHA256 = {
     "agy_validator_v1": "41e4966fa9c43da15878509c9df968599451de99986d60cc802081cde1c270f4",
+    "agy_validator_v2": "b99557251fe93bb6ec0285cda1522a82f12722d387c00e648f4b6ee810930a5a",
 }
 #: The validator's source-hash closure per literal (the supplement). An edit that keeps every
 #: verdict updates this pin in a reviewed change; one that changes a verdict bumps the literal.
 VALIDATOR_CLOSURE_SHA256 = {
     "agy_validator_v1": "0893dea423771fbbe6f2b14fbb849568ed78f6658e926d6a74eb52e798c9990e",
+    "agy_validator_v2": "de88f4370c5d61cf9ceeaf001cb32ef7c4736386cb19cffc25b26178de773938",
 }
 
 
 # --------------------------------------------------------------------------- QCI
 
-def test_seat_qci_is_the_profile_digest_at_v1():
-    assert q.QUALIFICATION_VALIDATOR == "agy_validator_v1"
+def test_seat_qci_is_the_profile_digest_at_v1(monkeypatch):
+    monkeypatch.setattr(q, "QUALIFICATION_VALIDATOR", "agy_validator_v1")
     assert q.seat_qci() == q.agy_profile_digest()
 
 
@@ -92,9 +94,9 @@ def test_seat_qci_changes_with_the_owned_profile(monkeypatch, edit):
 
 
 def test_seat_qci_changes_with_the_validator_literal(monkeypatch):
-    before = q.seat_qci()
     monkeypatch.setattr(q, "QUALIFICATION_VALIDATOR", "agy_validator_v2")
-    assert q.seat_qci() != before and q.agy_profile_digest() == before
+    payload = {"agy_profile_digest": q.agy_profile_digest(), "validator": "agy_validator_v2"}
+    assert q.seat_qci() == sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 # ------------------------------------------------------------- the semantic guard
@@ -104,7 +106,14 @@ def _expected():
 
 
 def _cases():
-    return json.loads((CORPUS / "cases.json").read_text())
+    cases = json.loads((CORPUS / "cases.json").read_text())
+    modern = q.QUALIFICATION_VALIDATOR != "agy_validator_v1"
+    for section in cases.values():
+        section[:] = [case for case in section if modern or not case.get("v2_only")]
+    if modern:
+        for case in cases["records"]:
+            case["expect"] = case.get("v2_expect", case["expect"])
+    return cases
 
 
 def _base(operation):
@@ -126,6 +135,14 @@ def _apply(value, path, item):
 
 def _record_case(case):
     record = copy.deepcopy(_base(case["operation"]))
+    if q.QUALIFICATION_VALIDATOR != "agy_validator_v1":
+        record.update(schema="gemini_heartbeat_qualification.v2", model="gemini-4-carbon-high", qci=q.seat_qci())
+        record["observer"]["argv"][2] = "gemini-4-carbon-high"
+        if broker := record.get("broker"):
+            broker["provider_model"] = record["model"]
+            shape = [*record["observer"]["argv"], "<STDIN_SEALED_INLINE_PROMPT>"]
+            broker["provider_argv_shape"] = shape
+            broker["provider_argv_sha256"] = sha256("\0".join(shape).encode()).hexdigest()
     for path, item in case.get("set", []):
         _apply(record, path, item)
         if path == ["result", "text"] and isinstance(item, str) and record.get("broker"):
@@ -138,6 +155,22 @@ def _record_case(case):
 
 def _directory_case(case, root):
     shutil.copytree(SERIES, root)
+    if q.QUALIFICATION_VALIDATOR != "agy_validator_v1":
+        for operation in q.OPERATIONS:
+            directory = root / operation
+            record = _record_case({"operation": operation})
+            (directory / "qualification.json").write_text(json.dumps(record))
+            if operation != "owner-loss":
+                terminal = {name: record[name] for name in ("monitoring", "broker", "result")}
+                (directory / "terminal.json").write_text(json.dumps(terminal))
+            for name in ("preregistration.json", "admission-observation.json"):
+                path = directory / name
+                row = json.loads(path.read_text())
+                if name == "preregistration.json":
+                    row.update(model=record["model"], qci=record["qci"])
+                else:
+                    row["argv"] = record["observer"]["argv"]
+                path.write_text(json.dumps(row))
     for operation in case.get("drop", []):
         shutil.rmtree(root / operation)
     for name, text in case.get("append", {}).items():
@@ -180,7 +213,8 @@ def verdict_vector(tmp_path):
     expected, cases, vector = _expected(), _cases(), []
     for case in cases["records"]:
         try:
-            q.validate_records(_record_case(case), **expected)
+            q.validate_records(_record_case(case), preregistered_model=case.get(
+                "preregistered_model", "gemini-4-carbon-high"), **expected)
             verdict = "pass"
         except q.QualificationFailure:
             verdict = "reject"
@@ -327,13 +361,14 @@ MUTANTS = {
 
 @pytest.mark.parametrize("name", sorted(MUTANTS))
 def test_a_verdict_changing_mutant_turns_the_guard_red_without_a_bump(tmp_path, monkeypatch, name):
+    if name in {"advisor_board model hardening", "advisor_board.registries lets gemini run another harness's model"}:
+        monkeypatch.setattr(q, "QUALIFICATION_VALIDATOR", "agy_validator_v1")
     MUTANTS[name](monkeypatch)
-    assert q.QUALIFICATION_VALIDATOR == "agy_validator_v1"
     assert not guard_holds(tmp_path)
 
 
 def test_a_literal_bump_needs_its_own_pin(tmp_path, monkeypatch):
-    monkeypatch.setattr(q, "QUALIFICATION_VALIDATOR", "agy_validator_v2")
+    monkeypatch.setattr(q, "QUALIFICATION_VALIDATOR", "agy_validator_unregistered")
     assert not guard_holds(tmp_path)
 
 
@@ -373,3 +408,35 @@ def test_a_source_edit_in_the_transitive_closure_changes_its_digest(tmp_path, re
     assert text.count(old) == 1
     path.write_text(text.replace(old, new))
     assert converter.validator_closure(copy) != converter.validator_closure(package)
+
+
+@pytest.mark.parametrize(("advertised", "expected"), [
+    (b"gemini-4-neon-high\ngemini-4-carbon-high\n", "gemini-4-carbon-high"),
+    (b"gemini-4-carbon-high-extra\ngemini-4-neon-high\n", "gemini-4-neon-high"),
+    (b"gemini-4-carbon-medium\ngemini-4-neon-low\n", None),
+])
+def test_qualification_model_uses_exact_capabilities(monkeypatch, advertised, expected):
+    monkeypatch.setattr(q, "_probe_image", lambda *args, **kwargs: advertised)
+    if expected is None:
+        with pytest.raises(q.QualificationUnavailable) as error:
+            q.qualification_model(None, {})
+        assert error.value.error_class == q.ProviderErrorClass.MODEL_ERROR
+    else:
+        assert q.qualification_model(None, {}) == expected
+
+
+def test_carbon_renderer_limits_effort_and_skips_compatibility_aliases():
+    from phase_loop_runtime.advisor_board import harness_mapping as mapping
+
+    base = "gemini-4-carbon"
+    assert base not in mapping._GEMINI_MODEL_ID_ALIASES
+    assert mapping.validate_gemini_base_model(base) == base
+    for effort in ("low", "medium", "high"):
+        rendered = f"{base}-{effort}"
+        assert mapping.render_agy_model(base, effort) == rendered
+        assert mapping.render_agy_model(rendered) == rendered
+    for effort in ("thinking", "xhigh"):
+        with pytest.raises(ValueError):
+            mapping.render_agy_model(base, effort)
+        with pytest.raises(ValueError):
+            mapping.render_agy_model(f"{base}-{effort}")

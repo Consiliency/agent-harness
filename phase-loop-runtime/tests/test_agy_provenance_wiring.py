@@ -200,7 +200,7 @@ def _preflight(world, path):
 
 
 def _key(world, path, profile=None):
-    return (str(q.Store().host_dir), profile or q.agy_profile_digest(), sha256(Path(path).read_bytes()).hexdigest())
+    return (str(q.Store().host_dir), profile or q.seat_qci(), sha256(Path(path).read_bytes()).hexdigest())
 
 
 def _ledger(world, data):
@@ -225,7 +225,7 @@ def test_a_versioned_subject_ninth_of_fourteen_is_admitted_in_one_preflight_and_
     world.upstream = Upstream(versions)
     assert _preflight(world, path) == ("admitted", "subject")
     assert world.upstream.downloads == [versions[8]]
-    provenance = q.Store().get_provenance(sha256(data).hexdigest(), HOST, q.agy_profile_digest())
+    provenance = q.Store().get_provenance(sha256(data).hexdigest(), HOST, q.seat_qci())
     assert provenance["release_version"] == versions[8]
     assert len(_ledger(world, data)) == 1
 
@@ -463,7 +463,7 @@ def test_the_provenance_entry_carries_attestation_and_second_channel(world):
     data = _image(versions[0])
     path = world.subject(data)
     assert _preflight(world, path) == ("admitted", "subject")
-    provenance = q.Store().get_provenance(sha256(data).hexdigest(), HOST, q.agy_profile_digest())
+    provenance = q.Store().get_provenance(sha256(data).hexdigest(), HOST, q.seat_qci())
     assert (provenance["attestation"], provenance["second_channel"]) == ("present_unverified", "not_checked")
     assert len(world.attestations.requests) == 1
 
@@ -475,7 +475,7 @@ def test_an_unavailable_attestation_refuses_first_use_without_a_provenance_entry
     data = _image(versions[0])
     path = world.subject(data)
     assert _preflight(world, path) == (prov.UNAVAILABLE, None)
-    assert q.Store().get_provenance(sha256(data).hexdigest(), HOST, q.agy_profile_digest()) is None
+    assert q.Store().get_provenance(sha256(data).hexdigest(), HOST, q.seat_qci()) is None
 
 
 # ------------------------------------------------------------- the store and its key

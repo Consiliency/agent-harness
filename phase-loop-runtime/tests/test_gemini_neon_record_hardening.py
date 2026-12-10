@@ -24,6 +24,11 @@ import pytest
 
 from phase_loop_runtime import agy_qualification as q
 
+@pytest.fixture(autouse=True)
+def _historical_validator(monkeypatch):
+    monkeypatch.setattr(q, "QUALIFICATION_VALIDATOR", "agy_validator_v1")
+
+
 CORPUS = Path(__file__).resolve().parent / "fixtures" / "agy_validator_corpus"
 OPERATIONS = ("completion", "cancel", "owner-loss")
 ARGON_MEDIUM = "gemini-4-argon-medium"  # model-id-source: the corpus records' argv model

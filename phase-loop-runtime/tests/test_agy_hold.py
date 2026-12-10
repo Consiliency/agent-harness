@@ -145,7 +145,7 @@ def world(tmp_path, monkeypatch):
 
     def seed_local(data, version, *, help_bytes=HELP, qualified_entry=True):
         value = store()
-        key = q.agy_profile_digest()
+        key = q.seat_qci()
         asset = SimpleNamespace(name=HOST.asset, version=version, digest="sha256:" + "0" * 64)
         value.put_provenance(SimpleNamespace(image_sha256=_sha(data), platform=HOST.name, asset=asset), key)
         if qualified_entry:
@@ -154,7 +154,7 @@ def world(tmp_path, monkeypatch):
 
     def seed_failed(data):
         value = store()
-        value.put_failed(_sha(data), _sha(HELP), HOST, q.agy_profile_digest(), "completion", "synthetic")
+        value.put_failed(_sha(data), _sha(HELP), HOST, q.seat_qci(), "completion", "synthetic")
         return value
 
     def cache(data, *, name=None):

@@ -71,6 +71,7 @@ def _private_state(tmp_path_factory, monkeypatch):
     record in the same operator-only store); ``world`` narrows it further."""
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path_factory.mktemp("state-home")))
     monkeypatch.setattr(q, "read_machine_id", lambda path="/etc/machine-id": MACHINE)
+    monkeypatch.setattr(q, "qualification_model", lambda *args, **kwargs: q.QUALIFICATION_MODEL)
 
 
 class _Answer:
@@ -167,6 +168,7 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setattr(q, "read_machine_id", lambda path="/etc/machine-id": MACHINE)
+    monkeypatch.setattr(q, "qualification_model", lambda *args, **kwargs: q.QUALIFICATION_MODEL)
     monkeypatch.setattr(prov, "detect_platform", lambda **_: HOST)
     monkeypatch.setattr(gh, "QUALIFIED_IMAGES", {"f" * 64: "e" * 64})
     transport = FakeTransport()
@@ -625,6 +627,7 @@ def _operation_root(tmp_path, name="completion"):
     root.mkdir(mode=0o700)
     (root / "artifact.md").write_text("synthetic qualification artifact\n")
     (root / "brief.md").write_text("synthetic qualification brief\n")
+    (root / "preregistration.json").write_text(json.dumps({"model": q.QUALIFICATION_MODEL}))
     return root
 
 
@@ -656,7 +659,7 @@ def _capture_board(monkeypatch, *, staged=None, status="OK"):
     staged = q._AUTHORITY_MANIFEST_SHA256 if staged is None else staged
 
     def invoke_board(board, artifact, **kwargs):
-        calls.append({**kwargs, "cwd": Path.cwd()})
+        calls.append({**kwargs, "board": board, "cwd": Path.cwd()})
         leg = SimpleNamespace(review_monitoring={}, harden_isolation_evidence={},
                               sandbox_placement_evidence={} if staged == "absent" else {"sandbox_snapshot_sha256": staged},
                               status=status, text="AGREE" if status == "OK" else "", detail=None)
@@ -721,6 +724,9 @@ def test_worker_reviews_the_coordinators_authority_from_a_non_git_cwd(world, mon
     calls = _capture_board(monkeypatch)
     _run_worker(world, monkeypatch, root, str(authority))
     call, = calls
+    q._panel()._validate_review_board_policy(
+        call["board"], call["review_policy"], call["review_seat_aliases"])
+    assert call["board"].seats[0].model == "gemini-4-carbon"
     assert call["repo_dir"] == authority
     assert "canonical_repo_authority" not in call
     assert call["cwd"] == authority
@@ -1442,10 +1448,10 @@ def test_entry_type_and_operation_status_are_mac_bound(world):
     with pytest.raises(ValueError, match=gh._CAPABILITY):
         _admit(world)
     # the same bytes relabelled as a failed entry: its type is in the MAC context
-    failed = store._path("failed", store._failed_context(world.digest, HOST, q.agy_profile_digest()))
+    failed = store._path("failed", store._failed_context(world.digest, HOST, q.seat_qci()))
     failed.write_text(json.dumps(dict(raw, type="failed")))
     failed.chmod(0o600)
-    assert store.get_failed(world.digest, HOST, q.agy_profile_digest()) is None
+    assert store.get_failed(world.digest, HOST, q.seat_qci()) is None
 
 
 def test_member_cache_is_domain_separated_by_type(world):
@@ -1499,7 +1505,7 @@ def test_record_differing_in_one_key_field_is_absent(world, monkeypatch, field):
 def test_record_for_image_a_under_image_b_lookup_name_is_absent(world):
     _ensure(world)
     store = q.Store()
-    host, runtime = HOST, q.agy_profile_digest()
+    host, runtime = HOST, q.seat_qci()
     other = sha256(b"image B").hexdigest()
     help_sha256 = sha256(b"synthetic help\n").hexdigest()
     for kind, name_a, name_b in (
@@ -1527,14 +1533,14 @@ def test_verifier_binds_records_to_the_seat_qci_not_the_route_core():
 
 
 def test_profile_digest_is_independent_of_the_reviewed_tree(world, tmp_path, monkeypatch):
-    before = q.agy_profile_digest()
+    before = q.seat_qci()
     fake = tmp_path / "reviewed" / "phase-loop-runtime/src/phase_loop_runtime"
     fake.mkdir(parents=True)
     for name in q.ROUTE_CORE:
         (fake / name).write_text("# reviewed tree\n")
     monkeypatch.chdir(fake)
     monkeypatch.syspath_prepend(str(fake.parent))
-    assert q.agy_profile_digest() == before
+    assert q.seat_qci() == before
 
 
 # -------------------------------------------------------------- I2, negative records
@@ -1711,6 +1717,7 @@ def test_local_path_validates_with_the_release_paths_own_validator(world, monkey
     calls = []
     monkeypatch.undo()  # the real qualify_image, not the fake
     monkeypatch.setattr(q, "read_machine_id", lambda path="/etc/machine-id": MACHINE)
+    monkeypatch.setattr(q, "qualification_model", lambda *args, **kwargs: q.QUALIFICATION_MODEL)
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state2"))
     monkeypatch.setattr(q, "run_operation", lambda *a, **k: calls.append(("op", a[0])))
 
@@ -1741,6 +1748,7 @@ def test_qualification_sweep_failure_does_not_prevent_launch(monkeypatch, tmp_pa
 
     monkeypatch.setattr(caps, "_owner_directory", fail_directory)
     monkeypatch.setattr(q, "read_machine_id", lambda path="/etc/machine-id": MACHINE)
+    monkeypatch.setattr(q, "qualification_model", lambda *args, **kwargs: q.QUALIFICATION_MODEL)
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     seen = []
     monkeypatch.setattr(q, "run_operation", lambda *a, **k: seen.append(k["_launch_class"]))
@@ -2373,7 +2381,8 @@ def test_watch_record_passes_contract_on_its_prepared_tree(tmp_path):
     for row in template["records"]:
         receipt = json.loads(json.dumps(row))
         receipt.update(image_sha256=image, help_sha256=help_sha, source_sha256={"x.py": "0" * 64},
-                       request=row["request_digests"])
+                       request=row["request_digests"], schema="gemini_heartbeat_qualification.v2",
+                       model=q.QUALIFICATION_MODEL, qci=_current_base())
         receipt["profile"] = dict(row["profile"], image_sha256=image)
         (series / row["operation"]).mkdir(parents=True)
         (series / row["operation"] / "qualification.json").write_text(json.dumps(receipt))
@@ -2381,8 +2390,18 @@ def test_watch_record_passes_contract_on_its_prepared_tree(tmp_path):
     record = agy_watch.summarize(tree, series, asset, image, help_sha, qci=_current_base(), qualified_under="9.0.0")
     assert record["schema"] == agy_watch.RECORD_SCHEMA and "source_sha256" not in record
     assert record["signatures"] == [] and record["qci"] == _current_base()
+    assert {row["model"] for row in record["records"]} == {q.QUALIFICATION_MODEL}
     (tree / "plans/evidence/agy-9.9.9-linux-x64-qualification.json").write_text(json.dumps(record, indent=2))
     verifier = tree / "phase-loop-runtime/scripts/verify_qualified_agy_image.py"
+    catalog_path = tree / agy_watch.CATALOG
+    catalog = json.loads(catalog_path.read_text())
+    retired = [member for member in members if member["qci"] != _current_base()]
+    if retired:
+        result = subprocess.run([sys.executable, str(verifier), "--contract"], cwd=tree, capture_output=True, text=True)
+        assert result.returncode == 1
+        assert all(member["release_version"] in result.stderr for member in retired)
+        catalog["routes"]["linux-x64"] = [member for member in members if member not in retired]
+        catalog_path.write_text(json.dumps(catalog))
     result = subprocess.run([sys.executable, str(verifier), "--contract"], cwd=tree, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert "9.9.9" in json.loads(result.stdout)["qualified_releases"]
@@ -2601,7 +2620,7 @@ def test_qualified_mac_alone_binds_each_key_field(world, monkeypatch, field):
     only in ``field``, then moved to the LIVE key's filename (valid provenance present), is
     absent. Mutation: dropping that field from the qualified MAC context."""
     _ensure(world)
-    store, runtime, host = q.Store(), q.agy_profile_digest(), HOST
+    store, runtime, host = q.Store(), q.seat_qci(), HOST
     help_sha = sha256(b"synthetic help\n").hexdigest()
     live_path = store._path("qualified", store._qualified_contexts(world.digest, help_sha, host, runtime)[0])
     other_runtime, other_host = runtime, host
@@ -2612,11 +2631,11 @@ def test_qualified_mac_alone_binds_each_key_field(world, monkeypatch, field):
     with monkeypatch.context() as scoped:
         if field == "profile_id":
             scoped.setattr(gh, "PROFILE_ID", "other_profile")
-            other_runtime = q.agy_profile_digest()
+            other_runtime = q.seat_qci()
         elif field == "operations":
             operation = q.OPERATIONS_CONTRACT[0]._replace(pass_predicate_id="other_predicate")
             scoped.setattr(q, "OPERATIONS_CONTRACT", (operation, *q.OPERATIONS_CONTRACT[1:]))
-            other_runtime = q.agy_profile_digest()
+            other_runtime = q.seat_qci()
         store.put_qualified(world.digest, help_sha, other_host, other_runtime, "1.2.99")
         other_path = store._path("qualified",
                                  store._qualified_contexts(world.digest, help_sha, other_host, other_runtime)[0])
@@ -2692,7 +2711,7 @@ def test_the_counted_attempt_records_the_drivers_failure_class(world, outcome_cl
         world.outcome["failure_class"] = outcome_class
     with pytest.raises(ValueError, match=q.SELF_QUALIFICATION_UNAVAILABLE):
         _ensure(world)
-    assert q.Store().counted_transient_attempts(world.digest, HOST, q.agy_profile_digest()) == {
+    assert q.Store().counted_transient_attempts(world.digest, HOST, q.seat_qci()) == {
         "state": "counted", "count": 1, "failure_class": expected}
     assert "qualified" not in _entries(world) and "failed" not in _entries(world)
 
@@ -2757,11 +2776,11 @@ def test_a_lock_waiter_after_a_transient_refuses_without_running_or_counting(wor
         thread.start()
         assert waiting.wait(10)  # the waiter is now blocked on the lock
         # the holder's attempt ends in a transient while the waiter waits
-        store.note_transient(world.digest, HOST, q.agy_profile_digest())
+        store.note_transient(world.digest, HOST, q.seat_qci())
     thread.join(10)
     assert result == {"error": q.SELF_QUALIFICATION_UNAVAILABLE}
     assert world.counter.qualify == 0 and world.counter.help == 0
-    context = store._failed_context(world.digest, HOST, q.agy_profile_digest())
+    context = store._failed_context(world.digest, HOST, q.seat_qci())
     assert store.get("transient", context, context)["count"] == 1
 
 
