@@ -65,8 +65,8 @@ class IsolationBoundary:
     credential_environment: str
     variant: str | None
     host_identity: str
-    seat_uid_available: bool
-    egress_isolation_available: bool
+    seat_uid_available: bool | None
+    egress_isolation_available: bool | None
     resource_caps_status: str | None
     probe_contract: str
 
@@ -159,6 +159,7 @@ def boundary_for_launch(
     profile: JailProfile, *, variant: str | None,
     projection: AdmittedExecutableDependency | AdmittedStandaloneRuntime | None,
     egress_mode: str | None = None,
+    measure_host: bool = True,
 ) -> VerifiedBoundary:
     """Verify projection conformance before discarding release IDs and file bytes."""
     if profile is not profile_for(profile.leg):
@@ -220,9 +221,9 @@ def boundary_for_launch(
         egress_policy=_digest([_source(rule) for rule in rules]),
         credential_channel=profile.credential.channel, token_fd=profile.token_fd,
         credential_environment=_digest(dict(environment)),
-        variant=variant, host_identity=host, seat_uid_available=seat_uid.seat_uid_available(),
-        egress_isolation_available=sandbox_egress.egress_isolation_available(),
-        resource_caps_status=seat_resource_caps.readiness_code(),
+        variant=variant, host_identity=host, seat_uid_available=seat_uid.seat_uid_available() if measure_host else None,
+        egress_isolation_available=sandbox_egress.egress_isolation_available() if measure_host else None,
+        resource_caps_status=seat_resource_caps.readiness_code() if measure_host else None,
         probe_contract=probe_contract_identity(),
     )
     return VerifiedBoundary(

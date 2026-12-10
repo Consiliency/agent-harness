@@ -1868,9 +1868,8 @@ def _netns(holder: int) -> int:
     return os.stat(f"/proc/{int(holder)}/ns/net").st_ino
 
 
-def _route_steps_except_l6() -> None:
-    """§5.1 item 1: L0 is the caller's staged tree; L3, L5, L7 and L8's verdict (read, never
-    run) for the production qualification key."""
+def _route_steps_except_l6(jail=None, *, env=None) -> None:
+    """Check measurement policy, qualifying before the lease and verifying the held jail."""
     from . import sandbox_egress, seat_egress_proxy, seat_jail
 
     _require(seat_jail.seat_sandbox_capable() is None, "L3")
@@ -1878,7 +1877,17 @@ def _route_steps_except_l6() -> None:
     _require(sandbox_egress.egress_required(), "L7 opt-out")
     _require(seat_egress_proxy.unavailable_code() is None, "L7")
     seat_egress_proxy.allowlist_ref(_profile.GROK_PROFILE.allowlist_id)
-    _require(seat_jail.pass_record_verdict(_profile.qualification_key())[0] is True, "L8")
+    from .panel_invoker import _jail_boundary
+    from .seat_isolation_pass import preflight, read_pass
+    from .seat_route import _projection_for_launch
+
+    if jail is None:
+        _projection_for_launch(
+            _profile.GROK_PROFILE, os.environ if env is None else env,
+            boundary_variant=None, consume=preflight,
+        )
+    else:
+        _require(read_pass(_jail_boundary(jail)) is not None, "L8")
 
 
 def _admission_binding(reservation, jail, proxy, holder, command, binary) -> dict[str, object]:
@@ -1920,9 +1929,9 @@ def prepare_measurement(reservation: MeasurementReservation, seat, *, proxy, hol
         _require(isinstance(reservation, MeasurementReservation))
         _require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", reservation.reservation_id)
                  is not None, "reservation id")
-        if check_route:
-            _route_steps_except_l6()
         jail = seat.jail
+        if check_route:
+            _route_steps_except_l6(jail)
         _require(eligibility(reservation.image_sha256, through=4) is None, "conditions 1-4")
         sink = sink_source(_home_of(jail))
         launch = launch_digest(jail, command, measurement=True)

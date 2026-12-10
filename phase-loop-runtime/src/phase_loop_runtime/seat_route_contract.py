@@ -241,6 +241,7 @@ class RouteDecision:
     qualification_key: QualificationKey | None
     also: tuple[str, ...]
     lease: SeatLease | None
+    boundary_digest: str | None = None
 
 
 @dataclass(frozen=True)

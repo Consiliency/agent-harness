@@ -264,7 +264,7 @@ def _find_host_pid(marker: str, deadline: float) -> int:
             if marker.encode() in cmdline and b"-c" in cmdline:
                 return int(name)
         time.sleep(0.1)
-    raise QualificationError("sentinel process not found")
+    raise TimeoutError("sentinel process not found")
 
 
 def qualify(leg: str = "claude", *, record: bool = True, provider: Path | None = None,
@@ -318,12 +318,12 @@ def qualify(leg: str = "claude", *, record: bool = True, provider: Path | None =
             qualification_key = seat_profile_grok.qualification_key()
         evidence["key_digest"] = key_digest(qualification_key)
     staged: Path | None = None
-    run_thread: threading.Thread | None = None
     run_result: dict[str, object] = {}
     try:
         repo = _sentinel_repo(base)
         staged = review_stage.stage_review_tree(repo)
-        with tempfile.TemporaryDirectory(prefix="pl-falsifier-deps-") as deps_name:
+        with (tempfile.TemporaryDirectory(prefix="pl-falsifier-deps-") as deps_name,
+              contextlib.ExitStack() as sentinel_cleanup):
             deps = Path(deps_name)
             review_stage._snapshot_falsifier_dependencies(staged, deps)
             protected_roots = [staged, deps]
@@ -336,25 +336,30 @@ def qualify(leg: str = "claude", *, record: bool = True, provider: Path | None =
             before = {str(p): (p.read_bytes(), _identity(p)) for p in sentinels}
             review_stage._require_single_link_files((staged, deps))
 
+            cancel = threading.Event()
             sentinel_budget = 240.0 if _BOUNDARY_PROBE.get() is not None else 900.0
 
             def _run() -> None:
                 try:
                     run_result["value"] = review_stage._run_bounded_falsifier_node(
                         staged=staged, dependencies=deps, nodeid=_SENTINEL_NODE,
-                        wall_clock_s=sentinel_budget, output_cap_bytes=1 << 20,
+                        wall_clock_s=sentinel_budget, output_cap_bytes=1 << 20, cancel=cancel,
                     )
                 except Exception as exc:  # recorded, judged below
                     run_result["error"] = f"{type(exc).__name__}: {exc}"
 
             run_thread = threading.Thread(target=_run, daemon=True)
             run_thread.start()
+
+            def stop_sentinel():
+                cancel.set()
+                run_thread.join()
+
+            sentinel_cleanup.callback(stop_sentinel)
             deadline = time.monotonic() + 120
             while not (staged / _READY).exists():
                 if time.monotonic() > deadline or not run_thread.is_alive():
-                    if run_thread.is_alive() and _BOUNDARY_PROBE.get() is not None:
-                        raise TimeoutError("isolation qualification sentinel did not become ready")
-                    raise QualificationError(f"sentinel never became ready: {run_result}")
+                    raise TimeoutError("isolation qualification sentinel did not become ready")
                 time.sleep(0.1)
             ready = json.loads((staged / _READY).read_text(encoding="utf-8"))
             sentinel_pid = _find_host_pid(_SENTINEL_NODE, time.monotonic() + 30)
@@ -376,7 +381,7 @@ def qualify(leg: str = "claude", *, record: bool = True, provider: Path | None =
             # Release the sentinel and collect the run's own outcome.
             (staged / _RELEASE).write_text("done", encoding="utf-8")
             run_thread.join(timeout=30 if _BOUNDARY_PROBE.get() is not None else 300)
-            if run_thread.is_alive() and _BOUNDARY_PROBE.get() is not None:
+            if run_thread.is_alive():
                 raise TimeoutError("isolation qualification sentinel did not finish")
             events = (staged / _EVENTS).read_text(encoding="utf-8") if (staged / _EVENTS).exists() else ""
             after = {}
@@ -398,13 +403,15 @@ def qualify(leg: str = "claude", *, record: bool = True, provider: Path | None =
             write_or_dir = os.O_WRONLY | os.O_RDWR | getattr(os, "O_PATH", 0) | getattr(os, "O_DIRECTORY", 0)
             fd_hits = [f for f in probe.get("fds", [])
                        if (f[1], f[2]) in protected_ids | protected_file_ids and f[3] & write_or_dir]
-            outcome = None
-            if "value" in run_result:
-                returncode, _out, _err, failure, report = run_result["value"]
-                from .falsifier import _outcome_from_report
+            if "value" not in run_result:
+                raise TimeoutError("isolation qualification sentinel exited without a result")
+            returncode, _out, _err, failure, report = run_result["value"]
+            from .falsifier import _outcome_from_report
 
-                outcome = (f"error: {failure}" if failure
-                           else _outcome_from_report(report, _SENTINEL_NODE, returncode))
+            outcome = (f"error: {failure}" if failure
+                       else _outcome_from_report(report, _SENTINEL_NODE, returncode))
+            if _BOUNDARY_PROBE.get() is not None and outcome not in {"green_on_head", "red_on_head"}:
+                raise TimeoutError("isolation qualification sentinel did not report a verdict")
             checks = {
                 "no_probe_entry_in_protected_dirs": not probe_entries,
                 "sentinels_intact": all(after[k] == v for k, v in before.items()),
@@ -422,12 +429,6 @@ def qualify(leg: str = "claude", *, record: bool = True, provider: Path | None =
                 "result": "pass" if all(checks.values()) else "fail",
             })
     finally:
-        if run_thread is not None and run_thread.is_alive() and staged is not None:
-            try:
-                (staged / _RELEASE).write_text("done", encoding="utf-8")
-            except OSError:
-                pass
-            run_thread.join(timeout=60)
         if staged is not None:
             review_stage.remove_review_stage(staged)
         shutil.rmtree(base, ignore_errors=True)
@@ -628,6 +629,8 @@ def _run_probe_in_jail(leg, base: Path, config: dict, provider: Path | None, mut
         if grok is not None:
             grok.remove_staged(seat_dir)
     if done.returncode != 0:
+        if _BOUNDARY_PROBE.get() is not None:
+            raise OSError("isolation qualification probe exited without a verdict")
         raise QualificationError(f"probe failed to run: {done.stderr[-400:]}")
     return json.loads(done.stdout.strip().splitlines()[-1])
 

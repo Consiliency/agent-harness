@@ -1386,6 +1386,10 @@ COMPLETION_FIELDS = ("schema", "run_binding_digest", "status", "completed_at",
                      "counts")
 ROW_KEY_FIELDS = ("boundary_digest", "profile_digest", "allowlist_digest",
                   "projection_digest", "arch", "runtime_digest")
+LEGACY_ROW_KEY_FIELDS = frozenset({
+    "profile_digest", "allowlist_digest", "falsifier_layout", "projection_digest",
+    "variant", "host_identity", "arch", "runtime_digest",
+})
 ROW_EXTRA_FIELDS = ("run_binding_digest", "completion_digest")
 #: The W1 run's contemporaneous private record that links a W1 context to its grant attempt
 #: (K1-T2). The base W1 run writes none, so a real W1 record gets the conservative rule.
@@ -2275,6 +2279,8 @@ def _row_record_code(record, now, source_root, data) -> str | None:
                 expiry)):
             return "window_exception_expired"
     # R8: the key over today's inputs on this (designated) host.
+    if type(key) is dict and key.keys() == LEGACY_ROW_KEY_FIELDS:
+        return "window_boundary_requalification_required"
     if not _key_current(record, data):
         return "window_key_stale"
     return None

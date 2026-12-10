@@ -107,7 +107,8 @@ def qualify(leg: str = "claude", *, _mutate_jail=None) -> dict[str, object]:
     return evidence
 
 
-def main(argv: list[str]) -> int:
+def main(argv: list[str], *, force: bool = False) -> int:
+    from functools import partial
     from .seat_isolation_pass import _store, preflight
     from .seat_profiles import registered_legs
     from .seat_route import _projection_for_launch
@@ -123,7 +124,8 @@ def main(argv: list[str]) -> int:
             raise reducer.QualificationError(code)
     try:
         record, live = _projection_for_launch(
-            profile, os.environ, boundary_variant=variant, consume=preflight,
+            profile, os.environ, boundary_variant=variant,
+            consume=partial(preflight, force=True) if force else preflight,
         )
     except (ExecutableDependencyError, seat_egress_proxy.EgressLayerUnavailable) as exc:
         raise reducer.QualificationError(exc.code) from exc

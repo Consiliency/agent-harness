@@ -3189,3 +3189,12 @@ def test_window_ledger_dispatch_units_naive_clock_seq_atomicity_and_envelope_har
     with pytest.raises(supply.WindowRefused) as start_err:
         naive_ledger.start("subject", actual=actual)
     assert start_err.value.code == "window_exception_expired"
+
+
+def test_legacy_row_reports_boundary_requalification(tmp_path, monkeypatch, fixture_vendor):
+    older_key = dict(FIXTURE_LAUNCH_KEY, falsifier_layout="old", variant=None, host_identity="host")
+    older_key.pop("boundary_digest")
+    monkeypatch.setattr(sys.modules[__name__], "FIXTURE_LAUNCH_KEY", older_key)
+    monkeypatch.setattr(_w_module, "_launch_key", lambda _: older_key)
+    world = completed_row_world(tmp_path, monkeypatch)
+    assert world.verify()["code"] == "window_boundary_requalification_required"

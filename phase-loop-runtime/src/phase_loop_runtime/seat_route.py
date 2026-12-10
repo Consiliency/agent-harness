@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+from functools import partial
 import hashlib
 import inspect
 import json
@@ -236,6 +237,7 @@ def _decision(
     qualification_key=None,
     also: tuple[str, ...] = (),
     lease=None,
+    boundary_digest=None,
 ) -> RouteDecision:
     return RouteDecision(
         leg=request.leg,
@@ -248,6 +250,7 @@ def _decision(
         qualification_key=qualification_key,
         also=also,
         lease=lease,
+        boundary_digest=boundary_digest,
     )
 
 
@@ -421,7 +424,7 @@ _LEGACY_PROJECTION = object()
 
 def _projection_for_launch(
     profile, env: Mapping[str, str], *, boundary_variant=_LEGACY_PROJECTION,
-    egress_mode=None, consume=None, subject=None,
+    egress_mode=None, consume=None, subject=None, measure_host=True,
 ):
     """Resolve the subject and optionally derive its boundary while admission is held."""
     from .executable_dependency import ExecutableDependencyError
@@ -436,7 +439,7 @@ def _projection_for_launch(
 
         def verify():
             return boundary_for_launch(
-                profile, variant=boundary_variant, projection=projection, egress_mode=egress_mode,
+                profile, variant=boundary_variant, projection=projection, egress_mode=egress_mode, measure_host=measure_host,
             )
 
         return verify() if consume is None else consume(verify, projection)
@@ -639,10 +642,14 @@ def resolve(
             )
 
     try:
+        consume = seat_isolation_pass.preflight
+        if request.deadline_s is not None:
+            consume = partial(consume, deadline_s=request.deadline_s)
         qualified = _projection_for_launch(
-            profile, request.env, boundary_variant=variant, consume=seat_isolation_pass.preflight,
+            profile, request.env, boundary_variant=variant, consume=consume,
         )
         qualification_key = qualified[1].legacy_key()
+        boundary_digest = qualified[1].boundary.digest
     except seat_isolation_pass.BoundaryUnavailable as exc:
         return _local_failure(request, vendor, exc.code, "L8", variant=variant, also=also)
     except seat_egress_proxy.EgressLayerUnavailable as exc:
@@ -695,6 +702,7 @@ def resolve(
         request, vendor, "jailed", None,
         [_step("local", "L9", "selected", None)],
         variant=variant, qualification_key=qualification_key, also=also, lease=lease,
+        boundary_digest=boundary_digest,
     )
 
 

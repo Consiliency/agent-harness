@@ -1537,3 +1537,39 @@ def test_seat_sandbox_qualify_forwards_the_leg(monkeypatch, argv, forwarded):
     monkeypatch.setattr(seat_qualification_entry, "main", lambda args: seen.append(args) or 0)
     assert cli.main(argv) == 0
     assert seen == [forwarded]
+
+
+def test_sentinel_cancelled_before_dependency_cleanup(tmp_path, monkeypatch):
+    import json
+    from threading import Event
+
+    _patched_sentinel_run(tmp_path, monkeypatch)
+    cancelled = Event()
+
+    def sentinel(*, staged, dependencies, cancel, **kwargs):
+        marker = staged / "ready.tmp"
+        marker.write_text(json.dumps({"tcp": 1, "udp": 2, "abstract": "fixture"}))
+        marker.rename(staged / qualification._READY)
+        assert cancel.wait(2)
+        assert dependencies.is_dir()
+        cancelled.set()
+        return None, b"", b"", "falsifier cancelled", None
+
+    def probe(*args):
+        raise TimeoutError("fixture probe failed")
+
+    monkeypatch.setattr(qualification.review_stage, "_run_bounded_falsifier_node", sentinel)
+    monkeypatch.setattr(qualification, "_run_probe_in_jail", probe)
+    with pytest.raises(TimeoutError, match="fixture probe failed"):
+        qualification.qualify()
+    assert cancelled.is_set()
+
+
+def test_seat_sandbox_qualify_force_forwards_flag(monkeypatch):
+    from phase_loop_runtime import cli
+
+    seen = []
+    monkeypatch.setattr(seat_qualification_entry, "main",
+                        lambda args, *, force: seen.append((args, force)) or 0)
+    assert cli.main(["seat-sandbox", "qualify", "--force", "--leg", "grok"]) == 0
+    assert seen == [(["--leg", "grok"], True)]

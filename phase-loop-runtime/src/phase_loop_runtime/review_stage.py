@@ -31,6 +31,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from threading import Event
 import time
 from pathlib import Path
 from pathlib import PurePosixPath
@@ -935,6 +936,7 @@ def _falsifier_repo_exposed_by_system_mount(repo: Path) -> bool:
 def _run_bounded_falsifier_node(
     *, staged: Path, dependencies: Path, nodeid: str,
     wall_clock_s: float, output_cap_bytes: int, interpreter: Path | None = None,
+    cancel: Event | None = None,
 ) -> tuple[int | None, bytes, bytes, str | None, dict[str, object] | None]:
     if wall_clock_s <= 0 or output_cap_bytes <= 0:
         raise ValueError("falsifier bounds must be positive")
@@ -1055,6 +1057,9 @@ def _run_bounded_falsifier_node(
     failure: str | None = None
     try:
         while selector.get_map():
+            if cancel is not None and cancel.is_set():
+                failure = "falsifier cancelled"
+                break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 failure = "falsifier wall-clock bound expired"
@@ -1070,12 +1075,16 @@ def _run_bounded_falsifier_node(
                     break
             if failure:
                 break
-        if failure is None and proc.poll() is None:
-            remaining = deadline - time.monotonic()
-            try:
-                proc.wait(timeout=max(0, remaining))
-            except subprocess.TimeoutExpired:
+        while failure is None and proc.poll() is None:
+            if cancel is not None and cancel.is_set():
+                failure = "falsifier cancelled"
+            elif (remaining := deadline - time.monotonic()) <= 0:
                 failure = "falsifier wall-clock bound expired"
+            else:
+                try:
+                    proc.wait(timeout=min(remaining, 0.1))
+                except subprocess.TimeoutExpired:
+                    continue
     finally:
         selector.close()
         if proc.poll() is None:

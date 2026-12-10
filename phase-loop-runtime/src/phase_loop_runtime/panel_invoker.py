@@ -4993,6 +4993,8 @@ def _seat_launch_modes(
         return credential[margin]
 
     def _qualification_digest(leg: str, resolved: object) -> str | None:
+        if digest := getattr(resolved, "boundary_digest", None):
+            return digest
         qkey = getattr(resolved, "qualification_key", None)
         if qkey is not None:
             return _seat_route_contract.key_digest(qkey)
@@ -5004,6 +5006,10 @@ def _seat_launch_modes(
         digest = _qualification_digest(leg, resolved)
         if digest is None:
             return None
+        if getattr(resolved, "boundary_digest", None) is not None:
+            from .seat_isolation_pass import _store
+
+            return _seat_jail_autoqualify.recent_outcome(digest, store=_store())
         return _seat_jail_autoqualify.recent_outcome(digest)
 
     sdk_ready: dict[str, object] = {}
@@ -5044,7 +5050,7 @@ def _seat_launch_modes(
                 env=base_env,
                 native=native_rung,
                 cache_decision=True,
-                deadline_s=_codex_seat_deadline_s(timeouts.get(leg)) if leg == "codex" else None,
+                deadline_s=_codex_seat_deadline_s(timeouts.get(leg)),
             )
         route, _notices, refusal = routes[route_key]
         resolved = getattr(route, "decision", None)
@@ -7587,9 +7593,14 @@ def _jail_boundary(jail):
     """Re-derive the binding from the executable admission held by this jail."""
     from .seat_isolation_boundary import boundary_for_launch
 
+    profile = _seat_profiles.profile_for(jail.leg)
+    if profile is None or (profile.allowlist_id is not None and (
+        not jail.isolation_allowlist_digest or not jail.isolation_egress_mode
+    )):
+        raise _seat_jail.SeatSandboxRefused(_seat_jail.refused("identity"))
     projection = jail.dependency if jail.dependency is not None else jail.standalone_runtime
     live = boundary_for_launch(
-        _seat_profiles.profile_for(jail.leg), variant=jail.isolation_variant,
+        profile, variant=jail.isolation_variant,
         projection=projection, egress_mode=jail.isolation_egress_mode,
     )
     if (jail.isolation_allowlist_digest is not None
@@ -7603,7 +7614,8 @@ def _jail_boundary(jail):
 
 
 def _require_qualified_jail(jail: "_seat_jail.SeatJail",
-                            pass_recorded: "Callable[[str], bool] | None" = None) -> None:
+                            pass_recorded: "Callable[[str], bool] | None" = None, *,
+                            deadline_s: float | None = None) -> None:
     """Check the canonical jail and consume a pass bound to its held admission."""
     from . import seat_isolation_pass
     from .seat_jail_qualification import QualificationError
@@ -7622,7 +7634,9 @@ def _require_qualified_jail(jail: "_seat_jail.SeatJail",
 
     projection = jail.dependency if jail.dependency is not None else jail.standalone_runtime
     try:
-        qualified = seat_isolation_pass.preflight(verify, projection)
+        qualified = seat_isolation_pass.preflight(
+            verify, projection, **({"deadline_s": deadline_s} if deadline_s is not None else {}),
+        )
         seat_isolation_pass.require_launch_binding(qualified, verify)
     except seat_isolation_pass.BoundaryUnavailable as exc:
         raise _seat_jail.SeatSandboxRefused(exc.code, str(exc)) from exc
@@ -10292,6 +10306,7 @@ def launch_provider(argv, *, process_owner=(), retain_caps=(), probe_owner=None,
                     probe_pass_fds=(), seat_caps: str | None = None,
                     child_scratch=_sandbox_policy.CHILD_SCRATCH_RELOCATE,
                     trace_output: str | None = None,
+                    qualification_deadline_s: float | None = None,
                     spawn_hook: "Callable[[], None] | None" = None,
                     standalone_runtime_check: "Callable[[], None] | None" = None,
                     **kwargs) -> "subprocess.Popen[bytes]":
@@ -10375,7 +10390,10 @@ def launch_provider(argv, *, process_owner=(), retain_caps=(), probe_owner=None,
                 raise _seat_jail.SeatSandboxRefused(_seat_jail.refused("identity"))
             _seat_jail.verify_standalone_runtime_projection(process_owner)
             _seat_jail.verify_standalone_runtime_projection(probe_owner)
-        _require_qualified_jail(process_owner)
+        _require_qualified_jail(
+            process_owner, **({"deadline_s": qualification_deadline_s}
+                             if qualification_deadline_s is not None else {}),
+        )
         # The provider's scratch decision, applied to the helper chain's own env; the probe
         # and the launch are handed this same decided object.
         env = _jail_launch_env(child_scratch)
@@ -14624,7 +14642,7 @@ def _run_leg_with_liveness(
                 stdin=(subprocess.PIPE if input_text is not None or duplex is not None
                        else subprocess.DEVNULL),
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
-                trace_output=trace_output, seat_caps=seat_caps,
+                trace_output=trace_output, seat_caps=seat_caps, qualification_deadline_s=deadline_s,
                 # GROK SL-4: passed only with a hook, so every other launch keeps its call shape.
                 **({"spawn_hook": grok_spawn_hook} if grok_spawn_hook is not None else {}),
             )
@@ -16045,7 +16063,7 @@ def _run_claude_tui_session(
                         command, process_owner=seat_jail, probe_owner=probe_jail,
                         cwd=str(cwd), env=dict(env), stdin=slave_fd, stdout=slave_fd,
                         stderr=slave_fd, text=False, close_fds=True, start_new_session=True,
-                        seat_caps=seat_caps,
+                        seat_caps=seat_caps, qualification_deadline_s=float(timeout_s),
                     )
                 if review_monitor is not None and review_monitor.cancel.is_set():
                     raise _ReviewOperationCancelled("review_operation_cancelled")
@@ -18789,7 +18807,7 @@ def _run_jailed_auth_probe_with_latch(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             start_new_session=True,
-            seat_caps=seat_caps,
+            seat_caps=seat_caps, qualification_deadline_s=deadline_s,
         )
 
     proc = quiescence_latch.launch(_popen)
@@ -25995,10 +26013,7 @@ def _default_spawn(
         ),
         seat_key=seat_key,
         env=env,
-        deadline_s=(
-            _codex_seat_deadline_s(timeout_s, review_monitor=review_monitor)
-            if leg == "codex" else None
-        ),
+        deadline_s=_codex_seat_deadline_s(timeout_s, review_monitor=review_monitor),
     )
     if seat_refusal is not None:
         if leg == "claude" and seat_refusal in {

@@ -3913,7 +3913,7 @@ def _jail_compose(stage: "_Stage", label: str, *, budget: int) -> Iterator[_Jail
     """§4.5 M1's composition, as the window launcher stages a fresh seat: the label's
     fixture tree staged and authorized, a leased seat id, the budgeted ``grok-review`` proxy
     and its seat-uid holder, and ``_prepare_jailed_grok(..., measurement=True)``."""
-    from . import panel_invoker as panel
+    from . import grok_jail_surface, panel_invoker as panel
     from . import review_stage, sandbox_policy, seat_jail, seat_uid
     from .advisor_board.fixtures import DEFAULT_BOARD
 
@@ -3938,6 +3938,7 @@ def _jail_compose(stage: "_Stage", label: str, *, budget: int) -> Iterator[_Jail
         os.replace(staged, tree)
         if review_stage.staged_source_commit(tree) != commit:
             raise _refuse("context_refused")
+        grok_jail_surface._route_steps_except_l6(env=stage.env)
         uids = seat_uid.subordinate_range(seat_uid.SUBUID_FILE)
         gids = seat_uid.subordinate_range(seat_uid.SUBGID_FILE)
         if uids is None or gids is None:

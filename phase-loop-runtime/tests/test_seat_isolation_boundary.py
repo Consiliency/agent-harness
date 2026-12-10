@@ -504,10 +504,99 @@ def test_doctor_reads_boundary_without_qualification(tmp_path, monkeypatch):
     profile = replace(profile_for("codex"), credential_present=lambda: True, preconditions=())
     monkeypatch.setitem(seat_profiles._REGISTRY, "codex", profile)
     monkeypatch.setitem(seat_admission._GATES, "codex", [])
-    monkeypatch.setattr(seat_jail, "seat_sandbox_capable", lambda: None)
+    monkeypatch.setattr(seat_jail, "seat_sandbox_capable", lambda: pytest.fail("host probe"))
+    monkeypatch.setattr(sandbox_egress, "egress_isolation_available", lambda: pytest.fail("unshare"))
+    monkeypatch.setattr(seat_resource_caps, "readiness_code", lambda: pytest.fail("systemd-run"))
     monkeypatch.setattr(seat_egress_proxy, "unavailable_code", lambda: pytest.fail("write-side egress check"))
     verify = verifier(monkeypatch, *release(tmp_path, "doctor"))
     assert seat_admission.verdict("codex", {}).reason == "launch_measurement"
+    monkeypatch.setattr(seat_jail, "seat_sandbox_capable", lambda: None)
+    monkeypatch.setattr(sandbox_egress, "egress_isolation_available", lambda: True)
+    monkeypatch.setattr(seat_resource_caps, "readiness_code", lambda: None)
+    monkeypatch.setattr(seat_egress_proxy, "unavailable_code", lambda: None)
     assert read_pass(verify()) is None
     ensure_boundary_pass(verify, qualify=lambda live: (live, {"result": "pass"}))
-    assert seat_admission.verdict("codex", {}).status == "admits"
+    assert seat_admission.verdict("codex", {}, execute=True).status == "admits"
+
+
+def test_concurrent_callers_wait_for_slow_probe(monkeypatch):
+    import threading
+    import time
+    from phase_loop_runtime import seat_isolation_pass
+
+    assert seat_isolation_pass.PROBE_DEADLINE_S >= 240 + 120 + 90 + 30
+    started = threading.Event()
+    waiting = threading.Event()
+    acquire = seat_isolation_pass.seat_jail_autoqualify._acquire_lock
+
+    def lock(wait_s, **kwargs):
+        if started.is_set():
+            waiting.set()
+        return acquire(wait_s, **kwargs)
+
+    monkeypatch.setattr(seat_isolation_pass.seat_jail_autoqualify, "_acquire_lock", lock)
+
+    def verify():
+        return boundary_for_launch(profile_for("claude"), variant="tui", projection=None)
+
+    def slow_probe(live):
+        started.set()
+        assert waiting.wait(2)
+        time.sleep(0.1)
+        return live, {"result": "pass"}
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(ensure_boundary_pass, verify, qualify=slow_probe)
+        assert started.wait(2)
+        second = pool.submit(ensure_boundary_pass, verify, qualify=lambda _: pytest.fail("duplicate probe"))
+        assert first.result(timeout=4) == second.result(timeout=4)
+
+
+@pytest.mark.parametrize("missing", ["isolation_allowlist_digest", "isolation_egress_mode"])
+def test_proxy_profile_requires_recorded_egress(missing):
+    from phase_loop_runtime import panel_invoker
+
+    jail = SimpleNamespace(leg="gemini", isolation_allowlist_digest="allow-a",
+                           isolation_egress_mode="private-proxy")
+    setattr(jail, missing, None)
+    with pytest.raises(seat_jail.SeatSandboxRefused, match="identity"):
+        panel_invoker._jail_boundary(jail)
+
+
+def test_force_retries_a_deterministic_refusal():
+    from phase_loop_runtime.seat_isolation_pass import BoundaryUnavailable
+
+    def verify():
+        return boundary_for_launch(profile_for("claude"), variant="tui", projection=None)
+
+    with pytest.raises(BoundaryUnavailable, match="falsifiers_failed"):
+        ensure_boundary_pass(verify, qualify=lambda live: (live, {"result": "fail"}))
+    with pytest.raises(BoundaryUnavailable, match="falsifiers_failed"):
+        ensure_boundary_pass(verify, qualify=lambda _: pytest.fail("cached refusal ignored"))
+    assert ensure_boundary_pass(
+        verify, qualify=lambda live: (live, {"result": "pass"}), force=True,
+    )[0]["result"] == "pass"
+
+
+def test_grok_measurement_l8_reads_the_held_boundary(monkeypatch):
+    from phase_loop_runtime import grok_jail_surface, seat_profiles
+
+    monkeypatch.setattr(seat_jail, "seat_sandbox_capable", lambda: None)
+    monkeypatch.setattr(seat_egress_proxy, "unavailable_code", lambda: None)
+    profile = replace(profile_for("grok"), credential_present=lambda: True)
+    monkeypatch.setitem(seat_profiles._REGISTRY, "grok", profile)
+    monkeypatch.setattr(grok_jail_surface._profile, "GROK_PROFILE", profile)
+    monkeypatch.setattr(seat_jail, "pass_record_verdict", lambda *_: pytest.fail("legacy v2 lookup"))
+    jail = SimpleNamespace(
+        leg="grok", isolation_allowlist_digest="allow-a", isolation_egress_mode="private-proxy",
+        dependency=None, standalone_runtime=None, isolation_variant=None,
+        dependency_projection_digest="", standalone_runtime_projection_digest="",
+    )
+
+    def verify():
+        return boundary_for_launch(profile, variant=None, projection=None)
+
+    with pytest.raises(grok_jail_surface.JailRefused, match="L8"):
+        grok_jail_surface._route_steps_except_l6(jail)
+    ensure_boundary_pass(verify, qualify=lambda live: (live, {"result": "pass"}))
+    grok_jail_surface._route_steps_except_l6(jail)

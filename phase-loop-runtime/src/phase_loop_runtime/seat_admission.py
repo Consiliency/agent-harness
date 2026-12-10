@@ -152,7 +152,7 @@ def _base_verdict(leg: str, env: Mapping[str, str], execute: bool) -> Verdict | 
 
     if profile is not None or leg in _LEGACY_LEGS:
         try:
-            code = seat_jail.seat_sandbox_capable()
+            code = seat_jail.seat_sandbox_capable() if execute else None
         except Exception:  # noqa: BLE001
             return Verdict(leg, "unknown", reason="inventory_failed")
         if code is not None:
@@ -169,7 +169,7 @@ def _base_verdict(leg: str, env: Mapping[str, str], execute: bool) -> Verdict | 
                 return Verdict(leg, "unknown", reason="inventory_failed")
             if not credential_present:
                 return _refuses(leg, profile.credential_missing_code)
-            for precondition in profile.preconditions:
+            for precondition in profile.preconditions if execute else ():
                 try:
                     code = seat_route._call_route_check(precondition.check, env=env)
                 except Exception:  # noqa: BLE001 - doctor inventory degrades rather than raising
@@ -230,12 +230,12 @@ def _base_verdict(leg: str, env: Mapping[str, str], execute: bool) -> Verdict | 
                     if code is not None:
                         return _refuses(leg, code)
                 live = seat_route._projection_for_launch(
-                    profile, env, boundary_variant=variant, subject=subject,
+                    profile, env, boundary_variant=variant, subject=subject, measure_host=execute,
                 )
                 if any(seat_jail.pass_store_dir_problem(path) not in {None, "missing"}
                        for path in _directories()):
                     return _refuses(leg, "seat_jail_qualification_store_unsafe")
-                if read_pass(live) is None:
+                if not execute or read_pass(live) is None:
                     return Verdict(leg, "unknown", reason="launch_measurement")
             except ExecutableDependencyError as exc:
                 return _refuses(leg, exc.code)

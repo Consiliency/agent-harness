@@ -111,10 +111,10 @@ _RECENT: dict[str, Outcome] = {}
 _RECENT_LOCK = threading.Lock()
 
 
-def recent_outcome(digest: str) -> Outcome | None:
+def recent_outcome(digest: str, *, store: Path | None = None) -> Outcome | None:
     """This process's latest outcome for ``digest`` (the mode line reads it)."""
     with _RECENT_LOCK:
-        return _RECENT.get(digest)
+        return _RECENT.get(digest if store is None else str(store / digest))
 
 
 def _remember(digest: str, outcome: Outcome) -> Outcome:
@@ -272,7 +272,7 @@ def _read_cached_failure(
             or isinstance(failed_at, bool) or not isinstance(failed_at, (int, float))
             or not math.isfinite(failed_at)
             or (now - failed_at >= retry_after_s
-                and (store is None or reason in {"error", "retry_exhausted"}))):
+                and (store is None or reason in {"error", "retry_exhausted", "prerequisite_missing"}))):
         return None
     exc_class = _valid_exception_class(record.get("exception_class"))
     raw_code = record.get("refusal_code")
@@ -446,6 +446,7 @@ def ensure_qualified(
     lock_wait_s: float = LOCK_WAIT_S,
     boundary_digest: str | None = None,
     store: Path | None = None,
+    force: bool = False,
 ) -> Outcome:
     """Qualify this host's jail for ``leg`` on first use. Never raises."""
     verdict = verdict or seat_jail.pass_record_verdict
@@ -472,7 +473,9 @@ def ensure_qualified(
             return _remember(recent_key, Outcome(FAILED, "store_unsafe"))
         exc_class = _valid_exception_class(why.split(":", 1)[1].strip())
         return _remember(recent_key, Outcome(FAILED, "error", exception_class=exc_class))
-    cached = _read_cached_failure(digest, now=now(), retry_after_s=retry_after, store=store)
+    cached = None if force else _read_cached_failure(
+        digest, now=now(), retry_after_s=retry_after, store=store,
+    )
     if cached is not None:
         return _remember(recent_key, cached)
     try:
@@ -489,7 +492,9 @@ def ensure_qualified(
         # Another process may have finished while this one waited.
         if verdict(verdict_input)[0]:
             return _remember(recent_key, Outcome(QUALIFIED_NOW))
-        cached = _read_cached_failure(digest, now=now(), retry_after_s=retry_after, store=store)
+        cached = None if force else _read_cached_failure(
+            digest, now=now(), retry_after_s=retry_after, store=store,
+        )
         if cached is not None:
             return _remember(recent_key, cached)
         exc_class: str | None = None

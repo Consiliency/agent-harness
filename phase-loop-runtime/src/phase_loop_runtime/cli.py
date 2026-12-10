@@ -1201,6 +1201,7 @@ def build_parser() -> argparse.ArgumentParser:
     seat_sandbox_sub.add_argument(
         "--leg", dest="seat_sandbox_leg", metavar="LEG",
         help="qualify: the registered leg whose jail to qualify (default: claude)")
+    seat_sandbox_sub.add_argument("--force", action="store_true", help="qualify: retry a cached refusal")
     # placement reap (agent-harness#896): the lease journal's reaper for non-local
     # placement. It contacts a backend only when a lease with a free lock names it.
     placement_sub = subparsers.add_parser(
@@ -3623,6 +3624,9 @@ def _seat_token_status() -> int:
 def _seat_sandbox_command(args: argparse.Namespace) -> int:
     from . import seat_uid
 
+    if getattr(args, "force", False) and args.seat_sandbox_action != "qualify":
+        print("seat-sandbox: --force applies only to qualify", file=sys.stderr)
+        return 2
     if args.seat_sandbox_action == "store-token":
         return _seat_store_token()
     if args.seat_sandbox_action == "token-status":
@@ -3638,7 +3642,10 @@ def _seat_sandbox_command(args: argparse.Namespace) -> int:
 
         try:
             leg = getattr(args, "seat_sandbox_leg", None)
-            return seat_qualification_entry.main([] if leg is None else ["--leg", leg])
+            argv = [] if leg is None else ["--leg", leg]
+            if getattr(args, "force", False):
+                return seat_qualification_entry.main(argv, force=True)
+            return seat_qualification_entry.main(argv)
         except seat_jail_qualification.QualificationError as exc:
             print(f"seat-sandbox qualify: cannot run: {exc}", file=sys.stderr)
             reason = getattr(exc, "reason", None)

@@ -1295,3 +1295,30 @@ def test_route_policy_host_admin_and_seat_uid_reject_duplicate_non_finite_and_ov
         SimpleNamespace(buffer=io.BytesIO(b'{"rows": {}, "x": NaN}')),
     )
     assert seat_uid._scan_main(["/seat", "/tree", "1024", "1000"]) == 2
+
+
+def test_mode_line_reads_qualified_now_by_boundary(monkeypatch, ready_gemini):
+    from phase_loop_runtime import seat_jail_autoqualify
+
+    def prepared(verify, projection):
+        live = verify()
+        seat_jail_autoqualify._remember(
+            str(seat_isolation_pass._store() / live.boundary.digest),
+            seat_jail_autoqualify.Outcome(seat_jail_autoqualify.QUALIFIED_NOW),
+        )
+        return {}, live
+
+    monkeypatch.setattr(seat_isolation_pass, "preflight", prepared)
+    monkeypatch.setattr(panel_invoker._seat_uid, "SeatIdCapacity", Capacity)
+    monkeypatch.setattr(seat_route, "load_route_policy", policy)
+    auth = SimpleNamespace(staged_tree_sha256="a" * 64)
+    board = SimpleNamespace(seats=[
+        SimpleNamespace(harness="gemini", seat_key="gemini:boundary-mode", model="m"),
+    ])
+    try:
+        (mode,) = panel_invoker._seat_launch_modes(
+            board, mode="review", review_authorization=auth, base_env={},
+        )
+        assert mode.qualified_now
+    finally:
+        panel_invoker._release_cached_routes(auth)

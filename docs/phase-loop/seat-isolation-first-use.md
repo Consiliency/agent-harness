@@ -13,6 +13,7 @@ Lane 2 jail work for Consiliency/agent-harness#2622.
 | Codex and Grok key builders in `seat_jail_qualification.qualify` | Explicit historical receipt paths still construct their legacy keys. The isolation driver supplies the held projection and uses the reducer with legacy recording disabled. |
 | `seat_admission` doctor and seat-window status | Re-derive the boundary to read the corresponding pass. Inventory does not start first use. Offline doctor reports measurements it cannot establish. |
 | `phase-loop seat-sandbox qualify` | Uses the same preflight and prints the boundary, projection and evidence digests. |
+| Grok tool-surface measurement | Qualifies before leasing a seat ID, then checks the pass for the prepared jail at L8. The final spawn checks the held boundary again. |
 | Qualification probe child | Uses the canonical-jail and projection checks directly inside the reducer. It does not call the production pass gate. |
 | `agy_integrity.trusted_command` | Executor image verification outside the seat jail. The agy image gate, refresh integration and board preflight fold remain in Lane 2 and are coordinated separately from Consiliency/agent-harness#2624. |
 
@@ -21,8 +22,8 @@ fallback under the user's home directory. Each boundary has its own lock, pass
 and failure record. The pass references the complete evidence by its digest.
 Lock contention returns a timeout without changing the cached failure.
 A transient probe failure suppresses another attempt for up to five minutes.
-A deterministic refusal remains cached for the same boundary. After repairing a
-host prerequisite that leaves the boundary unchanged, remove only the matching
-`<boundary-digest>.failure.json` before rerunning qualification. Legacy v2
-receipts remain available to historical readers. Without retained proof of the
-full exercised boundary and probe contract, first use measures the boundary.
+A deterministic refusal remains cached for the same boundary.
+After fixing the cause, use `phase-loop seat-sandbox qualify --leg LEG --force`
+to retry under the boundary lock. Legacy v2 receipts remain available to
+historical readers. Without retained proof of the full exercised boundary and
+probe contract, first use measures the boundary.
