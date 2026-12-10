@@ -5,13 +5,12 @@ pushes or real remote calls.
 
 Coverage:
 - main / protected branch → publication_blocked
-- dirty worktree post-commit (resolve_closeout_push_target stub)
-- unowned / behind-upstream branch (resolve_closeout_push_target stub)
+- missing broker client after staged-diff audit → publication_blocked (broker_required)
 - scoped-diff audit: out-of-scope staged path → publication_blocked
 - scoped-diff audit: secret/env path in owned set → publication_blocked
-- push rejected → publication_blocked
 - draft PR opens with --draft flag
 - ready PR opens without --draft flag
+- broker-mediated failure and retry paths (covered below)
 """
 from __future__ import annotations
 
@@ -875,32 +874,14 @@ def test_blocked_on_protected_branches(tmp_path: Path, branch: str):
 
 
 # ---------------------------------------------------------------------------
-# Invariant: dirty worktree post-commit → publication_blocked
+# Invariant: missing broker client → publication_blocked (broker_required)
 # ---------------------------------------------------------------------------
 
 
-def test_blocked_dirty_post_commit(tmp_path: Path):
-    """After commit, the worktree still has dirty files → push target refused."""
+def test_blocked_without_broker(tmp_path: Path):
+    """After passing staged-diff audit, publishing without a broker is refused."""
     repo = _make_repo(tmp_path)
     (repo / "owned.py").write_text("x = 1\n", encoding="utf-8")
-
-
-    result = publish_from_worktree(repo, ["owned.py"])
-
-    assert result["status"] == "publication_blocked"
-    assert result["reason"] == "broker_required"
-
-
-# ---------------------------------------------------------------------------
-# Invariant: unowned / behind-upstream branch → publication_blocked
-# ---------------------------------------------------------------------------
-
-
-def test_blocked_unowned_branch_behind_upstream(tmp_path: Path):
-    """Branch is behind upstream (someone else pushed) → unowned → stop."""
-    repo = _make_repo(tmp_path)
-    (repo / "owned.py").write_text("x = 1\n", encoding="utf-8")
-
 
     result = publish_from_worktree(repo, ["owned.py"])
 
@@ -943,23 +924,6 @@ def test_blocked_secret_path_in_owned_set(tmp_path: Path):
     assert result["status"] == "publication_blocked"
     assert result["reason"] == "secret_staged_path"
     assert ".env" in result.get("detail", "")
-
-
-# ---------------------------------------------------------------------------
-# Invariant: push rejected → publication_blocked
-# ---------------------------------------------------------------------------
-
-
-def test_blocked_push_rejected(tmp_path: Path):
-    """A non-zero push exit code → publication_blocked: push_rejected."""
-    repo = _make_repo(tmp_path)
-    (repo / "owned.py").write_text("x = 1\n", encoding="utf-8")
-
-
-    result = publish_from_worktree(repo, ["owned.py"])
-
-    assert result["status"] == "publication_blocked"
-    assert result["reason"] == "broker_required"
 
 
 # ---------------------------------------------------------------------------
