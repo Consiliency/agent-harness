@@ -7,6 +7,10 @@ description: "Gemini-optimized executor for a `gemini-plan-phase` lane plan. Use
 
 Executes a phase plan produced by `gemini-plan-phase`. The default executor is the main Gemini thread; under the runner, verified disjoint lanes run concurrently by default. In a direct session, worker subagents are optional and only used when the user explicitly asks for subagents, delegation, or parallel execution.
 
+Runner-managed Gemini execute and repair launches default to Gemini 4 Neon
+(`gemini-4-neon` at high effort). Explicit model selections and
+`PHASE_LOOP_GEMINI_MODEL` can override the default.
+
 ## Core Rules
 
 Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for harness skill roots, handoff roots, helper roots, and reflection roots.

@@ -48,7 +48,7 @@ class ModelClassResolutionTest(unittest.TestCase):
         # lite cell is aspirational).
         self.assertEqual(resolve_model_class("gemini", "planner"), "gemini-4-neon")
         self.assertEqual(resolve_model_class("gemini", "reviewer"), "gemini-4-neon")
-        self.assertEqual(resolve_model_class("gemini", "implementer"), "gemini-3.8-flash")
+        self.assertEqual(resolve_model_class("gemini", "implementer"), "gemini-4-neon")
         self.assertEqual(resolve_model_class("gemini", "worker"), "gemini-3.8-flash-high")
         self.assertIsNone(resolve_model_class("claude", "bogus"))
 
