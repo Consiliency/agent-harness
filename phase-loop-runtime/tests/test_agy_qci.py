@@ -47,7 +47,7 @@ VERDICT_VECTOR_SHA256 = {
 #: verdict updates this pin in a reviewed change; one that changes a verdict bumps the literal.
 VALIDATOR_CLOSURE_SHA256 = {
     "agy_validator_v1": "0893dea423771fbbe6f2b14fbb849568ed78f6658e926d6a74eb52e798c9990e",
-    "agy_validator_v2": "de88f4370c5d61cf9ceeaf001cb32ef7c4736386cb19cffc25b26178de773938",
+    "agy_validator_v2": "9a8a32202cf3e3c7906e596b59e2b930d3b6cc4b899595765397cb1d56bd16a7",
 }
 
 

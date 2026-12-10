@@ -133,6 +133,7 @@ _AGY_CANONICAL_GEMINI = re.compile(
     r"^(gemini-(?:\d+\.\d+-(?:flash|pro)|4-(?:neon|argon|carbon)))-(high|medium|low|thinking)$"
 )
 _AGY_BASE_GEMINI = re.compile(r"^gemini-(?:\d+\.\d+-(?:flash|pro)|4-(?:neon|argon|carbon))$")
+_CARBON_BASE = "gemini-4-carbon"  # model-id-source: agy renderer effort policy
 _ARGON_DISPLAY = re.compile(r"^Gemini 4 Argon(?: \((Low|Medium|High)\))?$")
 _GEMINI_MODEL_ID_ALIASES: dict[str, str] = {
     "gemini-3.1-pro-preview": "Gemini 3.1 Pro (High)",  # model-id-source: shared agy compatibility alias
@@ -188,7 +189,7 @@ def render_agy_model(model: str, effort: str | None = None) -> str:
         if effort is not None and embedded is not None and effort != embedded:
             raise ValueError(f"gemini model {candidate!r} conflicts with requested effort {effort!r}")
         return render_agy_model("gemini-4-argon", effort or embedded)  # model-id-source: display alias
-    if candidate == "gemini-4-carbon" and effort not in (None, "low", "medium", "high"):
+    if candidate == _CARBON_BASE and effort not in (None, "low", "medium", "high"):
         raise ValueError("Gemini 4 Carbon requires low, medium, or high effort")
     if _AGY_BASE_GEMINI.match(candidate):
         rendered_effort = effort or "high"
@@ -204,7 +205,7 @@ def render_agy_model(model: str, effort: str | None = None) -> str:
     canonical = _AGY_CANONICAL_GEMINI.match(candidate)
     if canonical:
         embedded_effort = canonical.group(2)
-        if canonical.group(1) == "gemini-4-carbon" and embedded_effort == "thinking":
+        if canonical.group(1) == _CARBON_BASE and embedded_effort == "thinking":
             raise ValueError("Gemini 4 Carbon requires low, medium, or high effort")
         if effort is not None and effort != embedded_effort:
             raise ValueError(

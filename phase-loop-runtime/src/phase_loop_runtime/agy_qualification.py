@@ -73,8 +73,8 @@ OPERATIONS_CONTRACT: tuple[Operation, ...] = (
     Operation("cancel", _HEARTBEAT_ARGV, _HEARTBEAT_ENV_NAMES, "explicit_cancel_v1"),
     Operation("owner-loss", _HEARTBEAT_ARGV, _HEARTBEAT_ENV_NAMES, "owner_loss_cleanup_v1"),
 )
-QUALIFICATION_MODEL = "gemini-4-carbon-high"
-QUALIFICATION_MODELS = (QUALIFICATION_MODEL, "gemini-4-neon-high")
+QUALIFICATION_MODEL = "gemini-4-carbon-high"  # model-id-source: validator v2 qualification default
+QUALIFICATION_MODELS = (QUALIFICATION_MODEL, "gemini-4-neon-high")  # model-id-source: validator v2 fallback order
 _OPERATION_RECEIPT_SCHEMA = "gemini_heartbeat_qualification.v2"
 
 OPERATIONS = tuple(operation.operation_id for operation in OPERATIONS_CONTRACT)
