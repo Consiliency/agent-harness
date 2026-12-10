@@ -5,6 +5,11 @@ All notable changes to `agent-harness` (the `phase-loop-runtime` package + the
 versioning; the release tag, the package `version`, and this file are kept in lockstep.
 
 ## [Unreleased]
+### Added
+
+- Seat isolation qualification can store host-local passes by verified boundary
+  layout and import reconstructable v2 evidence while retaining exact executable
+  checks for each launch.
 
 ## [0.7.61] - 2026-12-10
 

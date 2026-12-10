@@ -416,24 +416,49 @@ def _allowlist_digest_for_launch(profile) -> str | None:
     return seat_egress_proxy.allowlist_ref(profile.allowlist_id).content_digest
 
 
-def _projection_for_launch(profile, env: Mapping[str, str]):
-    """Resolve TEAMHOST's selected subject and return only its key-bound projection."""
+_LEGACY_PROJECTION = object()
+
+
+def _projection_for_launch(
+    profile, env: Mapping[str, str], *, boundary_variant=_LEGACY_PROJECTION, egress_mode=None,
+):
+    """Resolve the subject and optionally derive its boundary while admission is held."""
     from .executable_dependency import ExecutableDependencyError
     from .executable_dependency_startup import current_dependency_for_provider
     from .seat_qualification_key import admit_profile_projection
     from .seat_subject import open_managed_authority, resolve_seat_subject, verify_managed_image
+
+    def result(projection, *, legacy_result=None):
+        if boundary_variant is _LEGACY_PROJECTION:
+            return legacy_result
+        from .seat_isolation_boundary import boundary_for_launch
+
+        return boundary_for_launch(
+            profile, variant=boundary_variant, projection=projection, egress_mode=egress_mode,
+        )
 
     subject = resolve_seat_subject(profile.leg, env)
     if subject.source == "session_lease":
         current = current_dependency_for_provider(profile.leg)
         if current is None:
             raise ExecutableDependencyError("authority_invalid", "dependency lease")
-        return admit_profile_projection(profile, current)
+        admitted = admit_profile_projection(profile, current)
+        return result(admitted, legacy_result=admitted)
     if subject.source == "standalone":
-        return admit_profile_projection(profile, None)
+        admitted = admit_profile_projection(profile, None)
+        if boundary_variant is not _LEGACY_PROJECTION and profile.require_projected_runtime:
+            from . import seat_codex_runtime as codex_runtime
+
+            runtime = codex_runtime.subject_runtime(subject)
+            if isinstance(runtime, codex_runtime.CodexRuntime):
+                runtime = codex_runtime.admit_runtime(runtime, lookup_chain=subject.lookup_chain)
+            if isinstance(runtime, codex_runtime.AdmittedStandaloneRuntime):
+                with runtime:
+                    return result(runtime)
+        return result(admitted, legacy_result=admitted)
     if subject.source == "managed_image":
         verify_managed_image(subject, profile)
-        return None
+        return result(None)
     if subject.source != "managed_release":
         raise ExecutableDependencyError("subject_mismatch", "seat subject source")
     descriptor, expected = open_managed_authority(subject)
@@ -445,8 +470,8 @@ def _projection_for_launch(profile, env: Mapping[str, str]):
             expected_authority_sha256=expected,
         ))
         if admitted is None:
-            return None
-        return SimpleNamespace(projection_digest=admitted.projection_digest)
+            return result(None)
+        return result(admitted, legacy_result=SimpleNamespace(projection_digest=admitted.projection_digest))
     finally:
         if admitted is not None:
             admitted.close()

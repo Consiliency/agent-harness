@@ -256,6 +256,14 @@ class DependencyProjection:
         self.close()
 
 
+@dataclass(frozen=True)
+class ProjectionSourceRoot:
+    path: str
+    uid: int
+    gid: int
+    mode: str
+
+
 class AdmittedExecutableDependency:
     """Immutable normalized declaration plus session-owned descriptors."""
 
@@ -276,6 +284,9 @@ class AdmittedExecutableDependency:
         declaration_fd: int,
         projection_digest: str,
         ancestry: tuple[_HeldDirectory, ...] = (),
+        source_roots: tuple[ProjectionSourceRoot, ...] = (),
+        adapter: tuple[str, str] | None = None,
+        has_exclusions: bool = False,
     ) -> None:
         self.provider = provider
         self.authority_id = authority_id
@@ -299,7 +310,12 @@ class AdmittedExecutableDependency:
         )
         self.projection_digest = projection_digest
         self.entries = entries
+        self._admitted_entries = entries
+        self._admitted_projection_digest = projection_digest
         self._ancestry = ancestry
+        self._source_roots = source_roots
+        self._adapter = adapter
+        self._has_exclusions = has_exclusions
         self._subject = subject
         self._files = files
         self._authority_fd = authority_fd
@@ -373,6 +389,20 @@ class AdmittedExecutableDependency:
             or (observed.st_dev, observed.st_ino) != (held.st_dev, held.st_ino)
         ):
             raise ExecutableDependencyError("source_changed", self.subject_destination)
+
+    def verified_boundary_inputs(self) -> tuple[
+        tuple[ProjectionSourceRoot, ...], tuple[str, str] | None, bool,
+    ]:
+        """Return the admitted source roots, adapter, and exclusion presence."""
+        if (
+            self.entries != self._admitted_entries
+            or self.projection_digest != self._admitted_projection_digest
+            or (self.subject_source, self.subject_destination) !=
+                (self._subject.source, self._subject.destination)
+        ):
+            raise ExecutableDependencyError("authority_invalid", "projection changed")
+        self.validate_command((self.subject_source,))
+        return self._source_roots, self._adapter, self._has_exclusions
 
     def reopen_subject(self) -> int:
         self.revalidate()
@@ -540,6 +570,12 @@ def admit_executable_dependency(
             declaration_fd=declaration_fd,
             projection_digest=projection_digest,
             ancestry=tuple(ancestry),
+            source_roots=tuple(
+                ProjectionSourceRoot(row["path"], row["uid"], row["gid"], row["mode"])
+                for row in authority["source_roots"]
+            ),
+            adapter=(requirement.adapter_id, requirement.adapter_version),
+            has_exclusions=bool(declaration["base_system"]["exclusions"]),
         )
         admitted.revalidate()
         owned.clear()

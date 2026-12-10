@@ -2556,14 +2556,15 @@ def pass_record_verdict(profile_digest, *, root: Path | None = None,
     ``error:<ExceptionClass>`` -- see :func:`execfind_pass_recorded` for what must bind."""
     # ONE fail-closed boundary around the WHOLE evaluation (see execfind_pass_recorded).
     try:
-        return _evaluate_pass_record(profile_digest, root=root, layout=layout, host=host)
+        passed, reason, _ = _evaluate_pass_record(profile_digest, root=root, layout=layout, host=host)
+        return passed, reason
     except Exception as exc:
         _LOG.warning("seat jail pass record rejected: %s", type(exc).__name__)
         return False, f"error:{type(exc).__name__}"
 
 
 def _evaluate_pass_record(profile_digest, *, root: Path | None, layout: str | None,
-                          host: str | None) -> tuple[bool, str]:
+                          host: str | None) -> tuple[bool, str, str | None]:
     from .seat_route_contract import QualificationKey, key_digest, record_binding
 
     key = profile_digest if isinstance(profile_digest, QualificationKey) else None
@@ -2584,18 +2585,18 @@ def _evaluate_pass_record(profile_digest, *, root: Path | None, layout: str | No
         layout = falsifier_layout_identity()
     host = host if host is not None else host_identity()
     if not layout or not host or not re.fullmatch(r"[0-9a-f]{64}", profile_value or ""):
-        return False, "binding_mismatch"
+        return False, "binding_mismatch", None
     base = root if root is not None else jail_pass_dir()
     chain = [base] if root is not None else [state_home(), state_home() / "phase-loop", base]
     for directory in chain:
         problem = pass_store_dir_problem(directory)
         if problem == "missing":
-            return False, "no_record"
+            return False, "no_record", None
         if problem is not None:
-            return False, f"store_unsafe:{problem}:{directory}"
+            return False, f"store_unsafe:{problem}:{directory}", None
     record = _parse_json(_read_private_file(base, f"{record_name}.json", _PASS_RECORD_CAP))
     if not isinstance(record, dict):
-        return False, "no_record"
+        return False, "no_record", None
     bound = {"schema": PASS_RECORD_SCHEMA, "profile_digest": profile_value, "result": "pass",
              "host_identity": host, "falsifier_layout": layout}
     if expected_binding is not None:
@@ -2606,13 +2607,13 @@ def _evaluate_pass_record(profile_digest, *, root: Path | None, layout: str | No
             **expected_binding,
         }
     if any(record.get(key) != value for key, value in bound.items()):
-        return False, "binding_mismatch"
+        return False, "binding_mismatch", None
     evidence_name, evidence_sha = record.get("evidence"), record.get("evidence_sha256")
     if not isinstance(evidence_name, str) or not isinstance(evidence_sha, str):
-        return False, "evidence_mismatch"
+        return False, "evidence_mismatch", None
     evidence_bytes = _read_private_file(base, evidence_name, _PASS_EVIDENCE_CAP)
     if evidence_bytes is None or hashlib.sha256(evidence_bytes).hexdigest() != evidence_sha:
-        return False, "evidence_mismatch"
+        return False, "evidence_mismatch", None
     evidence = _parse_json(evidence_bytes)
     evidence_bound = {
         key: value for key, value in bound.items()
@@ -2620,5 +2621,5 @@ def _evaluate_pass_record(profile_digest, *, root: Path | None, layout: str | No
     }
     if isinstance(evidence, dict) and evidence.get("result") == "pass" and all(
             evidence.get(key) == value for key, value in evidence_bound.items()):
-        return True, "pass"
-    return False, "evidence_mismatch"
+        return True, "pass", evidence_sha
+    return False, "evidence_mismatch", None
