@@ -6,6 +6,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+### Fixed
+
+- T3 Codex lanes accept T3 builds that omit per-provider `runtimeModes`: the
+  provider check then uses the mode the client was granted at sign-in, which
+  must be `auto-accept-edits`. A listed `runtimeModes` still has to include it.
+
 ## [0.7.60] - 2026-12-09
 
 ### Added
