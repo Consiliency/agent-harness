@@ -94,6 +94,8 @@ def test_capability_loopback_fixtures_bind_distinct_ephemeral_ports_concurrently
     ports, serve /constant (200 READY) and /missing (404), and allow
     ``probe_capability`` to succeed even while 127.0.0.1:8765 is occupied."""
     runtime = _trusted_true_runtime()
+    from phase_loop_runtime import gemini_heartbeat
+    monkeypatch.setitem(gemini_heartbeat.QUALIFIED_IMAGES, runtime.sha256, "synthetic-help")
     monkeypatch.setattr(evidence, "_trusted_agy_runtime", lambda: runtime)
     monkeypatch.setattr(evidence, "namespace_self_test", lambda *, namespace: None)
     monkeypatch.setattr(

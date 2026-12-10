@@ -482,7 +482,16 @@ def run_bounded_capture(request: CaptureRequest, *,
                         cancel: threading.Event, spawn_capability=None) -> BoundedCapture | SpawnRefused:
     if not 1 <= request.proposal_cap <= PROPOSAL_CAP_MAX or request.timeout_seconds <= 0:
         return SpawnRefused("capture_settings_invalid")
-    from ... import panel_invoker
+    from ... import agy_integrity, panel_invoker
+    from ...executable_dependency_startup import refuse_unwired_dependency_route
+
+    if spawn_capability is None:
+        refuse_unwired_dependency_route("direct executor")
+        qualify_until = time.monotonic() + request.timeout_seconds
+        try:
+            agy_integrity.trusted_command(request.argv, cancel_event=cancel, deadline=qualify_until)
+        except agy_integrity.AgyImageUnqualified as error:
+            return SpawnRefused(error.reason or "agy_image_unqualified")
     hashes = {name: hashlib.sha256() for name in ("stdout", "stderr")}
     counts = dict.fromkeys(hashes, 0)
     proposal = bytearray()
@@ -539,9 +548,11 @@ def run_bounded_capture(request: CaptureRequest, *,
         deadline = time.monotonic() + request.timeout_seconds
         started = datetime.now(timezone.utc).isoformat()
         return command
-    options = {}
+    options = dict(agy_cancel_event=cancel, agy_deadline=deadline, agy_lookup_only=True)
     if spawn_capability is not None:
-        options = dict(supervisor=final_boundary, child_scratch=sandbox_policy.CHILD_SCRATCH_FROZEN_CAPTURE)
+        options.update(
+            supervisor=final_boundary, child_scratch=sandbox_policy.CHILD_SCRATCH_FROZEN_CAPTURE,
+        )
     try:
         process = panel_invoker.launch_owned(
             list(request.argv), role=panel_invoker.SeatLaunchRole.EXECUTOR_TRUSTED,
@@ -553,6 +564,8 @@ def run_bounded_capture(request: CaptureRequest, *,
             **({"executable": f"/proc/self/fd/{image}", "pass_fds": tuple(sorted(set(pass_fds) | {image}))} if image is not None else {}),
             **options,
         )
+    except agy_integrity.AgyImageUnqualified as error:
+        return SpawnRefused(error.reason or "agy_image_unqualified")
     except BoundaryRefused as error:
         return SpawnRefused(error.reason)
     except OSError:

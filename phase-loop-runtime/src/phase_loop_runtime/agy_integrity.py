@@ -1,26 +1,26 @@
 """Admission of qualified provider entry images (Option A Stage 4A G2).
 
-Admits ``agy`` binaries by verified ``seat_qualification_receipt.v1`` result, static
-release-qualified digest, or (with explicit admission context and caller ``env``)
-locally self-qualified record without requiring wheel membership:
+Admits ``agy`` binaries via a verified ``seat_qualification_receipt.v1`` result, a static
+release-qualified digest, or local qualification under the applicable context:
 
 - ``context="seat"`` (or ``check(path, env)`` with ``env`` and no explicit context):
   the seat admission boundary (``agy_qualification.admit_seat``), admitting release
   members, ``locally_qualified`` records, verified ``seat_qualification_receipt.v1``
   results, and seat hold policy.
 - ``context="executor"`` / ``context="canary"``: admits verified
-  ``seat_qualification_receipt.v1`` results, release-qualified digests, or exact-subject
-  ``locally_qualified`` records (with ``env``) WITHOUT wheel membership and WITHOUT
-  ``agy_hold`` / LKG substitution (enforcing the newest-version rule).
+  ``seat_qualification_receipt.v1`` results, release-qualified digests, or the exact
+  locally qualified subject. These routes can qualify on first use without seat hold.
 - ``context="release_only"`` (default when ``env is None`` and no verified receipt is
   provided): release-qualified digests only, consulting no local store.
 """
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+import http.client
 import os
 from pathlib import Path
 import shutil
 import stat
+import time
 
 from . import agy_provenance, gemini_heartbeat
 
@@ -94,36 +94,105 @@ def _admitted_for_seat(path, env, evidence=None):
     return admission.image
 
 
-def _lookup_subject_without_hold(image, source: Path, env, *, evidence=None, context: str):
-    """Admit an exact-subject ``locally_qualified`` image without hold or LKG fallback.
+class _QualificationCancellation:
+    def __init__(self, events, deadline):
+        self.events = events
+        self.deadline = deadline
 
-    Ownership of ``image`` transfers to ``agy_qualification.lookup`` (and is always closed on
-    any refusal or subject mismatch). Never substitutes an older held or LKG binary.
-    """
-    from . import agy_qualification
-    from .panel_invoker import ProviderProcessGroupQuiescenceError
+    def is_set(self):
+        return (any(event is not None and event.is_set() for event in self.events)
+                or (self.deadline is not None and time.monotonic() >= self.deadline))
+
+    def connection(self, host, port, *, timeout, **kwargs):
+        # Preserve the provenance and attestation trust policy. Limit each socket
+        # operation to the remaining launch budget and check cancellation on reconnect.
+        if self.is_set():
+            raise AgyImageUnqualified("agy_image_unqualified", reason="qualification_cancelled")
+        if self.deadline is not None:
+            timeout = min(timeout, max(0.001, self.deadline - time.monotonic()))
+        return http.client.HTTPSConnection(host, port, timeout=timeout, **kwargs)
+
+
+def _admit_exact_subject(image, source: Path, *, evidence, context, cancel_event,
+                         deadline, lookup_only):
+    from . import agy_qualification, seat_window_supply
+    from .executable_dependency import ExecutableDependencyError
+    from .executable_dependency_startup import refuse_unwired_dependency_route
+    from .panel_invoker import (
+        ProviderProcessGroupQuiescenceError, _BOARD_CANCEL, _broker_subscription_env,
+    )
     from .sandbox_egress import EgressUnavailable
     from .seat_jail import SeatSandboxRefused
 
     expected_sha256 = image.sha256
-    try:
-        admission = agy_qualification.lookup(dict(env), image, str(source), allow_lkg=False)
-    except (EgressUnavailable, gemini_heartbeat.GeminiQuiescenceError,
-            ProviderProcessGroupQuiescenceError, SeatSandboxRefused):
-        raise
-    except gemini_heartbeat.AdmissionMiss as exc:
-        if exc.image is not None:
-            exc.image.close()
-        reason = getattr(exc, "_verdict_reason", None)
-        if reason not in agy_qualification.VERDICT_REFUSAL_REASONS:
-            reason = "no_qualification_record"
-        raise AgyImageUnqualified("agy_image_unqualified", reason=reason) from exc
-    except (OSError, ValueError, RuntimeError) as exc:
-        reason = getattr(exc, "_verdict_reason", None)
-        if reason not in agy_qualification.VERDICT_REFUSAL_REASONS:
-            reason = "admission_error"
-        raise AgyImageUnqualified("agy_image_unqualified", reason=reason) from exc
+    cancel = _QualificationCancellation((cancel_event, _BOARD_CANCEL.get()), deadline)
+    with ExitStack() as stack:
+        reserved = False
 
+        def require_start_allowed():
+            if cancel.is_set():
+                raise AgyImageUnqualified("agy_image_unqualified", reason="qualification_cancelled")
+            if lookup_only:
+                raise AgyImageUnqualified("agy_image_unqualified", reason="qualification_requires_preflight")
+            refuse_unwired_dependency_route("Gemini executor/canary image admission")
+
+        def before_start():
+            nonlocal reserved
+            require_start_allowed()
+            ledger = seat_window_supply.active_ledger()
+            if ledger is not None and not reserved:
+                ledger.reserve("agy_first_use", 3)
+                ledger.reserve("agy_cold_help", 1)
+                stack.enter_context(seat_window_supply.item_scope("agy_first_use", prepaid=4))
+                reserved = True
+
+        def help_measure(subject, env, profile):
+            return agy_qualification.measure_help(
+                subject, env, profile, cancel_event=cancel, before_start=before_start,
+            )
+
+        try:
+            if cancel.is_set():
+                raise AgyImageUnqualified("agy_image_unqualified", reason="qualification_cancelled")
+            env = _broker_subscription_env()
+            if context == "canary":
+                from .agy_canary_evidence import _account_home
+                env["HOME"] = str(_account_home())
+            env["PATH"] = os.pathsep.join((str(source.parent), env.get("PATH", os.defpath)))
+        except BaseException:
+            image.close()
+            raise
+        try:
+            admission = agy_qualification.admit_exact_subject(
+                env, image, source, require_start_allowed=require_start_allowed,
+                before_start=before_start, help_measure=help_measure,
+                cancel_event=cancel, transport=agy_provenance._Transport(connection=cancel.connection),
+            )
+        except (AgyImageUnqualified, ExecutableDependencyError, EgressUnavailable,
+                gemini_heartbeat.GeminiQuiescenceError,
+                ProviderProcessGroupQuiescenceError, SeatSandboxRefused,
+                seat_window_supply.WindowRefused):
+            raise
+        except (OSError, ValueError, RuntimeError) as exc:
+            reason = getattr(exc, "_verdict_reason", None)
+            if cancel.is_set():
+                reason = "qualification_cancelled"
+            elif getattr(exc, "reason", None) in agy_qualification.RETRYABLE_PROVENANCE_REASONS:
+                reason = exc.reason
+            elif reason not in agy_qualification.VERDICT_REFUSAL_REASONS:
+                reason = {
+                    agy_qualification.CANCELLED: "qualification_cancelled",
+                    agy_qualification.SELF_QUALIFICATION_FAILED: "qualification_failed",
+                    agy_qualification.SELF_QUALIFICATION_UNAVAILABLE: "first_use_unavailable",
+                    agy_qualification.STORE_UNSAFE: "store_unsafe",
+                    agy_provenance.UNVERIFIED: "provenance_unverified",
+                    agy_provenance.UNAVAILABLE: "provenance_unavailable",
+                }.get(str(exc), "admission_error")
+            raise AgyImageUnqualified("agy_image_unqualified", reason=reason) from exc
+
+    if cancel.is_set():
+        admission.close()
+        raise AgyImageUnqualified("agy_image_unqualified", reason="qualification_cancelled")
     if admission.source != "subject" or admission.image.sha256 != expected_sha256:
         admission.image.close()
         raise AgyImageUnqualified("agy_image_unqualified", reason="no_qualification_record")
@@ -133,7 +202,8 @@ def _lookup_subject_without_hold(image, source: Path, env, *, evidence=None, con
     return admission.image
 
 
-def check(path, env=None, *, evidence=None, context=None, qualification_receipt=None):
+def check(path, env=None, *, evidence=None, context=None, qualification_receipt=None,
+          cancel_event=None, deadline=None, lookup_only=False):
     """Admit a qualified ``agy`` image from one read into a sealed memfd.
 
     - ``qualification_receipt`` (verified ``ReceiptVerificationResult``): when supplied,
@@ -142,7 +212,7 @@ def check(path, env=None, *, evidence=None, context=None, qualification_receipt=
     - ``context="seat"`` (default when ``env is not None`` and ``context is None``): routes
       through ``_admitted_for_seat`` (release member, ``locally_qualified``, or seat hold).
     - ``context in {"executor", "canary"}``: admits verified receipt, release member, or
-      (with ``env``) exact-subject ``locally_qualified`` record without hold/LKG fallback.
+      exact-subject first-use admission without hold/LKG fallback.
     - ``context="release_only"`` (default when ``env is None`` and no receipt): static
       release-qualified digests only, consulting no local store.
     """
@@ -204,10 +274,11 @@ def check(path, env=None, *, evidence=None, context=None, qualification_receipt=
             admitted, image = image, None
             return admitted
 
-        if resolved_context in {"executor", "canary"} and env is not None:
+        if resolved_context in {"executor", "canary"}:
             handed, image = image, None
-            return _lookup_subject_without_hold(
-                handed, source, env, evidence=evidence, context=resolved_context
+            return _admit_exact_subject(
+                handed, source, evidence=evidence, context=resolved_context,
+                cancel_event=cancel_event, deadline=deadline, lookup_only=lookup_only,
             )
 
         raise AgyImageUnqualified("agy_image_unqualified", reason="no_qualification_record")
@@ -233,7 +304,8 @@ def admit_for_seat(path, env, *, evidence=None, qualification_receipt=None):
     )
 
 
-def admit_for_canary(path, env=None, *, evidence=None, qualification_receipt=None):
+def admit_for_canary(path, env=None, *, evidence=None, qualification_receipt=None,
+                     cancel_event=None, deadline=None, lookup_only=False):
     """Admission for canary runtime checks (``context="canary"``, never holds)."""
     return check(
         path,
@@ -241,10 +313,12 @@ def admit_for_canary(path, env=None, *, evidence=None, qualification_receipt=Non
         evidence=evidence,
         context="canary",
         qualification_receipt=qualification_receipt,
+        cancel_event=cancel_event, deadline=deadline, lookup_only=lookup_only,
     )
 
 
-def trusted_command(argv, env, *, qualification_receipt=None):
+def trusted_command(argv, env=None, *, qualification_receipt=None, cancel_event=None,
+                    deadline=None, lookup_only=False):
     if not argv or Path(argv[0]).name not in {"agy", "gemini"}:
         return argv
     source = shutil.which(argv[0], path=_PROVIDER_SEARCH_PATH)
@@ -255,15 +329,17 @@ def trusted_command(argv, env, *, qualification_receipt=None):
         env,
         context="executor",
         qualification_receipt=qualification_receipt,
+        cancel_event=cancel_event, deadline=deadline, lookup_only=lookup_only,
     )
     try:
-        return [str(image.path), *argv[1:]]
+        return [str(Path(source).absolute()), *argv[1:]]
     finally:
         image.close()
 
 
 @contextmanager
-def admitted_command(argv, env=None, *, qualification_receipt=None):
+def admitted_command(argv, env=None, *, qualification_receipt=None, cancel_event=None,
+                     deadline=None, lookup_only=False):
     if not argv or Path(argv[0]).name not in {"agy", "gemini"}:
         yield argv, ()
         return
@@ -275,6 +351,7 @@ def admitted_command(argv, env=None, *, qualification_receipt=None):
         env,
         context="executor",
         qualification_receipt=qualification_receipt,
+        cancel_event=cancel_event, deadline=deadline, lookup_only=lookup_only,
     )
     try:
         yield [f"/proc/self/fd/{image.fd}", *argv[1:]], (image.fd,)

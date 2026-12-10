@@ -380,16 +380,23 @@ def last_known_good() -> VerifiedImage | None
     operation actually renders, or the predicate that decides its pass, without editing
     `OPERATIONS_CONTRACT` turns the test red.
 
-**`requalify_once`.**
-- It runs only from two places:
+**First-use qualification.**
+- `requalify_once` runs from two places:
   - the board's pre-composition preflight, for any board composing a Gemini seat (jailed or
     heartbeat), before composition is fixed;
   - `phase-loop agy-qualification run`.
 - It calls the existing `ensure_admitted` at most once per (store, key, image) within the
   existing failure window. A failure writes the existing `failed` entry, and the Gemini seat
   is refused typed.
+- Executor and canary boundaries run the same validator for the exact sealed subject
+  using the account store. These routes never consult seat hold or retain a held image.
+  Runner preparation and canary capture warm those boundaries before starting the
+  provider. Under a time-bounded lease, executor and capture admission is lookup-only.
 - **Mid-run** means after the board's composition is fixed. Legs and the president stay
-  lookup-only, and nothing qualifies mid-run.
+  lookup-only. A board capture warms the canary subject before lease activation and
+  composition, so its later capture legs perform lookup only.
+- The qualified key uses `seat_qci()`. At validator v1 its value equals
+  `agy_profile_digest()`.
 - Inside a required dependency session, it refuses with `dependency_route_unwired`
   (projection contract).
 - Login renewal uses the existing wait-and-renew path, so no manual `agy models` is needed.

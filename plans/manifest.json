@@ -15730,7 +15730,7 @@
           "sha256": "60fd406574d87f512a94a373fa22cddc56f9c455147a2ec8ad0c5f398ca39102"
         },
         "plans/seats-teamhost-contract.md": {
-          "sha256": "91a7261323a12e2455ef8445b736a6a7749d06e162b4b34be85e525e046b1818"
+          "sha256": "fe25f04940365feed18eba5b8feb3efd36924fafe2acce12b3013e15efae2b4d"
         }
       },
       "gate_status": "declared_not_produced",

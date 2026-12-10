@@ -42,8 +42,20 @@ def test_qualified_image_carries_the_same_checked_bytes(tmp_path, monkeypatch):
         checked.close()
 
 
+@pytest.fixture
+def unverified_provenance(monkeypatch, tmp_path):
+    from phase_loop_runtime import agy_provenance, agy_qualification
+
+    def refuse(*args, **kwargs):
+        raise agy_provenance.ProvenanceError(agy_provenance.UNVERIFIED)
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(agy_qualification, "read_machine_id", lambda: "a" * 32)
+    monkeypatch.setattr(agy_provenance, "find_provenance", refuse)
+
+
 @pytest.mark.parametrize("supervised", [False, True])
-def test_trusted_executor_refuses_an_unlisted_image_before_launch(tmp_path, supervised):
+def test_trusted_executor_refuses_an_unlisted_image_before_launch(tmp_path, supervised, unverified_provenance):
     from phase_loop_runtime import agy_integrity, launcher
 
     image = tmp_path / "agy"
@@ -93,7 +105,7 @@ def test_trusted_executor_runs_the_release_qualified_absolute_image(tmp_path, mo
     assert result.output.strip() == "qualified image completed"
 
 
-def test_canary_runtime_refuses_an_unlisted_entry_image(tmp_path, monkeypatch):
+def test_canary_runtime_refuses_an_unlisted_entry_image(tmp_path, monkeypatch, unverified_provenance):
     from phase_loop_runtime import agy_canary_evidence, agy_integrity
     image = tmp_path / '.local/bin/agy'
     image.parent.mkdir(parents=True)

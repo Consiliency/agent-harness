@@ -2203,12 +2203,14 @@ def _run_help(image, env, *, cancel_event=None):
         admission.close()
 
 
-def measure_help(image, env, profile_digest, *, cancel_event=None):
+def measure_help(image, env, profile_digest, *, cancel_event=None, before_start=None):
     """The memoized help of ``image``; a cancelled run is not memoized. ``cancel_event`` (the
     hold's) reaches the run's liveness path."""
     key = (image.sha256, profile_digest)
     with _HELP_LOCK:
         if key not in _HELP_MEMO:
+            if before_start is not None:
+                before_start()
             _HELP_MEMO[key] = (_run_help(image, env) if cancel_event is None
                                else _run_help(image, env, cancel_event=cancel_event))
         return _HELP_MEMO[key]
@@ -2221,7 +2223,7 @@ def _host():
         raise ValueError(str(exc)) from exc
 
 
-def lookup(env, data, path, *, store=None, allow_lkg=True):
+def lookup(env, data, path, *, store=None, allow_lkg=True, help_measure=None):
     """Admission steps 2-5 for a non-release image; lookup only (no network, no qualification).
 
     Called by ``gemini_heartbeat.admit`` and ``agy_integrity.check`` with the sealed image of
@@ -2232,11 +2234,11 @@ def lookup(env, data, path, *, store=None, allow_lkg=True):
     against the live key (5.1 option (b)); the qualified entry is then verified against the
     full live key, including the measured help. A miss raises ``AdmissionMiss``.
     """
-    if sys.platform != "linux":
-        raise ValueError(SELF_QUALIFICATION_UNAVAILABLE)
     image = data if isinstance(data, gh.VerifiedImage) else None
     handed_off = False  # the memfd leaves only inside an Admission or an AdmissionMiss
     try:
+        if sys.platform != "linux":
+            raise ValueError(SELF_QUALIFICATION_UNAVAILABLE)
         cfg_state = _self_qualification_config_state()
         if cfg_state != "enabled":
             raise _with_verdict_reason(
@@ -2269,7 +2271,7 @@ def lookup(env, data, path, *, store=None, allow_lkg=True):
                 miss_reason = "store_unsafe"
             prov_state, _ = store._provenance_entry(image.sha256, host, profile_digest)
             if prov_state == "valid":
-                help_sha256 = sha256(measure_help(image, env, profile_digest)).hexdigest()
+                help_sha256 = sha256((help_measure or measure_help)(image, env, profile_digest)).hexdigest()
                 qual_state, _ = store._qualified_entry(image.sha256, help_sha256, host, profile_digest)
                 if qual_state == "valid":
                     handed_off = True
@@ -2294,6 +2296,27 @@ def lookup(env, data, path, *, store=None, allow_lkg=True):
     finally:
         if not handed_off and image is not None:
             image.close()
+
+
+def admit_exact_subject(env, image, path, *, require_start_allowed, before_start, help_measure,
+                        cancel_event=None, transport=None):
+    """Take ownership of a sealed executor/canary subject. Never consult the hold."""
+    try:
+        return lookup(env, image, path, allow_lkg=False, help_measure=help_measure)
+    except gh.AdmissionMiss as miss:
+        image = miss.image
+        try:
+            reason = getattr(miss, "_verdict_reason", None)
+            if reason in {"store_unsafe", "host_unknown"}:
+                raise _with_verdict_reason(ValueError(gh._CAPABILITY), reason) from None
+            require_start_allowed()
+        except BaseException:
+            image.close()
+            raise
+    return _first_use_subject(
+        env, image, path, cancel_event=cancel_event, help_measure=help_measure,
+        before_qualify=before_start, transport=transport,
+    )
 
 
 def ensure_admitted(env, cancel_event=None, heartbeat=None, *, store=None, transport=None,
@@ -2836,7 +2859,7 @@ def hold_status(env, subject_path) -> dict:
 
 
 def _first_use_subject(env, image, path, *, cancel_event=None, heartbeat=None, store=None,
-                       transport=None, qualify=None):
+                       transport=None, qualify=None, help_measure=None, before_qualify=None):
     """Stage 6, first use for the subject's image after a lookup miss (agent-harness#1076).
 
     Phase 1 (provenance, nothing executes) writes a provenance entry; phase 2 measures help
@@ -2858,6 +2881,8 @@ def _first_use_subject(env, image, path, *, cancel_event=None, heartbeat=None, s
             store.create()
         wait_started = time.time()
         with store.lock(cancel_event, heartbeat):
+            if _cancelled(cancel_event):
+                raise ValueError(CANCELLED)
             _reap_dead_seats(_LaunchClass.QUALIFICATION)
             profile_digest = agy_profile_digest()
             if store.get_failed(image.sha256, host, profile_digest) is not None:
@@ -2894,11 +2919,15 @@ def _first_use_subject(env, image, path, *, cancel_event=None, heartbeat=None, s
             # Phase 2: only now does anything execute, and only the verified memfd.
             if heartbeat is not None:
                 heartbeat("agy_qualification_help")
-            help_bytes = measure_help(image, env, profile_digest)
+            if _cancelled(cancel_event):
+                raise ValueError(CANCELLED)
+            help_bytes = (help_measure or measure_help)(image, env, profile_digest)
             help_sha256 = sha256(help_bytes).hexdigest()
             if store.get_qualified(image.sha256, help_sha256, host, profile_digest) is None:
                 if cancel_event is not None and cancel_event.is_set():
                     raise ValueError(CANCELLED)
+                if before_qualify is not None:
+                    before_qualify()
                 driver = qualify or qualify_image
                 held_lock = {"_store_locked": True} if driver is qualify_image else {}
                 outcome = driver(image, help_bytes, cancel_event=cancel_event,

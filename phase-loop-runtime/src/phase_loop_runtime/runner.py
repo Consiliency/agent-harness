@@ -3889,6 +3889,21 @@ def run_loop(
                 # agent-harness#2051: the spec the registered builder returned is routed or
                 # substitutes another executor for the selected one.
                 return _record_governed_refusal(exc.refusal)
+            if spec.available:
+                _launcher_module.refuse_unwired_executor_spec(spec, dry_run=dry_run)
+            if (spec.available and not dry_run and launch_action != "review"
+                    and spec.executor == "gemini"):
+                from .agy_integrity import AgyImageUnqualified, trusted_command
+
+                qualify_until = (time.monotonic() + spec.launch_timeout_seconds
+                                 if spec.launch_timeout_seconds is not None else None)
+                try:
+                    trusted_command(
+                        spec.command, deadline=qualify_until, lookup_only=lease_authority is not None,
+                    )
+                except AgyImageUnqualified as exc:
+                    detail = f"{exc}: {exc.reason}" if exc.reason else str(exc)
+                    spec = replace(spec, available=False, reason=detail)
             if not spec.available and (
                 not dry_run
                 or spec.executor == "command"
@@ -3952,7 +3967,6 @@ def run_loop(
                     ),
                 )
                 return (_DispatchOutcome("break", None), None)
-            _launcher_module.refuse_unwired_executor_spec(spec, dry_run=dry_run)
             artifacts = run_artifacts(repo, alias, launch_action, len(results) + 1, spec) if observe else {}
             run_scratch: RunScratchHandle | None = None
             if not dry_run:

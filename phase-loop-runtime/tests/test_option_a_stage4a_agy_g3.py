@@ -37,6 +37,8 @@ def _install_versioned_capability_process(
         stat.S_IMODE(info.st_mode),
         evidence._sha256(source.read_bytes()),
     )
+    from phase_loop_runtime import gemini_heartbeat
+    monkeypatch.setitem(gemini_heartbeat.QUALIFIED_IMAGES, runtime.sha256, "synthetic-help")
     monkeypatch.setattr(evidence, "_trusted_agy_runtime", lambda: runtime)
 
     class Proc:

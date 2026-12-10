@@ -3508,6 +3508,9 @@ def _prepare_production_capture(
     auth_paths: tuple[Path, ...] = (), plan_bytes: bytes = b"review this\n",
     agy_runtime: dict[str, object] | None = None, before_prepare=None,
 ) -> evidence.AgyCanaryCapture:
+    from phase_loop_runtime import gemini_heartbeat
+    monkeypatch.setitem(gemini_heartbeat.QUALIFIED_IMAGES,
+                        (agy_runtime or _probe_runtime_record())["sha256"], "synthetic-help")
     _use_empty_process_inventory(monkeypatch, tmp_path)
     evidence.clean_settings(
         evidence_root=root, settings_path=settings,
@@ -4420,6 +4423,8 @@ def _install_capability_process(monkeypatch, mutation: tuple[str, str] | None = 
         source, info.st_dev, info.st_ino, stat.S_IMODE(info.st_mode),
         evidence._sha256(source.read_bytes()),
     )
+    from phase_loop_runtime import gemini_heartbeat
+    monkeypatch.setitem(gemini_heartbeat.QUALIFIED_IMAGES, runtime.sha256, "synthetic-help")
     monkeypatch.setattr(evidence, "_trusted_agy_runtime", lambda: runtime)
 
     class Proc:
@@ -4550,6 +4555,9 @@ def test_prepare_requires_bootstrap_and_binds_selected_mode(request, tmp_path, m
         monkeypatch.setattr(evidence, "_validate_installed_wheel_binding", lambda **_kwargs: None)
         harness = tmp_path / "agent-harness"
         harness.mkdir()
+        from phase_loop_runtime import gemini_heartbeat
+        monkeypatch.setitem(gemini_heartbeat.QUALIFIED_IMAGES,
+                            _probe_runtime_record()["sha256"], "synthetic-help")
         prepared = evidence.prepare_canary(
             evidence_root=root, settings_path=settings, seat_key="gemini-primary",
             agent_harness_repo=harness, handoff_commit="d" * 40,

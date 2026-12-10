@@ -363,6 +363,27 @@ def _sealed_agy_runtime(value: Any) -> _TrustedAgyRuntime:
     )
 
 
+def _admit_canary_runtime(runtime, *, qualification_receipt=None, cancel_event=None,
+                          deadline=None, lookup_only=False):
+    from . import agy_integrity
+
+    image = agy_integrity.admit_for_canary(
+        runtime.source, qualification_receipt=qualification_receipt, cancel_event=cancel_event,
+        deadline=deadline, lookup_only=lookup_only,
+    )
+    try:
+        if image.sha256 != runtime.sha256:
+            raise agy_integrity.AgyImageUnqualified("agy_image_unqualified", reason="image_changed")
+    finally:
+        image.close()
+
+
+def warm_capture_runtime(capture, *, cancel_event=None):
+    """Warm the prepared capture's agy image under the invoking OS account."""
+    _, _, authority = _require_prepare_authority(capture=capture)
+    _admit_canary_runtime(_sealed_agy_runtime(authority["agy_runtime"]), cancel_event=cancel_event)
+
+
 def _trusted_agy_runtime() -> _TrustedAgyRuntime:
     """Resolve agy from immutable account/system locations, never HOME or PATH."""
     home = _account_home()
@@ -1028,25 +1049,13 @@ def _trusted_provider_runtime(
                 info.st_uid not in {0, os.getuid()}):
             raise AgyCanaryEvidenceError(f"trusted {provider} executable is unsafe")
         digest = _sha256(source.read_bytes())
-        if provider == "gemini":
-            from . import agy_integrity
-            # Option A Stage 4A (G2): admit canary via explicit context="canary"
-            # (verified receipt, release member, or exact-subject locally_qualified
-            # record under kernel account home; never holds or LKG-substitutes).
-            image = agy_integrity.admit_for_canary(
-                source,
-                {"HOME": str(_account_home())},
-                qualification_receipt=qualification_receipt,
-            )
-            try:
-                if image.sha256 != digest:
-                    raise agy_integrity.AgyImageUnqualified("agy_image_unqualified")
-            finally:
-                image.close()
-        return _TrustedProviderRuntime(
+        runtime = _TrustedProviderRuntime(
             provider=provider, source=source, device=info.st_dev, inode=info.st_ino,
             mode=stat.S_IMODE(info.st_mode), sha256=digest,
         )
+        if provider == "gemini":
+            _admit_canary_runtime(runtime, qualification_receipt=qualification_receipt)
+        return runtime
     raise AgyCanaryEvidenceError(f"trusted {provider} executable is unavailable")
 
 
@@ -2403,7 +2412,8 @@ def _validate_projected_auth_proof(
 
 
 def prepare_provider_launch_authorities(
-    *, capture: AgyCanaryCapture, stage: Path, providers: tuple[str, ...]
+    *, capture: AgyCanaryCapture, stage: Path, providers: tuple[str, ...],
+    agy_lookup_only: bool = False,
 ) -> dict[str, ProviderLaunchAuthority]:
     """Prepare fixed namespace authorities for every requested provider.
 
@@ -2431,6 +2441,8 @@ def prepare_provider_launch_authorities(
     gemini_auth_records = tuple(authority["auth_binds"])
     resolver, resolver_sha256 = _resolver_snapshot()
     agy_runtime = _sealed_agy_runtime(authority["agy_runtime"])
+    if "gemini" in providers:
+        _admit_canary_runtime(agy_runtime, lookup_only=agy_lookup_only)
     result: dict[str, ProviderLaunchAuthority] = {}
     provider_outputs: list[_OwnedCleanupRoot] = []
     for provider in providers:
@@ -5250,6 +5262,7 @@ def probe_capability(
     root, root_fd = _validate_private_root(evidence_root)
     try:
         runtime.revalidate()
+        _admit_canary_runtime(runtime)
         version_proc = subprocess.run([str(runtime.source), "--version"], capture_output=True, text=True, timeout=15, check=False, env=outer_env)
         runtime.revalidate()
         help_proc = subprocess.run([str(runtime.source), "--help"], capture_output=True, text=True, timeout=15, check=False, env=outer_env)
@@ -8056,6 +8069,7 @@ def prepare_canary(
         )
         _validate_release_identity(release)
         _validate_installed_wheel_binding(installation=installation, release=release)
+        _admit_canary_runtime(_sealed_agy_runtime(probe["agy_runtime"]))
         capture = AgyCanaryCapture(root, root_fd)
         ledger = create_capture(
             capture=capture,

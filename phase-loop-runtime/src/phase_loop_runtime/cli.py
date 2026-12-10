@@ -1560,6 +1560,7 @@ def main(argv: list[str] | None = None) -> int:
         "agy-canary-verify",
         "agy-canary-finalize",
     }:
+        from .agy_integrity import AgyImageUnqualified
         from .agy_canary_evidence import (
             AgyCanaryEvidenceError,
             bootstrap_attest,
@@ -1626,6 +1627,9 @@ def main(argv: list[str] | None = None) -> int:
                         manifest_path=Path(args.manifest) if args.manifest else None,
                         plan_slug=args.plan_slug,
                     )
+        except AgyImageUnqualified as exc:
+            print(f"phase-loop {command}: {exc}: {exc.reason}", file=sys.stderr)
+            return 1
         except AgyCanaryEvidenceError as exc:
             print(f"phase-loop {command}: {exc}", file=sys.stderr)
             return 1
