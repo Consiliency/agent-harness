@@ -9,7 +9,7 @@ import rfc8785
 
 from executable_dependency_test_support import directory_identity, file_identity, sha256
 from phase_loop_runtime import (
-    sandbox_egress, seat_egress_proxy, seat_jail, seat_jail_qualification, seat_resource_caps,
+    sandbox_egress, seat_egress_proxy, seat_isolation_probe, seat_jail, seat_jail_qualification, seat_resource_caps,
     seat_route, seat_subject, seat_uid,
 )
 from phase_loop_runtime.executable_dependency import ExecutableDependencyError
@@ -307,7 +307,7 @@ def test_network_probe_source_changes_boundary(monkeypatch):
         raise AssertionError("source-only test")
 
     before = verify()
-    monkeypatch.setattr(seat_jail_qualification, "_probe_network", updated_probe)
+    monkeypatch.setattr(seat_isolation_probe, "_probe_network", updated_probe)
     assert verify().boundary.digest != before.boundary.digest
 
 
@@ -372,7 +372,7 @@ def test_driver_checks_the_jail_it_exercised(monkeypatch):
     from phase_loop_runtime import seat_isolation_boundary
 
     monkeypatch.setattr(seat_isolation_boundary, "probe_contract_identity", lambda: expected.boundary.probe_contract)
-    assert seat_jail_qualification.qualify_boundary(expected) == (expected, {"result": "pass"})
+    assert seat_isolation_probe.qualify_boundary(expected) == (expected, {"result": "pass"})
     jail.dependency_projection_digest = "unexpected"
     with pytest.raises(QualificationError, match="probe binding changed"):
-        seat_jail_qualification.qualify_boundary(expected)
+        seat_isolation_probe.qualify_boundary(expected)

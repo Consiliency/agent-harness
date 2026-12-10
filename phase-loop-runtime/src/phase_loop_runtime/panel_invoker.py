@@ -23471,7 +23471,10 @@ _EXEC_REFUSAL_UNCLASSIFIED = "unclassified"
 #: The `ExecutableDependencyError` codes a record may name, EXACTLY (the constructor accepts
 #: any string): every literal the package raises. Any other code gets the bare class label.
 _EXEC_DEPENDENCY_CODES = frozenset({
-    "adapter_unauthorized", "authority_invalid", "authority_missing", "dependency_closed",
+    "adapter_unauthorized", "authority_invalid", "authority_missing",
+    "boundary_egress_invalid", "boundary_egress_unavailable", "boundary_host_unavailable",
+    "boundary_probe_source_unavailable", "boundary_profile_invalid", "boundary_projection_invalid",
+    "dependency_closed",
     "dependency_route_unwired", "platform_unsupported", "runtime_mismatch", "session_closed",
     "session_replacement", "source_changed", "subject_mismatch", "task_invalid", "task_live",
     "task_replacement", "task_unbound",
