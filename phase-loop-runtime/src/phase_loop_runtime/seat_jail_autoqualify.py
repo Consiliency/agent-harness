@@ -20,6 +20,7 @@ store. This folds in agent-harness#1186's first-use self-check (option C).
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import math
 import os
@@ -239,6 +240,29 @@ def _read_fd_bounded(fd: int, limit: int) -> bytes | None:
         chunks.append(chunk)
 
 
+def _failure_fingerprint(path: Path) -> str | None:
+    raw = seat_jail._read_private_file(path.parent, path.name, _FAILURE_CAP)
+    return hashlib.sha256(raw).hexdigest() if raw is not None else None
+
+
+def _reset_boundary_failure(store: Path, digest: str) -> None:
+    failure = store / f"{digest}.failure.json"
+    try:
+        failure.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        # Keep the successful reset when the old file cannot be removed. The
+        # fingerprint only supersedes the failure that preceded this pass.
+        from .seat_qualification_ledger import _atomic_write_private_json
+
+        if fingerprint := _failure_fingerprint(failure):
+            with contextlib.suppress(OSError):
+                _atomic_write_private_json(
+                    store / f"{digest}.failure-reset.json", {"fingerprint": fingerprint},
+                )
+
+
 def _read_cached_failure(
     digest: str, *, now: float, retry_after_s: float, store: Path | None = None,
     include_expired: bool = False,
@@ -256,9 +280,15 @@ def _read_cached_failure(
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_size > _FAILURE_CAP:
             return None
+        if store is not None and (info.st_uid != os.geteuid() or info.st_mode & 0o022):
+            return None
         raw = _read_fd_bounded(fd, _FAILURE_CAP)
         if raw is None:
             return None
+        if store is not None:
+            reset = seat_jail._read_private_file(store, f"{digest}.failure-reset.json", _FAILURE_CAP)
+            if seat_jail._parse_json(reset) == {"fingerprint": hashlib.sha256(raw).hexdigest()}:
+                return None
         record = _loads_strict(raw)
     except (OSError, ValueError, UnicodeError, RecursionError):
         return None
@@ -329,6 +359,8 @@ def _record_failure(
             "host_identity": seat_jail.host_identity(),
             "falsifier_layout": seat_jail.falsifier_layout_identity(),
         }
+        if store is not None:
+            record["generation"] = secrets.token_hex(16)
         if transient_failures:
             record["transient_failures"] = transient_failures
         if exception_class is not None:
@@ -534,8 +566,7 @@ def ensure_qualified(
             exc_class, refusal_code, refusal_message = _failure_diagnostic(exc)
         if reason is None and verdict(verdict_input)[0]:
             if store is not None:
-                with contextlib.suppress(OSError):
-                    (store / f"{digest}.failure.json").unlink()
+                _reset_boundary_failure(store, digest)
             return _remember(recent_key, Outcome(QUALIFIED_NOW))
         reason = reason or "error"
         transient_failures = 0

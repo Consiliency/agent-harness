@@ -489,6 +489,9 @@ NOTICES: Mapping[str, tuple[str, str, str]] = {
     "seat_jail_qualification_timeout": (
         "leg refused", "Another qualification holds this boundary lock.",
         "retry after the other qualification finishes"),
+    "seat_jail_qualification_deadline_insufficient": (
+        "leg refused", "The remaining seat time is too short for first-use jail qualification.",
+        "run `phase-loop seat-sandbox qualify --leg LEG` to warm this seat's boundary"),
     "seat_jail_qualification_retry_exhausted": (
         "leg refused", "The first-use qualification attempt could not finish.",
         "check host capacity and retry after the qualification backoff"),

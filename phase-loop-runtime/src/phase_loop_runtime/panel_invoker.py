@@ -4947,6 +4947,7 @@ def _seat_launch_modes(
     review_authorization: "ReviewIsolationAuthorization | None",
     base_env: Mapping[str, str] | None,
     timeouts_by_leg: Mapping[str, int] | None = None,
+    heartbeat_only: bool = False,
 ) -> "tuple[_seat_preflight.SeatMode, ...]":
     """agent-harness#1132 (plan amendment A1): each seat's launch mode, from the PRODUCTION
     route facts the spawn will act on (J7, the EC-EXECFIND-2 gate, the Claude credential and
@@ -5051,8 +5052,9 @@ def _seat_launch_modes(
                 env=base_env,
                 native=native_rung,
                 cache_decision=True,
-                deadline_s=_codex_seat_deadline_s(timeouts.get(leg)),
-                qualification_deadline_at=qualification_started + _leg_hard_deadline_s(timeouts.get(leg)),
+                deadline_s=None if heartbeat_only else _codex_seat_deadline_s(timeouts.get(leg)),
+                qualification_deadline_at=(None if heartbeat_only else
+                                           qualification_started + _leg_hard_deadline_s(timeouts.get(leg))),
             )
         route, _notices, refusal = routes[route_key]
         resolved = getattr(route, "decision", None)
@@ -5164,11 +5166,13 @@ def _publish_seat_modes(
     base_env: Mapping[str, str] | None, stream_dir: "Path | str | None",
     on_seat_modes: "Callable[[tuple[_seat_preflight.SeatMode, ...]], None] | None",
     timeouts_by_leg: Mapping[str, int] | None = None,
+    heartbeat_only: bool = False,
 ) -> "tuple[_seat_preflight.SeatMode, ...]":
     """Publish every seat's mode before any seat launches: callback, log, and
     ``seat-modes.json`` in the stream directory."""
     modes = _seat_launch_modes(board, mode=mode, review_authorization=review_authorization,
-                               base_env=base_env, timeouts_by_leg=timeouts_by_leg)
+                               base_env=base_env, timeouts_by_leg=timeouts_by_leg,
+                               heartbeat_only=heartbeat_only)
     log = logging.getLogger(__name__)
     for seat_mode in modes:
         (log.info if seat_mode.mode == _seat_preflight.MODE_JAILED else log.warning)(
@@ -7642,8 +7646,6 @@ def _require_qualified_jail(jail: "_seat_jail.SeatJail",
             verify, projection, **({"deadline_at": min(limits)} if limits else {}),
         )
         seat_isolation_pass.require_launch_binding(qualified, verify)
-        if limits and time.monotonic() >= min(limits):
-            raise seat_isolation_pass.BoundaryUnavailable("timeout")
     except seat_isolation_pass.BoundaryUnavailable as exc:
         raise _seat_jail.SeatSandboxRefused(exc.code, str(exc)) from exc
     except (ExecutableDependencyError, _seat_egress_proxy.EgressLayerUnavailable) as exc:
@@ -14593,7 +14595,8 @@ def _run_leg_with_liveness(
     bytes the bridge writes from its own templates, and the bridge's stop ends the run.
     Worker traffic is not a heartbeat of the CLI.
     """
-    qualification_deadline_at = time.monotonic() + deadline_s if deadline_s is not None else None
+    qualification_deadline_at = (time.monotonic() + deadline_s
+                                 if deadline_s is not None and review_monitor is None else None)
     if duplex is not None and (input_text is not None or gemini_profile is not None):
         raise ValueError("a duplex leg takes no stdin text and no heartbeat profile")
     if gemini_profile is not None and review_monitor is None:
@@ -16070,7 +16073,9 @@ def _run_claude_tui_session(
                         command, process_owner=seat_jail, probe_owner=probe_jail,
                         cwd=str(cwd), env=dict(env), stdin=slave_fd, stdout=slave_fd,
                         stderr=slave_fd, text=False, close_fds=True, start_new_session=True,
-                        seat_caps=seat_caps, qualification_deadline_at=min(deadline, start_monotonic + timeout_s),
+                        seat_caps=seat_caps,
+                        qualification_deadline_at=(min(deadline, start_monotonic + timeout_s)
+                                                   if review_monitor is None else None),
                     )
                 if review_monitor is not None and review_monitor.cancel.is_set():
                     raise _ReviewOperationCancelled("review_operation_cancelled")
@@ -28850,6 +28855,7 @@ def invoke_board(
                     board, mode=mode, review_authorization=review_authorization,
                     base_env=base_env, stream_dir=stream_dir, on_seat_modes=on_seat_modes,
                     timeouts_by_leg=timeouts_by_leg,
+                    heartbeat_only=bool(policy_kwargs),
                 )
                 early_preflight = _publish_seat_preflight(
                     board, pointer_brief=pointer_brief, mode=mode,
@@ -29157,6 +29163,7 @@ def invoke_board(
             board, mode=mode, review_authorization=review_authorization,
             base_env=base_env, stream_dir=stream_dir, on_seat_modes=on_seat_modes,
             timeouts_by_leg=timeouts_by_leg,
+            heartbeat_only=bool(policy_kwargs),
         )
         seat_preflight_notices = _publish_seat_preflight(
             board, pointer_brief=pointer_brief, mode=mode,

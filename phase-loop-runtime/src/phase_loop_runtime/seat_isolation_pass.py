@@ -34,7 +34,7 @@ def preflight(verify, projection, *, deadline_at=None, force=False) -> Validated
     def qualify(expected):
         probe_deadline = time.monotonic() + PROBE_DEADLINE_S
         if deadline_at is not None and probe_deadline > deadline_at:
-            raise BoundaryUnavailable("timeout")
+            raise BoundaryUnavailable("deadline_insufficient")
         token = _PROBE_DEADLINE_AT.set(probe_deadline)
         try:
             result = qualify_boundary(expected, projection=projection)
@@ -137,13 +137,10 @@ def ensure_boundary_pass(
         if deadline_at is not None and time.monotonic() >= deadline_at:
             raise BoundaryUnavailable("timeout")
 
-    check_deadline()
     live = verify()
-    check_deadline()
     store = _store()
     existing = read_pass(live, store=store)
     if existing is not None:
-        check_deadline()
         seat_jail_autoqualify._remember(
             str(store / live.boundary.digest),
             seat_jail_autoqualify.Outcome(seat_jail_autoqualify.QUALIFIED),
@@ -164,7 +161,8 @@ def ensure_boundary_pass(
     def attempt(_):
         if verify() != live:
             raise BoundaryUnavailable("binding_changed")
-        check_deadline()
+        if deadline_at is not None and time.monotonic() >= deadline_at:
+            raise BoundaryUnavailable("deadline_insufficient")
         measured, evidence = qualify(live)
         if measured != live or verify() != measured:
             raise BoundaryUnavailable("binding_changed")
@@ -183,5 +181,4 @@ def ensure_boundary_pass(
     record = read_pass(live, store=store)
     if record is None or verify() != live:
         raise BoundaryUnavailable("binding_changed")
-    check_deadline()
     return record, live

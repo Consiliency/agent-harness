@@ -388,6 +388,7 @@ _ORDINARY_CODES = frozenset({
     "seat_filesystem_unconfined", "seat_filtered_egress_unavailable",
     "seat_identity_unverified", "seat_jail_qualification_failed",
     "seat_jail_qualification_timeout",
+    "seat_jail_qualification_deadline_insufficient",
     "seat_jail_qualification_retry_exhausted",
     "seat_jail_qualification_prerequisite_missing",
     "seat_jail_qualification_falsifiers_failed",

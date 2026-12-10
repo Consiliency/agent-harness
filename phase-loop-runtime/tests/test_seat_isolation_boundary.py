@@ -636,7 +636,8 @@ def test_board_refuses_after_lock_wait_leaves_too_little_time(tmp_path, monkeypa
             board, mode="review", review_authorization=authorization, base_env={},
             timeouts_by_leg={"codex": budget},
         )
-        assert mode.code == "seat_jail_qualification_timeout"
+        assert mode.code == "seat_jail_qualification_deadline_insufficient"
+        assert "phase-loop seat-sandbox qualify" in mode.fix
         assert clock < 100 + budget
     finally:
         panel_invoker._release_cached_routes(authorization)
@@ -691,3 +692,68 @@ def test_consecutive_crashes_get_a_longer_backoff(monkeypatch):
     assert ensure_boundary_pass(
         verify, qualify=lambda live: (live, {"result": "pass"}), force=True,
     )[0]["result"] == "pass"
+
+
+def test_warm_jail_launches_after_qualification_deadline(monkeypatch):
+    import time
+    from phase_loop_runtime import panel_invoker
+
+    live = boundary_for_launch(profile_for("claude"), variant="tui", projection=None)
+    ensure_boundary_pass(lambda: live, qualify=lambda binding: (binding, {"result": "pass"}))
+    monkeypatch.setattr(seat_jail_qualification, "qualify_boundary",
+                        lambda *_a, **_k: pytest.fail("warm launch started a probe"))
+    monkeypatch.setattr(panel_invoker, "_jail_boundary", lambda _: live)
+    monkeypatch.setattr(panel_invoker, "_require_canonical_jail", lambda _: None)
+    monkeypatch.setattr(panel_invoker, "_compose_launch_prefix", lambda *_: ["fixture-owner"])
+    monkeypatch.setattr(panel_invoker, "_compose_seat_jail_prefix", lambda *_: ["fixture-probe"])
+    monkeypatch.setattr(panel_invoker, "_require_jailed_seat_identity", lambda *_: None)
+    monkeypatch.setattr(panel_invoker, "_require_launch_proof", lambda _: None)
+    proc = object()
+    monkeypatch.setattr(seat_resource_caps, "capped_popen", lambda *_a, **_k: proc)
+    jail = seat_jail.SeatJail(
+        leg="claude", process_owner=(), path_map={}, env={}, pass_fds=(),
+        seccomp_fd=-1, profile_id="fixture", profile_digest="fixture", filter_digest="",
+        isolation_deadline_at=time.monotonic() - 1,
+    )
+    assert panel_invoker.launch_provider(
+        ["/seat/bin/claude"], process_owner=jail, probe_owner=replace(jail),
+    ) is proc
+
+
+def test_success_resets_failure_count_even_if_unlink_fails(monkeypatch):
+    from pathlib import Path
+    from phase_loop_runtime import seat_isolation_pass, seat_jail_autoqualify
+
+    clock = 1000
+    monkeypatch.setattr(seat_jail_autoqualify.time, "time", lambda: clock)
+    monkeypatch.setenv(seat_jail_autoqualify.RETRY_ENV, "10")
+
+    def verify():
+        return boundary_for_launch(profile_for("claude"), variant="tui", projection=None)
+
+    def crash(_):
+        raise OSError("fixture crash")
+
+    live = verify()
+    store = seat_isolation_pass._store()
+    failure = store / f"{live.boundary.digest}.failure.json"
+    for _ in range(2):
+        with pytest.raises(seat_isolation_pass.BoundaryUnavailable, match="error"):
+            ensure_boundary_pass(verify, qualify=crash)
+        clock += 11
+
+    unlink = Path.unlink
+
+    def cannot_remove_failure(path, *args, **kwargs):
+        if path == failure:
+            raise PermissionError("fixture retains old failure")
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", cannot_remove_failure)
+    ensure_boundary_pass(verify, qualify=lambda binding: (binding, {"result": "pass"}))
+    assert failure.exists()
+    (store / f"{live.boundary.digest}.json").unlink()
+    clock += 11
+    with pytest.raises(seat_isolation_pass.BoundaryUnavailable, match="error"):
+        ensure_boundary_pass(verify, qualify=crash)
+    assert json.loads(failure.read_text())["transient_failures"] == 1

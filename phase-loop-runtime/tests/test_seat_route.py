@@ -1352,6 +1352,38 @@ def test_launch_keeps_the_route_qualification_deadline(monkeypatch):
     assert used == [120.0]
 
     clock = 120.0
-    with pytest.raises(seat_jail.SeatSandboxRefused) as refused:
-        panel_invoker._require_qualified_jail(seat.jail, deadline_at=200.0)
-    assert refused.value.code == "seat_jail_qualification_timeout"
+    panel_invoker._require_qualified_jail(seat.jail, deadline_at=200.0)
+    assert used == [120.0, 120.0]
+
+
+def test_heartbeat_mode_resolution_has_no_qualification_deadline(monkeypatch, ready_gemini):
+    received = []
+
+    def preflight(verify, projection, **kwargs):
+        received.append(kwargs)
+        return {}, verify()
+
+    monkeypatch.setattr(seat_isolation_pass, "preflight", preflight)
+    monkeypatch.setattr(panel_invoker._seat_uid, "SeatIdCapacity", Capacity)
+    monkeypatch.setattr(seat_route, "load_route_policy", policy)
+    auth = SimpleNamespace(staged_tree_sha256="a" * 64)
+    seat_key = "gemini:heartbeat"
+    board = SimpleNamespace(seats=[
+        SimpleNamespace(harness="gemini", seat_key=seat_key, model="m"),
+    ])
+    try:
+        (mode,) = panel_invoker._publish_seat_modes(
+            board, mode="review", review_authorization=auth, base_env={},
+            stream_dir=None, on_seat_modes=None, timeouts_by_leg={"gemini": 20},
+            heartbeat_only=True,
+        )
+        assert mode.mode == "jailed"
+        assert received == [{}]
+        route, _, refusal = panel_invoker._seat_route_for_spawn(
+            "gemini", auth, eligible=True, seat_key=seat_key,
+        )
+        assert refusal is None
+        assert route.decision.qualification_deadline_at is None
+        panel_invoker._release_seat_route(route)
+    finally:
+        panel_invoker._release_cached_routes(auth)
