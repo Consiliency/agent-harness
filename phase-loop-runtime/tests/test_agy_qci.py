@@ -48,7 +48,7 @@ VERDICT_VECTOR_SHA256 = {
 #: verdict updates this pin in a reviewed change; one that changes a verdict bumps the literal.
 VALIDATOR_CLOSURE_SHA256 = {
     "agy_validator_v1": "0893dea423771fbbe6f2b14fbb849568ed78f6658e926d6a74eb52e798c9990e",
-    "agy_validator_v2": "eb658c085d3789bf6c9115bda5c5ae847382dc3903d0565ae6ca0d9a3ad4f735",
+    "agy_validator_v2": "8742c639c34d00258210cd0bd99f92976a87f055ad42c7feaa39f77fc90e0400",
 }
 
 
@@ -499,8 +499,27 @@ def test_models_table_keeps_carbon_alongside_other_model_families(monkeypatch):
     assert q._preferred_qualification_model(probe) == _CARBON
 
 
+@pytest.mark.parametrize("listing", [
+    f"{_CARBON}\tCarbon High\nfuture-family-7\tFuture 7\n",
+    f"Offered models:\nExact ID\tDisplay Name\n{_CARBON}\tCarbon High\n",
+    f"Exact ID\tDisplay Name\tTier\n{_CARBON}\tCarbon High\tHigh\nfuture-7\tFuture 7\tLow\n",
+])
+def test_model_probe_accepts_table_extensions(monkeypatch, listing):
+    monkeypatch.setattr(q, "_run_image_probe", lambda *args, **kwargs: SimpleNamespace(
+        stdout=listing, stderr="", returncode=0))
+    probe = q.qualification_probe(None, {})
+    assert probe["raw_output"] == listing
+    assert q._preferred_qualification_model(probe) == _CARBON
+
+
+@pytest.mark.parametrize("row", ["future_id\tFuture ID", "future-7\tFuture 7\tLow"])
+def test_model_probe_rejects_invalid_id_or_inconsistent_columns(row):
+    assert q._parse_model_listing(f"{_CARBON}\tCarbon High\n{row}\n") == (None, "unexpected_model_row")
+
+
 @pytest.mark.parametrize(("result", "error_class", "parse_error"), [
     (SimpleNamespace(stdout="", stderr="not logged in: SYNTHETIC_PRIVATE_VALUE", returncode=1), "auth_missing", None),
+    (SimpleNamespace(stdout="future-7\tFuture 7\n", stderr="", returncode=0), "model_error", "no_admitted_model"),
     (SimpleNamespace(stdout="debug: SYNTHETIC_PRIVATE_VALUE", stderr="", returncode=0), "model_error", "unexpected_model_row"),
 ])
 def test_model_probe_failure_records_only_classified_diagnostics(monkeypatch, tmp_path, caplog,

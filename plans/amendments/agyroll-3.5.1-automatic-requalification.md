@@ -16,6 +16,10 @@ preregistration. Run the catalog contract check before promotion. Retain any
 failed attempt and keep promotion pending until there is passing evidence.
 Ongoing refresh continues through signed watch/intake.
 
+The private state writer uses `O_NOFOLLOW` on path components. A symlinked
+`XDG_STATE_HOME` or symlink in the state path is deliberately refused and
+qualification reports `harness_fault`. Use a resolved state path.
+
 The operation receipt advances to `gemini_heartbeat_qualification.v2`
 because model and QCI are required fields. Its schema version is independent
 of `agy_validator_v2` and of the redacted catalog summary schema. The

@@ -1121,10 +1121,10 @@ def test_an_authority_creation_failure_is_a_local_failure_at_its_own_stage(world
 
 
 @pytest.mark.parametrize("terminal", ["refusal", "absent", "malformed"])
-def test_an_unobserved_worker_copies_only_its_terminal_status_and_detail(world, monkeypatch, authority_base, terminal):
+def test_an_unobserved_worker_copies_only_its_terminal_status_and_detail_class(world, monkeypatch, authority_base, terminal):
     """4.4 diagnostic. The worker got a proven authority outside the operation root (checked
     at launch) and ended before any provider was observed: ``failure.json`` names the
-    board's refusal through ``worker_terminal`` = ``{status, detail}``, never ``text``; the
+    board's refusal through ``worker_terminal`` with classified detail; the
     verdict is unchanged, and the authority is removed afterwards."""
     help_path, help_sha256 = _operation_inputs(world, monkeypatch)
     root = world.tmp / "completion"
@@ -1155,7 +1155,8 @@ def test_an_unobserved_worker_copies_only_its_terminal_status_and_detail(world, 
     failure = json.loads((root / "failure.json").read_text())
     assert failure["stage"] == "terminal_observation"
     if terminal == "refusal":
-        assert failure["worker_terminal"] == {"status": "UNAVAILABLE", "detail": detail}
+        assert failure["worker_terminal"] == {"status": "UNAVAILABLE", "detail_class": "unclassified"}
+        assert detail not in json.dumps(failure)
     else:
         assert "worker_terminal" not in failure
     assert "PRIVATE_FIXTURE_SENTINEL" not in (root / "failure.json").read_text()
@@ -3137,7 +3138,7 @@ def test_worker_policy_exception_is_retained_as_local_failure(world, monkeypatch
     assert q._failure_class(record, "completion", q._classify_failure(root, "completion"), None) == "harness_fault"
 
 
-def test_local_failure_records_redacted_exception_and_file_line_frames(tmp_path):
+def test_local_failure_records_exception_type_and_file_line_frames(tmp_path):
     private_value = "synthetic-value-1234567890"
     try:
         raise TypeError(f"operator record refused; token={private_value}")
@@ -3147,6 +3148,7 @@ def test_local_failure_records_redacted_exception_and_file_line_frames(tmp_path)
     record = json.loads(raw)
     assert private_value not in raw
     assert record["exception_type"] == "TypeError"
-    assert record["exception_message"] == "operator record refused; token=<redacted>"
+    assert "exception_message" not in record
+    assert "operator record refused" not in raw
     assert record["traceback"] == [{"file": Path(__file__).name, "line": record["traceback"][0]["line"]}]
     assert record["traceback"][0]["line"] > 0

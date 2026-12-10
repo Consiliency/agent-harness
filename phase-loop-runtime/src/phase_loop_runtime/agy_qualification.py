@@ -476,14 +476,16 @@ def write_json(path, value):
 
 def write_failure(root, exc, stage, helpers, observed_processes, worker_terminal=None):
     frames = traceback.extract_tb(exc.__traceback__, limit=-24)
-    message = redact_text(str(exc))[:1024]
+    message = redact_text(str(exc))[:1024] if isinstance(exc, QualificationFailure) else None
     value = {"schema": "gemini_heartbeat_qualification_failure.v1",
-             "exception_type": type(exc).__name__, "exception_message": message, "stage": stage,
+             "exception_type": type(exc).__name__, "stage": stage,
              "traceback": [{"file": Path(frame.filename).name, "line": frame.lineno} for frame in frames],
-             "reason": message if isinstance(exc, QualificationFailure) else LOCAL_FAILURE,
+             "reason": message if message is not None else LOCAL_FAILURE,
              "helpers": helpers.records, "rejected_image": helpers.rejected_image,
              "observed_processes": list(observed_processes.values()),
              "qualification_passed": False, "same_candidate_retry_authorized": False}
+    if message is not None:
+        value["exception_message"] = message
     if worker_terminal is not None:
         value["worker_terminal"] = worker_terminal
     worker_error = root / "worker-policy-error.json"
@@ -696,7 +698,6 @@ _AUTHORITY_COMMIT_BODY = (b"tree " + _AUTHORITY_TREE.encode() + b"\nauthor " + _
 _AUTHORITY_MANIFEST_SHA256 = "52e879d934588abe71210022586afc20f887d7455846ecdfc885b426136bdf6a"
 _AUTHORITY_SMALL_FILE = 4096
 _AUTHORITY_MAX_ENTRIES = 64
-_WORKER_DETAIL_CHARS = 1024
 
 
 def _authority_objects():
@@ -932,15 +933,17 @@ def _staged_authority_matches(leg):
 
 
 def _worker_terminal(root):
-    """Read the worker's terminal status and redacted detail for failure diagnostics."""
+    """Read the worker's terminal status and a fixed diagnostic class."""
     try:
         result = json.loads((root / "terminal.json").read_text())["result"]
         status, detail = result["status"], result["detail"]
     except (OSError, ValueError, KeyError, TypeError):
         return None
-    if not all(value is None or isinstance(value, str) for value in (status, detail)):
+    if status not in ("OK", "DEGRADED", "UNAVAILABLE", "ERROR", None):
         return None
-    return {"status": status, "detail": detail if detail is None else redact_text(detail)[:_WORKER_DETAIL_CHARS]}
+    detail_class = ("leg_exec_record_unavailable" if detail == "leg_exec_record_unavailable"
+                    else "unclassified" if detail is not None else None)
+    return {"status": status, "detail_class": detail_class}
 
 
 def run_operation(operation, root, help_evidence, extra_helpers=(), *, image, expected_help_sha256,
@@ -2219,30 +2222,45 @@ def _run_help(image, env, *, cancel_event=None):
     return _probe_image(image, env, "--help", cancel_event=cancel_event)
 
 
-_ADVERTISED_AGY_ID = re.compile(r"(?:gemini|claude|gpt|omni|imagen|veo)-[a-z0-9]+(?:[.-][a-z0-9]+)*")
+_ADVERTISED_AGY_ID = re.compile(r"[a-z0-9]+(?:[.-][a-z0-9]+)*")
 _MODEL_LIST_PROGRESS = "Fetching available models..."
 
 
+def _safe_model_cell(cell):
+    return (re.fullmatch(r"[A-Za-z0-9 .()_+/-]{1,96}", cell)
+            and not re.search(r"[A-Za-z0-9_+-]{24,}|\b(?:token|secret|bearer|password|credential|oauth)\b",
+                              cell, re.IGNORECASE))
+
+
 def _parse_model_listing(raw_output):
-    """Accept model rows and fixed CLI framing, with no arbitrary diagnostic lines."""
+    """Parse a model table with optional framing and a consistent row width."""
     if (not isinstance(raw_output, str) or len(raw_output) > 32_768
             or not re.fullmatch(r"[\x20-\x7e\t\r\n]*", raw_output)):
         return None, "invalid_listing_encoding_or_size"
     ids = set()
+    width = None
+    title_seen = False
     for line in raw_output.splitlines():
-        if not line.strip() or line.strip() in {"Available models:", "Models:", _MODEL_LIST_PROGRESS}:
+        if not line.strip() or line.strip() == _MODEL_LIST_PROGRESS:
             continue
-        fields = line.split(maxsplit=1)
+        if width is None and not title_seen and line.endswith(":") and _safe_model_cell(line[:-1]):
+            title_seen = True
+            continue
+        fields = [cell.strip() for cell in line.split("\t")] if "\t" in line else line.split(maxsplit=1)
         model_id = fields[0]
+        if width is not None and len(fields) != width:
+            return None, "unexpected_model_row"
+        if any(not _safe_model_cell(cell) for cell in fields[1:]):
+            return None, "unsafe_model_label"
+        if width is None and "\t" in line and not _ADVERTISED_AGY_ID.fullmatch(model_id):
+            if not _safe_model_cell(model_id):
+                return None, "unexpected_model_row"
+            width = len(fields)
+            continue
         if (not _ADVERTISED_AGY_ID.fullmatch(model_id) or len(model_id) > 64
                 or re.search(r"[a-z0-9]{24,}", model_id)):
             return None, "unexpected_model_row"
-        if len(fields) == 2:
-            label = fields[1].strip()
-            if (not re.fullmatch(r"[A-Za-z0-9 .()_+/-]{1,96}", label)
-                    or re.search(r"[A-Za-z0-9_+-]{24,}|\b(?:token|secret|bearer|password|credential|oauth)\b",
-                                 label, re.IGNORECASE)):
-                return None, "unsafe_model_label"
+        width = len(fields)
         ids.add(model_id)
     return {"raw_output": raw_output, "output_sha256": sha256(raw_output.encode()).hexdigest(),
             "advertised_ids": sorted(ids)}, None
