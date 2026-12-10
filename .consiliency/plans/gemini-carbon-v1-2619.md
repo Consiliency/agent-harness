@@ -34,13 +34,12 @@ the execute case.
   `DEFAULT_BOARD` and `PHASE_LOOP_GEMINI_MODEL`. Removing the v2 proposal
   removes its Carbon-or-Neon fallback. Qualification has one reviewed
   model choice and no fallback. Replacing it requires review.
-- Include Consiliency/agent-harness#2629 if a small driver-side precheck
-  can use the existing owned agy capability route outside the closure.
-  When the exact Neon High ID is missing, including a Hydrogen-only
-  listing, return a typed, uncounted refusal before a qualification
-  turn. Test that no transient or verdict is recorded. If bounded,
-  fail-closed capability handling requires a larger change, leave it for
-  Consiliency/agent-harness#2629 and report the disposition.
+- Defer Consiliency/agent-harness#2629. Its precheck belongs in the
+  coordinator after help measurement and before the driver. It needs a
+  bounded owned listing capture that tolerates non-Gemini rows, separate
+  typed and uncounted outcomes for a missing Neon ID and a failed listing,
+  and doctor/status coverage. Verify an unchanged validator closure and
+  transient classification in that follow-on.
 
 ## PR B — Review default
 
@@ -49,10 +48,9 @@ checklist from `test_gemini_neon_default.py`.
 
 - Update the board fixtures, composition, built-in review presets,
   `resolver.py`, `capability_registry.py` and the review profile.
-  Set a separate reviewer model from `GEMINI_HEAVY_MODEL`. Give Gemini
-  an explicit ultra cell at Carbon High, avoiding the heavy-at-max
-  fallback. Map the reviewer class to Carbon and keep the planner and
-  implementer class choices from the merged Neon baseline. Cover parity
+  Set a separate reviewer model from `GEMINI_HEAVY_MODEL`. Map only the Gemini reviewer class to Carbon
+  High. Keep the existing tier matrix and non-Claude ultra rule, including
+  advise/security. Keep planner and implementer classes on the Neon baseline. Cover parity
   between the action and class paths in
   `test_gemini_executor_path_agrees_with_class_path`.
 - Update the legacy `DEFAULT_LEG_MODELS["gemini"]` and the hidden board
@@ -68,7 +66,13 @@ checklist from `test_gemini_neon_default.py`.
   existing environment precedence for planning and implementation.
   Apply this rule consistently in the renderer, profile and class paths
   and the `load_boards` preset rewrite, so it cannot silently replace a
-  review seat. Report the provenance of each resolved selection for
+  review seat. Treat this precedence as a behavior change against
+  Consiliency/agent-harness#1604. Update
+  `test_gemini_model_preference_1604.py`, runtime README line 235, the
+  capabilities card line 142, every skill preference line, and a CHANGELOG
+  entry marked as a behavior change. The brainstorm, legal-brainstorm and
+  general advisor-board presets use Carbon because their Gemini seats are
+  review-style. Report the provenance of each resolved selection for
   Consiliency/agent-harness#2619. Carbon refusal remains visible without a
   second Gemini model or an implicit fallback.
 - Separate the Carbon review and Neon planning assertions in
