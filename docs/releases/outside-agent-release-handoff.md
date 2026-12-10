@@ -24,12 +24,12 @@ Expected unpublished artifacts are `phase_loop_runtime-0.7.61-py3-none-any.whl`
 and `phase_loop_runtime-0.7.61.tar.gz`. The runtime requires Python 3.12 or newer.
 The lock is unchanged apart from the package version.
 
-Changes since `v0.7.60`
+Changes since `v0.7.60`:
 
 - Consiliency/agent-harness#2610 adds Pi OAuth route-preference tests and stabilizes a teardown test.
 - Consiliency/agent-harness#2611 stabilizes launch, usage and PID-file tests.
 - Consiliency/agent-harness#2614 lets T3 Codex lanes use the mode granted at sign-in when current T3 builds omit per-provider `runtimeModes`.
-- Consiliency/agent-harness#2613 makes the thin OpenShell runner's `guest_workdir` configurable, with `/sandbox` for OpenShell VM drivers. Sandbox names fit OpenShell v0.1.12's 19-character limit. Profiles can specify an optional `pi_model`, and the runner checks model eligibility before provisioning.
+- Consiliency/agent-harness#2613 makes the thin OpenShell runner's `guest_workdir` configurable (default `/work`; set `/sandbox` on OpenShell VM gateways). Sandbox names fit OpenShell v0.1.12's 19-character limit. Profiles can specify an optional `pi_model`, and the runner checks model eligibility before provisioning.
 
 Supervised live smokes passed on the pre-release source on 2026-12-10 for
 Codex on T3, Pi with ChatGPT OAuth and Pi with Grok OAuth. Formal runtime
