@@ -2606,7 +2606,7 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
     )
     from .panel_invoker import (
         _mode_instructions, _preflight_gemini_heartbeat, _validate_review_board_policy,
-        invoke_board, review_policy_for_tier,
+        invoke_board, review_policy_for_tier, ReviewLandingTier,
     )
     from .panel_invoker import (
         BrokerTransportControlCharacterError,
@@ -2712,8 +2712,8 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
     landing_tier_arg = getattr(args, "landing_tier", None)
     landing_policy = review_policy_for_tier(landing_tier_arg) if landing_tier_arg is not None else None
     grounded_tier = (
-        not capture_requested and landing_policy is not None
-        and landing_policy.required_seats == ("grounded",)
+        not capture_requested
+        and landing_tier_arg in (ReviewLandingTier.TESTS_ONLY, ReviewLandingTier.DOCS_ONLY)
     )
     try:
         if not grounded_tier:
