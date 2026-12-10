@@ -411,6 +411,22 @@ The payload adds `notices`, `legs[].notices`, `legs[].source_grounded` and `grou
 
 **The fix.** Inline the referenced content, or fill the seat through a route with file access: for Claude, the jailed route or a native fill; for Gemini, the jailed route (agent-harness#1170).
 
+### Single-seat landing tiers
+
+Run from the repository being reviewed:
+
+```sh
+phase-loop advisor-board /absolute/path/to/review-bundle.md --landing-tier tests_only --json
+```
+
+With `tests_only` or `docs_only`, composition chooses the first eligible reviewer
+in the built-in president ladder order (Claude, Codex, Grok, Gemini). It checks CLI
+availability and subscription auth, and skips Grok while its tool-surface gate
+is closed. If every candidate is excluded, the refusal includes each seat's
+reason and fix. The review requires one usable source-grounded leg and no president.
+For inline bundles, include the source material in the bundle. With
+`--pointer-brief`, only a leg whose route can read the staged files counts.
+
 ### Opt-in governed web research
 
 `ResearchPolicy(enabled=True)` gives enforceable homebrew Codex and Claude TUI

@@ -371,13 +371,14 @@ def compose_review_board(
     name: str = "code-review",
     purpose: str = "code-review",
     gemini_model: str | None = None,
+    landing_tier: str | None = None,
 ) -> Board:
     """Compose the availability-aware review board (``compose_review_board_report().board``).
 
     The seats it left out, and why, are ``composition_exclusions(board)``."""
     composed = compose_review_board_report(
         is_available=is_available, auth_ok=auth_ok, target=target, floor=floor,
-        name=name, purpose=purpose, gemini_model=gemini_model,
+        name=name, purpose=purpose, gemini_model=gemini_model, landing_tier=landing_tier,
     )
     if composed.excluded and not composition_exclusions(composed.board):
         _record_board_exclusions(composed.board, composed.excluded)
@@ -393,6 +394,7 @@ def compose_review_board_report(
     name: str = "code-review",
     purpose: str = "code-review",
     gemini_model: str | None = None,
+    landing_tier: str | None = None,
 ) -> ReviewComposition:
     """Compose the availability-aware review board, with every seat it left out.
 
@@ -427,12 +429,32 @@ def compose_review_board_report(
     and authed (never fewer than ``floor``); an empty board only when NO vendor is
     both up and authed.
 
+    For a grounded landing tier, select the first eligible vendor in the president
+    ladder and stop probing. The single seat replaces the target/floor and backfill rules.
+
     **Never silent (agent-harness#1431):** each vendor left out is returned as an
     ``ExcludedSeat`` -- the seat it would have held, the typed reason, the fix and the
     backfilled seat that replaced it. The reason of an injected ``auth_ok`` is not
     knowable here, so it is the generic ``board_seat_unauthenticated``.
     """
-    if target < floor:
+    grounded = False
+    vendor_order = _VENDOR_ORDER
+    if landing_tier is not None:
+        from ..panel_invoker import (
+            DEFAULT_REVIEW_SEAT_ALIASES, PRESIDENT_LADDER, review_policy_for_tier,
+        )
+
+        grounded = review_policy_for_tier(landing_tier).required_seats == ("grounded",)
+        if grounded:
+            # Use the aliases of the default seats to order vendors. A configured
+            # Gemini model still occupies the same vendor slot.
+            vendors_by_alias = {
+                DEFAULT_REVIEW_SEAT_ALIASES[spec["model"]]: vendor
+                for vendor, spec in _VENDOR_SEAT.items()
+            }
+            vendor_order = tuple(vendors_by_alias[alias] for alias in PRESIDENT_LADDER)
+
+    if not grounded and target < floor:
         raise ValueError(f"target {target} is below the floor {floor}")
     from .harness_mapping import gemini_default_model, validate_gemini_base_model
 
@@ -465,19 +487,29 @@ def compose_review_board_report(
     available: list[str] = []
     excluded: list[ExcludedSeat] = []
     try:
-        for vendor in _VENDOR_ORDER:
+        for vendor in vendor_order:
             if not avail_probe(vendor):
                 excluded.append(_exclusion(vendor, SEAT_CLI_NOT_ON_PATH))
-            elif auth_probe is default_board_auth_ok or auth_probe is _ORIGINAL_DEFAULT_BOARD_AUTH_OK:
+                continue
+            if auth_probe is default_board_auth_ok or auth_probe is _ORIGINAL_DEFAULT_BOARD_AUTH_OK:
                 ok, seat_exclusion = _evaluate_board_auth_probe(auth_probe, vendor)
-                if not ok:
-                    excluded.append(seat_exclusion or _exclusion(vendor, SEAT_UNAUTHENTICATED))
-                else:
-                    available.append(vendor)
-            elif not auth_probe(vendor):
-                excluded.append(_exclusion(vendor, SEAT_UNAUTHENTICATED))
             else:
-                available.append(vendor)
+                ok, seat_exclusion = auth_probe(vendor), None
+            if not ok:
+                excluded.append(seat_exclusion or _exclusion(vendor, SEAT_UNAUTHENTICATED))
+                continue
+            if grounded and vendor == "grok":
+                from ..seat_jail import NOTICES
+                from ..seat_profile_grok import TOOL_SURFACE_UNVERIFIED, tool_surface_code
+
+                code = tool_surface_code()
+                if code is not None:
+                    _, why, fix = NOTICES.get(code, NOTICES[TOOL_SURFACE_UNVERIFIED])
+                    excluded.append(_exclusion(vendor, code, why=why, fix=fix))
+                    continue
+            available.append(vendor)
+            if grounded:
+                break
     finally:
         if authorization is not None:
             _clear_composition_authorization()
@@ -499,6 +531,10 @@ def compose_review_board_report(
         # count of INDEPENDENT reviewers to seat on AVAILABLE vendors; with zero up
         # there is no reviewer to seat, so an empty board is the honest result.)
         return _composed(())
+
+    if grounded:
+        vendor = available[0]
+        return _composed((_seat_for(vendor, _VENDOR_SEAT[vendor]["lens"], gemini_model),))
 
     seats: list[Seat] = []
     used_keys: set[tuple[str, str, str]] = set()
