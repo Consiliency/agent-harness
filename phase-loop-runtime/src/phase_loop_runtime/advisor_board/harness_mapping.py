@@ -124,15 +124,16 @@ _GEMINI_EMBED_RE = re.compile(r"\s*\((?:Low|Medium|High|Max)\)\s*$")
 # Canonical agy model ids embed effort as a suffix. Keep the phase-loop matrix
 # aliases here too: launcher and advisor-board seats must share one renderer so a
 # given (model, effort) pair cannot select different Gemini models by entrypoint.
-# Only ``gemini-4-neon`` and ``gemini-4-argon`` are admitted without a minor version
+# Only the registered Gemini 4 base IDs are admitted without a minor version
 # (literal ids, not a family); every other id needs ``<maj>.<min>-(flash|pro)``, so an
 # unknown or malformed ``gemini-*`` id still fails loud. agy also lists
 # ``gemini-4-neon-xhigh``; it stays inadmissible because the shipped Gemini effort
 # policy is capped at ``high``.
 _AGY_CANONICAL_GEMINI = re.compile(
-    r"^(gemini-(?:\d+\.\d+-(?:flash|pro)|4-(?:neon|argon)))-(high|medium|low|thinking)$"
+    r"^(?!gemini-4-carbon-thinking$)"  # model-id-source: Carbon effort restriction
+    r"(gemini-(?:\d+\.\d+-(?:flash|pro)|4-(?:neon|argon|carbon)))-(high|medium|low|thinking)$"
 )
-_AGY_BASE_GEMINI = re.compile(r"^gemini-(?:\d+\.\d+-(?:flash|pro)|4-(?:neon|argon))$")
+_AGY_BASE_GEMINI = re.compile(r"^gemini-(?:\d+\.\d+-(?:flash|pro)|4-(?:neon|argon|carbon))$")
 _ARGON_DISPLAY = re.compile(r"^Gemini 4 Argon(?: \((Low|Medium|High)\))?$")
 _GEMINI_MODEL_ID_ALIASES: dict[str, str] = {
     "gemini-3.1-pro-preview": "Gemini 3.1 Pro (High)",  # model-id-source: shared agy compatibility alias
@@ -190,6 +191,8 @@ def render_agy_model(model: str, effort: str | None = None) -> str:
         return render_agy_model("gemini-4-argon", effort or embedded)  # model-id-source: display alias
     if _AGY_BASE_GEMINI.match(candidate):
         rendered_effort = effort or "high"
+        if candidate == "gemini-4-carbon" and rendered_effort == "thinking":  # model-id-source: Carbon effort restriction
+            raise ValueError("Gemini 4 Carbon requires low, medium, or high effort")
         if rendered_effort not in {"high", "medium", "low", "thinking"}:
             raise ValueError(
                 f"gemini base model {candidate!r} requires a supported agy effort; got {effort!r}"

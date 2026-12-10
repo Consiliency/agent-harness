@@ -656,7 +656,7 @@ def _capture_board(monkeypatch, *, staged=None, status="OK"):
     staged = q._AUTHORITY_MANIFEST_SHA256 if staged is None else staged
 
     def invoke_board(board, artifact, **kwargs):
-        calls.append({**kwargs, "cwd": Path.cwd()})
+        calls.append({**kwargs, "cwd": Path.cwd(), "board": board})
         leg = SimpleNamespace(review_monitoring={}, harden_isolation_evidence={},
                               sandbox_placement_evidence={} if staged == "absent" else {"sandbox_snapshot_sha256": staged},
                               status=status, text="AGREE" if status == "OK" else "", detail=None)
@@ -1025,6 +1025,17 @@ def test_an_in_process_worker_returns_to_the_callers_directory(world, monkeypatc
     dropping the restore leaves the process in the authority."""
     monkeypatch.setattr(q, "_set_parent_death_signal", lambda: None)
     monkeypatch.setattr(gh, "_CANDIDATE", None)
+    from dataclasses import replace
+
+    from phase_loop_runtime.advisor_board import fixtures
+
+    carbon = "gemini-4-carbon"  # model-id-source: simulated review default
+    monkeypatch.setattr(fixtures, "DEFAULT_BOARD", replace(
+        fixtures.DEFAULT_BOARD,
+        seats=tuple(replace(seat, model=carbon) if seat.harness == "gemini" else seat
+                    for seat in fixtures.DEFAULT_BOARD.seats),
+    ))
+    monkeypatch.setenv("PHASE_LOOP_GEMINI_MODEL", carbon)
     saved = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
     before = os.getcwd()
     try:
@@ -1037,6 +1048,9 @@ def test_an_in_process_worker_returns_to_the_callers_directory(world, monkeypatc
             else:
                 with pytest.raises(q.QualificationFailure, match="staged review tree differs"):
                     _run_worker(world, monkeypatch, root, str(authority))
+            seat, = calls[0]["board"].seats
+            assert seat.model == "gemini-4-neon"  # model-id-source: pinned worker seat
+            assert seat.effort == "high"
             assert calls[0]["cwd"] == authority
             assert os.getcwd() == before
     finally:
