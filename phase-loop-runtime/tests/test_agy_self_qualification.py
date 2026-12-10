@@ -3081,7 +3081,8 @@ def test_agy_store_hardening_strict_json_bounded_read_and_write_cleanup(tmp_path
 def test_first_use_stores_fallback_model(world, monkeypatch, caplog):
     neon = q.QUALIFICATION_MODELS[1]
     output = (neon + "\tNeon High\n").encode()
-    monkeypatch.setattr(q, "_probe_image", lambda *args, **kwargs: output)
+    monkeypatch.setattr(q, "_run_image_probe", lambda *args, **kwargs: SimpleNamespace(
+        stdout=output.decode(), stderr="", returncode=0))
     monkeypatch.setattr(q, "qualification_probe", _real_qualification_probe)
     monkeypatch.setattr(q, "qualify_image", _real_qualify_image)
     calls = []

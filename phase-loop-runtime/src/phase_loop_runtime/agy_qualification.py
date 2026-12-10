@@ -167,15 +167,18 @@ class ProviderErrorClass(StrEnum):
 class QualificationUnavailable(ValueError):
     """An availability refusal with optional provider diagnostics for notice consumers."""
 
-    def __init__(self, error_class: ProviderErrorClass):
+    def __init__(self, error_class: ProviderErrorClass, *, probe_failure=None):
         super().__init__(SELF_QUALIFICATION_UNAVAILABLE)
         self.error_class = error_class
+        self.probe_failure = probe_failure
 
 
 def qualification_notice(exc: BaseException) -> dict | None:
     if type(exc) is QualificationUnavailable:
-        return {"code": SELF_QUALIFICATION_UNAVAILABLE,
-                "detail": {"provider_error_class": exc.error_class.value}}
+        detail = {"provider_error_class": exc.error_class.value}
+        if exc.probe_failure is not None:
+            detail["model_probe_failure"] = exc.probe_failure
+        return {"code": SELF_QUALIFICATION_UNAVAILABLE, "detail": detail}
     return None
 
 
@@ -947,7 +950,7 @@ def run_operation(operation, root, help_evidence, extra_helpers=(), *, image, ex
     """
     subscription_env = _panel()._broker_subscription_env()
     if model_probe is None:
-        model_probe = qualification_probe(image, subscription_env, cancel_event=cancel_event)
+        model_probe = qualification_probe(image, subscription_env, cancel_event=cancel_event, failure_dir=root)
     model = _preferred_qualification_model(model_probe)
     if model is None:
         raise QualificationUnavailable(ProviderErrorClass.MODEL_ERROR)
@@ -2211,32 +2214,37 @@ def _run_help(image, env, *, cancel_event=None):
     return _probe_image(image, env, "--help", cancel_event=cancel_event)
 
 
-_ADVERTISED_AGY_ID = re.compile(r"gemini-[a-z0-9]+(?:[.-][a-z0-9]+)*")
+_ADVERTISED_AGY_ID = re.compile(r"(?:gemini|claude|gpt|omni|imagen|veo)-[a-z0-9]+(?:[.-][a-z0-9]+)*")
+_MODEL_LIST_PROGRESS = "Fetching available models..."
 
 
-def _model_probe_metadata(raw_output):
-    """Accept a listing on stdout and reject unrelated text before it can be retained."""
+def _parse_model_listing(raw_output):
+    """Accept model rows and fixed CLI framing, with no arbitrary diagnostic lines."""
     if (not isinstance(raw_output, str) or len(raw_output) > 32_768
             or not re.fullmatch(r"[\x20-\x7e\t\r\n]*", raw_output)):
-        return None
+        return None, "invalid_listing_encoding_or_size"
     ids = set()
     for line in raw_output.splitlines():
-        if not line.strip() or line.strip() in {"Available models:", "Models:"}:
+        if not line.strip() or line.strip() in {"Available models:", "Models:", _MODEL_LIST_PROGRESS}:
             continue
         fields = line.split(maxsplit=1)
         model_id = fields[0]
         if (not _ADVERTISED_AGY_ID.fullmatch(model_id) or len(model_id) > 64
                 or re.search(r"[a-z0-9]{24,}", model_id)):
-            return None
+            return None, "unexpected_model_row"
         if len(fields) == 2:
             label = fields[1].strip()
             if (not re.fullmatch(r"[A-Za-z0-9 .()_+/-]{1,96}", label)
                     or re.search(r"[A-Za-z0-9_+-]{24,}|\b(?:token|secret|bearer|password|credential|oauth)\b",
                                  label, re.IGNORECASE)):
-                return None
+                return None, "unsafe_model_label"
         ids.add(model_id)
     return {"raw_output": raw_output, "output_sha256": sha256(raw_output.encode()).hexdigest(),
-            "advertised_ids": sorted(ids)}
+            "advertised_ids": sorted(ids)}, None
+
+
+def _model_probe_metadata(raw_output):
+    return _parse_model_listing(raw_output)[0]
 
 
 def _preferred_qualification_model(probe):
@@ -2246,19 +2254,64 @@ def _preferred_qualification_model(probe):
     return next((model for model in QUALIFICATION_MODELS if model in probe["advertised_ids"]), None)
 
 
-def qualification_probe(image, env, *, cancel_event=None):
-    """Retain the safe stdout listing and its exact IDs from the owned image."""
-    output = _probe_image(image, env, "models", cancel_event=cancel_event)
-    probe = _model_probe_metadata(output.decode(errors="replace"))
+def _model_probe_refusal(error_class, *, reason, exit_code=None, stderr_class=None, failure_dir=None):
+    # Preserve a classified first line only. Even an otherwise recognized diagnostic
+    # can contain an account, credential, or URL in its original provider text.
+    diagnostic = {
+        "schema": "gemini_heartbeat_qualification_failure.v1", "stage": "model_capability",
+        "reason": LOCAL_FAILURE, "failure_class": "model_probe_unavailable",
+        "provider_error_class": error_class.value, "exit_code": exit_code,
+        "stderr_class": stderr_class.value if isinstance(stderr_class, ProviderErrorClass) else stderr_class,
+        "parse_error": reason,
+    }
+    if failure_dir is not None:
+        failure_dir.mkdir(mode=0o700, exist_ok=True)
+        write_json(failure_dir / "failure.json", diagnostic)
+    logging.getLogger(__name__).warning("agy model capability probe failed: %s", json.dumps(diagnostic, sort_keys=True))
+    return QualificationUnavailable(error_class, probe_failure=diagnostic)
+
+
+def qualification_probe(image, env, *, cancel_event=None, failure_dir=None):
+    """Retain safe stdout and diagnose failures without retaining provider stderr."""
+    panel = _panel()
+    try:
+        proc = _run_image_probe(image, env, "models", cancel_event=cancel_event)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        if str(exc) == CANCELLED:
+            raise
+        error_class = panel._agy_provider_error_class(
+            failure=exc, timed_out=isinstance(exc, subprocess.TimeoutExpired))
+        raise _model_probe_refusal(error_class, reason="probe_launch_unavailable", failure_dir=failure_dir) from None
+
+    stderr_class = panel._agy_native_diagnostic_class(proc.stderr)
+    if proc.returncode != 0:
+        error_class = panel._agy_provider_error_class(
+            native_rc=proc.returncode, native_stdout=proc.stdout, native_stderr=proc.stderr)
+        raise _model_probe_refusal(error_class, reason=None, exit_code=proc.returncode,
+                                   stderr_class=stderr_class or ("unclassified" if proc.stderr else None),
+                                   failure_dir=failure_dir)
+    probe, parse_error = _parse_model_listing(proc.stdout)
     model = _preferred_qualification_model(probe)
     if model is None:
-        raise QualificationUnavailable(ProviderErrorClass.MODEL_ERROR)
+        raise _model_probe_refusal(stderr_class or ProviderErrorClass.MODEL_ERROR,
+                                   reason=parse_error or "no_admitted_model", exit_code=proc.returncode,
+                                   stderr_class=stderr_class or ("unclassified" if proc.stderr else None),
+                                   failure_dir=failure_dir)
     if model != QUALIFICATION_MODEL:
         logging.getLogger(__name__).warning("agy qualification selected fallback %s", model)
     return probe
 
 
 def _probe_image(image, env, argument, *, cancel_event=None):
+    proc = _run_image_probe(image, env, argument, cancel_event=cancel_event)
+    # The measured help combines both streams, preserving the established digest.
+    text = proc.stdout + proc.stderr
+    if proc.returncode != 0 or not text:
+        raise ValueError(SELF_QUALIFICATION_UNAVAILABLE)
+    return text.encode()
+
+
+def _run_image_probe(image, env, argument, *, cancel_event=None):
     panel = _panel()
     admission = gh.Admission(gh.VerifiedImage(image.reopen(), image.sha256), None, "qualification_candidate")
     cancel = cancel_event if cancel_event is not None else threading.Event()
@@ -2283,12 +2336,7 @@ def _probe_image(image, env, argument, *, cancel_event=None):
                         raise
         if cancel.is_set():
             raise ValueError(CANCELLED)
-        # agy prints its usage on stderr; the measured help is both streams, in that
-        # order (``agy --help > help.txt 2>&1`` for a tool that writes only one).
-        text = proc.stdout if argument == "models" else proc.stdout + proc.stderr
-        if proc.returncode != 0 or not text:
-            raise ValueError(SELF_QUALIFICATION_UNAVAILABLE)
-        return text.encode()
+        return proc
     finally:
         admission.close()
 
@@ -3011,7 +3059,7 @@ def _first_use_subject(env, image, path, *, cancel_event=None, heartbeat=None, s
                         raise ValueError(SELF_QUALIFICATION_FAILED)
                     error_class = ProviderErrorClass.read(outcome.get("provider_error_class"))
                     if error_class is not None:
-                        raise QualificationUnavailable(error_class)
+                        raise QualificationUnavailable(error_class, probe_failure=outcome.get("model_probe_failure"))
                     raise ValueError(SELF_QUALIFICATION_UNAVAILABLE)
             if store.get_qualified(image.sha256, help_sha256, host, profile_digest) is None:
                 raise ValueError(STORE_UNSAFE)
@@ -3155,13 +3203,15 @@ def qualify_image(image, help_bytes, *, cancel_event=None, heartbeat=None, store
         return {"status": "cancelled", "failure_class": "cancelled"}
     try:
         model_probe = qualification_probe(image, _panel()._broker_subscription_env(),
-                                          cancel_event=cancel_event)
+                                          cancel_event=cancel_event, failure_dir=series)
     except (OSError, ValueError) as exc:
         if str(exc) == CANCELLED or _cancelled(cancel_event):
             return {"status": "cancelled", "failure_class": "cancelled"}
         outcome = {"status": "transient", "failure_class": "model_probe_unavailable"}
         if isinstance(exc, QualificationUnavailable):
             outcome["provider_error_class"] = exc.error_class.value
+            if exc.probe_failure is not None:
+                outcome["model_probe_failure"] = exc.probe_failure
         return outcome
     model = _preferred_qualification_model(model_probe)
     write_json(series / "agy-models.json", model_probe)

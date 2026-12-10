@@ -85,7 +85,8 @@ int main(int argc, char **argv) {
         }
     }
     if (argc > 1 && strcmp(argv[1], "models") == 0) {
-        emit("gemini-4-carbon-high\tConformance stand-in\n");
+        emit("gemini-4-carbon-high\tGemini 4 Carbon (High)\n"
+             "claude-opus-4-6\tClaude Opus 4.6\n");
         return 0;
     }
     if (AGY_STANDIN_MODE == IGNORES_CANCEL) {

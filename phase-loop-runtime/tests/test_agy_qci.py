@@ -27,6 +27,7 @@ import tempfile
 import textwrap
 from hashlib import sha256
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -47,7 +48,7 @@ VERDICT_VECTOR_SHA256 = {
 #: verdict updates this pin in a reviewed change; one that changes a verdict bumps the literal.
 VALIDATOR_CLOSURE_SHA256 = {
     "agy_validator_v1": "0893dea423771fbbe6f2b14fbb849568ed78f6658e926d6a74eb52e798c9990e",
-    "agy_validator_v2": "5736278d0c8107b9a364795c27d12efe8d0cf91af9f4f9a97cea1af2070f88d0",
+    "agy_validator_v2": "eb658c085d3789bf6c9115bda5c5ae847382dc3903d0565ae6ca0d9a3ad4f735",
 }
 
 
@@ -428,7 +429,8 @@ def test_a_source_edit_in_the_transitive_closure_changes_its_digest(tmp_path, re
     (b"gemini-4-carbon-medium\ngemini-4-neon-low\n", None),
 ])
 def test_qualification_model_uses_exact_capabilities(monkeypatch, advertised, expected):
-    monkeypatch.setattr(q, "_probe_image", lambda *args, **kwargs: advertised)
+    monkeypatch.setattr(q, "_run_image_probe", lambda *args, **kwargs: SimpleNamespace(
+        stdout=advertised.decode(), stderr="", returncode=0))
     if expected is None:
         with pytest.raises(q.QualificationUnavailable) as error:
             q.qualification_probe(None, {})
@@ -481,6 +483,38 @@ def test_duplicate_receipt_checks_detect_joint_removal(tmp_path, monkeypatch, fi
 
 def test_model_probe_rejects_unexpected_output(monkeypatch):
     listing = (_CARBON + "\tGemini 4 Carbon (High)\n").encode()
-    monkeypatch.setattr(q, "_probe_image", lambda *args, **kwargs: listing + b"debug: credential present\n")
+    monkeypatch.setattr(q, "_run_image_probe", lambda *args, **kwargs: SimpleNamespace(
+        stdout=listing.decode() + "debug: credential present\n", stderr="", returncode=0))
     with pytest.raises(q.QualificationUnavailable):
         q.qualification_probe(None, {})
+
+
+def test_models_table_keeps_carbon_alongside_other_model_families(monkeypatch):
+    listing = f"Fetching available models...\n{_CARBON}\tGemini 4 Carbon (High)\nclaude-opus-4-6\tClaude Opus 4.6\n"
+    monkeypatch.setattr(q, "_run_image_probe", lambda *args, **kwargs: SimpleNamespace(
+        stdout=listing, stderr="Fetching available models...\n", returncode=0))
+    probe = q.qualification_probe(None, {})
+    assert probe["raw_output"] == listing
+    assert set(probe["advertised_ids"]) == {_CARBON, "claude-opus-4-6"}
+    assert q._preferred_qualification_model(probe) == _CARBON
+
+
+@pytest.mark.parametrize(("result", "error_class", "parse_error"), [
+    (SimpleNamespace(stdout="", stderr="not logged in: SYNTHETIC_PRIVATE_VALUE", returncode=1), "auth_missing", None),
+    (SimpleNamespace(stdout="debug: SYNTHETIC_PRIVATE_VALUE", stderr="", returncode=0), "model_error", "unexpected_model_row"),
+])
+def test_model_probe_failure_records_only_classified_diagnostics(monkeypatch, tmp_path, caplog,
+                                                                 result, error_class, parse_error):
+    monkeypatch.setattr(q, "_run_image_probe", lambda *args, **kwargs: result)
+    with pytest.raises(q.QualificationUnavailable) as refused:
+        q.qualification_probe(None, {}, failure_dir=tmp_path)
+    notice = q.qualification_notice(refused.value)["detail"]
+    failure = json.loads((tmp_path / "failure.json").read_text())
+    assert notice["provider_error_class"] == error_class
+    assert notice["model_probe_failure"] == failure
+    assert failure["exit_code"] == result.returncode
+    assert failure["stderr_class"] == ("auth_missing" if result.stderr else None)
+    assert failure["parse_error"] == parse_error
+    assert q._classify_failure(tmp_path, "completion") == "transient"
+    assert "model capability probe failed" in caplog.text
+    assert "SYNTHETIC_PRIVATE_VALUE" not in json.dumps(notice) + caplog.text

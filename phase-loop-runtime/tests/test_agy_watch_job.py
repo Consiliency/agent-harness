@@ -258,9 +258,11 @@ def job(tmp_path, monkeypatch, app_key):
     layout = tmp_path / "layout"
     catalog = layout / policy.CATALOG_PATH
     catalog.parent.mkdir(parents=True)
-    shutil.copy(REPO / policy.CATALOG_PATH, catalog)
-    shutil.copytree(REPO / "plans/evidence", layout / "plans/evidence",
-                    ignore=shutil.ignore_patterns("*.md", "agy-allowed-signers"))
+    # Build a coherent synthetic catalog. Never pair shipped digests with fake archives,
+    # and vary QCI explicitly in tests of stale member requalification.
+    shipped = policy.parse_catalog((REPO / policy.CATALOG_PATH).read_text())
+    (layout / "plans/evidence").mkdir(parents=True)
+    catalog.write_text(json.dumps({"schema": policy.CATALOG_SCHEMA, "routes": {policy.CATALOG_ROUTE: []}}))
     keys = tmp_path / "keys"
     keys.mkdir(mode=0o700)
     signing_key = keys / "signing_key"
@@ -286,8 +288,12 @@ def job(tmp_path, monkeypatch, app_key):
                agy_intake.APP_KEY_ENV: str(app_key.path), agy_intake.APP_ID_ENV: str(APP_ID),
                agy_intake.INSTALLATION_ID_ENV: str(INSTALLATION_ID), policy.SIGNING_KEY_ENV: str(signing_key)}
     upstream, github = Upstream(), GitHub(app_key.public)
-    new = upstream.add(NEW, b"#!/bin/sh\necho agy 9.9.9\n" + os.urandom(64))
     runner = Runner(layout)
+    for member in shipped:
+        version = member["release_version"]
+        _add_member(SimpleNamespace(layout=layout, runner=runner, upstream=upstream),
+                    version, f"catalog fixture {version}".encode(), qci=QCI, pinned=member["pinned"])
+    new = upstream.add(NEW, b"#!/bin/sh\necho agy 9.9.9\n" + os.urandom(64))
     login = SimpleNamespace(left=3600.0, refresh_to=3600.0, awaited=[], refreshed=[], admitted=[],
                             admission=None, admission_error=None)
 
@@ -447,6 +453,21 @@ def test_a_member_at_another_qci_is_requalified_too(job):
     records = _submitted_records(job)
     assert [r["release_version"] for r in records] == [NEW, "9.9.1"]
     assert records[1]["image_sha256"] == stale.image_sha256 and records[1]["qci"] == QCI
+
+
+def test_stale_shipped_member_is_served_by_fake_upstream(job):
+    path = job.layout / policy.CATALOG_PATH
+    members = policy.parse_catalog(path.read_text())
+    member = members[-1]
+    member["qci"] = "0" * 64
+    path.write_text(policy.render_catalog(members))
+    name = job.layout / "plans/evidence" / member["record"]
+    record = json.loads(name.read_text())
+    record["qci"] = member["qci"]
+    name.write_text(json.dumps(record))
+
+    assert job.run()[0] == 0
+    assert [row["release_version"] for row in _submitted_records(job)] == [NEW, member["release_version"]]
 
 
 def test_a_member_whose_upstream_image_changed_ends_the_tick_unverified(job):
