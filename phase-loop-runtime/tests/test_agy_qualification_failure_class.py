@@ -100,7 +100,7 @@ def _qualify(tmp_path, monkeypatch, failure, status=None, error_class=None, *,
 
     monkeypatch.setattr(q, "run_operation", run_operation)
     store = SimpleNamespace(host_dir=tmp_path)
-    return q.qualify_image(object(), b"help", store=store, _store_locked=True, model=q.QUALIFICATION_MODEL)
+    return q.qualify_image(object(), b"help", store=store, _store_locked=True)
 
 
 @pytest.mark.parametrize("error_class,expected", [
@@ -150,7 +150,7 @@ def test_driver_cancellations_have_a_failure_class(tmp_path, monkeypatch, when):
 
     monkeypatch.setattr(q, "run_operation", run_operation)
     store = SimpleNamespace(host_dir=tmp_path)
-    assert q.qualify_image(object(), b"help", cancel_event=cancel_event, store=store, _store_locked=True, model=q.QUALIFICATION_MODEL) == {
+    assert q.qualify_image(object(), b"help", cancel_event=cancel_event, store=store, _store_locked=True) == {
         "status": "cancelled", "failure_class": "cancelled",
     }
     assert calls == ([] if when == "before" else ["completion"])
@@ -218,3 +218,10 @@ def test_attempt_status_is_a_lookup_that_reports_unknown_when_it_cannot_read(sto
                         lambda path, resolved: SimpleNamespace(sha256=IMAGE, close=lambda: None))
     monkeypatch.setattr(q, "_host", lambda: (_ for _ in ()).throw(ValueError("host")))
     assert q.attempt_status(subject, store=store) == {"state": "unknown"}
+
+
+@pytest.fixture(autouse=True)
+def _model_probe(monkeypatch):
+    monkeypatch.setattr(q, "qualification_probe", lambda *args, **kwargs: {
+        "output_sha256": "a" * 64, "advertised_ids": [q.QUALIFICATION_MODEL],
+    })

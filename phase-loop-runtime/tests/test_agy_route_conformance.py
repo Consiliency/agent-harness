@@ -75,7 +75,7 @@ MODES = {
     "orphaned_child": 5,
 }
 
-PASSED = {"status": "passed"}
+PASSED = {"status": "passed", "model": q.QUALIFICATION_MODEL}
 #: Each obligation: the stand-in it runs, and the ``qualify_image`` outcome it must give.
 #: Both stream-surface negatives reach validation with a non-OK completion, so their status
 #: is ``transient``. Their terminal provider error class is ``unknown``, which leaves their

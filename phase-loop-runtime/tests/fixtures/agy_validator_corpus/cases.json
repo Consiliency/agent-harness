@@ -1,6 +1,14 @@
 {
  "records": [
   {
+   "id": "fallback_rejected_when_carbon_advertised",
+   "operation": "completion",
+   "v2_only": true,
+   "expect": "reject",
+   "model": "gemini-4-neon-high",
+   "advertised": ["gemini-4-neon-high", "gemini-4-carbon-high"]
+  },
+  {
    "id": "carbon_exact",
    "operation": "completion",
    "v2_only": true,
@@ -618,6 +626,46 @@
   }
  ],
  "directory": [
+  {
+   "id": "series_mixed_models",
+   "v2_only": true,
+   "expect": "reject",
+   "models": {"cancel": "gemini-4-neon-high"}
+  },
+  {
+   "id": "preregistration_model_mismatch",
+   "v2_only": true,
+   "expect": "reject",
+   "json": {"cancel/qualification.json": [[["model"], "gemini-4-neon-high"]]}
+  },
+  {
+   "id": "preregistration_qci_mismatch",
+   "v2_only": true,
+   "expect": "reject",
+   "json": {"cancel/preregistration.json": [[["qci"], "different-qci"]]}
+  },
+  {
+   "id": "series_missing_model",
+   "v2_only": true,
+   "expect": "reject",
+   "json": {"cancel/qualification.json": [[["model"], "$delete"]]}
+  },
+  {
+   "id": "preregistration_probe_mismatch",
+   "v2_only": true,
+   "expect": "reject",
+   "json": {"cancel/qualification.json": [[["model_probe", "advertised_ids"], []]]}
+  },
+  {
+   "id": "series_neon_fallback",
+   "v2_only": true,
+   "expect": "pass:true",
+   "models": {
+    "completion": "gemini-4-neon-high",
+    "cancel": "gemini-4-neon-high",
+    "owner-loss": "gemini-4-neon-high"
+   }
+  },
   {
    "id": "series_conforming",
    "expect": "pass:true"

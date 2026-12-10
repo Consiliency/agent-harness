@@ -30,6 +30,8 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 q = pytest.importorskip("phase_loop_runtime.agy_qualification")
+_real_qualification_probe = q.qualification_probe
+_real_qualify_image = q.qualify_image
 
 from phase_loop_runtime import agy_attestation as att  # noqa: E402
 from phase_loop_runtime import agy_provenance as prov  # noqa: E402
@@ -71,7 +73,9 @@ def _private_state(tmp_path_factory, monkeypatch):
     record in the same operator-only store); ``world`` narrows it further."""
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path_factory.mktemp("state-home")))
     monkeypatch.setattr(q, "read_machine_id", lambda path="/etc/machine-id": MACHINE)
-    monkeypatch.setattr(q, "qualification_model", lambda *args, **kwargs: q.QUALIFICATION_MODEL)
+    monkeypatch.setattr(q, "qualification_probe", lambda *args, **kwargs: {
+        "output_sha256": sha256(q.QUALIFICATION_MODEL.encode()).hexdigest(), "advertised_ids": [q.QUALIFICATION_MODEL],
+    })
 
 
 class _Answer:
@@ -168,7 +172,9 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setattr(q, "read_machine_id", lambda path="/etc/machine-id": MACHINE)
-    monkeypatch.setattr(q, "qualification_model", lambda *args, **kwargs: q.QUALIFICATION_MODEL)
+    monkeypatch.setattr(q, "qualification_probe", lambda *args, **kwargs: {
+        "output_sha256": sha256(q.QUALIFICATION_MODEL.encode()).hexdigest(), "advertised_ids": [q.QUALIFICATION_MODEL],
+    })
     monkeypatch.setattr(prov, "detect_platform", lambda **_: HOST)
     monkeypatch.setattr(gh, "QUALIFIED_IMAGES", {"f" * 64: "e" * 64})
     transport = FakeTransport()
@@ -711,8 +717,9 @@ def test_the_authority_repository_is_the_pinned_constant(tmp_path, authority_bas
     assert not first.exists() and not second.exists()
 
 
-def test_worker_reviews_the_coordinators_authority_from_a_non_git_cwd(world, monkeypatch, worker_process,
-                                                                        authority_base):
+@pytest.mark.parametrize("model", q.QUALIFICATION_MODELS)
+def test_worker_reviews_the_coordinators_authority_from_a_non_git_cwd(
+        world, monkeypatch, worker_process, authority_base, model):
     """The board's review authority is the coordinator's, never the inherited cwd, and never
     a governed ``canonical_repo_authority``. Mutations: restoring ``repo_dir=Path.cwd()``
     without the chdir, passing ``canonical_repo_authority``, dropping the chdir."""
@@ -720,13 +727,14 @@ def test_worker_reviews_the_coordinators_authority_from_a_non_git_cwd(world, mon
     plain.mkdir()
     monkeypatch.chdir(plain)
     root = _operation_root(world.tmp)
+    q.write_json(root / "preregistration.json", {"model": model})
     authority = q._create_review_authority()
     calls = _capture_board(monkeypatch)
     _run_worker(world, monkeypatch, root, str(authority))
     call, = calls
     q._panel()._validate_review_board_policy(
         call["board"], call["review_policy"], call["review_seat_aliases"])
-    assert call["board"].seats[0].model == "gemini-4-carbon"
+    assert call["board"].seats[0].model == model.removesuffix("-high")
     assert call["repo_dir"] == authority
     assert "canonical_repo_authority" not in call
     assert call["cwd"] == authority
@@ -1717,7 +1725,9 @@ def test_local_path_validates_with_the_release_paths_own_validator(world, monkey
     calls = []
     monkeypatch.undo()  # the real qualify_image, not the fake
     monkeypatch.setattr(q, "read_machine_id", lambda path="/etc/machine-id": MACHINE)
-    monkeypatch.setattr(q, "qualification_model", lambda *args, **kwargs: q.QUALIFICATION_MODEL)
+    monkeypatch.setattr(q, "qualification_probe", lambda *args, **kwargs: {
+        "output_sha256": sha256(q.QUALIFICATION_MODEL.encode()).hexdigest(), "advertised_ids": [q.QUALIFICATION_MODEL],
+    })
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state2"))
     monkeypatch.setattr(q, "run_operation", lambda *a, **k: calls.append(("op", a[0])))
 
@@ -1748,7 +1758,9 @@ def test_qualification_sweep_failure_does_not_prevent_launch(monkeypatch, tmp_pa
 
     monkeypatch.setattr(caps, "_owner_directory", fail_directory)
     monkeypatch.setattr(q, "read_machine_id", lambda path="/etc/machine-id": MACHINE)
-    monkeypatch.setattr(q, "qualification_model", lambda *args, **kwargs: q.QUALIFICATION_MODEL)
+    monkeypatch.setattr(q, "qualification_probe", lambda *args, **kwargs: {
+        "output_sha256": sha256(q.QUALIFICATION_MODEL.encode()).hexdigest(), "advertised_ids": [q.QUALIFICATION_MODEL],
+    })
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     seen = []
     monkeypatch.setattr(q, "run_operation", lambda *a, **k: seen.append(k["_launch_class"]))
@@ -1757,7 +1769,7 @@ def test_qualification_sweep_failure_does_not_prevent_launch(monkeypatch, tmp_pa
     store.create()
     image = gh.VerifiedImage.from_bytes(b"stand-in")
     try:
-        assert q.qualify_image(image, b"help", store=store) == {"status": "passed"}
+        assert q.qualify_image(image, b"help", store=store) == {"status": "passed", "model": q.QUALIFICATION_MODEL}
     finally:
         image.close()
     assert seen == [caps._LaunchClass.QUALIFICATION] * len(q.OPERATIONS)
@@ -2391,6 +2403,19 @@ def test_watch_record_passes_contract_on_its_prepared_tree(tmp_path):
     assert record["schema"] == agy_watch.RECORD_SCHEMA and "source_sha256" not in record
     assert record["signatures"] == [] and record["qci"] == _current_base()
     assert {row["model"] for row in record["records"]} == {q.QUALIFICATION_MODEL}
+    path = series / "cancel" / "qualification.json"
+    original = json.loads(path.read_text())
+    for key, wrong, reason in (
+        ("qci", "0" * 64, "candidate identity"),
+        ("image_sha256", "0" * 64, "candidate identity"),
+        ("help_sha256", "0" * 64, "candidate identity"),
+        ("model", q.QUALIFICATION_MODELS[1], "disagree on the qualification model"),
+    ):
+        q.write_json(path, {**original, key: wrong})
+        with pytest.raises(ValueError, match=reason):
+            agy_watch.summarize(tree, series, asset, image, help_sha,
+                                qci=_current_base(), qualified_under="9.0.0")
+    q.write_json(path, original)
     (tree / "plans/evidence/agy-9.9.9-linux-x64-qualification.json").write_text(json.dumps(record, indent=2))
     verifier = tree / "phase-loop-runtime/scripts/verify_qualified_agy_image.py"
     catalog_path = tree / agy_watch.CATALOG
@@ -3059,3 +3084,61 @@ def test_agy_store_hardening_strict_json_bounded_read_and_write_cleanup(tmp_path
         store.put("qualified", ctx, ctx, {"ok": "fail"})
     monkeypatch.undo()
     assert not [p for p in store.host_dir.iterdir() if p.name.endswith(".tmp")]
+
+
+def test_first_use_stores_fallback_model(world, monkeypatch, caplog):
+    neon = q.QUALIFICATION_MODELS[1]
+    output = (neon + "\tNeon High\n").encode()
+    monkeypatch.setattr(q, "_probe_image", lambda *args, **kwargs: output)
+    monkeypatch.setattr(q, "qualification_probe", _real_qualification_probe)
+    monkeypatch.setattr(q, "qualify_image", _real_qualify_image)
+    calls = []
+    monkeypatch.setattr(q, "run_operation", lambda *args, **kwargs: calls.append(kwargs["model_probe"]))
+    monkeypatch.setattr(q, "validate_directory", lambda *args, **kwargs: {"route_qualified": True})
+
+    assert _ensure(world)[0] == "locally_qualified"
+    probe = {"output_sha256": sha256(output).hexdigest(), "advertised_ids": [neon]}
+    assert calls == [probe] * len(q.OPERATIONS)
+    store = q.Store()
+    (series,) = (store.host_dir / "runs").iterdir()
+    assert json.loads((series / "agy-models.json").read_text()) == probe
+    assert store.get_qualified(world.digest, sha256(b"synthetic help\n").hexdigest(), HOST, q.seat_qci())["model"] == neon
+    assert f"agy qualification selected fallback {neon}" in caplog.text
+
+
+def test_model_probe_failure_counts_as_a_transient(world, monkeypatch):
+    def unavailable(*args, **kwargs):
+        raise q.QualificationUnavailable(q.ProviderErrorClass.MODEL_ERROR)
+
+    monkeypatch.setattr(q, "qualification_probe", unavailable)
+    monkeypatch.setattr(q, "qualify_image", _real_qualify_image)
+    with pytest.raises(q.QualificationUnavailable) as error:
+        _ensure(world)
+    assert error.value.error_class == q.ProviderErrorClass.MODEL_ERROR
+    store = q.Store()
+    attempts = store.counted_transient_attempts(world.digest, HOST, q.seat_qci())
+    assert attempts["count"] == 1
+    assert attempts["failure_class"] == "unknown"
+    assert store.get_failed(world.digest, HOST, q.seat_qci()) is None
+
+
+def test_worker_policy_exception_is_retained_as_local_failure(world, monkeypatch, worker_process, authority_base):
+    panel = q._panel()
+    error = panel.PresidentPolicyError("review_board_policy_mismatch", "synthetic policy refusal")
+
+    def refuse(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(panel, "invoke_board", refuse)
+    root = _operation_root(world.tmp)
+    with pytest.raises(panel.PresidentPolicyError):
+        _run_worker(world, monkeypatch, root, str(q._create_review_authority()))
+
+    failure = q.QualificationFailure(q.LOCAL_FAILURE)
+    q.write_failure(root, failure, "terminal_observation",
+                    SimpleNamespace(records=[], rejected_image=None), {})
+    record = json.loads((root / "failure.json").read_text())
+    assert record["worker_exception"] == {
+        "exception_type": "PresidentPolicyError", "code": "review_board_policy_mismatch",
+    }
+    assert q._failure_class(record, "completion", q._classify_failure(root, "completion"), None) == "harness_fault"

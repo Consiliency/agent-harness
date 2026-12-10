@@ -41,13 +41,13 @@ CONVERTER = Path(__file__).resolve().parents[1] / "scripts" / "convert_agy_recor
 #: The verdict vector each validator literal means. A bump adds a row; it never edits one.
 VERDICT_VECTOR_SHA256 = {
     "agy_validator_v1": "41e4966fa9c43da15878509c9df968599451de99986d60cc802081cde1c270f4",
-    "agy_validator_v2": "b99557251fe93bb6ec0285cda1522a82f12722d387c00e648f4b6ee810930a5a",
+    "agy_validator_v2": "93740b96f31124aba14ed3ff4d6fb3e7573e663b09898d5202f8328301cf673a",
 }
 #: The validator's source-hash closure per literal (the supplement). An edit that keeps every
 #: verdict updates this pin in a reviewed change; one that changes a verdict bumps the literal.
 VALIDATOR_CLOSURE_SHA256 = {
     "agy_validator_v1": "0893dea423771fbbe6f2b14fbb849568ed78f6658e926d6a74eb52e798c9990e",
-    "agy_validator_v2": "9a8a32202cf3e3c7906e596b59e2b930d3b6cc4b899595765397cb1d56bd16a7",
+    "agy_validator_v2": "26a745810c46ed17a846056ed01a82da2d23f0b7209656155b9e0958829a9e6b",
 }
 
 
@@ -133,11 +133,21 @@ def _apply(value, path, item):
         target[path[-1]] = item
 
 
+_CARBON, _NEON = q.QUALIFICATION_MODELS
+
+
+def _probe(*models):
+    output = ("\n".join(sorted(models)) + "\n").encode()
+    return {"output_sha256": sha256(output).hexdigest(), "advertised_ids": sorted(models)}
+
+
 def _record_case(case):
     record = copy.deepcopy(_base(case["operation"]))
     if q.QUALIFICATION_VALIDATOR != "agy_validator_v1":
-        record.update(schema="gemini_heartbeat_qualification.v2", model="gemini-4-carbon-high", qci=q.seat_qci())
-        record["observer"]["argv"][2] = "gemini-4-carbon-high"
+        model = case.get("model", _CARBON)
+        record.update(schema="gemini_heartbeat_qualification.v2", model=model, qci=q.seat_qci(),
+                      model_probe=_probe(model))
+        record["observer"]["argv"][2] = model
         if broker := record.get("broker"):
             broker["provider_model"] = record["model"]
             shape = [*record["observer"]["argv"], "<STDIN_SEALED_INLINE_PROMPT>"]
@@ -158,7 +168,7 @@ def _directory_case(case, root):
     if q.QUALIFICATION_VALIDATOR != "agy_validator_v1":
         for operation in q.OPERATIONS:
             directory = root / operation
-            record = _record_case({"operation": operation})
+            record = _record_case({"operation": operation, "model": case.get("models", {}).get(operation, _CARBON)})
             (directory / "qualification.json").write_text(json.dumps(record))
             if operation != "owner-loss":
                 terminal = {name: record[name] for name in ("monitoring", "broker", "result")}
@@ -167,7 +177,7 @@ def _directory_case(case, root):
                 path = directory / name
                 row = json.loads(path.read_text())
                 if name == "preregistration.json":
-                    row.update(model=record["model"], qci=record["qci"])
+                    row.update({key: record[key] for key in ("model", "qci", "model_probe")})
                 else:
                     row["argv"] = record["observer"]["argv"]
                 path.write_text(json.dumps(row))
@@ -213,8 +223,9 @@ def verdict_vector(tmp_path):
     expected, cases, vector = _expected(), _cases(), []
     for case in cases["records"]:
         try:
-            q.validate_records(_record_case(case), preregistered_model=case.get(
-                "preregistered_model", "gemini-4-carbon-high"), **expected)
+            model = case.get("model", _CARBON)
+            q.validate_records(_record_case(case), preregistered_model=model,
+                               model_probe=_probe(*case.get("advertised", [model])), **expected)
             verdict = "pass"
         except q.QualificationFailure:
             verdict = "reject"
@@ -419,10 +430,12 @@ def test_qualification_model_uses_exact_capabilities(monkeypatch, advertised, ex
     monkeypatch.setattr(q, "_probe_image", lambda *args, **kwargs: advertised)
     if expected is None:
         with pytest.raises(q.QualificationUnavailable) as error:
-            q.qualification_model(None, {})
+            q.qualification_probe(None, {})
         assert error.value.error_class == q.ProviderErrorClass.MODEL_ERROR
     else:
-        assert q.qualification_model(None, {}) == expected
+        probe = q.qualification_probe(None, {})
+        assert probe["output_sha256"] == sha256(advertised).hexdigest()
+        assert q._preferred_qualification_model(probe) == expected
 
 
 def test_carbon_renderer_limits_effort_and_skips_compatibility_aliases():
@@ -440,3 +453,16 @@ def test_carbon_renderer_limits_effort_and_skips_compatibility_aliases():
             mapping.render_agy_model(base, effort)
         with pytest.raises(ValueError):
             mapping.render_agy_model(f"{base}-{effort}")
+
+
+@pytest.mark.parametrize(("case", "old", "new"), [
+    ("series_mixed_models", "if len(models) != 1:", "if False:"),
+    ("preregistration_model_mismatch", '("model", "qci", "model_probe")', '("qci", "model_probe")'),
+    ("preregistration_qci_mismatch", '("model", "qci", "model_probe")', '("model", "model_probe")'),
+    ("preregistration_probe_mismatch", '("model", "qci", "model_probe")', '("model", "qci")'),
+])
+def test_directory_contract_mutants_turn_guard_red(tmp_path, monkeypatch, case, old, new):
+    _source_mutant(monkeypatch, q, "validate_directory", old, new)
+    vector = verdict_vector(tmp_path)
+    assert dict(vector)[case] == "pass:true"
+    assert vector_sha256(vector) != VERDICT_VECTOR_SHA256[q.QUALIFICATION_VALIDATOR]

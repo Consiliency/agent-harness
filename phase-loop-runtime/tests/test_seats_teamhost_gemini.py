@@ -396,7 +396,8 @@ def test_validate_records_rejects_a_changed_pass_predicate_for_each_operation(
               "source_sha256": SourceSentinel(), "model": q.QUALIFICATION_MODEL, "qci": q.seat_qci()}
     with pytest.raises(PredicateWasAccepted):
         q.validate_records(
-            record, preregistered_model=q.QUALIFICATION_MODEL, expected_source_sha256={}, expected_image_sha256="a" * 64,
+            record, preregistered_model=q.QUALIFICATION_MODEL,
+            model_probe={"output_sha256": "a" * 64, "advertised_ids": [q.QUALIFICATION_MODEL]}, expected_source_sha256={}, expected_image_sha256="a" * 64,
             expected_help_sha256="b" * 64, expected_profile_sha256="c" * 64)
     contract = tuple(
         item._replace(pass_predicate_id="changed_predicate")
@@ -406,7 +407,8 @@ def test_validate_records_rejects_a_changed_pass_predicate_for_each_operation(
     record["qci"] = q.seat_qci()
     with pytest.raises(q.QualificationFailure, match="record rejected"):
         q.validate_records(
-            record, preregistered_model=q.QUALIFICATION_MODEL, expected_source_sha256={}, expected_image_sha256="a" * 64,
+            record, preregistered_model=q.QUALIFICATION_MODEL,
+            model_probe={"output_sha256": "a" * 64, "advertised_ids": [q.QUALIFICATION_MODEL]}, expected_source_sha256={}, expected_image_sha256="a" * 64,
             expected_help_sha256="b" * 64, expected_profile_sha256="c" * 64)
 
 
