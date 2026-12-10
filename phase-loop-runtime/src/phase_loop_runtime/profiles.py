@@ -113,11 +113,8 @@ EXECUTOR_MODEL_OVERRIDES = {
         "repair": OPENCODE_OPENAI_IMPLEMENTER_MODEL,
         "review": OPENCODE_OPENAI_HEAVY_MODEL,
     },
-    # gemini is launch-live. CR round-4: implementation must NOT use the broad `auto`
-    # alias — _gemini_cli_model('auto') collapses to the Pro (HEAVY) argv, so the
-    # delegated-child / harness-lane seams were launching implementation on Pro while
-    # the main seam launched Flash. execute/repair → the validated Flash implementer
-    # name (== the class map), planning/review → the heavy NEON id (agrees with the class map).
+    # Gemini execute/repair use the canonical Neon implementer id from the class
+    # map. Planning/review use the heavy tier id.
     "gemini": {
         "roadmap": GEMINI_HEAVY_MODEL,
         "plan": GEMINI_HEAVY_MODEL,

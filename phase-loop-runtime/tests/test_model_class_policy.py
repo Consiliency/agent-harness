@@ -42,10 +42,7 @@ class ModelClassResolutionTest(unittest.TestCase):
         # (was the undated claude-haiku-4-5, a floating-alias shape).
         self.assertEqual(resolve_model_class("claude", "worker"), "claude-haiku-4-5-20251001")
         self.assertEqual(resolve_model_class("codex", "implementer"), "gpt-6.2-sol")
-        # Gemini plans and reviews on the heavy NEON id; implementer uses the canonical agy
-        # 3.8 Flash id (newest GA, CR round-5 finding B), worker the agy 3.8 Flash high id
-        # since the 0.7.27 roster (agy has no flash-lite → the matrix's gemini-3.5-flash-lite
-        # lite cell is aspirational).
+        # Gemini planning, review and implementation use Neon. The worker uses Flash high.
         self.assertEqual(resolve_model_class("gemini", "planner"), "gemini-4-neon")
         self.assertEqual(resolve_model_class("gemini", "reviewer"), "gemini-4-neon")
         self.assertEqual(resolve_model_class("gemini", "implementer"), "gemini-4-neon")
