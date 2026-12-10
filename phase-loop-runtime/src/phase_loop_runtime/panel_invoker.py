@@ -769,6 +769,7 @@ class _ReviewMonitor:
     def __init__(self, path: Path, invocation: str, position: int, cancel: threading.Event,
                  *, stall_notice_s: float | None = None):
         self.path, self.cancel = path, cancel
+        self.agy_subject: tuple[Path, str] | None = None
         self.write_failed = False
         self.started = time.monotonic()
         self.record = {
@@ -12292,8 +12293,8 @@ def _broker_leg_env(
 
 def board_preflight_requalify(
     board, env=None, cancel_event=None, stream_dir=None, *, heartbeat=False
-) -> None:
-    """Requalify a Gemini subject once, before the board composition is fixed."""
+) -> tuple[Path, str] | None:
+    """Requalify a Gemini subject and retain its path and admitted image digest."""
 
     if not any(str(seat.harness or "").lower() == "gemini" for seat in board.seats):
         return
@@ -12327,14 +12328,19 @@ def board_preflight_requalify(
         # Only the Gemini seat is refused: its leg admits by lookup and refuses typed.
         return
     if admission is not None:
-        admission.close()
+        try:
+            if subject.subject_path is not None:
+                return subject.subject_path, admission.image.sha256
+        finally:
+            admission.close()
+    return None
 
 
 def _preflight_gemini_heartbeat(
     board, monitoring_policy, env=None, cancel_event=None, stream_dir=None
 ):
     if monitoring_policy == "heartbeat_only":
-        board_preflight_requalify(
+        return board_preflight_requalify(
             board, env, cancel_event, stream_dir, heartbeat=True
         )
 
@@ -19694,7 +19700,12 @@ def _prepare_jailed_gemini(
             raise _seat_jail.SeatSandboxRefused(_seat_jail.refused("gemini_proxy_url_invalid"))
         home = Path(subscription_env.get("HOME", str(Path.home())))
         _note_exec_stage("admission")
-        admission = gemini_heartbeat.admit(subscription_env, subject_path=subject_path)
+        bound = getattr(review_monitor, "agy_subject", None)
+        if bound is not None and subject_path != bound[0]:
+            raise ValueError(gemini_heartbeat._CAPABILITY)
+        admission = gemini_heartbeat.admit_bound_subject(
+            subscription_env, subject_path, bound[1] if bound is not None else None,
+        )
         try:
             if dependency is not None:
                 if admission.image.sha256 != dependency.subject_sha256:
@@ -25224,8 +25235,13 @@ def _exec_leg(
                     try:
                         with contextlib.ExitStack() as profile_stack:
                             if review_monitor is not None:
+                                bound = getattr(review_monitor, "agy_subject", None)
+                                admission = None
+                                if bound is not None:
+                                    admission = gemini_heartbeat.admit_bound_subject(env, *bound)
+                                    profile_stack.callback(admission.close)
                                 profile = profile_stack.enter_context(gemini_heartbeat.owned_profile(
-                                    env, settings_bytes=_broker_agy_settings_bytes(),
+                                    env, admission=admission, settings_bytes=_broker_agy_settings_bytes(),
                                     credential_path=Path(env.get("HOME", str(Path.home()))) / ".gemini/antigravity-cli/antigravity-oauth-token",
                                 ))
                                 agy_env = profile.env
@@ -25982,7 +25998,24 @@ def _default_spawn(
             if review_monitor is not None and leg == "gemini":
                 from .executable_dependency_startup import refuse_unwired_dependency_route
                 refuse_unwired_dependency_route("Gemini heartbeat")
-                gemini_heartbeat.require_capability(_broker_subscription_env(env))
+                from .agy_qualification import VERDICT_REFUSAL_REASONS
+
+                subscription_env = _broker_subscription_env(env)
+                try:
+                    bound = getattr(review_monitor, "agy_subject", None)
+                    if bound is None:
+                        subject = integrated_seat_subject("gemini", subscription_env)
+                        bound = (subject.subject_path, subject.binary_sha256)
+                    path, expected_sha256 = bound
+                    if path is None:
+                        raise ValueError(gemini_heartbeat._CAPABILITY)
+                    gemini_heartbeat.require_capability(
+                        subscription_env, subject_path=path, expected_sha256=expected_sha256,
+                    )
+                except (ValueError, OSError, _sandbox_egress.EgressUnavailable) as exc:
+                    reason = getattr(exc, "_verdict_reason", None)
+                    evidence = {"agy_admission_reason": reason} if reason in VERDICT_REFUSAL_REASONS else None
+                    return _BrokeredSpawnResult("UNAVAILABLE", "", gemini_heartbeat._CAPABILITY, evidence=evidence)
             revalidate_review_isolation_authorization(
                 review_authorization, None, artifact, mode=mode,
                 monitoring_policy="heartbeat_only" if review_monitor is not None else "bounded",
@@ -27545,7 +27578,12 @@ def _write_incremental_verdict(
                 if parsed_err is not None:
                     run_fields["provider_error_class"] = parsed_err.value
         elif result.leg == "gemini":
+            from .agy_qualification import VERDICT_REFUSAL_REASONS
+
             evidence = result.harden_isolation_evidence or {}
+            reason = evidence.get("agy_admission_reason")
+            if reason in VERDICT_REFUSAL_REASONS:
+                payload["agy_admission_reason"] = reason
             meta_gemini = exec_metadata.get("gemini_run")
             combined_agy = (
                 {**meta_gemini, **evidence} if isinstance(meta_gemini, Mapping) else evidence
@@ -28425,7 +28463,7 @@ def invoke_board(
                     raise
                 except (OSError, ValueError):
                     pass
-        _preflight_gemini_heartbeat(board, monitoring_policy, base_env, cancel_event, stream_dir)
+        agy_subject = _preflight_gemini_heartbeat(board, monitoring_policy, base_env, cancel_event, stream_dir)
     except BrokerTransportControlCharacterError as exc:
         refused = PanelResult(tuple(PanelLegResult(
             leg=seat.harness or seat.vendor_family, status="UNAVAILABLE",
@@ -29506,6 +29544,8 @@ def invoke_board(
             )
             monitor = _ReviewMonitor(monitor_root / invocation_id / f"seat-{index}.json",
                                      invocation_id, index, operation_cancel)
+            if seat.harness == "gemini":
+                monitor.agy_subject = agy_subject
             broker_evidence = None
             codex_run = None
             claude_code_version = None

@@ -27,6 +27,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   image on first use and refuse an image that fails qualification
   (agent-harness#2622 PR-1a).
 
+- Gemini heartbeat reviews check the image admitted by board preflight, including
+  when a managed wrapper is ahead of the image on PATH. The leg verdict can report
+  an allowlisted admission reason (Consiliency/agent-harness#2633). Editing
+  `panel_invoker.py` moves `seat_window.runtime_digest()` and
+  `seat_window.release_identity()`.
+
 - `advisor-board --landing-tier tests_only` and `docs_only` compose one eligible
   reviewer in president-ladder order and require one usable source-grounded review
   (agent-harness#2617).

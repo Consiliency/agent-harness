@@ -384,9 +384,18 @@ def admit(env, *, subject_path=None, cancel_event=None):
         raise ValueError(_CAPABILITY) from exc
 
 
-def require_capability(env):
+def admit_bound_subject(env, subject_path, expected_sha256):
+    """Look up the preflight subject and refuse a different admitted image."""
+    admission = admit(env, subject_path=subject_path)
+    if expected_sha256 is not None and admission.image.sha256 != expected_sha256:
+        admission.close()
+        raise ValueError(_CAPABILITY)
+    return admission
+
+
+def require_capability(env, *, subject_path=None, expected_sha256=None):
     """Probe local capabilities and admission; never launch a provider or qualify."""
-    admission = admit(env)
+    admission = admit_bound_subject(env, subject_path, expected_sha256)
     try:
         return admission.path if admission.path is not None else Path(PRIVATE_HOME + "/agy")
     finally:
