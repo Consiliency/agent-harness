@@ -338,7 +338,9 @@ def job(tmp_path, monkeypatch, app_key):
                               intake_transport=github, environ=environ, store=store, out=out.append, **kwargs)
         return code, [json.loads(line) for line in out]
 
+    catalog_version = max((member["release_version"] for member in shipped), key=policy.release_key)
     return SimpleNamespace(tmp=tmp_path, layout=layout, runner=runner, upstream=upstream, github=github,
+                           catalog_version=catalog_version,
                            environ=environ, store=store, login=login, new=new, run=run, out=out, allowed=allowed,
                            signing_key=signing_key, summaries=summaries, app_key=app_key)
 
@@ -1092,16 +1094,16 @@ def test_the_receipt_persists_across_ticks(job):
 
 
 def test_a_pinned_version_is_already_pinned_with_no_fetch(job):
-    job.upstream.add("1.5.3", b"already pinned")
+    job.upstream.add(job.catalog_version, b"already pinned")
     code, out = job.run()
-    assert (code, out[-1]) == (0, {"agy_watch": "already_pinned", "version": "1.5.3"})
+    assert (code, out[-1]) == (0, {"agy_watch": "already_pinned", "version": job.catalog_version})
     assert job.upstream.downloads() == [] and job.github.calls == []
 
 
 def test_the_newest_release_costs_one_listing_request(job):
     for i in range(150):
         job.upstream.add(f"0.0.{i}", b"older")
-    job.upstream.add("1.5.3", b"already pinned")
+    job.upstream.add(job.catalog_version, b"already pinned")
     job.run()
     assert [c for c in job.upstream.calls if c.startswith(f"https://{prov.API_HOST}/")] == [
         f"https://{prov.API_HOST}/repos/{prov.REPO}/releases?per_page=100&page=1"]
@@ -1145,7 +1147,7 @@ def test_every_return_path_writes_the_status_it_prints(job, monkeypatch, scenari
     elif scenario == "signing":
         del job.environ[policy.SIGNING_KEY_ENV]
     elif scenario == "pinned":
-        job.upstream.add("1.5.3", b"pinned")
+        job.upstream.add(job.catalog_version, b"pinned")
     elif scenario == "violation":
         job.runner.attempts = [("fail", "completion", "failed")]
     elif scenario == "unavailable":

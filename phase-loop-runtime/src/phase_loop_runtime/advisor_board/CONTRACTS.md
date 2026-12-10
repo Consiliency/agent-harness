@@ -1334,7 +1334,7 @@ review text and the exception in detail; sandbox facts describe actual enforceme
 The Linux x64 subscription `agy` entry image must match one member of the closed
 set `gemini_heartbeat.QUALIFIED_IMAGES`, loaded from the shipped package data
 `phase_loop_runtime/data/agy_catalog.json` (`qualified_agy_catalog.v3`, AGYROLL §3.1;
-1.5.3 SHA256 `7ca212748ca0dfda718efbc39a776a104472e7e9344d4b6ea147c543684f96a3` today).
+1.5.28 SHA256 `ac7c7ffdd49aad6a38cf7c71177782c29d2e8d6d7c7508951ba8674cca3dfb16` today).
 The loader is strict and offline: a missing or malformed file is an empty catalog, so the
 release fast path admits nothing. A host on an
 older release can self-qualify it from any listed stable upstream release (forward

@@ -3,14 +3,14 @@
   "routes": {
     "linux-x64": [
       {
-        "release_version": "1.5.3",
-        "image_sha256": "7ca212748ca0dfda718efbc39a776a104472e7e9344d4b6ea147c543684f96a3",
-        "help_sha256": "e92946f85cec63eca61f93014ca49f53b1e84277eac7954e7fac7d8d712940fd",
-        "asset_sha256": "1b4850599cce73a17f94ffb422df3bf9531531b77dbddc40c1a435e0c2c16807",
-        "qci": "9124a4d288e04a365f8fa76d4669464bcaa2fc86ad208df9eb7fea80fa10469c",
-        "published_at": "2026-11-07T08:38:26Z",
+        "release_version": "1.5.28",
+        "image_sha256": "ac7c7ffdd49aad6a38cf7c71177782c29d2e8d6d7c7508951ba8674cca3dfb16",
+        "help_sha256": "ed10fdb0647cf857fa7f5335731842b6db0dcc34b262533bbc0de30a06aefdae",
+        "asset_sha256": "b648a39bbab6d15c9b8516395cc59a14e39ae6c3ead23dc7f9d98cfe37371613",
+        "qci": "d2d923e74e00a37f56f4f7c7c38be92ff24c0c56dbaf355988a85f4e9ceb839d",
+        "published_at": "2026-12-10T07:34:16Z",
         "pinned": false,
-        "record": "agy-1.5.3-linux-x64-qualification.json"
+        "record": "agy-1.5.28-linux-x64-qualification.json"
       }
     ]
   }

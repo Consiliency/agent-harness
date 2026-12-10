@@ -561,7 +561,7 @@ provider health. No reviewer is dropped or substituted by policy preflight.
 The Gemini extension (agent-harness#905) admits only a closed set of qualified
 `agy` Linux x64 entry images, `gemini_heartbeat.QUALIFIED_IMAGES`, loaded from the shipped
 package data `phase_loop_runtime/data/agy_catalog.json`:
-1.5.3 (SHA256 `7ca212748ca0dfda718efbc39a776a104472e7e9344d4b6ea147c543684f96a3`).
+1.5.28 (SHA256 `ac7c7ffdd49aad6a38cf7c71177782c29d2e8d6d7c7508951ba8674cca3dfb16`).
 A host on an older release can self-qualify it from any listed stable upstream release
 (forward provenance, AGYROLL PROVFWD); a host far behind may need several calls, each
 bounded by a per-call download budget and a daily cap.

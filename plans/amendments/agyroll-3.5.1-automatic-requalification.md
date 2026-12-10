@@ -52,6 +52,7 @@ updates continue.
 
 ## Shipped evidence status
 
-Pending for agy 1.5.28. Completion ended before admission observation, so
-there is no complete v2 series to publish under §4. The existing 1.5.3
-catalog row and record retain their historical QCI.
+The agy 1.5.28 Linux x64 image passed completion, cancellation and owner
+loss on Carbon High. The [v2 record](../evidence/agy-1.5.28-linux-x64-qualification.json)
+carries the measured image, help and QCI. The 1.5.3 image leaves the admitted
+catalog. Its historical record remains available.

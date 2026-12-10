@@ -11,7 +11,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 - Antigravity qualification preregisters Gemini Carbon High or an advertised
   Gemini Neon High fallback and checks the exact model used by every operation.
   Local qualification reads and writes use the validator's qualification
-  contract identity. Shipped agy v2 qualification evidence is pending.
+  contract identity. The built-in Linux x64 catalog now admits agy 1.5.28,
+  qualified on Carbon High. The 1.5.3 image leaves the built-in catalog.
 
 ## [0.7.61] - 2026-12-10
 

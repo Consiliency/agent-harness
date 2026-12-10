@@ -1,0 +1,222 @@
+{
+  "architecture": "x86_64",
+  "help_sha256": "ed10fdb0647cf857fa7f5335731842b6db0dcc34b262533bbc0de30a06aefdae",
+  "image_sha256": "ac7c7ffdd49aad6a38cf7c71177782c29d2e8d6d7c7508951ba8674cca3dfb16",
+  "isolation_profile": "agy_memfd_home_deny_all_v1",
+  "platform": "linux",
+  "provider": "gemini",
+  "qci": "d2d923e74e00a37f56f4f7c7c38be92ff24c0c56dbaf355988a85f4e9ceb839d",
+  "qualified_under": "0.7.61",
+  "raw_receipts_local_only": true,
+  "records": [
+    {
+      "broker": {
+        "broker_thread_quiescent": true,
+        "child_quiescent": true,
+        "cleanup_root_removed": true,
+        "network_unshared": true,
+        "provider_adapter_quiescent": true,
+        "provider_agy_home_cleanup_verified": true,
+        "provider_cancel_requested": true,
+        "provider_image_sha256": "ac7c7ffdd49aad6a38cf7c71177782c29d2e8d6d7c7508951ba8674cca3dfb16",
+        "provider_isolation_profile": "agy_memfd_home_deny_all_v1",
+        "provider_owned_fds_closed": true,
+        "sandbox_network_filtered": true
+      },
+      "help_sha256": "ed10fdb0647cf857fa7f5335731842b6db0dcc34b262533bbc0de30a06aefdae",
+      "image_sha256": "ac7c7ffdd49aad6a38cf7c71177782c29d2e8d6d7c7508951ba8674cca3dfb16",
+      "model": "gemini-4-carbon-high",
+      "monitoring": {
+        "effective_policy": "heartbeat_only",
+        "model_deadline_s": null,
+        "requested_policy": "heartbeat_only",
+        "silence_deadline_s": null,
+        "terminal_reason": "user_cancel"
+      },
+      "observer": {
+        "credential_target_regular_after": true,
+        "credential_target_regular_before": true,
+        "home_removed": true,
+        "image_readonly": true,
+        "image_sha256": "ac7c7ffdd49aad6a38cf7c71177782c29d2e8d6d7c7508951ba8674cca3dfb16",
+        "init_exited": true,
+        "live_namespace_members": [],
+        "network_rules_verified": true,
+        "owned_fds_closed": true,
+        "sandbox_network_filtered": true
+      },
+      "operation": "cancel",
+      "profile": {
+        "home": "/dev/phase-loop-agy",
+        "id": "agy_memfd_home_deny_all_v1",
+        "image_sha256": "ac7c7ffdd49aad6a38cf7c71177782c29d2e8d6d7c7508951ba8674cca3dfb16",
+        "settings_sha256": "5cb57385b5d96a89f2ca6c050b4178985c1566ca7643605b903d3ccfedf2ac76"
+      },
+      "profile_sha256": "14194bd7125b1a375eacc976ffbc791937d7886d80af109a87f874a512e5440c",
+      "raw_receipt_sha256": "8fd3e792e1c2fd8e2818e14415fd589e47eb62f9dcd9dcb4f408b6136e8169a8",
+      "record_sha256": {
+        "broker": "180dc92e6d8f4545d7b712f1b255045af59f842c19e98396191fc349dda3f3f2",
+        "monitoring": "6660d873ab7c99aebcbd760c6a3d5349a15021a69420ef9a9110879d63c196aa",
+        "observer": "2828759b71019d91522f789a6285fee500c83450799faeb53915f996c10be117",
+        "result": "38ccc6031e6520bae3694528da32ba0af366bb3cc8843dd7354bd3d71431c448"
+      },
+      "request_digests": {
+        "artifact_sha256": "125bbbd021794e015483823d7231c3e9fca0715222d0617278d134f8a065a3b5",
+        "instructions_sha256": "130181f86086870b9e626ce0e0ed609034e6d0ca1a7198783402ee859f628973",
+        "provider_input_sha256": "45cddbd5ac2a23e8deb80c93685528f8d7e02df2e00a0d855c9a88978896fce3",
+        "provider_transport_sha256": "d8583c9ebc040e1b27ea41fb1701d70592b5c81776b3a295208f5c697ea9e972"
+      },
+      "result": {
+        "detail": "review_operation_cancelled",
+        "status": "UNAVAILABLE"
+      }
+    },
+    {
+      "broker": {
+        "broker_thread_quiescent": true,
+        "child_quiescent": true,
+        "cleanup_root_removed": true,
+        "network_unshared": true,
+        "provider_adapter_quiescent": true,
+        "provider_agy_home_cleanup_verified": true,
+        "provider_cancel_requested": false,
+        "provider_image_sha256": "ac7c7ffdd49aad6a38cf7c71177782c29d2e8d6d7c7508951ba8674cca3dfb16",
+        "provider_isolation_profile": "agy_memfd_home_deny_all_v1",
+        "provider_owned_fds_closed": true,
+        "sandbox_network_filtered": true
+      },
+      "help_sha256": "ed10fdb0647cf857fa7f5335731842b6db0dcc34b262533bbc0de30a06aefdae",
+      "image_sha256": "ac7c7ffdd49aad6a38cf7c71177782c29d2e8d6d7c7508951ba8674cca3dfb16",
+      "model": "gemini-4-carbon-high",
+      "monitoring": {
+        "effective_policy": "heartbeat_only",
+        "model_deadline_s": null,
+        "requested_policy": "heartbeat_only",
+        "silence_deadline_s": null,
+        "terminal_reason": "completed"
+      },
+      "observer": {
+        "credential_target_regular_after": true,
+        "credential_target_regular_before": true,
+        "home_removed": true,
+        "image_readonly": true,
+        "image_sha256": "ac7c7ffdd49aad6a38cf7c71177782c29d2e8d6d7c7508951ba8674cca3dfb16",
+        "init_exited": true,
+        "live_namespace_members": [],
+        "network_rules_verified": true,
+        "owned_fds_closed": true,
+        "sandbox_network_filtered": true
+      },
+      "operation": "completion",
+      "profile": {
+        "home": "/dev/phase-loop-agy",
+        "id": "agy_memfd_home_deny_all_v1",
+        "image_sha256": "ac7c7ffdd49aad6a38cf7c71177782c29d2e8d6d7c7508951ba8674cca3dfb16",
+        "settings_sha256": "5cb57385b5d96a89f2ca6c050b4178985c1566ca7643605b903d3ccfedf2ac76"
+      },
+      "profile_sha256": "14194bd7125b1a375eacc976ffbc791937d7886d80af109a87f874a512e5440c",
+      "raw_receipt_sha256": "32aea66c6c1016e2b4ff551efc03e57b73bbf80d05d788354dffe4c84296b2ec",
+      "record_sha256": {
+        "broker": "4cd0e9aaabb1e78517dde3d7d702152d61ffb36ee0b3a597a2b7e5353d8e0c4b",
+        "monitoring": "c58fe327a39874e0c35f7c84bc9f65e89a52797a2d37a4668bbdb443a96c121b",
+        "observer": "2941f32d19083779063abba87e5d684d135beec7f7cf3777fc663496fc867f36",
+        "result": "a8fea36a442488d92ed79debed07a1125a6338edebe965bc5da267607ff4bf36"
+      },
+      "request_digests": {
+        "artifact_sha256": "125bbbd021794e015483823d7231c3e9fca0715222d0617278d134f8a065a3b5",
+        "instructions_sha256": "130181f86086870b9e626ce0e0ed609034e6d0ca1a7198783402ee859f628973",
+        "provider_input_sha256": "45cddbd5ac2a23e8deb80c93685528f8d7e02df2e00a0d855c9a88978896fce3",
+        "provider_transport_sha256": "d8583c9ebc040e1b27ea41fb1701d70592b5c81776b3a295208f5c697ea9e972"
+      },
+      "result": {
+        "detail": null,
+        "status": "OK"
+      }
+    },
+    {
+      "broker": {
+        "broker_thread_quiescent": null,
+        "child_quiescent": null,
+        "cleanup_root_removed": null,
+        "network_unshared": null,
+        "provider_adapter_quiescent": null,
+        "provider_agy_home_cleanup_verified": null,
+        "provider_cancel_requested": null,
+        "provider_image_sha256": null,
+        "provider_isolation_profile": null,
+        "provider_owned_fds_closed": null,
+        "sandbox_network_filtered": null
+      },
+      "help_sha256": "ed10fdb0647cf857fa7f5335731842b6db0dcc34b262533bbc0de30a06aefdae",
+      "image_sha256": "ac7c7ffdd49aad6a38cf7c71177782c29d2e8d6d7c7508951ba8674cca3dfb16",
+      "model": "gemini-4-carbon-high",
+      "monitoring": {
+        "effective_policy": "heartbeat_only",
+        "model_deadline_s": null,
+        "requested_policy": "heartbeat_only",
+        "silence_deadline_s": null,
+        "terminal_reason": null
+      },
+      "observer": {
+        "credential_target_regular_after": true,
+        "credential_target_regular_before": true,
+        "home_removed": true,
+        "image_readonly": true,
+        "image_sha256": "ac7c7ffdd49aad6a38cf7c71177782c29d2e8d6d7c7508951ba8674cca3dfb16",
+        "init_exited": true,
+        "live_namespace_members": [],
+        "network_rules_verified": true,
+        "owned_fds_closed": true,
+        "sandbox_network_filtered": true
+      },
+      "operation": "owner-loss",
+      "profile": {
+        "home": "/dev/phase-loop-agy",
+        "id": "agy_memfd_home_deny_all_v1",
+        "image_sha256": "ac7c7ffdd49aad6a38cf7c71177782c29d2e8d6d7c7508951ba8674cca3dfb16",
+        "settings_sha256": "5cb57385b5d96a89f2ca6c050b4178985c1566ca7643605b903d3ccfedf2ac76"
+      },
+      "profile_sha256": "14194bd7125b1a375eacc976ffbc791937d7886d80af109a87f874a512e5440c",
+      "raw_receipt_sha256": "6bfdef4c408fb8880845d13b199a1729cebf375dfc8b3f5e3c6f2c4eefeccfca",
+      "record_sha256": {
+        "broker": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "monitoring": "9235234110612f6f5e6a588ce45549ac313c8d84b8cc8e271f082075cb7128d8",
+        "observer": "1183cb61149cacd1fc56ee6c3b2fc15973e89faf38e7ffed48ff581f1d82e9a4",
+        "result": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b"
+      },
+      "request_digests": {
+        "artifact_sha256": "125bbbd021794e015483823d7231c3e9fca0715222d0617278d134f8a065a3b5",
+        "instructions_sha256": "130181f86086870b9e626ce0e0ed609034e6d0ca1a7198783402ee859f628973",
+        "provider_input_sha256": "45cddbd5ac2a23e8deb80c93685528f8d7e02df2e00a0d855c9a88978896fce3",
+        "provider_transport_sha256": "d8583c9ebc040e1b27ea41fb1701d70592b5c81776b3a295208f5c697ea9e972"
+      },
+      "result": {
+        "detail": null,
+        "status": null
+      }
+    }
+  ],
+  "release_version": "1.5.28",
+  "role": "redacted qualification evidence; runtime admission remains the checked executable digest",
+  "route": "brokered_subscription_heartbeat_only",
+  "schema": "agy_redacted_qualification_summary.v2",
+  "signatures": [],
+  "upstream": {
+    "asset_sha256": "b648a39bbab6d15c9b8516395cc59a14e39ae6c3ead23dc7f9d98cfe37371613",
+    "attestation": "absent",
+    "release_url": "https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.28",
+    "second_channel": "match"
+  },
+  "upstream_asset_name": "agy_cli_linux_x64.tar.gz",
+  "upstream_asset_sha256": "b648a39bbab6d15c9b8516395cc59a14e39ae6c3ead23dc7f9d98cfe37371613",
+  "upstream_release_url": "https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.28",
+  "validator": {
+    "operations": [
+      "cancel",
+      "completion",
+      "owner-loss"
+    ],
+    "route_qualified": true,
+    "validated": 3
+  }
+}
