@@ -1231,6 +1231,12 @@ class _ScratchProvisioningCoordinator(lo.FakeOpenShellCoordinator):
         "other_writable": (0, 0o757, False),
         "symlink": (0, 0o755, True),
     }
+    _SCRATCH_REFUSAL = lo.UploadResult(
+        "confirmed_empty",
+        "sandbox_launch_seed_refused",
+        seed_reason="scratch_unprovisioned",
+        rollback_cause="scratch_unprovisioned",
+    )
 
     def __init__(self, *, bad_path: str, fault_kind: str, **kwargs: object) -> None:
         super().__init__(**kwargs)
@@ -1263,14 +1269,8 @@ class _ScratchProvisioningCoordinator(lo.FakeOpenShellCoordinator):
     def upload_staged(self, **kwargs: object) -> lo.UploadResult:
         failure = self._validate_remote_ancestors()
         if failure is not None:
-            self.upload_calls += 1
             self.provisioning_failures.append(failure)
-            return lo.UploadResult(
-                "confirmed_empty",
-                "sandbox_launch_seed_refused",
-                seed_reason="scratch_unprovisioned",
-                rollback_cause="scratch_unprovisioned",
-            )
+        self.upload_fault = self._SCRATCH_REFUSAL if failure is not None else None
         return super().upload_staged(**kwargs)
 
 

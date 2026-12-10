@@ -1183,12 +1183,12 @@ class TestCrashBetweenMergeAndLedgerWrite:
 
 
 # ---------------------------------------------------------------------------
-# P4-CR-1: Live-default _live_reverify reads real StateSnapshot failure signals
+# P4-CR-1: Live-default _live_reverify direct verification & fail-closed guards
 #
-# These tests call _live_reverify directly — no _reverify_fn stub — and patch
-# runner.run_loop to return a pre-built StateSnapshot.  Each failure-case test
-# MUST fail against the pre-fix code (which always returned True because it
-# read the absent `terminal_status` field via getattr → always None).
+# These tests call _live_reverify directly (no _reverify_fn stub) to verify the
+# fail-closed empty-workspace path and a real passing verification command; the
+# end-to-end downstream merge-halt smoke test below exercises run_train with
+# the live _live_reverify and a patched runner.run_loop.
 
 
 def _make_state_snapshot(**kw) -> StateSnapshot:
@@ -1207,13 +1207,14 @@ class TestLiveReverifySignals:
     After the false-green-killer fix, _live_reverify no longer delegates to
     run_loop.  It runs the downstream plan's ## Verification commands directly
     via run_verification.  These tests guard the live-default reverify path:
-    failure-case tests return False via the fail-closed mechanism (no valid
-    workspace state → exception → False); pass-case tests use a real workspace
-    with a passing verification command.
+    the empty-workspace fail-closed case returns False when reconcile raises,
+    the passing-plan case runs a real exit-zero verification command and
+    returns True, and the downstream merge-halt test confirms False halts the
+    train merge.
 
-    Pre-fix behavior: each failure-case test returned True (run_loop + manual
-    closeout = bare break no-op); each pass-case returned True (also no-op,
-    but for wrong reason — merged pin was never checked).
+    Pre-fix behavior: the fail-closed case returned True (run_loop + manual
+    closeout = bare break no-op); the passing-plan case also returned True for
+    the wrong reason (merged pin was never checked).
     """
 
     def test_blocked_closeout_returns_false(self, tmp_path):

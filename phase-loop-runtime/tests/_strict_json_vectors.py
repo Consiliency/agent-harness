@@ -31,5 +31,9 @@ def assert_loads_strict_accepts_escaped_brackets(
 ) -> None:
     raw = '{"text": "' + (bracket * 200) + f'", "n": {expected_number}}}'
     parsed = mod._loads_strict(raw)
-    assert parsed["n"] == expected_number
-    assert len(parsed["text"]) == 200
+    assert parsed["n"] == expected_number, (
+        f"{mod}: expected parsed['n'] == {expected_number!r}, got {parsed['n']!r}"
+    )
+    assert len(parsed["text"]) == 200, (
+        f"{mod}: expected len(parsed['text']) == 200, got {len(parsed['text'])}"
+    )

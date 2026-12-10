@@ -143,10 +143,6 @@ def _push_success(repo: Path, remote: str, push_ref: str) -> int:
     return 0
 
 
-def _push_rejected(repo: Path, remote: str, push_ref: str) -> int:
-    return 1
-
-
 # ---------------------------------------------------------------------------
 # Unit tests: _is_secret_path helper
 # ---------------------------------------------------------------------------
