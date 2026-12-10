@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 from dataclasses import asdict, dataclass
 import hashlib
 import inspect
@@ -44,6 +45,16 @@ def _review_stage_contract() -> dict[str, object]:
     """Bind the probe entry points and their module-local helpers, including nested calls."""
     from . import review_stage
 
+    module_source = _source(review_stage)
+    try:
+        statements = ast.parse(module_source).body
+    except SyntaxError as exc:
+        raise ExecutableDependencyError("boundary_probe_source_unavailable") from exc
+    definitions = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    top_level = [
+        ast.get_source_segment(module_source, statement)
+        for statement in statements if not isinstance(statement, definitions)
+    ]
     namespace = vars(review_stage)
     pending = [
         "stage_review_tree", "remove_review_stage", "falsifier_distribution_available",
@@ -54,15 +65,20 @@ def _review_stage_contract() -> dict[str, object]:
         name = pending.pop()
         if name in sources:
             continue
+        if name not in namespace:
+            raise ExecutableDependencyError("boundary_probe_source_unavailable", name)
         function = inspect.unwrap(namespace[name])
         sources[name] = _source(function)
         for referenced in set(_code_names(function.__code__)):
             helper = inspect.unwrap(namespace.get(referenced))
+            # Bind external imports and aliases through their calling module's source.
+            # Their implementations belong to the standard library or dependencies.
             if isinstance(helper, FunctionType) and helper.__globals__ is namespace:
                 pending.append(referenced)
     # The falsifier layout already binds the interpreter flags and system roots.
     return {
         "sources": sources,
+        "top_level": top_level,
         "clone_depth": review_stage.CLONE_DEPTH,
         "stage_prefix": review_stage.REVIEW_STAGE_DIR_PREFIX,
     }
@@ -73,11 +89,11 @@ def probe_contract_identity() -> str:
     from . import seat_isolation_probe, seat_jail_qualification as qualification, seat_profile_grok
     return _digest({
         "schema": "org.agent-harness.seat-isolation-probe.v1",
+        "review_stage": _review_stage_contract(),
         "layout": _falsifier_layout(),
         "source": [_source(module) for module in (
             qualification, seat_isolation_probe, sandbox_egress, seat_egress_proxy, seat_profile_grok,
         )],
-        "review_stage": _review_stage_contract(),
         "sentinel": qualification._SENTINEL_SOURCE,
         "probe": qualification._PROBE_SOURCE,
         "network_setup": _source(seat_isolation_probe._probe_network),

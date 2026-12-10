@@ -795,3 +795,39 @@ def test_review_stage_runner_or_transitive_helper_changes_boundary_key(monkeypat
     before = verify()
     monkeypatch.setattr(inspect, "getsource", edited)
     assert verify().boundary.digest != before.boundary.digest
+
+
+@pytest.mark.parametrize(("original", "replacement"), [
+    ('_HOST_HELPER_PATH = os.environ.get("PATH", os.defpath)', '_HOST_HELPER_PATH = "/usr/bin"'),
+    ("import subprocess\n", "from fixture import subprocess\n"),
+])
+def test_review_stage_module_binding_source_changes_boundary_key(monkeypatch, original, replacement):
+    from phase_loop_runtime import review_stage
+
+    def verify():
+        return boundary_for_launch(profile_for("claude"), variant="tui", projection=None)
+
+    getsource = inspect.getsource
+
+    def edited(value):
+        source = getsource(value)
+        if value is review_stage:
+            assert original in source
+            return source.replace(original, replacement, 1)
+        return source
+
+    before = verify()
+    monkeypatch.setattr(inspect, "getsource", edited)
+    assert verify().boundary.digest != before.boundary.digest
+
+
+def test_missing_review_stage_entry_point_refuses_before_pass_lookup(monkeypatch):
+    from phase_loop_runtime import review_stage, seat_isolation_pass
+
+    monkeypatch.delattr(review_stage, "stage_review_tree")
+    monkeypatch.setattr(seat_isolation_pass, "read_pass", lambda _: pytest.fail("pass lookup"))
+    with pytest.raises(ExecutableDependencyError, match="boundary_probe_source_unavailable"):
+        ensure_boundary_pass(
+            lambda: boundary_for_launch(profile_for("claude"), variant="tui", projection=None),
+            qualify=lambda _: pytest.fail("probe"),
+        )
