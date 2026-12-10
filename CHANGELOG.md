@@ -6,6 +6,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+### Fixed
+
+- Thin OpenShell Pi profiles can set `guest_workdir` to `/sandbox` on VM
+  gateways where the sandbox user cannot write to `/work`. The default
+  remains `/work`.
+
 ## [0.7.60] - 2026-12-09
 
 ### Added

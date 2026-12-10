@@ -56,23 +56,25 @@ _SANDBOX_NAME = re.compile(r"pl-pi-[0-9a-f]{32}")
 # sandbox process is only a timer, including when a create finishes late.
 _RUN_PI = """\
 umask 077
+workdir=$1
+shift
 export HOME=/tmp/phase-loop-pi
 mkdir -p "$HOME"
-tar -xf /work/phase-loop-input.tar -C /work
-cd /work/repo
+tar -xf "$workdir/phase-loop-input.tar" -C "$workdir"
+cd "$workdir/repo"
 git init -q
 git add -f -A
 git -c user.name=PhaseLoop -c user.email=phase-loop@localhost commit -qm baseline --allow-empty
 baseline=$(git rev-parse HEAD)
-if "$@" > /work/phase-loop-result.txt; then
+if "$@" > "$workdir/phase-loop-result.txt"; then
     :
 else
     status=$?
-    cat /work/phase-loop-result.txt
+    cat "$workdir/phase-loop-result.txt"
     exit "$status"
 fi
 git add -A
-git diff --cached --binary --no-ext-diff --no-textconv --no-renames "$baseline" -- > /work/phase-loop.patch
+git diff --cached --binary --no-ext-diff --no-textconv --no-renames "$baseline" -- > "$workdir/phase-loop.patch"
 """
 
 
@@ -95,6 +97,7 @@ class _Gateway:
     toolkit_sandbox: Path
     pi_package_root: Path
     pi_agent_dir: Path
+    guest_workdir: str
 
 
 @dataclass
@@ -138,6 +141,7 @@ def _gateways(config_path: Path) -> Iterator[_Gateway]:
             toolkit = entry["toolkit_sandbox"]
             pi_package_root = entry["pi_package_root"]
             pi_agent_dir = entry["pi_agent_dir"]
+            guest_workdir = entry.get("guest_workdir", "/work")
             pi = entry.get("pi_argv", ["pi"])
             valid = (
                 type(limit) is int and limit > 0
@@ -152,18 +156,26 @@ def _gateways(config_path: Path) -> Iterator[_Gateway]:
             valid = False
         if not valid:
             raise _Refused("invalid OpenShell gateway settings")
+        if (
+            not isinstance(guest_workdir, str)
+            or not re.fullmatch(r"/[A-Za-z0-9._/-]+", guest_workdir)
+            or any(part in {"", ".", ".."} for part in guest_workdir[1:].split("/"))
+        ):
+            raise _Refused("guest_workdir must be a normalized absolute POSIX path")
+        policy_error = f"OpenShell policy must grant write access to {guest_workdir} and /tmp"
         policy_path = (config_path.parent / policy).resolve()
         try:
             policy_document = yaml.safe_load(policy_path.read_text(encoding="utf-8"))
             writable = policy_document["filesystem_policy"]["read_write"]
         except (KeyError, TypeError, yaml.YAMLError) as exc:
-            raise _Refused("OpenShell policy must grant write access to /work and /tmp") from exc
-        if not isinstance(writable, list) or not all(path in writable for path in ("/work", "/tmp")):
-            raise _Refused("OpenShell policy must grant write access to /work and /tmp")
+            raise _Refused(policy_error) from exc
+        if not isinstance(writable, list) or not all(path in writable for path in (guest_workdir, "/tmp")):
+            raise _Refused(policy_error)
         if policy_document.get("network_policies") != {}:
             raise _Refused("OpenShell Pi OAuth requires an empty network policy")
         yield _Gateway(profile, limit, image, policy_path, route, tuple(pi),
-                       *((config_path.parent / value).resolve() for value in (toolkit, pi_package_root, pi_agent_dir)))
+                       *((config_path.parent / value).resolve() for value in (toolkit, pi_package_root, pi_agent_dir)),
+                       guest_workdir=guest_workdir)
 
 
 def _configured_gateways() -> list[_Gateway]:
@@ -463,8 +475,9 @@ def _attempt(gateway: _Gateway, spec: LaunchSpec, repo: Path, prepare: Callable[
         if create.returncode:
             return LaunchResult(spec.command, 1, "OpenShell sandbox create failed")
         created = True
+        workdir = gateway.guest_workdir
         for source, destination in (
-            (bundle, "/work/phase-loop-input.tar"), (relay_archive, "/work/phase-loop-relay.tar"),
+            (bundle, f"{workdir}/phase-loop-input.tar"), (relay_archive, f"{workdir}/phase-loop-relay.tar"),
         ):
             uploaded = _cli(gateway, "upload", name, str(source), destination, "--no-git-ignore",
                             timeout=budget(_TRANSFER_TIMEOUT), cancelled=cancelled)
@@ -479,14 +492,14 @@ def _attempt(gateway: _Gateway, spec: LaunchSpec, repo: Path, prepare: Callable[
             if cancelled():
                 raise _Cancelled
 
-        argv = ["sh", "-eu", "-c", _RUN_PI, "phase-loop-pi", *gateway.pi_argv,
+        argv = ["sh", "-eu", "-c", _RUN_PI, "phase-loop-pi", workdir, *gateway.pi_argv,
                 "--print", "--no-session", "--no-extensions", *model_args,
-                "--thinking", spec.selected_effort or "off", "@/work/prompt.txt"]
+                "--thinking", spec.selected_effort or "off", f"@{workdir}/prompt.txt"]
         thin_pi_oauth.run(gateway, name, argv, relay_dir, seconds=budget(seconds),
                           env=_cli_env(), command=_command, check_cancel=check_cancel)
         for file in ("phase-loop-result.txt", "phase-loop.patch"):
             try:
-                downloaded = _cli(gateway, "download", name, f"/work/{file}", str(bundle.parent / file),
+                downloaded = _cli(gateway, "download", name, f"{workdir}/{file}", str(bundle.parent / file),
                                   timeout=budget(_TRANSFER_TIMEOUT), cancelled=cancelled)
             except subprocess.TimeoutExpired:
                 return LaunchResult(spec.command, 1, "OpenShell download timed out")

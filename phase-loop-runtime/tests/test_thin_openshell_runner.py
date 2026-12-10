@@ -93,9 +93,9 @@ elif args[0] == "upload":
     if scenario == "upload-error":
         sys.exit(1)
     _, name, archive, guest, option = args
-    assert guest in {"/work/phase-loop-input.tar", "/work/phase-loop-relay.tar"} and option == "--no-git-ignore"
+    assert Path(guest).name in {"phase-loop-input.tar", "phase-loop-relay.tar"} and option == "--no-git-ignore"
     shutil.copyfile(archive, root / name / Path(guest).name)
-    if guest == "/work/phase-loop-input.tar":
+    if Path(guest).name == "phase-loop-input.tar":
         with tarfile.open(archive) as tar:
             (root / "upload.json").write_text(json.dumps(tar.getnames()))
 elif args[0] == "exec":
@@ -113,10 +113,13 @@ elif args[0] == "exec":
         shutil.copyfile(os.environ["FAKE_PATCH"], root / name / "phase-loop.patch")
     else:
         tail = args[args.index("--") + 1:]
-        tail[3] = tail[3].replace("/work", str(root / name)).replace(
+        tail[3] = tail[3].replace(
             "/tmp/phase-loop-pi", str(root / name / "home"),
         )
-        tail[-1] = tail[-1].replace("/work", str(root / name))
+        workdir = args[args.index("--workdir") + 1]
+        assert tail[5] == workdir and tail[-1] == f"@{workdir}/prompt.txt"
+        tail[5] = str(root / name)
+        tail[-1] = f"@{root / name}/prompt.txt"
         sys.exit(subprocess.run(tail).returncode)
 elif args[0] == "download":
     _, name, guest, dest = args
@@ -184,7 +187,7 @@ def lane(tmp_path, monkeypatch):
 
         status = thin._cli(
             gateway, "exec", "-n", name, "--no-tty", "--no-login-shell", "--timeout", str(math.ceil(seconds)),
-            "--workdir", "/work", "--", *argv, timeout=seconds, cancelled=cancelled,
+            "--workdir", gateway.guest_workdir, "--", *argv, timeout=seconds, cancelled=cancelled,
         ).returncode
         if status:
             raise thin.thin_pi_oauth.RelayFailure("exit")
@@ -222,7 +225,20 @@ def lane(tmp_path, monkeypatch):
     )
 
 
-def test_v012_arguments_ttl_snapshot_stdin_and_patch_round_trip(lane):
+def _set_guest_workdir(lane, workdir, writable):
+    entries = json.loads(lane.cfg.read_text())
+    entries["ai-test"]["guest_workdir"] = workdir
+    lane.cfg.write_text(json.dumps(entries))
+    policy = yaml.safe_load(lane.policy.read_text())
+    policy["filesystem_policy"]["read_write"] = writable
+    lane.policy.write_text(yaml.safe_dump(policy))
+
+
+@pytest.mark.parametrize("configured_workdir", [None, "/sandbox"])
+def test_v012_arguments_ttl_snapshot_stdin_and_patch_round_trip(lane, configured_workdir):
+    workdir = configured_workdir or "/work"
+    if configured_workdir is not None:
+        _set_guest_workdir(lane, configured_workdir, [workdir, "/tmp"])
     before = time.time()
     saved_stdin = os.dup(0)
     read_fd, write_fd = os.pipe()
@@ -254,18 +270,35 @@ def test_v012_arguments_ttl_snapshot_stdin_and_patch_round_trip(lane):
         "--timeout", "60", "--create-retry-timeout", "10", "--", "sleep", "315",
     ]
     assert upload[:2] == ["upload", name] and Path(upload[2]).name == "input.tar"
-    assert upload[3:] == ["/work/phase-loop-input.tar", "--no-git-ignore"]
-    assert relay[:2] == ["upload", name] and relay[3:] == ["/work/phase-loop-relay.tar", "--no-git-ignore"]
-    assert execute[:9] == ["exec", "-n", name, "--no-tty", "--no-login-shell", "--timeout", "5", "--workdir", "/work"]
+    assert upload[3:] == [f"{workdir}/phase-loop-input.tar", "--no-git-ignore"]
+    assert relay[:2] == ["upload", name] and relay[3:] == [f"{workdir}/phase-loop-relay.tar", "--no-git-ignore"]
+    assert execute[:9] == ["exec", "-n", name, "--no-tty", "--no-login-shell", "--timeout", "5", "--workdir", workdir]
     assert execute[9:13] == ["--", "sh", "-eu", "-c"]
     assert execute[14:] == [
-        "phase-loop-pi", str(lane.helper), "--print", "--no-session", "--no-extensions", "--thinking", "medium", "@/work/prompt.txt",
+        "phase-loop-pi", workdir, str(lane.helper), "--print", "--no-session", "--no-extensions", "--thinking", "medium", f"@{workdir}/prompt.txt",
     ]
     for command, filename in ((output, "phase-loop-result.txt"), (patch, "phase-loop.patch")):
-        assert command[:3] == ["download", name, f"/work/{filename}"]
+        assert command[:3] == ["download", name, f"{workdir}/{filename}"]
         assert Path(command[3]).name == filename
     assert delete == ["delete", name]
     assert not lane.local_calls
+
+
+@pytest.mark.parametrize("workdir", [
+    None, 42, "", "sandbox", "/", "/sandbox/", "//sandbox", "/sandbox//lane",
+    "/sandbox/./lane", "/sandbox/../lane", "/sandbox/. ", "/sandbox\x00", "/sandbox\n",
+])
+def test_invalid_guest_workdir_is_refused(lane, workdir):
+    _set_guest_workdir(lane, workdir, [workdir, "/tmp"])
+    with pytest.raises(thin._Refused, match="guest_workdir"):
+        thin._configured_gateways()
+
+
+@pytest.mark.parametrize("writable", [["/work", "/tmp"], ["/sandbox"]])
+def test_policy_requires_guest_workdir_and_tmp(lane, writable):
+    _set_guest_workdir(lane, "/sandbox", writable)
+    with pytest.raises(thin._Refused, match="write access to /sandbox and /tmp"):
+        thin._configured_gateways()
 
 
 def test_placement_uses_order_and_all_capacity_pages(lane):
