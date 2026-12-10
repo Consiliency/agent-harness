@@ -5246,6 +5246,8 @@ def probe_capability(
     evidence_root: Path,
     agy_executable: str = "agy",
     namespace: AgyCanaryNamespace | None = None,
+    cancel_event=None,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """Run every isolated agy capability action through the production namespace wrapper.
 
@@ -5262,7 +5264,7 @@ def probe_capability(
     root, root_fd = _validate_private_root(evidence_root)
     try:
         runtime.revalidate()
-        _admit_canary_runtime(runtime)
+        _admit_canary_runtime(runtime, cancel_event=cancel_event, deadline=deadline)
         version_proc = subprocess.run([str(runtime.source), "--version"], capture_output=True, text=True, timeout=15, check=False, env=outer_env)
         runtime.revalidate()
         help_proc = subprocess.run([str(runtime.source), "--help"], capture_output=True, text=True, timeout=15, check=False, env=outer_env)
@@ -8029,6 +8031,7 @@ def prepare_canary(
     *, evidence_root: Path, settings_path: Path, seat_key: str, auth_paths: tuple[Path, ...] = (),
     agent_harness_repo: Path, handoff_commit: str, customization_home: Path,
     project_dir: Path, source_env: dict[str, str] | None = None,
+    cancel_event=None, deadline: float | None = None,
 ) -> dict[str, Any]:
     """Bind cleanup lineage and a positively complete capability probe before launch."""
     root, root_fd = _validate_private_root(evidence_root)
@@ -8069,7 +8072,9 @@ def prepare_canary(
         )
         _validate_release_identity(release)
         _validate_installed_wheel_binding(installation=installation, release=release)
-        _admit_canary_runtime(_sealed_agy_runtime(probe["agy_runtime"]))
+        _admit_canary_runtime(
+            _sealed_agy_runtime(probe["agy_runtime"]), cancel_event=cancel_event, deadline=deadline,
+        )
         capture = AgyCanaryCapture(root, root_fd)
         ledger = create_capture(
             capture=capture,

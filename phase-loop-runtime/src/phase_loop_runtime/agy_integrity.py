@@ -127,28 +127,33 @@ def _admit_exact_subject(image, source: Path, *, evidence, context, cancel_event
     expected_sha256 = image.sha256
     cancel = _QualificationCancellation((cancel_event, _BOARD_CANCEL.get()), deadline)
     with ExitStack() as stack:
-        reserved = False
-
-        def require_start_allowed():
+        def require_probe_allowed():
             if cancel.is_set():
                 raise AgyImageUnqualified("agy_image_unqualified", reason="qualification_cancelled")
-            if lookup_only:
-                raise AgyImageUnqualified("agy_image_unqualified", reason="qualification_requires_preflight")
             refuse_unwired_dependency_route("Gemini executor/canary image admission")
 
-        def before_start():
-            nonlocal reserved
-            require_start_allowed()
+        def require_start_allowed():
+            require_probe_allowed()
+            if lookup_only:
+                raise AgyImageUnqualified("agy_image_unqualified", reason="qualification_requires_preflight")
+
+        def reserve(item, units):
             ledger = seat_window_supply.active_ledger()
-            if ledger is not None and not reserved:
-                ledger.reserve("agy_first_use", 3)
-                ledger.reserve("agy_cold_help", 1)
-                stack.enter_context(seat_window_supply.item_scope("agy_first_use", prepaid=4))
-                reserved = True
+            if ledger is not None:
+                ledger.reserve(item, units)
+                stack.enter_context(seat_window_supply.item_scope(item, prepaid=units))
+
+        def before_help():
+            require_probe_allowed()
+            reserve("agy_cold_help", 1)
+
+        def before_qualify():
+            require_start_allowed()
+            reserve("agy_first_use", 3)
 
         def help_measure(subject, env, profile):
             return agy_qualification.measure_help(
-                subject, env, profile, cancel_event=cancel, before_start=before_start,
+                subject, env, profile, cancel_event=cancel, before_start=before_help,
             )
 
         try:
@@ -165,7 +170,7 @@ def _admit_exact_subject(image, source: Path, *, evidence, context, cancel_event
         try:
             admission = agy_qualification.admit_exact_subject(
                 env, image, source, require_start_allowed=require_start_allowed,
-                before_start=before_start, help_measure=help_measure,
+                before_start=before_qualify, help_measure=help_measure,
                 cancel_event=cancel, transport=agy_provenance._Transport(connection=cancel.connection),
             )
         except (AgyImageUnqualified, ExecutableDependencyError, EgressUnavailable,

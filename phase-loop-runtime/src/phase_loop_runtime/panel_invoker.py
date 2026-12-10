@@ -28954,8 +28954,8 @@ def invoke_board(
                     with (seat_window_supply.ledger_scope(ledger) if ledger is not None
                           else contextlib.nullcontext()):
                         warm_capture_runtime(agy_canary_capture, cancel_event=cancel_event)
-                except AgyImageUnqualified as exc:
-                    return review_refusal(f"{exc}: {exc.reason}" if exc.reason else str(exc))
+                except AgyImageUnqualified:
+                    return review_refusal(_HarnessCode("agy_image_unqualified"))
                 except _WindowRefused as exc:
                     return review_refusal(str(exc))
             # Claim the review lease HERE, immediately after independent revalidation and

@@ -331,10 +331,10 @@ workflow. Auto-merge and lag enforcement stay off until ACTIVATE confirms them.
 
 - `phase-loop agy-qualification status` prints this host's store state, its entry types,
   whether self-qualification is enabled, and the runtime identity.
-- `phase-loop agy-qualification run` warms review, executor, and canary admission
-  for the resolved image and invoking account. Canary uses the invoking OS account's
-  credentials and fixed install locations. Dotfiles bootstrap installs verified
-  images and leaves qualification to runtime admission. A failed qualification
-  refuses launch while leaving the verified image installed.
+- `phase-loop agy-qualification run` warms admission for the resolved image and
+  invoking account. Canary uses the invoking OS account's credentials and benefits
+  when its fixed-location image has the same digest. Dotfiles bootstrap installs
+  verified images and leaves qualification to runtime admission. A failed
+  qualification refuses launch while leaving the verified image installed.
 - `phase-loop agy-qualification clear [--all]` removes failed entries, or every entry;
   `--all` also removes intake receipts.

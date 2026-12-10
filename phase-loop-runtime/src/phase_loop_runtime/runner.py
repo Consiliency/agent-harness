@@ -1516,6 +1516,7 @@ def run_loop(
     allow_unowned_reason: str | None = None,
     run_mode: str = "autonomous",
     jevdrill_adapter: object | None = None,
+    cancel_event=None,
 ) -> tuple[StateSnapshot, list[LaunchResult]]:
     if jevdrill_adapter is not None and (parallel_dispatch or phase_scheduler_mode != "off"):
         raise ValueError("JEV Drill integration requires serial phase dispatch")
@@ -3899,7 +3900,8 @@ def run_loop(
                                  if spec.launch_timeout_seconds is not None else None)
                 try:
                     trusted_command(
-                        spec.command, deadline=qualify_until, lookup_only=lease_authority is not None,
+                        spec.command, cancel_event=cancel_event, deadline=qualify_until,
+                        lookup_only=lease_authority is not None,
                     )
                 except AgyImageUnqualified as exc:
                     detail = f"{exc}: {exc.reason}" if exc.reason else str(exc)
