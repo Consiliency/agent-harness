@@ -34,12 +34,12 @@ def _falsifier_layout() -> str:
 
 def probe_contract_identity() -> str:
     """Bind the source of the probes, verdicts, and enforcement they exercise."""
-    from . import seat_isolation_probe, seat_jail_qualification as qualification, seat_profile_grok
+    from . import review_stage, seat_isolation_probe, seat_jail_qualification as qualification, seat_profile_grok
     return _digest({
         "schema": "org.agent-harness.seat-isolation-probe.v1",
         "layout": _falsifier_layout(),
         "source": [_source(module) for module in (
-            qualification, seat_isolation_probe, sandbox_egress, seat_egress_proxy, seat_profile_grok,
+            qualification, seat_isolation_probe, review_stage, sandbox_egress, seat_egress_proxy, seat_profile_grok,
         )],
         "sentinel": qualification._SENTINEL_SOURCE,
         "probe": qualification._PROBE_SOURCE,

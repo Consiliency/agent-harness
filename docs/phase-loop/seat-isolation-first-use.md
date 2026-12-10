@@ -10,7 +10,7 @@ Lane 2 jail work for Consiliency/agent-harness#2622.
 | Seat-window controls and board measurements | Window qualification runs first use before leasing a seat ID. Controls also reach the common jailed spawn. Board measurements attest the boundary from their jail. R8 checks the boundary on the designated host and keeps the exact projection and runtime digests as provenance. |
 | Resumed or refreshed jailed seats, including Claude login proof | The common spawn checks each concrete jail. A refreshed subject is admitted and can reuse an equivalent isolation boundary. |
 | `panel_invoker._legacy_seat_route_for_spawn` | Default dispatch uses the production route. The legacy pass seam remains available to explicit injected callers. |
-| Codex and Grok key builders in `seat_jail_qualification.qualify` | Explicit historical receipt paths still construct their legacy keys. The isolation driver supplies the held projection and uses the reducer with legacy recording disabled. |
+| Codex and Grok key builders in `seat_jail_qualification.qualify` | Explicit historical receipt paths still construct their legacy keys. The boundary driver in `seat_isolation_probe` supplies the held projection to the D8 launcher and records boundary evidence. |
 | `seat_admission` doctor and seat-window status | Re-derive the boundary to read the corresponding pass. Inventory does not start first use. Offline doctor reports measurements it cannot establish. |
 | `phase-loop seat-sandbox qualify` | Uses the same preflight and prints the boundary, projection and evidence digests. |
 | Grok tool-surface measurement | Qualifies before leasing a seat ID, then checks the pass for the prepared jail at L8. The final spawn checks the held boundary again. |

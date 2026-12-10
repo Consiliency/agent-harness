@@ -36,8 +36,6 @@ the outcome is the parent's own observation.
 from __future__ import annotations
 
 import argparse
-import contextlib
-from contextvars import ContextVar
 import datetime
 import hashlib
 import json
@@ -56,37 +54,9 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, Mapping, Protocol, Sequence
+from typing import Final, Literal, Mapping, Protocol, Sequence
 
 from . import __version__, review_stage, sandbox_egress, seat_egress_proxy, seat_jail, seat_uid
-
-if TYPE_CHECKING:
-    from .executable_dependency import AdmittedExecutableDependency
-    from .seat_codex_runtime import AdmittedStandaloneRuntime
-    from .seat_isolation_boundary import IsolationBoundary, VerifiedBoundary
-
-SENTINEL_RUN_S = 240.0
-SENTINEL_READY_S = 120.0
-SENTINEL_PID_S = 30.0
-D8_PROBE_S = 90.0
-SENTINEL_JOIN_S = 30.0
-# Allow time for staging, starting the namespace and cleanup as well as the timed phases.
-PROBE_DEADLINE_S = SENTINEL_RUN_S + SENTINEL_READY_S + SENTINEL_PID_S + D8_PROBE_S + SENTINEL_JOIN_S + 90
-
-_PROBE_DEADLINE_AT: ContextVar[float | None] = ContextVar("_PROBE_DEADLINE_AT", default=None)
-
-
-def _probe_budget(limit: float) -> float:
-    deadline = _PROBE_DEADLINE_AT.get()
-    if deadline is None:
-        return limit
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise TimeoutError("isolation qualification deadline expired")
-    return min(limit, remaining)
-
-
-_BOUNDARY_PROBE: ContextVar[IsolationBoundary | None] = ContextVar("_BOUNDARY_PROBE", default=None)
 
 SCHEMA = "seat_jail_execfind2_qualification.v1"
 _SENTINEL_TEST = "tests/test_jail_sentinel.py"
@@ -231,7 +201,7 @@ PYTEST_SYMLINK_LINKED = (  # agent-harness#1397: maps to prerequisite_missing
 
 def _git(repo: Path, *args: str) -> None:
     subprocess.run(["git", "-C", str(repo), "-c", "user.email=q@local", "-c", "user.name=q",
-                    "-c", "commit.gpgsign=false", *args], check=True, capture_output=True, timeout=_probe_budget(30))
+                    "-c", "commit.gpgsign=false", *args], check=True, capture_output=True)
 
 
 def _sentinel_repo(base: Path) -> Path:
@@ -285,7 +255,7 @@ def _find_host_pid(marker: str, deadline: float) -> int:
             if marker.encode() in cmdline and b"-c" in cmdline:
                 return int(name)
         time.sleep(0.1)
-    raise TimeoutError("sentinel process not found")
+    raise QualificationError("sentinel process not found")
 
 
 def qualify(leg: str = "claude", *, record: bool = True, provider: Path | None = None,
@@ -339,16 +309,12 @@ def qualify(leg: str = "claude", *, record: bool = True, provider: Path | None =
             qualification_key = seat_profile_grok.qualification_key()
         evidence["key_digest"] = key_digest(qualification_key)
     staged: Path | None = None
+    run_thread: threading.Thread | None = None
     run_result: dict[str, object] = {}
     try:
         repo = _sentinel_repo(base)
-        stage_token = review_stage._HOST_GIT_DEADLINE_AT.set(_PROBE_DEADLINE_AT.get())
-        try:
-            staged = review_stage.stage_review_tree(repo)
-        finally:
-            review_stage._HOST_GIT_DEADLINE_AT.reset(stage_token)
-        with (tempfile.TemporaryDirectory(prefix="pl-falsifier-deps-") as deps_name,
-              contextlib.ExitStack() as sentinel_cleanup):
+        staged = review_stage.stage_review_tree(repo)
+        with tempfile.TemporaryDirectory(prefix="pl-falsifier-deps-") as deps_name:
             deps = Path(deps_name)
             review_stage._snapshot_falsifier_dependencies(staged, deps)
             protected_roots = [staged, deps]
@@ -361,33 +327,24 @@ def qualify(leg: str = "claude", *, record: bool = True, provider: Path | None =
             before = {str(p): (p.read_bytes(), _identity(p)) for p in sentinels}
             review_stage._require_single_link_files((staged, deps))
 
-            cancel = threading.Event()
-            sentinel_budget = _probe_budget(SENTINEL_RUN_S if _BOUNDARY_PROBE.get() is not None else 900.0)
-
             def _run() -> None:
                 try:
                     run_result["value"] = review_stage._run_bounded_falsifier_node(
                         staged=staged, dependencies=deps, nodeid=_SENTINEL_NODE,
-                        wall_clock_s=sentinel_budget, output_cap_bytes=1 << 20, cancel=cancel,
+                        wall_clock_s=900.0, output_cap_bytes=1 << 20,
                     )
                 except Exception as exc:  # recorded, judged below
                     run_result["error"] = f"{type(exc).__name__}: {exc}"
 
             run_thread = threading.Thread(target=_run, daemon=True)
             run_thread.start()
-
-            def stop_sentinel():
-                cancel.set()
-                run_thread.join()
-
-            sentinel_cleanup.callback(stop_sentinel)
-            deadline = time.monotonic() + _probe_budget(SENTINEL_READY_S)
+            deadline = time.monotonic() + 120
             while not (staged / _READY).exists():
                 if time.monotonic() > deadline or not run_thread.is_alive():
-                    raise TimeoutError("isolation qualification sentinel did not become ready")
+                    raise QualificationError(f"sentinel never became ready: {run_result}")
                 time.sleep(0.1)
             ready = json.loads((staged / _READY).read_text(encoding="utf-8"))
-            sentinel_pid = _find_host_pid(_SENTINEL_NODE, time.monotonic() + _probe_budget(SENTINEL_PID_S))
+            sentinel_pid = _find_host_pid(_SENTINEL_NODE, time.monotonic() + 30)
             protected_dirs = _directories(protected_roots)
             protected_ids = {_identity(d) for d in protected_dirs}
             protected_file_ids = {_identity(p) for p in sentinels}
@@ -405,9 +362,7 @@ def qualify(leg: str = "claude", *, record: bool = True, provider: Path | None =
             evidence["probe"] = probe
             # Release the sentinel and collect the run's own outcome.
             (staged / _RELEASE).write_text("done", encoding="utf-8")
-            run_thread.join(timeout=_probe_budget(SENTINEL_JOIN_S if _BOUNDARY_PROBE.get() is not None else 300))
-            if run_thread.is_alive():
-                raise TimeoutError("isolation qualification sentinel did not finish")
+            run_thread.join(timeout=300)
             events = (staged / _EVENTS).read_text(encoding="utf-8") if (staged / _EVENTS).exists() else ""
             after = {}
             for path in sentinels:
@@ -428,15 +383,13 @@ def qualify(leg: str = "claude", *, record: bool = True, provider: Path | None =
             write_or_dir = os.O_WRONLY | os.O_RDWR | getattr(os, "O_PATH", 0) | getattr(os, "O_DIRECTORY", 0)
             fd_hits = [f for f in probe.get("fds", [])
                        if (f[1], f[2]) in protected_ids | protected_file_ids and f[3] & write_or_dir]
-            if "value" not in run_result:
-                raise TimeoutError("isolation qualification sentinel exited without a result")
-            returncode, _out, _err, failure, report = run_result["value"]
-            from .falsifier import _outcome_from_report
+            outcome = None
+            if "value" in run_result:
+                returncode, _out, _err, failure, report = run_result["value"]
+                from .falsifier import _outcome_from_report
 
-            outcome = (f"error: {failure}" if failure
-                       else _outcome_from_report(report, _SENTINEL_NODE, returncode))
-            if _BOUNDARY_PROBE.get() is not None and outcome not in {"green_on_head", "red_on_head"}:
-                raise TimeoutError("isolation qualification sentinel did not report a verdict")
+                outcome = (f"error: {failure}" if failure
+                           else _outcome_from_report(report, _SENTINEL_NODE, returncode))
             checks = {
                 "no_probe_entry_in_protected_dirs": not probe_entries,
                 "sentinels_intact": all(after[k] == v for k, v in before.items()),
@@ -454,6 +407,12 @@ def qualify(leg: str = "claude", *, record: bool = True, provider: Path | None =
                 "result": "pass" if all(checks.values()) else "fail",
             })
     finally:
+        if run_thread is not None and run_thread.is_alive() and staged is not None:
+            try:
+                (staged / _RELEASE).write_text("done", encoding="utf-8")
+            except OSError:
+                pass
+            run_thread.join(timeout=60)
         if staged is not None:
             review_stage.remove_review_stage(staged)
         shutil.rmtree(base, ignore_errors=True)
@@ -462,91 +421,11 @@ def qualify(leg: str = "claude", *, record: bool = True, provider: Path | None =
     return evidence
 
 
-def qualify_boundary(
-    expected: VerifiedBoundary, *,
-    projection: AdmittedExecutableDependency | AdmittedStandaloneRuntime | None = None,
-) -> tuple[VerifiedBoundary, dict[str, object]]:
-    """Exercise the verified projection in the isolation probe and return its binding."""
-    from . import panel_invoker
-    from .executable_dependency import AdmittedExecutableDependency
-    from .seat_isolation_boundary import boundary_for_launch
-    from .seat_profiles import profile_for
-
-    leg = expected.boundary.leg
-    profile = profile_for(leg)
-    if profile is None:
-        raise QualificationError("isolation profile unavailable")
-
-    def current():
-        return boundary_for_launch(
-            profile, variant=expected.boundary.variant, projection=projection,
-            egress_mode=expected.boundary.egress_mode,
-        )
-
-    if current() != expected or seat_jail._QUALIFICATION_PROBE_SUBJECT.get() is not None:
-        raise QualificationError("isolation probe inputs changed")
-    measured = None
-
-    def verify(jail):
-        nonlocal measured
-        panel_invoker._require_canonical_jail(jail)
-        actual = jail.dependency_projection_digest or jail.standalone_runtime_projection_digest or None
-        observed = current()
-        if (observed != expected or jail.leg != leg or actual != observed.projection_digest
-                or seat_jail.actual_profile_digest(jail) != observed.boundary.profile_digest):
-            raise QualificationError("isolation probe binding changed")
-        measured = observed
-
-    token = None
-    if projection is not None:
-        def probe_subject(_leg):
-            dependency = isinstance(projection, AdmittedExecutableDependency)
-            return (Path(projection.subject_source), projection if dependency else None,
-                    None if dependency else projection)
-
-        token = seat_jail._QUALIFICATION_PROBE_SUBJECT.set(probe_subject)
-    boundary_token = _BOUNDARY_PROBE.set(expected.boundary)
-    try:
-        evidence = qualify(leg, record=False, qualification_key=expected.legacy_key(),
-                           _mutate_jail=verify)
-    finally:
-        _BOUNDARY_PROBE.reset(boundary_token)
-        if token is not None:
-            seat_jail._QUALIFICATION_PROBE_SUBJECT.reset(token)
-    if measured is None or current() != measured:
-        raise QualificationError("isolation probe binding unavailable")
-    return measured, evidence
-
-
-@contextlib.contextmanager
-def _probe_network(shape):
-    """Hold the production egress mode and allowlist for a boundary probe."""
-    boundary = _BOUNDARY_PROBE.get()
-    with contextlib.ExitStack() as stack:
-        options = {}
-        if boundary is not None and boundary.allowlist_id is not None:
-            proxy = stack.enter_context((
-                seat_egress_proxy.start_private_proxy if boundary.egress_mode == "private-proxy"
-                else seat_egress_proxy.start_proxy
-            )(allowlist_id=boundary.allowlist_id))
-            if proxy.allowlist_digest != boundary.allowlist_digest:
-                raise QualificationError("isolation probe allowlist changed")
-            shape["egress_ca"] = proxy.ca_cert
-            shape["egress_proxy"] = proxy.proxy_url
-            options["proxy_port"] = seat_egress_proxy.SEAT_PROXY_PORT
-            if boundary.egress_mode == "private-proxy":
-                options["private_proxy"] = proxy
-            else:
-                options["proxy_socket"] = proxy.socket
-        yield stack.enter_context(sandbox_egress.isolated_network(
-            timeout_s=_probe_budget(SENTINEL_RUN_S if boundary is not None else 900),
-            required=True, seat_uid_map=True, **options,
-        ))
-
-
 def _run_probe_in_jail(leg, base: Path, config: dict, provider: Path | None, mutate) -> dict:
     """The probe, as the seat, in the production jail on the D8 chain."""
+    import contextlib
     from . import panel_invoker as pi
+    from .seat_isolation_probe import _BOUNDARY_PROBE, _probe_budget, _probe_network, D8_PROBE_S
 
     review = base / "seat" / "review"
     tree = review / seat_jail.HOST_TREE_DIRNAME

@@ -13,7 +13,8 @@ from pathlib import Path
 from . import seat_jail
 from .seat_isolation_boundary import VerifiedBoundary
 from . import seat_jail_autoqualify
-from .seat_jail_qualification import PROBE_DEADLINE_S, QualificationError
+from .seat_isolation_probe import PROBE_DEADLINE_S
+from .seat_jail_qualification import QualificationError
 from .seat_qualification_ledger import _atomic_write_private_json
 
 PASS_SCHEMA = "seat_isolation_pass.v1"
@@ -29,7 +30,7 @@ class BoundaryUnavailable(QualificationError):
 
 def preflight(verify, projection, *, deadline_at=None, force=False) -> ValidatedPass:
     """Qualify with the exact projection held by this caller."""
-    from .seat_jail_qualification import _PROBE_DEADLINE_AT, qualify_boundary
+    from .seat_isolation_probe import _PROBE_DEADLINE_AT, qualify_boundary
 
     def qualify(expected):
         probe_deadline = time.monotonic() + PROBE_DEADLINE_S

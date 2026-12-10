@@ -10,7 +10,7 @@ import rfc8785
 
 from executable_dependency_test_support import directory_identity, file_identity, sha256
 from phase_loop_runtime import (
-    sandbox_egress, seat_egress_proxy, seat_jail, seat_jail_qualification, seat_resource_caps,
+    sandbox_egress, seat_egress_proxy, seat_isolation_probe, seat_jail, seat_jail_qualification, seat_resource_caps,
     seat_route, seat_subject, seat_uid,
 )
 from phase_loop_runtime.executable_dependency import ExecutableDependencyError
@@ -308,7 +308,7 @@ def test_network_probe_source_changes_boundary(monkeypatch):
 
     def updated_source(value):
         source = getsource(value)
-        return source + "\n# network implementation changed\n" if value is sandbox_egress else source
+        return source + "\n# network implementation changed\n" if value is seat_isolation_probe else source
 
     before = verify()
     monkeypatch.setattr(inspect, "getsource", updated_source)
@@ -365,21 +365,21 @@ def test_driver_checks_the_jail_it_exercised(monkeypatch):
     monkeypatch.setattr(panel_invoker, "_require_canonical_jail", lambda _: None)
     monkeypatch.setattr(seat_jail, "actual_profile_digest", lambda _: expected.boundary.profile_digest)
 
-    def qualify(*_args, **kwargs):
-        assert kwargs["record"] is False
-        kwargs["_mutate_jail"](jail)
+    def run_boundary_checks(leg, verify_jail):
+        assert leg == "claude"
+        verify_jail(jail)
         return {"result": "pass"}
 
-    monkeypatch.setattr(seat_jail_qualification, "qualify", qualify)
+    monkeypatch.setattr(seat_isolation_probe, "_run_boundary_checks", run_boundary_checks)
     # Only the driver implementation is substituted. The live boundary retains
     # the original probe contract throughout this measurement.
     from phase_loop_runtime import seat_isolation_boundary
 
     monkeypatch.setattr(seat_isolation_boundary, "probe_contract_identity", lambda: expected.boundary.probe_contract)
-    assert seat_jail_qualification.qualify_boundary(expected) == (expected, {"result": "pass"})
+    assert seat_isolation_probe.qualify_boundary(expected) == (expected, {"result": "pass"})
     jail.dependency_projection_digest = "unexpected"
     with pytest.raises(QualificationError, match="probe binding changed"):
-        seat_jail_qualification.qualify_boundary(expected)
+        seat_isolation_probe.qualify_boundary(expected)
 
 
 def test_owned_entry_points_share_boundary_across_release_and_probe_changes(tmp_path, monkeypatch):
@@ -406,7 +406,7 @@ def test_owned_entry_points_share_boundary_across_release_and_probe_changes(tmp_
         calls.append(live)
         return live, {"result": "pass"}
 
-    monkeypatch.setattr(seat_jail_qualification, "qualify_boundary", qualify)
+    monkeypatch.setattr(seat_isolation_probe, "qualify_boundary", qualify)
 
     def route():
         return seat_route.resolve(
@@ -615,7 +615,7 @@ def test_board_refuses_after_lock_wait_leaves_too_little_time(tmp_path, monkeypa
     monkeypatch.setattr(seat_jail, "seat_sandbox_capable", lambda: None)
     monkeypatch.setattr(seat_egress_proxy, "unavailable_code", lambda: None)
     verifier(monkeypatch, *release(tmp_path, "board"))
-    monkeypatch.setattr(seat_jail_qualification, "qualify_boundary",
+    monkeypatch.setattr(seat_isolation_probe, "qualify_boundary",
                         lambda *_a, **_k: pytest.fail("started a probe without its budget"))
     clock = 100.0
     monkeypatch.setattr(time, "monotonic", lambda: clock)
@@ -700,7 +700,7 @@ def test_warm_jail_launches_after_qualification_deadline(monkeypatch):
 
     live = boundary_for_launch(profile_for("claude"), variant="tui", projection=None)
     ensure_boundary_pass(lambda: live, qualify=lambda binding: (binding, {"result": "pass"}))
-    monkeypatch.setattr(seat_jail_qualification, "qualify_boundary",
+    monkeypatch.setattr(seat_isolation_probe, "qualify_boundary",
                         lambda *_a, **_k: pytest.fail("warm launch started a probe"))
     monkeypatch.setattr(panel_invoker, "_jail_boundary", lambda _: live)
     monkeypatch.setattr(panel_invoker, "_require_canonical_jail", lambda _: None)

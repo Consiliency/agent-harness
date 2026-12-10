@@ -14,6 +14,7 @@ codex_profile = _codex_profile
 
 from phase_loop_runtime import __version__
 from phase_loop_runtime import executable_dependency_startup as startup
+from phase_loop_runtime import seat_isolation_probe
 from phase_loop_runtime import seat_jail_qualification as qualification
 from phase_loop_runtime import seat_qualification_entry
 from phase_loop_runtime.executable_dependency_startup import (
@@ -1315,7 +1316,7 @@ def _stub_boundary_preflight(monkeypatch, projection_digest=None):
         calls.append(live.boundary.leg)
         return live, {"result": "pass"}
 
-    monkeypatch.setattr(qualification, "qualify_boundary", qualify)
+    monkeypatch.setattr(seat_isolation_probe, "qualify_boundary", qualify)
     return calls
 
 
@@ -1544,6 +1545,7 @@ def test_sentinel_cancelled_before_dependency_cleanup(tmp_path, monkeypatch):
     from threading import Event
 
     _patched_sentinel_run(tmp_path, monkeypatch)
+    monkeypatch.setattr(seat_isolation_probe, "_sentinel_repo", qualification._sentinel_repo)
     cancelled = Event()
 
     def sentinel(*, staged, dependencies, cancel, **kwargs):
@@ -1561,7 +1563,7 @@ def test_sentinel_cancelled_before_dependency_cleanup(tmp_path, monkeypatch):
     monkeypatch.setattr(qualification.review_stage, "_run_bounded_falsifier_node", sentinel)
     monkeypatch.setattr(qualification, "_run_probe_in_jail", probe)
     with pytest.raises(TimeoutError, match="fixture probe failed"):
-        qualification.qualify()
+        seat_isolation_probe._run_boundary_checks("claude", lambda _: None)
     assert cancelled.is_set()
 
 
