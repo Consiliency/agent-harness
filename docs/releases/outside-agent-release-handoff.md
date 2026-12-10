@@ -18,6 +18,37 @@ publication. The qualification host installs the released
 `phase-loop-runtime[agy-watch]`, since the job signs its App token with the extra's
 `cryptography`.
 
+## 0.7.61 release preparation
+
+Expected unpublished artifacts are `phase_loop_runtime-0.7.61-py3-none-any.whl`
+and `phase_loop_runtime-0.7.61.tar.gz`. The runtime requires Python 3.12 or newer.
+The lock is unchanged apart from the package version.
+
+Changes since `v0.7.60`:
+
+- Consiliency/agent-harness#2610 adds Pi OAuth route-preference tests and stabilizes a teardown test.
+- Consiliency/agent-harness#2611 stabilizes launch, usage and PID-file tests.
+- Consiliency/agent-harness#2614 lets T3 Codex lanes use the mode granted at sign-in when current T3 builds omit per-provider `runtimeModes`.
+- Consiliency/agent-harness#2613 makes the thin OpenShell runner's `guest_workdir` configurable (default `/work`; set `/sandbox` on OpenShell VM gateways). Sandbox names fit OpenShell v0.1.12's 19-character limit. Profiles can specify an optional `pi_model`, and the runner checks model eligibility before provisioning.
+
+Supervised live smokes passed on the pre-release source on 2026-12-10 for
+Codex on T3, Pi with ChatGPT OAuth and Pi with Grok OAuth. Formal runtime
+qualification follows on the published 0.7.61.
+
+The qualification-input comparison uses the bumped release-prep tree and the
+`v0.7.60` tag. All 11 `JAIL_PROFILE_SOURCES` are identical.
+
+| Seat | Inputs that moved | Stable inputs |
+| --- | --- | --- |
+| Claude | Seat-window runtime digest and release identity. `sdk_proof_bindings` has 108 of 109 identical bindings. The sole changed file is `phase-loop-runtime/uv.lock` (package version line). | Production Claude jail profile digest. |
+| Gemini | Seat-window runtime digest and release identity. | Production Gemini jail profile digest, `seat_egress_proxy.py`, `seat_egress/proxy.mjs`, all 150 `agy_validator_v1` closure bindings and the seat QCI. |
+| Codex | Seat-window runtime digest and release identity. | Production Codex jail profile digest, `seat_egress_proxy.py` and `seat_egress/proxy.mjs`. |
+| Grok | Seat-window runtime digest and release identity. Live qualification remains disabled by default (`enabled=False`). | Production Grok jail profile digest, `grok_offline_preflight.py` and `seat_egress/proxy.mjs`. |
+
+The seat QCI remains
+`9124a4d288e04a365f8fa76d4669464bcaa2fc86ad208df9eb7fea80fa10469c`.
+`seat_launch_references.json` is byte-identical, with zero added, removed or modified entries.
+
 ## 0.7.60 release preparation
 
 Expected unpublished artifacts are `phase_loop_runtime-0.7.60-py3-none-any.whl`
