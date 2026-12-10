@@ -16,7 +16,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 - Admit explicit Gemini 4 Carbon review seats at low, medium and high effort
   while keeping validator v1 and the existing image qualification identity.
   The qualification worker uses Neon High independently of review defaults
-  (Consiliency/agent-harness#2619).
+  (Consiliency/agent-harness#2619). A Carbon environment preference is refused
+  for Gemini planning and implementation defaults and remains valid for reviews.
   Editing `panel_invoker.py` moves `seat_window.runtime_digest()` and
   `seat_window.release_identity()`.
 

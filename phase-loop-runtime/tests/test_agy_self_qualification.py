@@ -1027,7 +1027,8 @@ def test_an_in_process_worker_returns_to_the_callers_directory(world, monkeypatc
     monkeypatch.setattr(gh, "_CANDIDATE", None)
     from dataclasses import replace
 
-    from phase_loop_runtime.advisor_board import fixtures
+    from phase_loop_runtime import profiles
+    from phase_loop_runtime.advisor_board import composition, fixtures
 
     carbon = "gemini-4-carbon"  # model-id-source: simulated review default
     monkeypatch.setattr(fixtures, "DEFAULT_BOARD", replace(
@@ -1035,6 +1036,8 @@ def test_an_in_process_worker_returns_to_the_callers_directory(world, monkeypatc
         seats=tuple(replace(seat, model=carbon) if seat.harness == "gemini" else seat
                     for seat in fixtures.DEFAULT_BOARD.seats),
     ))
+    monkeypatch.setattr(profiles, "GEMINI_HEAVY_MODEL", carbon)
+    monkeypatch.setitem(composition._VENDOR_SEAT["gemini"], "model", carbon)
     monkeypatch.setenv("PHASE_LOOP_GEMINI_MODEL", carbon)
     saved = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
     before = os.getcwd()

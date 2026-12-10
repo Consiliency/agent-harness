@@ -162,12 +162,24 @@ def validate_gemini_base_model(value: str, *, source: str = "gemini_model") -> s
     return candidate
 
 
-def gemini_default_model(model: str, env=None) -> str:
+class GeminiReviewOnlyModelError(ValueError):
+    """The Gemini environment preference selected a review-only model."""
+
+    code = "gemini_preference_review_only"
+
+    def __init__(self):
+        super().__init__(f"{self.code}: PHASE_LOOP_GEMINI_MODEL selects Carbon, which is review-only")
+
+
+def gemini_default_model(model: str, env=None, *, review: bool = False) -> str:
     """Apply the local preference only at a Gemini default-selection boundary."""
     value = (os.environ if env is None else env).get("PHASE_LOOP_GEMINI_MODEL")
     if value is None:
         return model
-    return validate_gemini_base_model(value, source="PHASE_LOOP_GEMINI_MODEL")
+    preferred = validate_gemini_base_model(value, source="PHASE_LOOP_GEMINI_MODEL")
+    if not review and preferred == "gemini-4-carbon":  # model-id-source: review-only preference
+        raise GeminiReviewOnlyModelError()
+    return preferred
 
 
 def render_agy_model(model: str, effort: str | None = None) -> str:

@@ -17,8 +17,8 @@ from phase_loop_runtime.president_adapter import seat_for_rung
 CORPUS = Path(__file__).resolve().parent / "fixtures" / "agy_validator_corpus"
 OPERATIONS = ("completion", "cancel", "owner-loss")
 CARBON = "gemini-4-carbon"  # model-id-source: Carbon review seat
-NEON = "gemini-4-neon-medium"  # model-id-source: existing admitted NEON argv
-FLASH = "gemini-3.8-flash-medium"  # model-id-source: existing admitted Flash argv
+NEON = "gemini-4-neon"  # model-id-source: existing admitted NEON argv
+FLASH = "gemini-3.8-flash"  # model-id-source: existing admitted Flash argv
 ARGON_MEDIUM = "gemini-4-argon-medium"  # model-id-source: the corpus records' argv model
 
 
@@ -64,9 +64,17 @@ def test_carbon_records_refuse_unsupported_effort(operation, effort):
 
 
 @pytest.mark.parametrize("operation", OPERATIONS)
-@pytest.mark.parametrize("model", [NEON, ARGON_MEDIUM, FLASH])
-def test_existing_gemini_records_keep_their_verdict(operation, model):
-    q.validate_records(_with_argv_model(operation, model), **_expected())
+@pytest.mark.parametrize("model", [NEON, ARGON_MEDIUM.removesuffix("-medium"), FLASH])
+@pytest.mark.parametrize("effort", ["low", "medium", "high", "thinking"])
+def test_existing_gemini_records_keep_their_verdict(operation, model, effort):
+    q.validate_records(_with_argv_model(operation, f"{model}-{effort}"), **_expected())
+
+
+@pytest.mark.parametrize("operation", OPERATIONS)
+@pytest.mark.parametrize("model", ["gemini-4-neon-xhigh", "gemini-4-unknown-high"])
+def test_existing_unadmitted_models_still_refuse(operation, model):
+    with pytest.raises((ValueError, q.QualificationFailure)):
+        q.validate_records(_with_argv_model(operation, model), **_expected())
 
 
 def test_carbon_can_satisfy_the_gemini_review_seat(monkeypatch):
@@ -79,3 +87,11 @@ def test_carbon_can_satisfy_the_gemini_review_seat(monkeypatch):
     seat = seat_for_rung(board, "gemini")
     assert seat.model == CARBON
     pi._validate_review_board_policy(board, pi.ReviewLandingPolicy(("gemini",), False), None)
+
+
+def test_explicit_carbon_satisfies_the_plan_tier_and_president_rung():
+    board = composition.compose_review_board(
+        gemini_model=CARBON, is_available=lambda _: True, auth_ok=lambda _: True, landing_tier="plan",
+    )
+    assert seat_for_rung(board, "gemini").model == CARBON
+    pi._validate_review_board_policy(board, pi.review_policy_for_tier("plan"), None)

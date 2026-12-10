@@ -523,7 +523,9 @@ CLASS_MODEL_OVERRIDES = {
 def resolve_model_class(executor: str, model_class: str) -> str | None:
     """Map (model_class, executor) -> concrete model, or None if unmapped."""
     model = CLASS_MODEL_OVERRIDES.get(executor, {}).get(model_class)
-    return gemini_default_model(model) if executor == "gemini" and model is not None else model
+    if executor == "gemini" and model is not None:
+        return gemini_default_model(model, review=model_class == "reviewer")
+    return model
 
 
 @dataclass(frozen=True)
@@ -739,7 +741,7 @@ def resolve_profile_for_executor(
         return selection
     executor_default = EXECUTOR_MODEL_OVERRIDES.get(executor, {}).get(action)
     if executor == "gemini" and executor_default is not None:
-        executor_default = gemini_default_model(executor_default)
+        executor_default = gemini_default_model(executor_default, review=action == "review")
     effort_default = EXECUTOR_EFFORT_OVERRIDES.get(executor, {}).get(action)
     if not executor_default and not effort_default:
         return selection
