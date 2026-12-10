@@ -33,10 +33,12 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import zlib
 from typing import Callable, Literal, NamedTuple, Self
 
 from . import __version__
+from .credential_redaction import redact_text
 from . import agy_provenance
 from . import gemini_heartbeat as gh
 from .file_lock import acquire_exclusive
@@ -473,9 +475,12 @@ def write_json(path, value):
 
 
 def write_failure(root, exc, stage, helpers, observed_processes, worker_terminal=None):
+    frames = traceback.extract_tb(exc.__traceback__, limit=-24)
+    message = redact_text(str(exc))[:1024]
     value = {"schema": "gemini_heartbeat_qualification_failure.v1",
-             "exception_type": type(exc).__name__, "stage": stage,
-             "reason": str(exc) if isinstance(exc, QualificationFailure) else LOCAL_FAILURE,
+             "exception_type": type(exc).__name__, "exception_message": message, "stage": stage,
+             "traceback": [{"file": Path(frame.filename).name, "line": frame.lineno} for frame in frames],
+             "reason": message if isinstance(exc, QualificationFailure) else LOCAL_FAILURE,
              "helpers": helpers.records, "rejected_image": helpers.rejected_image,
              "observed_processes": list(observed_processes.values()),
              "qualification_passed": False, "same_candidate_retry_authorized": False}
@@ -927,10 +932,7 @@ def _staged_authority_matches(leg):
 
 
 def _worker_terminal(root):
-    """The worker's terminal ``{status, detail}`` for ``failure.json``, never its ``text``.
-
-    When the provider was never observed, this is the board's refusal code, which is
-    otherwise only in the worker's ``terminal.json``. ``None`` if the worker wrote none."""
+    """Read the worker's terminal status and redacted detail for failure diagnostics."""
     try:
         result = json.loads((root / "terminal.json").read_text())["result"]
         status, detail = result["status"], result["detail"]
@@ -938,7 +940,7 @@ def _worker_terminal(root):
         return None
     if not all(value is None or isinstance(value, str) for value in (status, detail)):
         return None
-    return {"status": status, "detail": detail if detail is None else detail[:_WORKER_DETAIL_CHARS]}
+    return {"status": status, "detail": detail if detail is None else redact_text(detail)[:_WORKER_DETAIL_CHARS]}
 
 
 def run_operation(operation, root, help_evidence, extra_helpers=(), *, image, expected_help_sha256,
@@ -1150,6 +1152,9 @@ def run_operation(operation, root, help_evidence, extra_helpers=(), *, image, ex
                         credential_target_regular_after=credential.is_file(),
                         init_exited=bool(select.select([held[(observer["init_pid"], observer["init_start"])]], [], [], 0)[0]),
                         live_namespace_members=live, **cleanup_observations(observer, held))
+        stage = "terminal_observation"
+        if not isinstance(monitor, dict):
+            raise ValueError("qualification worker terminal monitoring evidence is absent")
         record = {**preregistration, "schema": _OPERATION_RECEIPT_SCHEMA, "invocation": monitor["invocation"],
                   "monitoring": monitor, "broker": broker, "observer": observer, "result": result}
         record["record_sha256"] = {name: digest(record[name]) for name in ("monitoring", "broker", "observer", "result")}
@@ -1162,7 +1167,7 @@ def run_operation(operation, root, help_evidence, extra_helpers=(), *, image, ex
         completed = True
     except BaseException as exc:
         write_failure(root, exc, stage, helpers, observed_processes,
-                      worker_terminal=_worker_terminal(root) if stage == "terminal_observation" and observer is None else None)
+                      worker_terminal=_worker_terminal(root) if stage == "terminal_observation" else None)
         raise
     finally:
         try:

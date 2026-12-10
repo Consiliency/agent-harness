@@ -73,6 +73,7 @@ MODES = {
     "tool_step": 3,
     "ignores_cancel": 4,
     "orphaned_child": 5,
+    "degraded_cleanup": 6,
 }
 
 PASSED = {"status": "passed", "model": q.QUALIFICATION_MODEL}
@@ -188,6 +189,14 @@ def _qualify(mode: str, base: Path, monkeypatch: pytest.MonkeyPatch, *,
     # The store defaults under $HOME; the inherited env of the qualification worker is the
     # test's own, so both the coordinator and the worker resolve this private store.
     monkeypatch.setenv("HOME", str(home))
+    if mode == "degraded_cleanup":
+        # The live state path included a symlink ancestor. The retention writer must
+        # still refuse this path, while the qualification store lives below it.
+        target = work / "state-target"
+        target.mkdir(mode=0o700)
+        alias = work / "state-alias"
+        alias.symlink_to(target, target_is_directory=True)
+        monkeypatch.setenv("XDG_STATE_HOME", str(alias / "state"))
     # Not a git checkout: the driver gives each operation's board its own review authority,
     # so the series must not depend on the directory it runs from.
     monkeypatch.chdir(work)
@@ -394,6 +403,51 @@ def test_obligation(obligation, driver, monkeypatch):
             failure.get("stage"), failure.get("reason"), run["diagnostics"])
     if obligation.startswith("neg_"):
         assert not receipts.get(expected["operation"]), "a negative control left a passing receipt"
+
+
+def test_degraded_worker_receipt_is_refused_after_real_cleanup(driver, monkeypatch):
+    file_hash = q.file_hash
+    pre_exec_digest = file_hash(Path("/usr/bin/python3"))
+    cleanup = q.cleanup_observations
+    observed_cleanup = []
+
+    def sample_before_exec(path):
+        # Reproduce the recorded pre-exec snapshot deterministically on the real
+        # stand-in's orphan. The namespace helper scan still hashes the actual image.
+        if isinstance(path, str) and path.startswith("/proc/") and path.endswith("/exe"):
+            pid = int(path.split("/")[2])
+            try:
+                parent = gh._proc_stat(pid)[1]
+                argv = Path(f"/proc/{parent}/cmdline").read_bytes()
+                if argv.startswith((gh.PRIVATE_HOME + "/agy\0").encode()):
+                    return pre_exec_digest
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                pass
+        return file_hash(path)
+
+    def capture_cleanup(observer, held):
+        result = cleanup(observer, held)
+        observed_cleanup.append(result)
+        return result
+
+    monkeypatch.setattr(q, "file_hash", sample_before_exec)
+    monkeypatch.setattr(q, "cleanup_observations", capture_cleanup)
+    run = driver("degraded_cleanup")
+    failure = run["failures"]["completion"]
+    assert len(observed_cleanup) == 1
+    assert observed_cleanup[0]["owned_fds_closed"] and observed_cleanup[0]["home_removed"]
+    assert run["receipts"] == {}
+    assert failure["worker_terminal"] == {"status": "DEGRADED", "detail": "leg_exec_record_unavailable"}
+    assert failure["exception_type"] == "ValueError"
+    assert failure["exception_message"] == "qualification worker terminal monitoring evidence is absent"
+    assert failure["traceback"] and all(set(frame) == {"file", "line"} for frame in failure["traceback"])
+    assert run["outcome"] == {"status": "transient", "operation": "completion", "failure_class": "harness_fault"}
+    first_hashes = {(row["pid"], row["start"]): row["executable_sha256"] for row in failure["observed_processes"]}
+    assert any(
+        row["is_agy"] and first_hashes.get((row["pid"], row["start"])) == pre_exec_digest
+        and row["executable_sha256"] != pre_exec_digest
+        for row in failure["helpers"]
+    )
 
 
 def test_obligations_are_exactly_the_parametrized_cases():

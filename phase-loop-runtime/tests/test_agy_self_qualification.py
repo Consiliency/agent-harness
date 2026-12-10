@@ -3135,3 +3135,18 @@ def test_worker_policy_exception_is_retained_as_local_failure(world, monkeypatch
         "exception_type": "PresidentPolicyError", "code": "review_board_policy_mismatch",
     }
     assert q._failure_class(record, "completion", q._classify_failure(root, "completion"), None) == "harness_fault"
+
+
+def test_local_failure_records_redacted_exception_and_file_line_frames(tmp_path):
+    private_value = "synthetic-value-1234567890"
+    try:
+        raise TypeError(f"operator record refused; token={private_value}")
+    except TypeError as exc:
+        q.write_failure(tmp_path, exc, "terminal_observation", q.HelperObserver("0" * 64, {}), {})
+    raw = (tmp_path / "failure.json").read_text()
+    record = json.loads(raw)
+    assert private_value not in raw
+    assert record["exception_type"] == "TypeError"
+    assert record["exception_message"] == "operator record refused; token=<redacted>"
+    assert record["traceback"] == [{"file": Path(__file__).name, "line": record["traceback"][0]["line"]}]
+    assert record["traceback"][0]["line"] > 0

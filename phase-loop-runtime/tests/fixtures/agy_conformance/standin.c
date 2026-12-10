@@ -17,6 +17,7 @@
  *   4 ignores_cancel           ignores SIGTERM, SIGINT and SIGHUP; after a SIGTERM it never
  *                              answers and never exits on its own.
  *   5 orphaned_child           leaves a setsid child that ignores SIGTERM and SIGHUP.
+ *   6 degraded_cleanup         leaves an orphan while the harness refuses record retention.
  *
  * `--help` and `models` answer like agy, so the owned profile can measure help.
  */
@@ -36,6 +37,7 @@
 #define TOOL_STEP 3
 #define IGNORES_CANCEL 4
 #define ORPHANED_CHILD 5
+#define DEGRADED_CLEANUP 6
 
 /* Long enough that the observer always sees the provider running and its progress. */
 #define ANSWER_DELAY_TENTHS 30
@@ -106,7 +108,7 @@ int main(int argc, char **argv) {
             _exit(127);
         }
     }
-    if (AGY_STANDIN_MODE == ORPHANED_CHILD) {
+    if (AGY_STANDIN_MODE == ORPHANED_CHILD || AGY_STANDIN_MODE == DEGRADED_CLEANUP) {
         pid_t child = fork();
         if (child == 0) {
             setsid();
