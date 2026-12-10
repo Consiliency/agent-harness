@@ -238,7 +238,9 @@ export PHASE_LOOP_GEMINI_MODEL=gemini-4-argon
 Use a registered canonical base model without an effort suffix. The runtime
 preserves action and seat effort: executor policy normalizes unsupported max
 requests to high, and the default review board keeps high. Explicit task models,
-plan/roadmap/model policy pins and configured board seats take precedence. Other providers,
+plan/roadmap/model policy pins and configured board seats take precedence. Carbon is
+a review-only environment preference. Explicit Carbon operator and policy pins
+remain valid for execute, plan and repair. Other providers,
 subscription authentication and sandbox admission retain their existing behavior.
 Invalid preferences fail without model fallback. Unsetting the variable restores
 the shipped role defaults, including Flash for the worker class. This setting

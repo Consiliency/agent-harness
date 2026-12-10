@@ -18,6 +18,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   The qualification worker uses Neon High independently of review defaults
   (Consiliency/agent-harness#2619). A Carbon environment preference is refused
   for Gemini planning and implementation defaults and remains valid for reviews.
+  Explicit operator and plan or roadmap model pins take precedence, including
+  explicit Carbon pins on execute, plan and repair.
   Editing `panel_invoker.py` moves `seat_window.runtime_digest()` and
   `seat_window.release_identity()`.
 

@@ -734,13 +734,18 @@ def resolve_profile_for_executor(
     profile: str | None = None,
     model: str | None = None,
     effort: str | None = None,
+    plan_policy: ExecutionPolicyRule | None = None,
+    roadmap_policy: ExecutionPolicyRule | None = None,
 ) -> ModelSelection:
     selected_profile = profile or default_model_profile_for_executor(action, executor)
     selection = resolve_profile(selected_profile, model=model, effort=effort)
     if model is not None:
         return selection
     executor_default = EXECUTOR_MODEL_OVERRIDES.get(executor, {}).get(action)
-    if executor == "gemini" and executor_default is not None:
+    # A later policy model pin wins without consulting the environment preference.
+    policy_pins_model = any(rule is not None and rule.model is not None
+                            for rule in (plan_policy, roadmap_policy))
+    if executor == "gemini" and executor_default is not None and not policy_pins_model:
         executor_default = gemini_default_model(executor_default, review=action == "review")
     effort_default = EXECUTOR_EFFORT_OVERRIDES.get(executor, {}).get(action)
     if not executor_default and not effort_default:

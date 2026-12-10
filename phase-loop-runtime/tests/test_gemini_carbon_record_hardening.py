@@ -17,8 +17,8 @@ from phase_loop_runtime.president_adapter import seat_for_rung
 CORPUS = Path(__file__).resolve().parent / "fixtures" / "agy_validator_corpus"
 OPERATIONS = ("completion", "cancel", "owner-loss")
 CARBON = "gemini-4-carbon"  # model-id-source: Carbon review seat
-NEON = "gemini-4-neon"  # model-id-source: existing admitted NEON argv
-FLASH = "gemini-3.8-flash"  # model-id-source: existing admitted Flash argv
+NEON = "gemini-4-neon"  # model-id-source: existing admitted Neon base model
+FLASH = "gemini-3.8-flash"  # model-id-source: existing admitted Flash base model
 ARGON_MEDIUM = "gemini-4-argon-medium"  # model-id-source: the corpus records' argv model
 
 
