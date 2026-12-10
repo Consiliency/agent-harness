@@ -1,55 +1,91 @@
 # Gemini Carbon review plan amendment 1 — First-use qualification
 
-**Draft for independent review.** This replaces the AGYROLL §4 shipped-catalog
-step in PR-1 of the approved Gemini Carbon reviewer rollout at `bf4e1ab7`
-(`Consiliency/agent-harness#2619`). The companion
-[AGYROLL §3.6 draft](../../plans/amendments/agyroll-3.6-first-use-admission.md)
-specifies the verification and runtime boundaries. The rest of PR-1 and the
-PR-2 scope are unchanged.
+**Draft for independent re-review.** Replace the AGYROLL §4 shipped-catalog
+step in PR-1 of the approved Gemini Carbon plan at `bf4e1ab7`
+(Consiliency/agent-harness#2619). Adopt the companion
+[AGYROLL §3.6 draft](../../plans/amendments/agyroll-3.6-first-use-admission.md).
+PR-2 remains outside this amendment.
 
-After approval, remove 1.5.28 from the pending wheel catalog diff and restore
-the existing nonempty 1.5.3 catalog entry as historical evidence. Leave the
-base-defined guard and its shrink-only allowlist unchanged. The published
-[1.5.28 v2 summary](../../plans/evidence/agy-1.5.28-linux-x64-qualification.json)
-is verified PR evidence for attempt 6 on `c732d9c328e4eff588fe4bd6cb6640e1b4e37c6f`,
-closure `8742c639c34d00258210cd0bd99f92976a87f055ad42c7feaa39f77fc90e0400`
-and QCI `d2d923e74e00a37f56f4f7c7c38be92ff24c0c56dbaf355988a85f4e9ceb839d`.
-Preserve its bytes and confirm offline that the three receipts bind the
-measured image and help, the exact Carbon High preregistration and observed
-model, the retained capability listing, and the candidate QCI. The existing
-1.5.3 summary remains byte-for-byte historical evidence.
+## Decision and evidence
 
-Carbon on 1.5.28 and subsequent eligible builds qualify through the existing
-first-use runtime path. Dotfiles activation or first dependent use triggers
-provenance and current-QCI qualification with the existing account locking,
-retry budget and model order. Executor and canary consume current exact-subject
-evidence under their existing routes. Carbon readiness remains separate from
-image qualification. The fleet continues updating automatically. No vendor
-build needs per-version approval or a manual qualification, evidence
-publication, or activation step to become eligible at runtime.
+Ship a structurally valid **empty** `agy_catalog.json` in PR-1. The base guard
+caps member count and checks version membership
+(`test_no_new_per_build_vendor_gates.py:496–503`). The runtime parser accepts an
+empty route and AGYROLL §3.1 already defines its fallback as local qualification
+or refusal. The verifier currently rejects empty at
+`verify_qualified_agy_image.py:123`; with the old 1.5.3 row restored, the
+current-QCI comparison at lines 178–186 would also reject the historical record.
+Replace those requirements together with the old runtime and promotion paths.
+Preserve the original 1.5.3 record and its history. No historical-QCI mapping,
+catalog exception or 1.5.3 live requalification is needed. Leave the guard and
+allowlist untouched.
 
-The current historical-record conflict is in
-`phase-loop-runtime/scripts/verify_qualified_agy_image.py:178–186`.
-Use the separate historical verification path recommended in the companion
-amendment. Keep the nonempty catalog requirement. Release and nightly asset
-checks must preserve provenance coverage without making an old archived tag
-a release prerequisite. Signed intake evidence takes an evidence-only
-destination under the same qualification and source-verification rules.
+Emptying has concrete call-site dependencies. The watch currently edits a
+candidate tree's catalog to authorize its image (`agy_watch.py:130`), and
+`summarize` selects a template from bundled members (lines 194–202). The
+qualification CLI also draws expected image and help identity from that map
+(`agy_qualification.py:3538–3594`), and nightly selects `max(records)` from
+the catalog (`verify_qualified_agy_image.py:613`). These are migration work,
+with replacements in §3.6. They do not require retaining a member.
 
-## Implementation verification after approval
+Preserve the bytes of the
+[1.5.28 v2 summary](../../plans/evidence/agy-1.5.28-linux-x64-qualification.json).
+It is verified PR evidence for attempt 6 on
+`c732d9c328e4eff588fe4bd6cb6640e1b4e37c6f`, closure
+`8742c639c34d00258210cd0bd99f92976a87f055ad42c7feaa39f77fc90e0400`,
+QCI `d2d923e74e00a37f56f4f7c7c38be92ff24c0c56dbaf355988a85f4e9ceb839d`.
+Confirm offline that the three receipts bind the measured image and help,
+Carbon High preregistration and observed argv, retained capability listing,
+and QCI. The evidence record conveys no runtime authority.
 
-- Update catalog-contract tests for the retained 1.5.3 row and its own QCI,
-  with failures for record/member mismatch, invalid evidence and an empty
-  catalog. Check current-QCI evidence independently of the bundled catalog,
-  including rejection of stale QCI and divergent operation models.
-- Update admission, executor, canary and REQUAL tests to prove a historical row
-  cannot grant admission and a current exact-subject receipt can. Cover first
-  use and reuse with 1.5.28 absent from the bundle.
-- Update watch/intake/promotion and release-verifier tests where their outputs
-  currently add a bundled member or require a historical tag. Preserve strict
-  stand-in obligations and the existing base-defined guard tests.
-- Check the generated closure and QCI before any runtime change is adopted.
-  If a proposed implementation changes either identity or needs a live run,
-  report the impact before proceeding. Reuse attempt 6 only after offline
-  validation under its unchanged validator identity. Verify with targeted,
-  serial, timeout-bounded tests.
+## Implementation after approval
+
+1. **Runtime cutover.** Land the empty catalog, exclusion of bundled
+   membership from admission and candidate provenance, and executor/canary
+   first-use wiring together. Use one shared preflight helper over
+   `ensure_admitted` for the resolved subject. Keep the existing board
+   preflight and add the runner and canary call sites in §3.6. Consume a
+   `locally_qualified` entry at the current QCI for the exact subject.
+   Preserve existing explicit receipt semantics and typed refusal behavior.
+   Carry cancellation and the caller's deadline through the shared boundary
+   so Consiliency/agent-harness#2626 (Lane 2) can unify it later. Neither
+   implementation nor activation waits for Lane 2.
+2. **Evidence publication cutover.** Land the evidence-only watch work set,
+   provenance check, intake classification, automatic promotion, and release
+   and nightly readers with the catalog cutover. Reuse the existing Apps,
+   signer policy, verified upstream download, and outbox. This stays in PR-1
+   as a separately reviewable implementation lane so the catalog cutover
+   never leaves a manual per-version evidence step. The ordinary review of
+   this migration and the existing App/ruleset enrollment are one-time
+   configuration. Cite EC-REQUAL-2/4, EC-ROLLJOB-5/6 and EC-ACTIVATE-1/2/3/4
+   through §3.6.
+3. **Docs and Dotfiles.** In §3.5.1, CHANGELOG,
+   `docs/advisor-board-capabilities-card.md` and
+   `phase-loop-runtime/src/phase_loop_runtime/advisor_board/CONTRACTS.md`,
+   say that neither 1.5.3 nor 1.5.28 is bundled, that both records remain
+   evidence, and that current builds qualify on first use. Replace §3.5.1's
+   shipped-member direction with its §3.6 successor. Route the follow-on to
+   Consiliency/dotfiles: `scripts/lib/agy_update_gate.py:8,57,168` currently
+   waits for a bundled or local pass before updating. Release activation
+   must install the upstream release first, then trigger qualification and
+   gate dependent use. Affected installations need that follow-on for the
+   complete rollout. This PR makes no Dotfiles edits.
+
+## Verification and estimate
+
+- Test the empty catalog, retained historical bytes, and separation of
+  runtime admission from bundled rows. Exercise executor and canary on a
+  QCI miss and on reuse, including timeout, cancellation, typed refusal,
+  exact-subject binding, and prevention of provider launch before admission.
+- Test verified evidence selection, stale QCI and malformed-record refusal,
+  candidate operation without a catalog edit, persistent deduplication
+  through restart and resubmission, signature and provenance failure,
+  data-only automatic promotion, release conformance, and lag enforcement
+  with an empty catalog. Run the base guard unedited.
+- Before adopting a runtime delta, measure closure and QCI with the repository
+  tools. Bring any identity change or need for live revalidation back to the
+  coordinator before proceeding. Keep attempt 6 as evidence of its original
+  identity. Use targeted serial tests with the 300-second timeout.
+- Estimate **6–9 engineering days** across the two implementation lanes and
+  verification. Dotfiles follow-on and any separately authorized live
+  verification are outside the estimate.
