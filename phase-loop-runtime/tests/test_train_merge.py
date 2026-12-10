@@ -1220,33 +1220,14 @@ class TestLiveReverifySignals:
         """No valid workspace state → fail-closed False.
 
         Pre-fix: returned True (run_loop no-op snapshot → no failure signals).
-        Post-fix: exception on reconcile → fail-closed False.
+        Post-fix: exception on reconcile → fail-closed False (covers all empty
+        workspace / missing-plan fail-closed cases regardless of closeout signal).
         """
         result = _live_reverify(tmp_path, tmp_path / "plan.md", "governed")
         assert result is False, (
             "A missing/invalid workspace must cause re-verify to return False; "
             "pre-fix code returned True (terminal_status no-op)"
         )
-
-    def test_failed_verification_closeout_returns_false(self, tmp_path):
-        """No valid workspace state → fail-closed False."""
-        result = _live_reverify(tmp_path, tmp_path / "plan.md", "governed")
-        assert result is False
-
-    def test_stale_input_closeout_returns_false(self, tmp_path):
-        """No valid workspace state → fail-closed False."""
-        result = _live_reverify(tmp_path, tmp_path / "plan.md", "governed")
-        assert result is False
-
-    def test_human_required_true_returns_false(self, tmp_path):
-        """No valid workspace state → fail-closed False."""
-        result = _live_reverify(tmp_path, tmp_path / "plan.md", "governed")
-        assert result is False
-
-    def test_blocker_class_non_none_returns_false(self, tmp_path):
-        """No valid workspace state → fail-closed False."""
-        result = _live_reverify(tmp_path, tmp_path / "plan.md", "governed")
-        assert result is False
 
     def _make_passing_reverify_workspace(self, tmp_path: Path) -> tuple[Path, Path]:
         """Create a minimal workspace at awaiting_phase_closeout with a passing check."""
@@ -1292,29 +1273,18 @@ class TestLiveReverifySignals:
         return repo, roadmap
 
     def test_complete_closeout_returns_true(self, tmp_path):
-        """Passing verification command → True.
+        """Passing verification command → True (regardless of closeout fields).
 
         Pre-fix: delegated to run_loop (no-op); returned True by accident.
-        Post-fix: actually runs the command (exits 0) → correctly returns True.
+        Post-fix: actually runs the command (exits 0) → correctly returns True;
+        closeout_terminal_status is irrelevant to the live verification runner.
         """
         repo, roadmap = self._make_passing_reverify_workspace(tmp_path)
         result = _live_reverify(repo, roadmap, "governed")
         assert result is True, (
-            "_live_reverify must return True when all verification commands exit 0; "
+            "_live_reverify must return True when all verification commands exit 0 "
+            "(closeout_terminal_status is irrelevant to the new implementation); "
             "if this fails the verification machinery is broken"
-        )
-
-    def test_none_closeout_clean_snapshot_returns_true(self, tmp_path):
-        """Passing verification → True (no failure regardless of closeout fields).
-
-        Pre-fix: run_loop no-op → snapshot with closeout=None → True (for wrong reason).
-        Post-fix: verification command exits 0 → correctly returns True.
-        """
-        repo, roadmap = self._make_passing_reverify_workspace(tmp_path)
-        result = _live_reverify(repo, roadmap, "governed")
-        assert result is True, (
-            "_live_reverify must return True when all verification commands pass; "
-            "closeout_terminal_status is irrelevant to the new implementation"
         )
 
     @patch("phase_loop_runtime.runner.run_loop")
