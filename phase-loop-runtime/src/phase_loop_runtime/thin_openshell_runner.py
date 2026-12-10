@@ -438,6 +438,14 @@ def _apply_patch(repo: Path, snapshot: Path, base: str, owned: tuple[str, ...],
     apply("--whitespace=nowarn")
 
 
+_NO_MODEL = "OpenShell Pi OAuth lane needs a model: select one or set pi_model"
+
+
+def _lane_model(spec: LaunchSpec) -> str | None:
+    model = spec.selected_model
+    return None if model in (None, "", "auto") else model
+
+
 def _attempt(gateway: _Gateway, spec: LaunchSpec, repo: Path, prepare: Callable[[], tuple[Path, str]],
              owner: str, seconds: int, deadline: float, cancelled: Callable[[], bool]) -> LaunchResult | _Admission:
     from .launcher import LaunchResult
@@ -491,10 +499,9 @@ def _attempt(gateway: _Gateway, spec: LaunchSpec, repo: Path, prepare: Callable[
                 return LaunchResult(spec.command, 1, "OpenShell sandbox upload failed")
         if cancelled():
             raise _Cancelled
-        # Pi refuses --provider without --model, and the relay always selects the OAuth provider.
-        model = spec.selected_model if spec.selected_model not in (None, "", "auto") else gateway.pi_model
-        if not model:
-            return LaunchResult(spec.command, 1, "OpenShell Pi OAuth lane needs a model: select one or set pi_model")
+        model = _lane_model(spec) or gateway.pi_model
+        if not model:  # run_lane only offers eligible profiles; keep the guard fail-closed.
+            return LaunchResult(spec.command, 1, _NO_MODEL)
         model_args = ["--model", model]
 
         def check_cancel():
@@ -563,6 +570,14 @@ def run_lane(spec: LaunchSpec, *, cancel_event, run_tmp_dir: Path | None) -> Lau
         gateways = _configured_gateways()
     except (OSError, ValueError) as exc:
         return LaunchResult(spec.command, 1, f"OpenShell configuration refused: {exc}")
+    # Pi refuses --provider without --model, and the relay always selects the OAuth provider.
+    # Decide model eligibility before any sandbox is provisioned: without a lane model, only
+    # profiles that configure pi_model can take the lane.
+    if _lane_model(spec) is None:
+        eligible = [gateway for gateway in gateways if gateway.pi_model]
+        if gateways and not eligible:
+            return LaunchResult(spec.command, 1, _NO_MODEL)
+        gateways = eligible
     seconds = spec.launch_timeout_seconds or _DEFAULT_EXEC_TIMEOUT
     deadline = time.monotonic() + seconds
     owner = hashlib.sha256(f"{socket.gethostname()}:{os.getuid()}".encode()).hexdigest()[:16]

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import dataclasses
 import json
 import math
 import os
@@ -261,6 +262,7 @@ def test_v012_arguments_ttl_snapshot_stdin_and_patch_round_trip(lane, configured
     listing, create, upload, relay, execute, output, patch, delete = [call["args"] for call in lane.calls()]
     assert listing == ["list", "--all-workspaces", "-o", "json"]
     name = create[create.index("--name") + 1]
+    assert len(name) <= 19 and thin._SANDBOX_NAME.fullmatch(name)  # OpenShell v0.1.12 name limit
     owner, expires = (create[index + 1] for index, value in enumerate(create) if value == "--label")
     assert owner.startswith("phase-loop-runner=")
     assert int(expires.split("=")[1]) >= int(before) + 80 + 315
@@ -675,11 +677,20 @@ def test_invalid_pi_model_is_refused(lane, value):
         thin._configured_gateways()
 
 
-def test_pi_oauth_lane_without_any_model_refuses_before_running_pi(lane):
+def test_pi_oauth_lane_without_any_model_refuses_before_provisioning(lane):
     _set_pi_model(None)
     result = lane.launch()
     assert result.returncode == 1
     assert "needs a model" in result.output
+    assert not any(verb in call["args"] for call in lane.calls() for verb in ("create", "upload", "exec"))
+
+
+def test_lane_selected_model_overrides_pi_model(lane):
+    _set_pi_model("gpt-test")
+    spec = dataclasses.replace(lane.spec, selected_model="lane-model")
+    assert "status: complete" in lane.launch(spec=spec).output
+    flat = [str(call["args"]) for call in lane.calls()]
+    assert any("lane-model" in call for call in flat) and not any("gpt-test" in call for call in flat)
 
 
 def test_configured_pi_model_is_passed_when_lane_selects_auto(lane):
