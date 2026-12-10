@@ -757,3 +757,41 @@ def test_success_resets_failure_count_even_if_unlink_fails(monkeypatch):
     with pytest.raises(seat_isolation_pass.BoundaryUnavailable, match="error"):
         ensure_boundary_pass(verify, qualify=crash)
     assert json.loads(failure.read_text())["transient_failures"] == 1
+
+
+def test_unrelated_review_stage_source_keeps_boundary_key(monkeypatch):
+    from phase_loop_runtime import review_stage
+
+    def verify():
+        return boundary_for_launch(profile_for("claude"), variant="tui", projection=None)
+
+    getsource = inspect.getsource
+
+    def edited(value):
+        source = getsource(value)
+        if value is review_stage or value is review_stage.review_tree_manifest_sha256:
+            return source + "\n# unrelated manifest edit\n"
+        return source
+
+    before = verify()
+    monkeypatch.setattr(inspect, "getsource", edited)
+    assert verify().boundary.digest == before.boundary.digest
+
+
+@pytest.mark.parametrize("name", ["stage_review_tree", "_overlay_working_tree", "_trusted_helper_path"])
+def test_review_stage_runner_or_transitive_helper_changes_boundary_key(monkeypatch, name):
+    from phase_loop_runtime import review_stage
+
+    def verify():
+        return boundary_for_launch(profile_for("claude"), variant="tui", projection=None)
+
+    getsource = inspect.getsource
+    changed = getattr(review_stage, name)
+
+    def edited(value):
+        source = getsource(value)
+        return source + "\n# staging behavior changed\n" if value is changed else source
+
+    before = verify()
+    monkeypatch.setattr(inspect, "getsource", edited)
+    assert verify().boundary.digest != before.boundary.digest

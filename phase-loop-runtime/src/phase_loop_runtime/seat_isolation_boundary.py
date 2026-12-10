@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass
 import hashlib
 import inspect
 from pathlib import Path
+from types import CodeType, FunctionType
 
 import rfc8785
 
@@ -32,15 +33,51 @@ def _falsifier_layout() -> str:
         raise ExecutableDependencyError("boundary_probe_source_unavailable") from exc
 
 
+def _code_names(code: CodeType):
+    yield from code.co_names
+    for constant in code.co_consts:
+        if isinstance(constant, CodeType):
+            yield from _code_names(constant)
+
+
+def _review_stage_contract() -> dict[str, object]:
+    """Bind the probe entry points and their module-local helpers, including nested calls."""
+    from . import review_stage
+
+    namespace = vars(review_stage)
+    pending = [
+        "stage_review_tree", "remove_review_stage", "falsifier_distribution_available",
+        "_snapshot_falsifier_dependencies", "_require_single_link_files", "_run_bounded_falsifier_node",
+    ]
+    sources = {}
+    while pending:
+        name = pending.pop()
+        if name in sources:
+            continue
+        function = inspect.unwrap(namespace[name])
+        sources[name] = _source(function)
+        for referenced in set(_code_names(function.__code__)):
+            helper = inspect.unwrap(namespace.get(referenced))
+            if isinstance(helper, FunctionType) and helper.__globals__ is namespace:
+                pending.append(referenced)
+    # The falsifier layout already binds the interpreter flags and system roots.
+    return {
+        "sources": sources,
+        "clone_depth": review_stage.CLONE_DEPTH,
+        "stage_prefix": review_stage.REVIEW_STAGE_DIR_PREFIX,
+    }
+
+
 def probe_contract_identity() -> str:
     """Bind the source of the probes, verdicts, and enforcement they exercise."""
-    from . import review_stage, seat_isolation_probe, seat_jail_qualification as qualification, seat_profile_grok
+    from . import seat_isolation_probe, seat_jail_qualification as qualification, seat_profile_grok
     return _digest({
         "schema": "org.agent-harness.seat-isolation-probe.v1",
         "layout": _falsifier_layout(),
         "source": [_source(module) for module in (
-            qualification, seat_isolation_probe, review_stage, sandbox_egress, seat_egress_proxy, seat_profile_grok,
+            qualification, seat_isolation_probe, sandbox_egress, seat_egress_proxy, seat_profile_grok,
         )],
+        "review_stage": _review_stage_contract(),
         "sentinel": qualification._SENTINEL_SOURCE,
         "probe": qualification._PROBE_SOURCE,
         "network_setup": _source(seat_isolation_probe._probe_network),
