@@ -170,8 +170,11 @@ def _check_provider(client: T3Client, host: Host, budget) -> None:
     # report only the mode this client was granted at sign-in, which caps every launch.
     granted = result.get("runtimeMode")
     for provider in result["providers"]:
-        modes = provider.get("runtimeModes")
-        mode_ok = _MODE in modes if isinstance(modes, list) else granted == _MODE
+        if "runtimeModes" in provider:
+            modes = provider["runtimeModes"]
+            mode_ok = isinstance(modes, list) and _MODE in modes
+        else:
+            mode_ok = granted == _MODE
         if (provider["providerInstanceId"] == host.instance_id and provider["driverKind"] == "codex"
                 and provider["canRunChildTask"] is True
                 and any(model["id"] == host.model for model in provider["models"])
