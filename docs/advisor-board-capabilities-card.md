@@ -420,10 +420,16 @@ phase-loop advisor-board /absolute/path/to/review-bundle.md --landing-tier tests
 ```
 
 With `tests_only` or `docs_only`, composition chooses the first eligible reviewer
-in the built-in president ladder order (Claude, Codex, Grok, Gemini). It checks CLI
-availability and subscription auth, and skips Grok while its tool-surface gate
-is closed. If every candidate is excluded, the refusal includes each seat's
-reason and fix. The review requires one usable source-grounded leg and no president.
+in the built-in president ladder order (Claude, Codex, Grok, Gemini). Repository
+and user ladder settings apply to president routing. Composition checks CLI
+availability and subscription auth, skips Grok while its tool-surface gate is
+closed, and skips seats with a current jail qualification failure in the retry
+cache. If every candidate is excluded, the refusal includes each seat's reason
+and fix. Once composition selects a seat, a refusal at launch ends the run with
+exit 1. The ladder is used only during composition.
+
+Exit 0 means one usable source-grounded review exists, including a review whose
+verdict is `DISAGREE`. Read the verdict in `legs[].text` in the `--json` output.
 For inline bundles, include the source material in the bundle. With
 `--pointer-brief`, only a leg whose route can read the staged files counts.
 

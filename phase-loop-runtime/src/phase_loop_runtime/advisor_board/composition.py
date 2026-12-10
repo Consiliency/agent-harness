@@ -17,6 +17,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+import os
 import threading
 from typing import Any, NamedTuple
 import weakref
@@ -441,7 +442,7 @@ def compose_review_board_report(
     vendor_order = _VENDOR_ORDER
     if landing_tier is not None:
         from ..panel_invoker import (
-            DEFAULT_REVIEW_SEAT_ALIASES, PRESIDENT_LADDER, review_policy_for_tier,
+            DEFAULT_REVIEW_SEAT_ALIASES, PRESIDENT_LADDER, PresidentPolicyError, review_policy_for_tier,
         )
 
         grounded = review_policy_for_tier(landing_tier).required_seats == ("grounded",)
@@ -449,9 +450,16 @@ def compose_review_board_report(
             # Use the aliases of the default seats to order vendors. A configured
             # Gemini model still occupies the same vendor slot.
             vendors_by_alias = {
-                DEFAULT_REVIEW_SEAT_ALIASES[spec["model"]]: vendor
+                DEFAULT_REVIEW_SEAT_ALIASES.get(spec["model"]): vendor
                 for vendor, spec in _VENDOR_SEAT.items()
             }
+            missing = tuple(alias for alias in PRESIDENT_LADDER if alias not in vendors_by_alias)
+            if missing:
+                raise PresidentPolicyError(
+                    "review_board_grounded_ladder_invalid",
+                    f"built-in president ladder has no review seat for {', '.join(missing)}; "
+                    "use a runtime with a complete built-in ladder",
+                )
             vendor_order = tuple(vendors_by_alias[alias] for alias in PRESIDENT_LADDER)
 
     if not grounded and target < floor:
@@ -506,6 +514,18 @@ def compose_review_board_report(
                 if code is not None:
                     _, why, fix = NOTICES.get(code, NOTICES[TOOL_SURFACE_UNVERIFIED])
                     excluded.append(_exclusion(vendor, code, why=why, fix=fix))
+                    continue
+            if grounded:
+                from ..seat_jail_autoqualify import REASON_FIXES
+                from ..seat_route import cached_qualification_failure
+
+                reason = cached_qualification_failure(vendor, os.environ)
+                if reason is not None:
+                    excluded.append(_exclusion(
+                        vendor, "seat_jail_qualification_failed",
+                        why=f"the current seat jail has a cached qualification failure ({reason})",
+                        fix=REASON_FIXES[reason],
+                    ))
                     continue
             available.append(vendor)
             if grounded:

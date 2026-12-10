@@ -1404,7 +1404,9 @@ def build_parser() -> argparse.ArgumentParser:
               "ruling: the Fable rung is filled natively when this process runs under Claude Code and "
               "elsewhere through a brokered headless `claude -p` session "
               "(PHASE_LOOP_PANEL_CLAUDE_ROUTE=tui selects the self-PTY adapter). "
-              "tests_only/docs_only require one source-grounded reviewer with no president."),
+              "tests_only/docs_only require one source-grounded reviewer with no president. "
+              "Exit 0 means the review is usable, including a DISAGREE verdict. "
+              "Read the verdict in legs[].text with --json."),
     )
     advisor_board_sub.add_argument(
         "--native-president", dest="native_president", default=None, metavar="FILL.json",
@@ -2864,6 +2866,9 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
             board = DEFAULT_BOARD
         else:
             board = compose_review_board()
+    except PresidentPolicyError as exc:
+        _print_composition_refusal(args, exc.code, str(exc), {"seats": [], "excluded": []})
+        return 2
     finally:
         # A pre-composition authority is operation-local even when a caller has
         # replaced the composer with a hermetic callback.
