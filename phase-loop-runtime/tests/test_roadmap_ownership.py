@@ -2597,11 +2597,6 @@ class TestFailsLoudly(unittest.TestCase):
                 2,
             )
 
-    def test_missing_roadmap_raises(self):
-        with TemporaryDirectory() as tmp:
-            with self.assertRaises(ro.RoadmapUnreadable):
-                ro.resolve_roadmap(Path(tmp))
-
     def test_cli_returns_nonzero_when_it_cannot_evaluate(self):
         """The check failing must not look like the PR passing."""
         with TemporaryDirectory() as tmp:

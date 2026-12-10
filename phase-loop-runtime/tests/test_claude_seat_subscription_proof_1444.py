@@ -142,11 +142,9 @@ def stub_seat(monkeypatch, stdout: str, *, returncode: int = 0, stderr: str = ""
 
 # --------------------------------------------------------------------------------------
 # (a) the login store: the real gathering path (a real file, the real reader and parser).
+# (Positive subscription proof is covered by
+# test_the_proof_is_a_boolean_and_the_credential_carries_nothing_new below.)
 # --------------------------------------------------------------------------------------
-
-def test_login_store_with_a_subscription_is_proven(login_env):
-    assert sc.login_subscription_proven(login_env) is True
-
 
 def test_proof_reads_the_process_login_when_no_env_is_given(tmp_path, monkeypatch):
     assert sc.login_subscription_proven() is False  # the fixture's empty home
