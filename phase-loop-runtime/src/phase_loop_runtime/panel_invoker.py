@@ -4954,6 +4954,7 @@ def _seat_launch_modes(
     sp = _seat_preflight
     brokered_route = mode == "review" and review_authorization is not None
     timeouts = dict(timeouts_by_leg or {})
+    qualification_started = time.monotonic()
     credential: dict[float, tuple] = {}
     # Per board: whether a leg's jail was qualified just now (the first seat's outcome).
     qualified_now: dict[str, bool] = {}
@@ -5051,6 +5052,7 @@ def _seat_launch_modes(
                 native=native_rung,
                 cache_decision=True,
                 deadline_s=_codex_seat_deadline_s(timeouts.get(leg)),
+                qualification_deadline_at=qualification_started + _leg_hard_deadline_s(timeouts.get(leg)),
             )
         route, _notices, refusal = routes[route_key]
         resolved = getattr(route, "decision", None)
@@ -7615,7 +7617,7 @@ def _jail_boundary(jail):
 
 def _require_qualified_jail(jail: "_seat_jail.SeatJail",
                             pass_recorded: "Callable[[str], bool] | None" = None, *,
-                            deadline_s: float | None = None) -> None:
+                            deadline_at: float | None = None) -> None:
     """Check the canonical jail and consume a pass bound to its held admission."""
     from . import seat_isolation_pass
     from .seat_jail_qualification import QualificationError
@@ -7634,10 +7636,14 @@ def _require_qualified_jail(jail: "_seat_jail.SeatJail",
 
     projection = jail.dependency if jail.dependency is not None else jail.standalone_runtime
     try:
+        limits = [limit for limit in (deadline_at, getattr(jail, "isolation_deadline_at", None))
+                  if limit is not None]
         qualified = seat_isolation_pass.preflight(
-            verify, projection, **({"deadline_s": deadline_s} if deadline_s is not None else {}),
+            verify, projection, **({"deadline_at": min(limits)} if limits else {}),
         )
         seat_isolation_pass.require_launch_binding(qualified, verify)
+        if limits and time.monotonic() >= min(limits):
+            raise seat_isolation_pass.BoundaryUnavailable("timeout")
     except seat_isolation_pass.BoundaryUnavailable as exc:
         raise _seat_jail.SeatSandboxRefused(exc.code, str(exc)) from exc
     except (ExecutableDependencyError, _seat_egress_proxy.EgressLayerUnavailable) as exc:
@@ -10306,7 +10312,7 @@ def launch_provider(argv, *, process_owner=(), retain_caps=(), probe_owner=None,
                     probe_pass_fds=(), seat_caps: str | None = None,
                     child_scratch=_sandbox_policy.CHILD_SCRATCH_RELOCATE,
                     trace_output: str | None = None,
-                    qualification_deadline_s: float | None = None,
+                    qualification_deadline_at: float | None = None,
                     spawn_hook: "Callable[[], None] | None" = None,
                     standalone_runtime_check: "Callable[[], None] | None" = None,
                     **kwargs) -> "subprocess.Popen[bytes]":
@@ -10391,8 +10397,8 @@ def launch_provider(argv, *, process_owner=(), retain_caps=(), probe_owner=None,
             _seat_jail.verify_standalone_runtime_projection(process_owner)
             _seat_jail.verify_standalone_runtime_projection(probe_owner)
         _require_qualified_jail(
-            process_owner, **({"deadline_s": qualification_deadline_s}
-                             if qualification_deadline_s is not None else {}),
+            process_owner, **({"deadline_at": qualification_deadline_at}
+                             if qualification_deadline_at is not None else {}),
         )
         # The provider's scratch decision, applied to the helper chain's own env; the probe
         # and the launch are handed this same decided object.
@@ -14587,6 +14593,7 @@ def _run_leg_with_liveness(
     bytes the bridge writes from its own templates, and the bridge's stop ends the run.
     Worker traffic is not a heartbeat of the CLI.
     """
+    qualification_deadline_at = time.monotonic() + deadline_s if deadline_s is not None else None
     if duplex is not None and (input_text is not None or gemini_profile is not None):
         raise ValueError("a duplex leg takes no stdin text and no heartbeat profile")
     if gemini_profile is not None and review_monitor is None:
@@ -14642,7 +14649,7 @@ def _run_leg_with_liveness(
                 stdin=(subprocess.PIPE if input_text is not None or duplex is not None
                        else subprocess.DEVNULL),
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
-                trace_output=trace_output, seat_caps=seat_caps, qualification_deadline_s=deadline_s,
+                trace_output=trace_output, seat_caps=seat_caps, qualification_deadline_at=qualification_deadline_at,
                 # GROK SL-4: passed only with a hook, so every other launch keeps its call shape.
                 **({"spawn_hook": grok_spawn_hook} if grok_spawn_hook is not None else {}),
             )
@@ -16063,7 +16070,7 @@ def _run_claude_tui_session(
                         command, process_owner=seat_jail, probe_owner=probe_jail,
                         cwd=str(cwd), env=dict(env), stdin=slave_fd, stdout=slave_fd,
                         stderr=slave_fd, text=False, close_fds=True, start_new_session=True,
-                        seat_caps=seat_caps, qualification_deadline_s=float(timeout_s),
+                        seat_caps=seat_caps, qualification_deadline_at=min(deadline, start_monotonic + timeout_s),
                     )
                 if review_monitor is not None and review_monitor.cancel.is_set():
                     raise _ReviewOperationCancelled("review_operation_cancelled")
@@ -18460,14 +18467,16 @@ def _resolved_jail_subject(leg: str, env: Mapping[str, str]):
 
 def _bind_route_qualification(seat: "_JailedSeat", route: object) -> "_JailedSeat":
     """Carry the route decision's qualification key onto the jails it admitted."""
-    key = getattr(getattr(route, "decision", None), "qualification_key", None)
+    decision = getattr(route, "decision", None)
+    key = getattr(decision, "qualification_key", None)
+    deadline_at = getattr(decision, "qualification_deadline_at", None)
     if key is not None:
         if isinstance(seat.jail, _seat_jail.SeatJail):
-            seat.jail = replace(seat.jail, qualification_key=key)
+            seat.jail = replace(seat.jail, qualification_key=key, isolation_deadline_at=deadline_at)
         else:
             setattr(seat.jail, "qualification_key", key)
         if isinstance(seat.probe_jail, _seat_jail.SeatJail):
-            seat.probe_jail = replace(seat.probe_jail, qualification_key=key)
+            seat.probe_jail = replace(seat.probe_jail, qualification_key=key, isolation_deadline_at=deadline_at)
         else:
             setattr(seat.probe_jail, "qualification_key", key)
     return seat
@@ -18777,7 +18786,8 @@ def _build_claude_auth_jail(seat: _JailedSeat, directory: Path, token: bytes) ->
         token=token, seat_ids=seat.jail.seat_ids, dependency=seat.jail.dependency,
     )
     key = getattr(seat.jail, "qualification_key", None)
-    return replace(jail, qualification_key=key, isolation_variant=seat.jail.isolation_variant)
+    return replace(jail, qualification_key=key, isolation_variant=seat.jail.isolation_variant,
+                   isolation_deadline_at=getattr(seat.jail, "isolation_deadline_at", None))
 
 
 def _run_jailed_auth_probe_with_latch(
@@ -18793,6 +18803,7 @@ def _run_jailed_auth_probe_with_latch(
     """Run ``claude auth status --json`` under ``quiescence_latch`` so both cancellation
     and normal/finalizer teardown route through ``quiescence_latch.terminate_process()``
     (cgroup-only for capped probes, never calling ``_terminate_process_group()`` after reap)."""
+    qualification_deadline_at = time.monotonic() + deadline_s
     proc: subprocess.Popen[bytes] | None = None
 
     def _popen() -> subprocess.Popen[bytes]:
@@ -18807,7 +18818,7 @@ def _run_jailed_auth_probe_with_latch(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             start_new_session=True,
-            seat_caps=seat_caps, qualification_deadline_s=deadline_s,
+            seat_caps=seat_caps, qualification_deadline_at=qualification_deadline_at,
         )
 
     proc = quiescence_latch.launch(_popen)
@@ -25682,6 +25693,7 @@ def _seat_route_for_spawn(
     native=None,
     cache_decision: bool = False,
     deadline_s: float | None = None,
+    qualification_deadline_at: float | None = None,
 ) -> "tuple[_seat_jail.SeatRoute | None, list[str], str | None]":
     """Adapt the JAILCORE decision to the retained launch tuple surface.
 
@@ -25727,6 +25739,7 @@ def _seat_route_for_spawn(
                 ),
                 env=dict(os.environ if env is None else env),
                 deadline_s=deadline_s,
+                qualification_deadline_at=qualification_deadline_at,
             ),
             policy=_seat_route.load_route_policy(),
             remote=_seat_route.INACTIVE_REMOTE_RUNG,
@@ -26014,6 +26027,8 @@ def _default_spawn(
         seat_key=seat_key,
         env=env,
         deadline_s=_codex_seat_deadline_s(timeout_s, review_monitor=review_monitor),
+        qualification_deadline_at=(time.monotonic() + _leg_hard_deadline_s(timeout_s)
+                                   if review_monitor is None else None),
     )
     if seat_refusal is not None:
         if leg == "claude" and seat_refusal in {

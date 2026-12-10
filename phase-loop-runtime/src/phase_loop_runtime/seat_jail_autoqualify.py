@@ -91,6 +91,8 @@ RETRY_ENV = "PHASE_LOOP_SEAT_JAIL_QUALIFY_RETRY_S"
 DEFAULT_RETRY_S = 3600.0
 LOCK_WAIT_S = 1800.0
 _FAILURE_CAP = 4096
+_TRANSIENT_LIMIT = 3
+_EXHAUSTED_BACKOFF_CAP_S = 1800
 _SCHEMA = "seat_jail_qualify_failure.v1"
 
 
@@ -101,6 +103,7 @@ class Outcome:
     exception_class: str | None = field(default=None, compare=False)
     refusal_code: str | None = field(default=None, compare=False)
     refusal_message: str | None = field(default=None, compare=False)
+    transient_failures: int = field(default=0, compare=False)
 
     @property
     def qualified(self) -> bool:
@@ -238,6 +241,7 @@ def _read_fd_bounded(fd: int, limit: int) -> bytes | None:
 
 def _read_cached_failure(
     digest: str, *, now: float, retry_after_s: float, store: Path | None = None,
+    include_expired: bool = False,
 ) -> Outcome | None:
     if not math.isfinite(now) or not math.isfinite(retry_after_s):
         return None
@@ -264,6 +268,11 @@ def _read_cached_failure(
         return None
     reason = record.get("reason")
     failed_at = record.get("failed_at")
+    count = record.get("transient_failures", 0)
+    if type(count) is not int or not 0 <= count <= _TRANSIENT_LIMIT:
+        return None
+    if count == _TRANSIENT_LIMIT and store is not None:
+        retry_after_s = min(retry_after_s * 6, _EXHAUSTED_BACKOFF_CAP_S)
     if (record.get("schema") != _SCHEMA
             or not isinstance(reason, str) or reason not in REASON_FIXES
             or (store is not None and record.get("boundary_digest") != digest)
@@ -271,7 +280,7 @@ def _read_cached_failure(
             or record.get("falsifier_layout") != seat_jail.falsifier_layout_identity()
             or isinstance(failed_at, bool) or not isinstance(failed_at, (int, float))
             or not math.isfinite(failed_at)
-            or (now - failed_at >= retry_after_s
+            or (not include_expired and now - failed_at >= retry_after_s
                 and (store is None or reason in {"error", "retry_exhausted", "prerequisite_missing"}))):
         return None
     exc_class = _valid_exception_class(record.get("exception_class"))
@@ -288,6 +297,7 @@ def _read_cached_failure(
         exception_class=exc_class,
         refusal_code=refusal_code,
         refusal_message=refusal_message,
+        transient_failures=count,
     )
 
 
@@ -306,6 +316,7 @@ def _record_failure(
     refusal_code: str | None = None,
     refusal_message: str | None = None,
     store: Path | None = None,
+    transient_failures: int = 0,
 ) -> None:
     try:
         if store is None:
@@ -318,6 +329,8 @@ def _record_failure(
             "host_identity": seat_jail.host_identity(),
             "falsifier_layout": seat_jail.falsifier_layout_identity(),
         }
+        if transient_failures:
+            record["transient_failures"] = transient_failures
         if exception_class is not None:
             record["exception_class"] = exception_class
         if refusal_code is not None:
@@ -444,6 +457,7 @@ def ensure_qualified(
     now: Callable[[], float] | None = None,
     retry_after_s: float | None = None,
     lock_wait_s: float = LOCK_WAIT_S,
+    lock_deadline_at: float | None = None,
     boundary_digest: str | None = None,
     store: Path | None = None,
     force: bool = False,
@@ -478,6 +492,8 @@ def ensure_qualified(
     )
     if cached is not None:
         return _remember(recent_key, cached)
+    if lock_deadline_at is not None:
+        lock_wait_s = min(lock_wait_s, max(0, lock_deadline_at - time.monotonic()))
     try:
         fd = (_acquire_lock(lock_wait_s) if store is None else
               _acquire_lock(lock_wait_s, path=store / f"{digest}.lock"))
@@ -517,8 +533,19 @@ def ensure_qualified(
                 reason = "retry_exhausted"
             exc_class, refusal_code, refusal_message = _failure_diagnostic(exc)
         if reason is None and verdict(verdict_input)[0]:
+            if store is not None:
+                with contextlib.suppress(OSError):
+                    (store / f"{digest}.failure.json").unlink()
             return _remember(recent_key, Outcome(QUALIFIED_NOW))
         reason = reason or "error"
+        transient_failures = 0
+        if store is not None and reason in {"error", "retry_exhausted"}:
+            prior = _read_cached_failure(
+                digest, now=now(), retry_after_s=retry_after, store=store, include_expired=True,
+            )
+            transient_failures = min((prior.transient_failures if prior else 0) + 1, _TRANSIENT_LIMIT)
+            if transient_failures == _TRANSIENT_LIMIT:
+                reason = "retry_exhausted"
         _record_failure(
             digest,
             reason,
@@ -527,6 +554,7 @@ def ensure_qualified(
             refusal_code=refusal_code,
             refusal_message=refusal_message,
             store=store,
+            transient_failures=transient_failures,
         )
         return _remember(
             recent_key,

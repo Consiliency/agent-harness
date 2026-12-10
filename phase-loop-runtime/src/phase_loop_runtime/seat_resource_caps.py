@@ -500,7 +500,7 @@ def _systemd_run_ready() -> bool:
             and bool(stat.S_IMODE(info.st_mode) & 0o111))
 
 
-def readiness_code() -> str | None:
+def readiness_code(*, inventory_only: bool = False) -> str | None:
     try:
         if not (_CGROUP_ROOT / "cgroup.controllers").is_file():
             return CODE
@@ -512,7 +512,9 @@ def readiness_code() -> str | None:
             return CODE
         if not (_runtime_dir() / "bus").exists():
             return CODE
-        io_devices(load_caps())
+        caps = load_caps()
+        if not inventory_only:
+            io_devices(caps)
         return None
     except (CapsUnavailable, OSError, ValueError):
         return CODE

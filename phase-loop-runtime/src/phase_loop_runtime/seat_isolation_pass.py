@@ -7,16 +7,14 @@ from dataclasses import asdict
 import hashlib
 import json
 import re
+import time
 from pathlib import Path
 
 from . import seat_jail
 from .seat_isolation_boundary import VerifiedBoundary
 from . import seat_jail_autoqualify
-from .seat_jail_qualification import QualificationError
+from .seat_jail_qualification import PROBE_DEADLINE_S, QualificationError
 from .seat_qualification_ledger import _atomic_write_private_json
-
-# Covers sentinel startup, PID discovery, the D8 probe, and worker teardown.
-PROBE_DEADLINE_S = 600.0
 
 PASS_SCHEMA = "seat_isolation_pass.v1"
 EVIDENCE_SCHEMA = "seat_isolation_evidence.v1"
@@ -29,14 +27,24 @@ class BoundaryUnavailable(QualificationError):
         self.code = f"seat_jail_qualification_{reason}"
 
 
-def preflight(verify, projection, *, deadline_s=None, force=False) -> ValidatedPass:
+def preflight(verify, projection, *, deadline_at=None, force=False) -> ValidatedPass:
     """Qualify with the exact projection held by this caller."""
-    from .seat_jail_qualification import qualify_boundary
+    from .seat_jail_qualification import _PROBE_DEADLINE_AT, qualify_boundary
 
-    wait = PROBE_DEADLINE_S if deadline_s is None else min(PROBE_DEADLINE_S, max(0, deadline_s))
-    return ensure_boundary_pass(
-        verify, lock_wait_s=wait, force=force, qualify=lambda expected: qualify_boundary(expected, projection=projection),
-    )
+    def qualify(expected):
+        probe_deadline = time.monotonic() + PROBE_DEADLINE_S
+        if deadline_at is not None and probe_deadline > deadline_at:
+            raise BoundaryUnavailable("timeout")
+        token = _PROBE_DEADLINE_AT.set(probe_deadline)
+        try:
+            result = qualify_boundary(expected, projection=projection)
+            if time.monotonic() >= probe_deadline:
+                raise TimeoutError("isolation qualification deadline expired")
+            return result
+        finally:
+            _PROBE_DEADLINE_AT.reset(token)
+
+    return ensure_boundary_pass(verify, qualify=qualify, deadline_at=deadline_at, force=force)
 
 
 ValidatedPass = tuple[dict[str, object], VerifiedBoundary]
@@ -118,18 +126,27 @@ def ensure_boundary_pass(
     qualify: Callable[[VerifiedBoundary], tuple[VerifiedBoundary, dict[str, object]]],
     lock_wait_s: float = PROBE_DEADLINE_S,
     force: bool = False,
+    deadline_at: float | None = None,
 ) -> ValidatedPass:
     """Return the pass and exact live binding after admission and verification.
 
     V2 records remain readable by historical callers. Their evidence does not
     attest this probe contract or the complete exercised boundary.
     """
+    def check_deadline():
+        if deadline_at is not None and time.monotonic() >= deadline_at:
+            raise BoundaryUnavailable("timeout")
+
+    check_deadline()
     live = verify()
+    check_deadline()
     store = _store()
     existing = read_pass(live, store=store)
     if existing is not None:
+        check_deadline()
         seat_jail_autoqualify._remember(
-            str(store / live.boundary.digest), seat_jail_autoqualify.Outcome(seat_jail_autoqualify.QUALIFIED),
+            str(store / live.boundary.digest),
+            seat_jail_autoqualify.Outcome(seat_jail_autoqualify.QUALIFIED),
         )
         return existing, live
     for path in _directories(store):
@@ -147,20 +164,24 @@ def ensure_boundary_pass(
     def attempt(_):
         if verify() != live:
             raise BoundaryUnavailable("binding_changed")
+        check_deadline()
         measured, evidence = qualify(live)
         if measured != live or verify() != measured:
             raise BoundaryUnavailable("binding_changed")
         if evidence.get("result") != "pass":
             raise QualificationError("isolation qualification did not pass")
+        check_deadline()
         return _publish(store, measured, evidence)
 
     outcome = seat_jail_autoqualify.ensure_qualified(
         live.boundary.leg, boundary_digest=live.boundary.digest, store=store,
         verdict=verdict, qualify=attempt, lock_wait_s=lock_wait_s, force=force,
+        lock_deadline_at=deadline_at,
     )
     if not outcome.qualified:
         raise BoundaryUnavailable(outcome.reason or "error")
     record = read_pass(live, store=store)
     if record is None or verify() != live:
         raise BoundaryUnavailable("binding_changed")
+    check_deadline()
     return record, live

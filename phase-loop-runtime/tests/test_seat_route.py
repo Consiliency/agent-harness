@@ -100,7 +100,7 @@ def _admitted_projection(monkeypatch, *, resolve_subject=True):
                 profile, variant=boundary_variant, projection=None,
             ), None)
         monkeypatch.setattr(seat_route, "_projection_for_launch", project)
-    monkeypatch.setattr(seat_isolation_pass, "preflight", lambda verify, projection: ({}, verify()))
+    monkeypatch.setattr(seat_isolation_pass, "preflight", lambda verify, projection, **_: ({}, verify()))
 
 
 @pytest.fixture
@@ -1300,7 +1300,7 @@ def test_route_policy_host_admin_and_seat_uid_reject_duplicate_non_finite_and_ov
 def test_mode_line_reads_qualified_now_by_boundary(monkeypatch, ready_gemini):
     from phase_loop_runtime import seat_jail_autoqualify
 
-    def prepared(verify, projection):
+    def prepared(verify, projection, **_):
         live = verify()
         seat_jail_autoqualify._remember(
             str(seat_isolation_pass._store() / live.boundary.digest),
@@ -1322,3 +1322,36 @@ def test_mode_line_reads_qualified_now_by_boundary(monkeypatch, ready_gemini):
         assert mode.qualified_now
     finally:
         panel_invoker._release_cached_routes(auth)
+
+
+def test_launch_keeps_the_route_qualification_deadline(monkeypatch):
+    from phase_loop_runtime.seat_isolation_boundary import boundary_for_launch
+
+    clock = 100.0
+    monkeypatch.setattr(panel_invoker.time, "monotonic", lambda: clock)
+    live = boundary_for_launch(seat_profiles.profile_for("gemini"), variant=None, projection=None)
+    monkeypatch.setattr(panel_invoker, "_require_canonical_jail", lambda _: None)
+    monkeypatch.setattr(panel_invoker, "_jail_boundary", lambda _: live)
+    used = []
+
+    def preflight(verify, projection, *, deadline_at):
+        used.append(deadline_at)
+        return {"boundary_digest": live.boundary.digest}, verify()
+
+    monkeypatch.setattr(seat_isolation_pass, "preflight", preflight)
+    jail = seat_jail.SeatJail(
+        leg="gemini", process_owner=(), path_map={}, env={}, pass_fds=(),
+        seccomp_fd=-1, profile_id="fixture", profile_digest="fixture", filter_digest="",
+    )
+    seat = SimpleNamespace(jail=jail, probe_jail=jail)
+    route = SimpleNamespace(decision=SimpleNamespace(
+        qualification_key=live.legacy_key(), qualification_deadline_at=120.0,
+    ))
+    panel_invoker._bind_route_qualification(seat, route)
+    panel_invoker._require_qualified_jail(seat.jail, deadline_at=200.0)
+    assert used == [120.0]
+
+    clock = 120.0
+    with pytest.raises(seat_jail.SeatSandboxRefused) as refused:
+        panel_invoker._require_qualified_jail(seat.jail, deadline_at=200.0)
+    assert refused.value.code == "seat_jail_qualification_timeout"

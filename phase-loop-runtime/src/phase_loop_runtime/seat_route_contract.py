@@ -45,6 +45,8 @@ class ContainmentEvidence:
 class Precondition:
     name: str
     check: Callable[..., str | None]
+    requires_execution: bool = False
+    inventory_check: Callable[..., str | None] | None = None
 
 
 @dataclass(frozen=True)
@@ -174,6 +176,7 @@ class RouteRequest:
     staged_tree_approved: bool
     env: Mapping[str, str]
     deadline_s: float | None = None
+    qualification_deadline_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -242,6 +245,7 @@ class RouteDecision:
     also: tuple[str, ...]
     lease: SeatLease | None
     boundary_digest: str | None = None
+    qualification_deadline_at: float | None = None
 
 
 @dataclass(frozen=True)

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import datetime as dt
+from dataclasses import replace
 from functools import partial
 import hashlib
 import inspect
 import json
 import math
 import os
+import time
 from pathlib import Path
 from types import MappingProxyType
 from typing import Mapping
@@ -251,6 +253,7 @@ def _decision(
         also=also,
         lease=lease,
         boundary_digest=boundary_digest,
+        qualification_deadline_at=request.qualification_deadline_at,
     )
 
 
@@ -533,6 +536,9 @@ def resolve(
     from . import sandbox_egress, seat_egress_proxy, seat_isolation_pass
     from .seat_profiles import profile_for, window_data_for
 
+    if request.qualification_deadline_at is None and request.deadline_s is not None:
+        request = replace(request, qualification_deadline_at=time.monotonic() + request.deadline_s)
+
     also = (("seat_route_policy_ignored",)
             if _IGNORED_POLICIES.get(id(policy)) is policy else ())
     profile = profile_for(request.leg)
@@ -643,8 +649,8 @@ def resolve(
 
     try:
         consume = seat_isolation_pass.preflight
-        if request.deadline_s is not None:
-            consume = partial(consume, deadline_s=request.deadline_s)
+        if request.qualification_deadline_at is not None:
+            consume = partial(consume, deadline_at=request.qualification_deadline_at)
         qualified = _projection_for_launch(
             profile, request.env, boundary_variant=variant, consume=consume,
         )

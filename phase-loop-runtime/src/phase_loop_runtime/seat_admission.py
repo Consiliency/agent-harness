@@ -152,7 +152,8 @@ def _base_verdict(leg: str, env: Mapping[str, str], execute: bool) -> Verdict | 
 
     if profile is not None or leg in _LEGACY_LEGS:
         try:
-            code = seat_jail.seat_sandbox_capable() if execute else None
+            code = (seat_jail.seat_sandbox_capable() if execute else
+                    seat_jail.seat_sandbox_capable(host_capable=seat_jail._host_inventory_capable))
         except Exception:  # noqa: BLE001
             return Verdict(leg, "unknown", reason="inventory_failed")
         if code is not None:
@@ -169,9 +170,14 @@ def _base_verdict(leg: str, env: Mapping[str, str], execute: bool) -> Verdict | 
                 return Verdict(leg, "unknown", reason="inventory_failed")
             if not credential_present:
                 return _refuses(leg, profile.credential_missing_code)
-            for precondition in profile.preconditions if execute else ():
+            for precondition in profile.preconditions:
+                check = precondition.check
+                if not execute and precondition.requires_execution:
+                    check = precondition.inventory_check
+                    if check is None:
+                        continue
                 try:
-                    code = seat_route._call_route_check(precondition.check, env=env)
+                    code = seat_route._call_route_check(check, env=env)
                 except Exception:  # noqa: BLE001 - doctor inventory degrades rather than raising
                     return Verdict(leg, "unknown", reason="inventory_failed")
                 if code is not None:

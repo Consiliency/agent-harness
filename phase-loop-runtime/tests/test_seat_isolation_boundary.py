@@ -504,7 +504,11 @@ def test_doctor_reads_boundary_without_qualification(tmp_path, monkeypatch):
     profile = replace(profile_for("codex"), credential_present=lambda: True, preconditions=())
     monkeypatch.setitem(seat_profiles._REGISTRY, "codex", profile)
     monkeypatch.setitem(seat_admission._GATES, "codex", [])
-    monkeypatch.setattr(seat_jail, "seat_sandbox_capable", lambda: pytest.fail("host probe"))
+    def inventory_only(*, host_capable):
+        assert host_capable is seat_jail._host_inventory_capable
+        return None
+
+    monkeypatch.setattr(seat_jail, "seat_sandbox_capable", inventory_only)
     monkeypatch.setattr(sandbox_egress, "egress_isolation_available", lambda: pytest.fail("unshare"))
     monkeypatch.setattr(seat_resource_caps, "readiness_code", lambda: pytest.fail("systemd-run"))
     monkeypatch.setattr(seat_egress_proxy, "unavailable_code", lambda: pytest.fail("write-side egress check"))
@@ -600,3 +604,90 @@ def test_grok_measurement_l8_reads_the_held_boundary(monkeypatch):
         grok_jail_surface._route_steps_except_l6(jail)
     ensure_boundary_pass(verify, qualify=lambda live: (live, {"result": "pass"}))
     grok_jail_surface._route_steps_except_l6(jail)
+
+
+def test_board_refuses_after_lock_wait_leaves_too_little_time(tmp_path, monkeypatch):
+    import time
+    from phase_loop_runtime import panel_invoker, seat_isolation_pass, seat_profiles
+
+    profile = replace(profile_for("codex"), credential_present=lambda: True, preconditions=())
+    monkeypatch.setitem(seat_profiles._REGISTRY, "codex", profile)
+    monkeypatch.setattr(seat_jail, "seat_sandbox_capable", lambda: None)
+    monkeypatch.setattr(seat_egress_proxy, "unavailable_code", lambda: None)
+    verifier(monkeypatch, *release(tmp_path, "board"))
+    monkeypatch.setattr(seat_jail_qualification, "qualify_boundary",
+                        lambda *_a, **_k: pytest.fail("started a probe without its budget"))
+    clock = 100.0
+    monkeypatch.setattr(time, "monotonic", lambda: clock)
+    acquire = seat_isolation_pass.seat_jail_autoqualify._acquire_lock
+
+    def wait_then_acquire(wait_s, *, path):
+        nonlocal clock
+        assert wait_s <= seat_isolation_pass.PROBE_DEADLINE_S
+        clock += 2
+        return acquire(wait_s, path=path)
+
+    monkeypatch.setattr(seat_isolation_pass.seat_jail_autoqualify, "_acquire_lock", wait_then_acquire)
+    authorization = SimpleNamespace(staged_tree_sha256="a" * 64)
+    board = SimpleNamespace(seats=[SimpleNamespace(harness="codex", seat_key="codex:board", model="m")])
+    budget = int(seat_isolation_pass.PROBE_DEADLINE_S) + 1
+    try:
+        (mode,) = panel_invoker._seat_launch_modes(
+            board, mode="review", review_authorization=authorization, base_env={},
+            timeouts_by_leg={"codex": budget},
+        )
+        assert mode.code == "seat_jail_qualification_timeout"
+        assert clock < 100 + budget
+    finally:
+        panel_invoker._release_cached_routes(authorization)
+
+
+def test_offline_doctor_keeps_static_host_and_profile_refusals(monkeypatch):
+    from phase_loop_runtime import seat_admission, seat_profiles
+    from phase_loop_runtime.seat_route_contract import Precondition
+
+    monkeypatch.setattr(sandbox_egress, "egress_isolation_available", lambda: pytest.fail("unshare"))
+    monkeypatch.setattr(seat_jail, "BWRAP", "/fixture/nonexistent/bwrap")
+    assert seat_admission.verdict("codex", {}).code == "seat_sandbox_unavailable_host"
+
+    def static_only(*, host_capable):
+        assert host_capable is seat_jail._host_inventory_capable
+
+    monkeypatch.setattr(seat_jail, "seat_sandbox_capable", static_only)
+    profile = replace(profile_for("codex"), credential_present=lambda: True, preconditions=(
+        Precondition("active", lambda: pytest.fail("active probe"), requires_execution=True),
+        Precondition("static", lambda: "codex_seat_api_key_refused"),
+    ))
+    monkeypatch.setitem(seat_profiles._REGISTRY, "codex", profile)
+    assert seat_admission.verdict("codex", {}).code == "codex_seat_api_key_refused"
+
+    precondition = Precondition(
+        "resource_caps", lambda: pytest.fail("active probe"), requires_execution=True,
+        inventory_check=lambda: "seat_resource_caps_unavailable",
+    )
+    monkeypatch.setitem(seat_profiles._REGISTRY, "codex", replace(profile, preconditions=(precondition,)))
+    assert seat_admission.verdict("codex", {}).code == "seat_resource_caps_unavailable"
+
+
+def test_consecutive_crashes_get_a_longer_backoff(monkeypatch):
+    from phase_loop_runtime import seat_isolation_pass, seat_jail_autoqualify
+
+    clock = 1000
+    monkeypatch.setattr(seat_jail_autoqualify.time, "time", lambda: clock)
+    monkeypatch.setenv(seat_jail_autoqualify.RETRY_ENV, "10")
+
+    def verify():
+        return boundary_for_launch(profile_for("claude"), variant="tui", projection=None)
+
+    def crash(_):
+        raise OSError("fixture crash")
+
+    for reason in ("error", "error", "retry_exhausted"):
+        with pytest.raises(seat_isolation_pass.BoundaryUnavailable, match=reason):
+            ensure_boundary_pass(verify, qualify=crash)
+        clock += 11
+    with pytest.raises(seat_isolation_pass.BoundaryUnavailable, match="retry_exhausted"):
+        ensure_boundary_pass(verify, qualify=lambda _: pytest.fail("long backoff ignored"))
+    assert ensure_boundary_pass(
+        verify, qualify=lambda live: (live, {"result": "pass"}), force=True,
+    )[0]["result"] == "pass"

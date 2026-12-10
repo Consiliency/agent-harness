@@ -39,8 +39,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   Equivalent runtime releases reuse the evidence and keep matching seat-window
   records current while each launch still verifies its exact executable admission.
 
-- Seat-window rows recorded with the previous qualification key require a one-time
-  requalification. Verification reports `window_boundary_requalification_required`.
+- The falsifier layout and probe contract identities changed. Existing boundary
+  passes and seat-window records each require one requalification after upgrading.
+  Verification reports `window_boundary_requalification_required` for rows
+  recorded with the previous key format.
 
 ## [0.7.61] - 2026-12-10
 

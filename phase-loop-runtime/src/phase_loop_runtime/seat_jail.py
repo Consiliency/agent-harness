@@ -1134,16 +1134,19 @@ def tiocsti_safe(path: Path = TIOCSTI_SYSCTL) -> bool:
         return False
 
 
-def _host_capable() -> bool:
-    from . import sandbox_egress
-
+def _host_inventory_capable() -> bool:
     return (
         sys.platform.startswith("linux")
         and os.access(BWRAP, os.X_OK)
         and os.access("/usr/bin/setpriv", os.X_OK)
         and os.access("/usr/bin/nsenter", os.X_OK)
-        and sandbox_egress.egress_isolation_available()
     )
+
+
+def _host_capable() -> bool:
+    from . import sandbox_egress
+
+    return _host_inventory_capable() and sandbox_egress.egress_isolation_available()
 
 
 def seat_sandbox_capable(
@@ -1663,6 +1666,7 @@ class SeatJail:
     standalone_runtime: object | None = field(default=None, repr=False)
     isolation_allowlist_digest: str | None = field(default=None, repr=False, compare=False)
     isolation_egress_mode: str | None = field(default=None, repr=False, compare=False)
+    isolation_deadline_at: float | None = field(default=None, repr=False, compare=False)
     isolation_variant: str | None = field(default=None, repr=False, compare=False)
     #: The route's JAILCORE qualification key (contract section 5). The launch gate
     #: derives the live boundary separately from the held executable admission.

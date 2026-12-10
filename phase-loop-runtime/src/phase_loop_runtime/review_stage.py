@@ -18,6 +18,7 @@ import csv
 import hashlib
 import hmac
 from functools import lru_cache
+from contextvars import ContextVar
 import importlib.metadata
 import json
 import os
@@ -1179,6 +1180,9 @@ def host_git_env(*, offline: bool = False) -> dict[str, str]:
     return env
 
 
+_HOST_GIT_DEADLINE_AT: ContextVar[float | None] = ContextVar("_HOST_GIT_DEADLINE_AT", default=None)
+
+
 def host_git(repo: Path, *args: str, **kwargs):
     executable = trusted_host_executable(
         "git", require_conform=bool(args and args[0] == "merge-tree" and "--write-tree" in args),
@@ -1186,6 +1190,9 @@ def host_git(repo: Path, *args: str, **kwargs):
     offline = bool(kwargs.pop("offline", False))
     timeout = kwargs.pop("timeout", None)
     deadline = None if timeout is None else time.monotonic() + float(timeout)
+    stage_deadline = _HOST_GIT_DEADLINE_AT.get()
+    if stage_deadline is not None:
+        deadline = stage_deadline if deadline is None else min(stage_deadline, deadline)
 
     def _remaining_timeout() -> float | None:
         if deadline is None:
