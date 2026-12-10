@@ -1215,30 +1215,92 @@ def test_e2e_openshell_c4_upload_rollback_and_unknown_keeps_claim(tmp_path, monk
         assert relaunch.state == "refused" and relaunch.code == "sandbox_launch_exec_claimed"
 
 
+class _ScratchProvisioningCoordinator(lo.FakeOpenShellCoordinator):
+    """Offline fake coordinator that validates the remote scratch ancestor chain.
+
+    Models remote metadata ``(uid, mode, is_symlink)`` for ``/``, ``/work``, and
+    ``/work/run`` so C10 path/fault matrix cases actually consume ``bad_path``
+    and ``fault_kind`` before deriving the ``UploadResult``.
+    """
+
+    _ANCESTORS = ("/", "/work", "/work/run")
+    _CLEAN_DIR = (0, 0o755, False)
+    _FAULT_METADATA = {
+        "non_root_owned": (1000, 0o755, False),
+        "group_writable": (0, 0o775, False),
+        "other_writable": (0, 0o757, False),
+        "symlink": (0, 0o755, True),
+    }
+
+    def __init__(self, *, bad_path: str, fault_kind: str, **kwargs: object) -> None:
+        super().__init__(**kwargs)
+        assert bad_path in self._ANCESTORS, f"unexpected ancestor path: {bad_path!r}"
+        assert fault_kind in self._FAULT_METADATA, f"unexpected fault kind: {fault_kind!r}"
+        self.remote_ancestors: dict[str, tuple[int, int, bool]] = {
+            path: self._CLEAN_DIR for path in self._ANCESTORS
+        }
+        self.remote_ancestors[bad_path] = self._FAULT_METADATA[fault_kind]
+        self.checked_paths: list[str] = []
+        self.provisioning_failures: list[tuple[str, str]] = []
+
+    def repair_path(self, path: str) -> None:
+        self.remote_ancestors[path] = self._CLEAN_DIR
+
+    def _validate_remote_ancestors(self) -> tuple[str, str] | None:
+        for anc in self._ANCESTORS:
+            self.checked_paths.append(anc)
+            uid, mode, is_symlink = self.remote_ancestors[anc]
+            if is_symlink:
+                return anc, "symlink"
+            if uid != 0:
+                return anc, "non_root_owned"
+            if mode & 0o020:
+                return anc, "group_writable"
+            if mode & 0o002:
+                return anc, "other_writable"
+        return None
+
+    def upload_staged(self, **kwargs: object) -> lo.UploadResult:
+        failure = self._validate_remote_ancestors()
+        if failure is not None:
+            self.upload_calls += 1
+            self.provisioning_failures.append(failure)
+            return lo.UploadResult(
+                "confirmed_empty",
+                "sandbox_launch_seed_refused",
+                seed_reason="scratch_unprovisioned",
+                rollback_cause="scratch_unprovisioned",
+            )
+        return super().upload_staged(**kwargs)
+
+
 @pytest.mark.parametrize("bad_path", ["/", "/work", "/work/run"])
 @pytest.mark.parametrize("fault_kind", ["non_root_owned", "group_writable", "other_writable", "symlink"])
 def test_e2e_openshell_c10_scratch_provisioning_matrix_rolls_back_and_relaunches(tmp_path, monkeypatch, bad_path, fault_kind):
     clk = FakeClock(2200.0)
-    coord = lo.FakeOpenShellCoordinator(
+    coord = _ScratchProvisioningCoordinator(
         coord_clock=clk,
-        upload_fault=lo.UploadResult(
-            "confirmed_empty",
-            "sandbox_launch_seed_refused",
-            seed_reason="scratch_unprovisioned",
-            rollback_cause="scratch_unprovisioned",
-        ),
+        bad_path=bad_path,
+        fault_kind=fault_kind,
     )
     _, svc, req, coord, _, _ = _openshell_case(tmp_path, monkeypatch=monkeypatch, remote_effects=coord, clock=clk)
     first = svc.launch(req, cancelled=threading.Event())
     assert first.state == "refused"
     assert first.code == "sandbox_launch_seed_refused"
     assert first.seed_reason == "scratch_unprovisioned"
+    assert coord.provisioning_failures == [(bad_path, fault_kind)]
+    assert coord.checked_paths[-1] == bad_path
     claim = svc.lifecycle.launch_claim_record(req.reservation.reservation_id)
     assert claim is not None and claim["claimed"] is False
-    # Fix provisioning -> new request_id succeeds!
-    coord.upload_fault = None
+    # Fix provisioning on the exact failing ancestor -> ancestor walk passes and
+    # new request_id relaunches after rollback!
+    coord.repair_path(bad_path)
+    coord.checked_paths.clear()
+    assert coord._validate_remote_ancestors() is None
+    assert coord.checked_paths == ["/", "/work", "/work/run"]
     second = svc.launch(replace(req, request_id=f"relaunch-{fault_kind}"), cancelled=threading.Event())
     assert second.state == "finished"
+    assert coord.provisioning_failures == [(bad_path, fault_kind)]
 
 
 def test_e2e_openshell_c6_confirmed_renewal_fencing_lifetime_exceeded_and_e8_2_status(tmp_path, monkeypatch):
