@@ -15,7 +15,7 @@ import pytest
 from test_seats_teamhost_subject import _managed_grok, managed_fs  # noqa: F401
 
 from phase_loop_runtime import seat_egress_proxy, seat_jail, seat_profiles, seat_route
-from phase_loop_runtime import panel_invoker, seat_jail_autoqualify, seat_uid, seat_window
+from phase_loop_runtime import panel_invoker, seat_isolation_pass, seat_uid, seat_window
 from phase_loop_runtime.seat_route_contract import (
     CapacityGrant,
     NamedException,
@@ -91,6 +91,18 @@ def request(leg="gemini", **changes):
     return RouteRequest(**values)
 
 
+def _admitted_projection(monkeypatch, *, resolve_subject=True):
+    from phase_loop_runtime.seat_isolation_boundary import boundary_for_launch
+
+    if resolve_subject:
+        def project(profile, env, *, boundary_variant, consume):
+            return consume(lambda: boundary_for_launch(
+                profile, variant=boundary_variant, projection=None,
+            ), None)
+        monkeypatch.setattr(seat_route, "_projection_for_launch", project)
+    monkeypatch.setattr(seat_isolation_pass, "preflight", lambda verify, projection: ({}, verify()))
+
+
 @pytest.fixture
 def ready_gemini(monkeypatch):
     profile = dataclasses.replace(
@@ -103,14 +115,7 @@ def ready_gemini(monkeypatch):
     from phase_loop_runtime import sandbox_egress
     monkeypatch.setattr(sandbox_egress, "egress_required", lambda: True)
     monkeypatch.setattr(seat_egress_proxy, "unavailable_code", lambda: None)
-    monkeypatch.setattr(seat_route, "_projection_for_launch", lambda *_: None)
-    monkeypatch.setattr(
-        seat_jail_autoqualify,
-        "ensure_qualified",
-        lambda *a, **k: seat_jail_autoqualify.Outcome(
-            seat_jail_autoqualify.QUALIFIED
-        ),
-    )
+    _admitted_projection(monkeypatch)
     return profile
 
 
@@ -420,11 +425,7 @@ def test_claude_open_egress_window_and_expiry(monkeypatch):
     )
     monkeypatch.setitem(seat_profiles._REGISTRY, "claude", profile)
     monkeypatch.setattr(seat_jail, "seat_sandbox_capable", lambda: None)
-    monkeypatch.setattr(seat_route, "_projection_for_launch", lambda *_: None)
-    monkeypatch.setattr(
-        seat_jail_autoqualify, "ensure_qualified",
-        lambda *a, **k: seat_jail_autoqualify.Outcome(seat_jail_autoqualify.QUALIFIED),
-    )
+    _admitted_projection(monkeypatch)
     now = dt.datetime.now(dt.timezone.utc)
     exception = NamedException(
         "claude", "open egress", now + dt.timedelta(minutes=1), "fixture",
@@ -774,27 +775,27 @@ def test_record_pass_refuses_evidence_that_disagrees_with_the_key():
     assert seat_jail.pass_record_verdict(key)[0] is False
 
 
-def test_launch_gate_honours_the_route_key_it_was_built_under(monkeypatch):
-    key = _store_key()
-    _record_keyed_pass(key)
+def test_launch_gate_refuses_when_held_exact_binding_changes(monkeypatch):
+    from phase_loop_runtime.seat_isolation_boundary import boundary_for_launch
+
+    live = boundary_for_launch(seat_profiles.profile_for("gemini"), variant=None, projection=None)
     monkeypatch.setattr(panel_invoker, "_require_canonical_jail", lambda _jail: None)
-    monkeypatch.setattr(
-        panel_invoker._seat_jail, "actual_profile_digest", lambda _jail: key.profile_digest,
-    )
-    # The route admitted K: the launch re-establishes exactly K's v2 pass.
-    panel_invoker._require_qualified_jail(SimpleNamespace(leg="gemini", qualification_key=key))
-    # A built jail whose digest is not K's profile is refused before any store read.
+
+    def preflight(verify, projection):
+        assert verify() == live
+        return {"boundary_digest": live.boundary.digest}, live
+
+    monkeypatch.setattr(seat_isolation_pass, "preflight", preflight)
+    jail = SimpleNamespace(dependency=None, standalone_runtime=None)
+    monkeypatch.setattr(panel_invoker, "_jail_boundary", lambda _: live)
+    panel_invoker._require_qualified_jail(jail)
+
+    changed = dataclasses.replace(live, projection_digest="d" * 64)
+    bindings = iter([live, changed])
+    monkeypatch.setattr(panel_invoker, "_jail_boundary", lambda _: next(bindings))
     with pytest.raises(seat_jail.SeatSandboxRefused) as caught:
-        panel_invoker._require_qualified_jail(SimpleNamespace(
-            leg="gemini", qualification_key=_store_key(profile_digest="c" * 64),
-        ))
+        panel_invoker._require_qualified_jail(jail)
     assert caught.value.code == seat_jail.refused("identity")
-    # A key the store has no pass for is refused typed.
-    with pytest.raises(seat_jail.SeatSandboxRefused) as caught:
-        panel_invoker._require_qualified_jail(SimpleNamespace(
-            leg="gemini", qualification_key=_store_key(allowlist_digest="d" * 64),
-        ))
-    assert caught.value.code == seat_jail.refused("jail_unqualified")
 
 
 def test_spawn_binds_the_route_key_onto_both_jails(tmp_path):
@@ -950,11 +951,7 @@ def test_claude_open_egress_renewal_at_board_admission(
     )
     monkeypatch.setitem(seat_profiles._REGISTRY, "claude", profile)
     monkeypatch.setattr(seat_jail, "seat_sandbox_capable", lambda: None)
-    monkeypatch.setattr(seat_route, "_projection_for_launch", lambda *_a, **_k: None)
-    monkeypatch.setattr(
-        seat_jail_autoqualify, "ensure_qualified",
-        lambda *a, **k: seat_jail_autoqualify.Outcome(seat_jail_autoqualify.QUALIFIED),
-    )
+    _admitted_projection(monkeypatch)
     capacity = Capacity(True)
     monkeypatch.setattr(panel_invoker._seat_uid, "SeatIdCapacity", lambda: capacity)
     monkeypatch.setattr(seat_route, "_policy_path", lambda: tmp_path / "no-overlay")
@@ -1194,8 +1191,7 @@ def ready_managed_grok_route(monkeypatch):
     monkeypatch.setattr(seat_jail, "seat_sandbox_capable", lambda: None)
     monkeypatch.setattr(sandbox_egress, "egress_required", lambda: True)
     monkeypatch.setattr(seat_egress_proxy, "unavailable_code", lambda: None)
-    monkeypatch.setattr(seat_jail_autoqualify, "ensure_qualified", lambda *_a, **_k:
-                        seat_jail_autoqualify.Outcome(seat_jail_autoqualify.QUALIFIED))
+    _admitted_projection(monkeypatch, resolve_subject=False)
 
     return profile
 

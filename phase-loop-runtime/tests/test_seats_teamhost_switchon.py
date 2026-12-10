@@ -18,7 +18,7 @@ from phase_loop_runtime import panel_invoker
 from phase_loop_runtime import sandbox_egress
 from phase_loop_runtime import seat_admission
 from phase_loop_runtime import seat_egress_proxy
-from phase_loop_runtime import seat_jail
+from phase_loop_runtime import seat_isolation_boundary, seat_isolation_pass, seat_jail
 from phase_loop_runtime import seat_profiles
 from phase_loop_runtime import seat_route
 from phase_loop_runtime import seat_subject
@@ -75,7 +75,8 @@ def _managed_world(tmp_path, monkeypatch, *, resolver_code=None, authority_code=
         "current_dependency_for_provider",
         lambda *_args, **_kwargs: None,
     )
-    monkeypatch.setattr(seat_admission, "_profile_for", lambda _leg: doctor_profile)
+    monkeypatch.setitem(seat_profiles._REGISTRY, "claude", doctor_profile)
+    monkeypatch.setattr(seat_isolation_boundary, "_dependency_layout", lambda *_: "fixture-layout")
     monkeypatch.setattr(seat_admission, "_GATES", {})
 
     def host_capability():
@@ -84,11 +85,7 @@ def _managed_world(tmp_path, monkeypatch, *, resolver_code=None, authority_code=
 
     monkeypatch.setattr(seat_jail, "seat_sandbox_capable", host_capability)
     monkeypatch.setattr(seat_jail, "jail_profile_digest", lambda _leg, *_args: "d" * 64)
-    monkeypatch.setattr(
-        seat_jail,
-        "pass_record_verdict",
-        lambda *_args, **_kwargs: (True, "passed"),
-    )
+    monkeypatch.setattr(seat_isolation_pass, "read_pass", lambda _live: {})
     monkeypatch.setattr(
         claude_seat_transport,
         "resolve_jailed_claude_transport",
@@ -229,9 +226,7 @@ def _production_world(
         variant=None,
     )
     monkeypatch.setattr(seat_admission, "_profile_for", lambda _leg: profile)
-    monkeypatch.setattr(
-        seat_profiles, "profile_for", lambda leg: profile if leg == "claude" else None
-    )
+    monkeypatch.setitem(seat_profiles._REGISTRY, "claude", profile)
 
     def host_capability():
         events.append("host")
@@ -308,9 +303,9 @@ def test_doctor_pass_record_uses_the_projected_launch_key(tmp_path, monkeypatch)
     fixture, _subject, _events = _managed_world(tmp_path, monkeypatch)
     observed = []
     monkeypatch.setattr(
-        seat_jail,
-        "pass_record_verdict",
-        lambda key: (observed.append(key) or True, "passed"),
+        seat_isolation_pass,
+        "read_pass",
+        lambda live: observed.append(live) or {},
     )
     monkeypatch.setattr(seat_jail, "host_identity", lambda: "host-fixture")
     monkeypatch.setattr(seat_jail, "falsifier_layout_identity", lambda: "layout-fixture")
@@ -323,7 +318,7 @@ def test_doctor_pass_record_uses_the_projected_launch_key(tmp_path, monkeypatch)
     assert verdict.status == "admits"
     assert len(observed) == 1
     assert observed[0].projection_digest
-    assert observed[0].profile_digest == "d" * 64
+    assert observed[0].boundary.profile_digest == "d" * 64
 
 
 @pytest.mark.parametrize(
@@ -364,7 +359,14 @@ def test_removing_the_managed_authority_gate_breaks_doctor_launch_agreement(
     tmp_path, monkeypatch
 ):
     fixture = _production_world(tmp_path, monkeypatch, authority_code="authority_invalid")
-    monkeypatch.setattr(seat_admission, "_managed_authority", lambda *_args: None)
+    original = seat_route._projection_for_launch
+
+    def skip_doctor_authority(profile, env, **kwargs):
+        if kwargs.get("subject") is not None:
+            return seat_isolation_boundary.boundary_for_launch(profile, variant=None, projection=None)
+        return original(profile, env, **kwargs)
+
+    monkeypatch.setattr(seat_route, "_projection_for_launch", skip_doctor_authority)
     env = {"PATH": str(tmp_path), "HOME": str(tmp_path)}
     try:
         doctor = seat_admission.verdict("claude", env, execute=True)
@@ -385,8 +387,12 @@ def test_authority_before_host_mutant_breaks_doctor_launch_agreement(tmp_path, m
 
     def authority_first(leg, env, execute):
         subject = seat_subject.resolve_seat_subject(leg, env)
-        early = seat_admission._managed_authority(leg, subject, seat_admission._profile_for(leg))
-        return early if early is not None else real_base(leg, env, execute)
+        try:
+            seat_route._projection_for_launch(seat_admission._profile_for(leg), env,
+                                              boundary_variant=None, subject=subject)
+        except ExecutableDependencyError as exc:
+            return seat_admission._refuses(leg, exc.code)
+        return real_base(leg, env, execute)
 
     monkeypatch.setattr(seat_admission, "_base_verdict", authority_first)
     env = {"PATH": str(tmp_path), "HOME": str(tmp_path)}

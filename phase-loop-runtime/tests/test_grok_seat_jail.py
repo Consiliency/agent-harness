@@ -199,9 +199,9 @@ def test_the_route_passes_l6_only_with_all_five_conditions(leg, monkeypatch):
     monkeypatch.setattr(panel_invoker, "_resolved_jail_subject", lambda name, env: (
         SimpleNamespace(subject_path=Path(STAND_IN), source="standalone"), None))
     monkeypatch.setattr(gjs, "resolve_subject", _REAL_RESOLVE)
-    from phase_loop_runtime import seat_route
+    from test_seat_route import _admitted_projection
 
-    monkeypatch.setattr(seat_route, "_projection_for_launch", lambda profile, env: None)
+    _admitted_projection(monkeypatch)
     assert gjs.precondition_code() is None
     decision, _refusal = _resolve(monkeypatch, {"PATH": "/usr/bin:/bin"})
     assert all(step.step != "L6" for step in decision.steps), decision.steps

@@ -693,11 +693,13 @@ def test_no_argument_qualification_reaches_effect_boundary_with_required_lease(m
     session, dependency = _session(monkeypatch)
     lower_effects: list[str] = []
 
-    def qualification_boundary() -> dict[str, object]:
+    from phase_loop_runtime import seat_route
+
+    def qualification_boundary(*_args, **_kwargs) -> dict[str, object]:
         assert current_dependency_for_provider("synthetic") is dependency
         raise QualificationBoundaryReached
 
-    monkeypatch.setattr(seat_qualification_entry, "qualify", qualification_boundary)
+    monkeypatch.setattr(seat_route, "_projection_for_launch", qualification_boundary)
     rejecting_boundaries = {
         "_record_pass": "qualification write",
         "_write_private": "qualification file write",
@@ -1292,6 +1294,31 @@ def _stub_explicit_probe(monkeypatch, projection):
     return probes
 
 
+def _stub_boundary_preflight(monkeypatch, projection_digest=None):
+    from dataclasses import replace
+    from phase_loop_runtime import seat_route
+    from phase_loop_runtime.seat_isolation_boundary import boundary_for_launch
+
+    def project(profile, env, *, boundary_variant, consume=None):
+        # This fixture isolates the public entry points from executable admission; real
+        # managed release and standalone admission are covered by the boundary tests.
+        def verify():
+            live = boundary_for_launch(profile, variant=boundary_variant, projection=None)
+            return replace(live, projection_digest=projection_digest)
+
+        return verify() if consume is None else consume(verify, None)
+
+    monkeypatch.setattr(seat_route, "_projection_for_launch", project)
+    calls = []
+
+    def qualify(live, *, projection):
+        calls.append(live.boundary.leg)
+        return live, {"result": "pass"}
+
+    monkeypatch.setattr(qualification, "qualify_boundary", qualify)
+    return calls
+
+
 @pytest.mark.parametrize(("leg", "variant", "managed"), [
     ("claude", "tui", False),
     ("claude", "print", True),
@@ -1304,17 +1331,16 @@ def test_explicit_qualification_passes_the_production_route(
     import datetime as dt
     import json
     from dataclasses import replace
-    from types import SimpleNamespace
 
     from test_seat_route import Capacity, Native, Remote, policy, request
 
     from phase_loop_runtime import cli, claude_seat_transport, seat_egress_proxy
-    from phase_loop_runtime import seat_jail, seat_jail_autoqualify, seat_profiles, seat_route
-    from phase_loop_runtime.seat_route_contract import NamedException, key_digest
+    from phase_loop_runtime import seat_jail, seat_profiles, seat_route
+    from phase_loop_runtime.seat_route_contract import NamedException
 
     _patched_sentinel_run(tmp_path, monkeypatch)
     profile = replace(seat_profiles.profile_for(leg), credential_present=lambda: True,
-                      preconditions=())
+                      preconditions=(), require_projected_runtime=False)
     monkeypatch.setitem(seat_profiles._REGISTRY, leg, profile)
     if variant == "tui":
         monkeypatch.delenv(claude_seat_transport.ROUTE_ENV, raising=False)
@@ -1324,76 +1350,52 @@ def test_explicit_qualification_passes_the_production_route(
     monkeypatch.setattr(seat_jail, "seat_sandbox_capable", lambda: None)
     monkeypatch.setattr(qualification.sandbox_egress, "egress_required", lambda: True)
     monkeypatch.setattr(seat_egress_proxy, "unavailable_code", lambda: None)
-    projection = SimpleNamespace(projection_digest="b" * 64) if managed else None
-    monkeypatch.setattr(seat_route, "_projection_for_launch", lambda *_: projection)
-    probes = _stub_explicit_probe(monkeypatch, projection)
+    projection_digest = "b" * 64 if managed else None
+    probes = _stub_boundary_preflight(monkeypatch, projection_digest)
     expiry = dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=1)
     route_policy = policy(exceptions={
         "claude": NamedException("claude", "open egress", expiry, "fixture"),
     })
 
-    def check_pass(leg, *, qualification_key):
-        passed, _ = seat_jail.pass_record_verdict(qualification_key)
-        return seat_jail_autoqualify.Outcome(
-            seat_jail_autoqualify.QUALIFIED if passed else seat_jail_autoqualify.FAILED)
-
-    # Through L8 with autoqualification disabled so first use cannot supply the pass.
-    monkeypatch.setattr(seat_jail_autoqualify, "ensure_qualified", check_pass)
-
-    def resolve():
-        return seat_route.resolve(request(leg, env=os.environ), policy=route_policy,
-                                  remote=Remote(), native=Native(), capacity=Capacity())
-
-    current_key = resolve().qualification_key
-    assert current_key.variant == variant
-    assert current_key.projection_digest == getattr(projection, "projection_digest", None)
-    assert seat_jail.pass_record_verdict(current_key) == (False, "no_record")
     assert cli.main(["seat-sandbox", "qualify", "--leg", leg]) == 0
     receipt = json.loads(capsys.readouterr().out)
     assert receipt["result"] == "pass"
+    assert receipt["projection_digest"] == projection_digest
     path = Path(receipt["recorded_pass"])
-    assert seat_jail.pass_record_verdict(current_key) == (True, "pass"), (
-        f"CLI reported pass at {path.name} "
-        f"(legacy profile name: {path.name == current_key.profile_digest + '.json'})"
+    assert path.name == f'{receipt["boundary_digest"]}.json'
+    assert path.is_file()
+    decision = seat_route.resolve(
+        request(leg, env=os.environ), policy=route_policy,
+        remote=Remote(), native=Native(), capacity=Capacity(),
     )
-    assert path.name == f"{key_digest(current_key)}.json"
-    assert receipt["key_digest"] == key_digest(current_key)
+    assert decision.mode == "jailed"
+    assert decision.qualification_key.variant == variant
     assert probes == [leg]
-    assert resolve().mode == "jailed"
 
 
 def test_explicit_gemini_pass_satisfies_window_readiness_and_r8(tmp_path, monkeypatch, capsys):
     import json
-    from types import SimpleNamespace
 
-    from phase_loop_runtime import cli, seat_profiles, seat_route, seat_window as window
-    from phase_loop_runtime.advisor_board.composition import CompositionOutcome
+    from phase_loop_runtime import cli, seat_profiles, seat_window as window
 
     _patched_sentinel_run(tmp_path, monkeypatch)
-    projection = SimpleNamespace(projection_digest="b" * 64)
-    monkeypatch.setattr(seat_route, "_projection_for_launch", lambda *_: projection)
-    _stub_explicit_probe(monkeypatch, projection)
-    monkeypatch.setattr(window, "owner_w1_approved", lambda: True)
-    monkeypatch.setattr(window, "preflight", lambda: CompositionOutcome("admitted", None, (), ""))
-    monkeypatch.setattr(window.seat_egress_proxy, "unavailable_reason", lambda: None)
-    measurement = {"status": "candidate", "code": "fixture_measurement_reached"}
-    monkeypatch.setattr(window, "run_native_window", lambda **_: measurement)
-
-    def readiness():
-        return window.qualify(window="W1", monitoring_policy="bounded", attended=True)
-
-    missing = {"status": "candidate", "code": "window_host_readiness_required"}
+    _stub_boundary_preflight(monkeypatch, "b" * 64)
+    monkeypatch.setattr(qualification.sandbox_egress, "egress_required", lambda: True)
     data = seat_profiles.window_data_for("gemini")
+    profile = seat_profiles.profile_for("gemini")
     record = {"qualification_keys": window._launch_key(data)}
-    assert (readiness(), window._key_current(record, data)) == (missing, False)
+    assert not window._route_pass_current(profile)
+    assert not window._key_current(record, data)
     assert cli.main(["seat-sandbox", "qualify", "--leg", "gemini"]) == 0
     receipt = json.loads(capsys.readouterr().out)
     path = Path(receipt["recorded_pass"])
-    assert path.name == f'{receipt["key_digest"]}.json'
-    assert (readiness(), window._key_current(record, data)) == (measurement, True)
+    assert path.name == f'{receipt["boundary_digest"]}.json'
+    assert window._route_pass_current(profile)
+    assert window._key_current(record, data)
 
     path.unlink()
-    assert (readiness(), window._key_current(record, data)) == (missing, False)
+    assert not window._route_pass_current(profile)
+    assert not window._key_current(record, data)
 
 
 def test_grok_qualification_records_a_v2_pass_on_the_route_key(tmp_path, monkeypatch):
@@ -1502,31 +1504,24 @@ def test_grok_probe_stages_before_the_build_and_stubs_after_it(tmp_path, monkeyp
 
 
 def test_qualify_leg_grok_names_the_leg_and_its_key_and_the_bare_command_is_claude(
-        monkeypatch, capsys):
+        tmp_path, monkeypatch, capsys):
     import json
 
-    calls = []
-
-    def qualify(*args):
-        calls.append(args)
-        return {"result": "pass", "profile_digest": "d" * 64, "leg": args[0] if args else "claude",
-                "key_digest": "k" * 64 if args else None}
-
-    monkeypatch.setattr(qualification, "qualify", qualify)
-    monkeypatch.setattr(seat_qualification_entry, "qualify", qualify)
+    _patched_sentinel_run(tmp_path, monkeypatch)
+    calls = _stub_boundary_preflight(monkeypatch)
+    monkeypatch.setattr(qualification.sandbox_egress, "egress_required", lambda: True)
     assert qualification.qualification_provider_capable(["--leg", "grok"])
     assert seat_qualification_entry.main(["--leg", "grok"]) == 0
     summary = json.loads(capsys.readouterr().out)
-    assert (summary["leg"], summary["key_digest"]) == ("grok", "k" * 64)
+    assert summary["leg"] == "grok" and summary["boundary_digest"]
     assert seat_qualification_entry.main([]) == 0
     bare = json.loads(capsys.readouterr().out)
-    assert "leg" not in bare and "key_digest" not in bare
-    assert calls == [("grok",), ()]
+    assert bare["leg"] == "claude" and bare["boundary_digest"]
     for argv in (["--leg", "nope"], ["--leg"], ["--leg", "grok", "--version"]):
         with pytest.raises(SystemExit) as refused:
             qualification.main(argv)
         assert refused.value.code == 2
-    assert calls == [("grok",), ()]
+    assert calls == ["grok", "claude"]
 
 
 @pytest.mark.parametrize("argv, forwarded", [

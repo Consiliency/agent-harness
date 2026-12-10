@@ -167,6 +167,8 @@ def boundary_for_launch(
         layout = _dependency_layout(profile, projection)
     elif (isinstance(projection, AdmittedStandaloneRuntime)
           and profile.leg == "codex" and profile.projection == "optional"):
+        if not projection.runtime.files or len(projection.entries) != len(projection.runtime.files):
+            raise ExecutableDependencyError("boundary_projection_invalid", "standalone runtime layout")
         projection.revalidate()
         if any(
             Path(item.source) != projection.runtime.target / item.relpath
@@ -194,7 +196,7 @@ def boundary_for_launch(
         if allowlist is None:
             egress_mode = "filtered-uplink"
         else:
-            egress_mode = "authenticated-proxy" if profile.leg == "grok" else "private-proxy"
+            egress_mode = "private-proxy"
     if allowlist is None:
         valid_mode = egress_mode == "filtered-uplink"
         rules = (sandbox_egress.egress_rules, sandbox_egress.ipv6_egress_rules)

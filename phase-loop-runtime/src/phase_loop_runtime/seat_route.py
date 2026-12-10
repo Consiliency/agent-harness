@@ -420,7 +420,8 @@ _LEGACY_PROJECTION = object()
 
 
 def _projection_for_launch(
-    profile, env: Mapping[str, str], *, boundary_variant=_LEGACY_PROJECTION, egress_mode=None,
+    profile, env: Mapping[str, str], *, boundary_variant=_LEGACY_PROJECTION,
+    egress_mode=None, consume=None, subject=None,
 ):
     """Resolve the subject and optionally derive its boundary while admission is held."""
     from .executable_dependency import ExecutableDependencyError
@@ -433,11 +434,15 @@ def _projection_for_launch(
             return legacy_result
         from .seat_isolation_boundary import boundary_for_launch
 
-        return boundary_for_launch(
-            profile, variant=boundary_variant, projection=projection, egress_mode=egress_mode,
-        )
+        def verify():
+            return boundary_for_launch(
+                profile, variant=boundary_variant, projection=projection, egress_mode=egress_mode,
+            )
 
-    subject = resolve_seat_subject(profile.leg, env)
+        return verify() if consume is None else consume(verify, projection)
+
+    if subject is None:
+        subject = resolve_seat_subject(profile.leg, env)
     if subject.source == "session_lease":
         current = current_dependency_for_provider(profile.leg)
         if current is None:
@@ -522,9 +527,8 @@ def resolve(
     capacity: SeatCapacity,
 ) -> RouteDecision:
     """Walk L0-L9 once, then only the explicitly admitted later rungs."""
-    from . import sandbox_egress, seat_egress_proxy, seat_jail_autoqualify
+    from . import sandbox_egress, seat_egress_proxy, seat_isolation_pass
     from .seat_profiles import profile_for, window_data_for
-    from .seat_qualification_key import key_for_launch
 
     also = (("seat_route_policy_ignored",)
             if _IGNORED_POLICIES.get(id(policy)) is policy else ())
@@ -599,7 +603,6 @@ def resolve(
                 request, vendor, code, "L6", variant=variant, also=also,
             )
 
-    allowlist_digest = None
     if profile.allowlist_id is None:
         if exception is None or exception.kind != "open egress":
             return _local_failure(
@@ -629,14 +632,21 @@ def resolve(
                 request, vendor, code, "L7", variant=variant, also=also,
             )
         try:
-            allowlist_digest = _allowlist_digest_for_launch(profile)
+            _allowlist_digest_for_launch(profile)
         except seat_egress_proxy.EgressLayerUnavailable as exc:
             return _local_failure(
                 request, vendor, exc.code, "L7", variant=variant, also=also,
             )
 
     try:
-        projection = _projection_for_launch(profile, request.env)
+        qualified = _projection_for_launch(
+            profile, request.env, boundary_variant=variant, consume=seat_isolation_pass.preflight,
+        )
+        qualification_key = qualified[1].legacy_key()
+    except seat_isolation_pass.BoundaryUnavailable as exc:
+        return _local_failure(request, vendor, exc.code, "L8", variant=variant, also=also)
+    except seat_egress_proxy.EgressLayerUnavailable as exc:
+        return _local_failure(request, vendor, exc.code, "L7", variant=variant, also=also)
     except FileNotFoundError:
         return _local_failure(
             request, vendor, "seat_provider_unavailable", "L6",
@@ -649,6 +659,7 @@ def resolve(
             code = (
                 "seat_dependency_authority_missing"
                 if exc.code == "authority_missing"
+                else exc.code if exc.code in OD10_CLASSES
                 else "seat_sandbox_refused:identity"
             )
             return _local_failure(
@@ -659,28 +670,6 @@ def resolve(
             request, vendor, "seat_route_identity_invalid", "L6",
             variant=variant, also=also,
         )
-    qualification_key = key_for_launch(
-        profile,
-        variant=variant,
-        allowlist_digest=allowlist_digest,
-        projection=projection,
-    )
-    outcome = seat_jail_autoqualify.ensure_qualified(
-        profile.leg,
-        qualification_key=qualification_key,
-    )
-    if not outcome.qualified:
-        reason = seat_jail.pass_record_verdict(qualification_key)[1]
-        code = ("seat_sandbox_refused:pass_store_unsafe"
-                if reason.startswith("store_unsafe:")
-                else "seat_jail_qualification_failed"
-                if outcome.reason is not None
-                else "seat_sandbox_refused:jail_unqualified")
-        return _local_failure(
-            request, vendor, code, "L8", variant=variant,
-            qualification_key=qualification_key, also=also,
-        )
-
     lease = capacity.try_lease()
     if lease is None:
         code = "seat_local_capacity_exhausted"

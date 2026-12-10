@@ -1338,9 +1338,10 @@ def qualify(*, window, monitoring_policy, repo=".", host_class="standard", atten
                 if (profile := profile_for(leg)) is not None and profile.vendor == vendor]
     profile = profiles[0] if len(profiles) == 1 else None
     if (profile is None or profile.window is None
-        or not _route_pass_current(profile)
         or profile.allowlist_id is not None and seat_egress_proxy.unavailable_reason() is not None):
         return {"status": "candidate", "code": "window_host_readiness_required"}
+    if code := _window_isolation_unavailable(profile):
+        return {"status": "candidate", "code": code}
     from .live_qualification_fence import qualification_window_context
 
     with qualification_window_context(vendor):
@@ -1383,8 +1384,8 @@ RUN_BINDING_FIELDS = ("schema", "vendor", "window", "context_id", "account_label
 COMPLETION_FIELDS = ("schema", "run_binding_digest", "status", "completed_at",
                      "board_input_sha256", "board_stage_sha256", "source_attempt", "sources",
                      "counts")
-ROW_KEY_FIELDS = ("profile_digest", "allowlist_digest", "falsifier_layout",
-                  "projection_digest", "variant", "host_identity", "arch", "runtime_digest")
+ROW_KEY_FIELDS = ("boundary_digest", "profile_digest", "allowlist_digest",
+                  "projection_digest", "arch", "runtime_digest")
 ROW_EXTRA_FIELDS = ("run_binding_digest", "completion_digest")
 #: The W1 run's contemporaneous private record that links a W1 context to its grant attempt
 #: (K1-T2). The base W1 run writes none, so a real W1 record gets the conservative rule.
@@ -1850,9 +1851,8 @@ def _snapshot_document(vendor: str, context_id: str, board) -> dict:
 
 # --- R8: the qualification key, at launch and at verification. ---
 
-def _route_qualification_key(profile):
-    from .seat_qualification_key import key_for_launch
-    from .seat_route import _allowlist_digest_for_launch, _projection_for_launch
+def _route_qualification_key(profile, *, consume=None):
+    from .seat_route import _projection_for_launch
 
     env = dict(os.environ)
     variant = None
@@ -1860,48 +1860,67 @@ def _route_qualification_key(profile):
         variant, code = profile.variant(env)
         if code is not None:
             raise ValueError("window_key_stale")
-    return key_for_launch(
-        profile, variant=variant, allowlist_digest=_allowlist_digest_for_launch(profile),
-        projection=_projection_for_launch(profile, env),
-    )
+    return _projection_for_launch(profile, env, boundary_variant=variant, consume=consume)
 
 
 def _route_pass_current(profile) -> bool:
+    from .seat_isolation_pass import read_pass
+
     try:
-        return seat_jail.pass_record_verdict(_route_qualification_key(profile))[0]
+        return read_pass(_route_qualification_key(profile)) is not None
     except Exception:
         return False
+
+
+def _window_isolation_unavailable(profile) -> str | None:
+    from .seat_isolation_pass import BoundaryUnavailable, preflight
+
+    try:
+        if not _route_pass_current(profile):
+            _route_qualification_key(profile, consume=preflight)
+    except BoundaryUnavailable as exc:
+        return exc.code
+    except Exception:
+        return "window_host_readiness_required"
+    return None
+
+
+def _boundary_launch_key(live) -> dict:
+    return {
+        "boundary_digest": live.boundary.digest,
+        "profile_digest": live.boundary.profile_digest,
+        "allowlist_digest": live.boundary.allowlist_digest,
+        "projection_digest": live.projection_digest,
+        "arch": seat_jail.host_arch(),
+        "runtime_digest": runtime_digest(),
+    }
 
 
 def _launch_key(data) -> dict:
     from .seat_profiles import profile_for
-    from .seat_route_contract import record_binding
 
     profile = profile_for(data.leg)
     if profile is None:
         raise ValueError("window_key_stale")
-    return {**record_binding(_route_qualification_key(profile)),
-            "arch": seat_jail.host_arch(), "runtime_digest": runtime_digest()}
+    return _boundary_launch_key(_route_qualification_key(profile))
 
 
 def _key_current(record, data) -> bool:
-    """R8 on the designated host: the same key over today's resolved inputs, this arch, and
-    a recorded execfind pass. ``runtime_digest`` is provenance only."""
-    from .seat_route_contract import QualificationKey
+    """R8 compares the exercised boundary and checks its host-local pass."""
+    from .seat_isolation_pass import read_pass
+    from .seat_profiles import profile_for
 
     try:
-        current = _launch_key(data)
-    except Exception:
-        return False
-    recorded = record["qualification_keys"]
-    if (type(recorded) is not dict or set(recorded) != set(ROW_KEY_FIELDS)
-            or any(recorded[key] != current[key] for key in ROW_KEY_FIELDS
-                   if key != "runtime_digest")):
-        return False
-    try:
-        key = QualificationKey(**{field.name: current[field.name]
-                                  for field in fields(QualificationKey)})
-        return seat_jail.pass_record_verdict(key)[0]
+        live = _route_qualification_key(profile_for(data.leg))
+        recorded = record["qualification_keys"]
+        return (
+            type(recorded) is dict and set(recorded) == set(ROW_KEY_FIELDS)
+            and recorded["boundary_digest"] == live.boundary.digest
+            and recorded["profile_digest"] == live.boundary.profile_digest
+            and recorded["allowlist_digest"] == live.boundary.allowlist_digest
+            and recorded["arch"] == seat_jail.host_arch()
+            and read_pass(live) is not None
+        )
     except Exception:
         return False
 
@@ -2653,10 +2672,11 @@ def _qualify_row(*, vendor, monitoring_policy, repo, host_class, attended, model
         from .seat_profiles import profile_for
         profile = profile_for(data.leg)
         if (profile is None or profile.window is None
-                or not _route_pass_current(profile)
                 or profile.allowlist_id is not None
                 and seat_egress_proxy.unavailable_reason() is not None):
             return {"status": "candidate", "code": "window_host_readiness_required"}
+        if code := _window_isolation_unavailable(profile):
+            return {"status": "candidate", "code": code}
         row = _RowRun(vendor=vendor, context_id=context_id, attempt=attempt, ledger=ledger,
                       data=data, board=composed[0])
         try:

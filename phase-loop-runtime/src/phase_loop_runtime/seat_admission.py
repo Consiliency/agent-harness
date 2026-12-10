@@ -107,48 +107,6 @@ def _pass_record(leg: str, qualification_key=None) -> Verdict | None:
     return Verdict(leg, "unknown", reason="launch_measurement")
 
 
-def _managed_authority(leg: str, subject, profile) -> Verdict | object | None:
-    """Gate G-A: open the pinned authority and admit the profile projection.
-
-    Launch evaluates this after the egress step and before the pass record
-    (``seat_route._projection_for_launch``), so the doctor does too.
-    """
-    from os import close as close_fd
-    from types import SimpleNamespace
-
-    from . import seat_subject
-    from .seat_qualification_key import admit_profile_projection
-
-    try:
-        descriptor, expected = seat_subject.open_managed_authority(subject)
-        dependency = None
-        projection = None
-        try:
-            dependency = admit_profile_projection(
-                profile,
-                SimpleNamespace(
-                    requirement=subject.requirement,
-                    borrowed_authority_fd=descriptor,
-                    expected_authority_sha256=expected,
-                ),
-            )
-            if dependency is not None:
-                projection = SimpleNamespace(
-                    projection_digest=dependency.projection_digest,
-                )
-        finally:
-            try:
-                if dependency is not None:
-                    dependency.close()
-            finally:
-                close_fd(descriptor)
-    except ExecutableDependencyError as exc:
-        return _refuses(leg, exc.code)
-    except Exception:  # noqa: BLE001 - doctor inventory degrades rather than raising
-        return Verdict(leg, "unknown", reason="inventory_failed")
-    return projection
-
-
 def _profile_egress(leg: str, profile, execute: bool) -> tuple[Verdict | None, str | None]:
     """Evaluate L7 and return the digest production binds into the launch key."""
 
@@ -165,20 +123,20 @@ def _profile_egress(leg: str, profile, execute: bool) -> tuple[Verdict | None, s
             return Verdict(leg, "unknown", reason="inventory_failed"), None
         return None, None
 
-    if not execute:
-        return Verdict(leg, "unknown", reason="launch_measurement"), None
-
     from . import seat_egress_proxy
 
     try:
-        unavailable = getattr(seat_egress_proxy, "unavailable_code", None)
-        code = unavailable() if unavailable is not None else (
-            "gemini_seat_egress_unavailable"
-            if seat_egress_proxy.unavailable_reason() is not None
-            else None
-        )
-        if code is not None:
-            return _refuses(leg, code), None
+        # The active layer check can provision a CA. Inventory only reads the
+        # allowlist and still evaluates the pass for the derived boundary.
+        if execute:
+            unavailable = getattr(seat_egress_proxy, "unavailable_code", None)
+            code = unavailable() if unavailable is not None else (
+                "gemini_seat_egress_unavailable"
+                if seat_egress_proxy.unavailable_reason() is not None
+                else None
+            )
+            if code is not None:
+                return _refuses(leg, code), None
         digest = seat_egress_proxy.allowlist_ref(profile.allowlist_id).content_digest
     except seat_egress_proxy.EgressLayerUnavailable as exc:
         return _refuses(leg, exc.code), None
@@ -236,9 +194,8 @@ def _base_verdict(leg: str, env: Mapping[str, str], execute: bool) -> Verdict | 
                 return _refuses(leg, "gemini_seat_credential_missing")
             has_egress = True
 
-        allowlist_digest = None
         if profile is not None:
-            egress, allowlist_digest = _profile_egress(leg, profile, execute)
+            egress, _ = _profile_egress(leg, profile, execute)
             if egress is not None:
                 return egress
         elif has_egress:
@@ -263,44 +220,31 @@ def _base_verdict(leg: str, env: Mapping[str, str], execute: bool) -> Verdict | 
             return _refuses(leg, exc.code)
         except Exception:  # noqa: BLE001 - doctor inventory degrades rather than raising
             return Verdict(leg, "unknown", reason="inventory_failed")
-        projection = None
-        if subject.source == "managed_release":
-            if profile is None:
-                return Verdict(leg, "unknown", reason="inventory_failed")
-            managed = _managed_authority(leg, subject, profile)
-            if isinstance(managed, Verdict):
-                return managed
-            projection = managed
-        elif subject.source == "managed_image":
-            try:
-                seat_subject.verify_managed_image(subject, profile)
-            except ExecutableDependencyError as exc:
-                return _refuses(leg, exc.code)
-        elif subject.source not in {"standalone", "session_lease"}:
-            return _refuses(leg, "subject_mismatch")
-        elif subject.source == "session_lease" and leg == "grok":
-            return _refuses(leg, "authority_invalid")
-
-        qualification_key = None
         if profile is not None:
-            from .seat_qualification_key import key_for_launch
+            from .seat_isolation_pass import _directories, read_pass
 
             try:
                 variant = None
                 if profile.variant is not None:
-                    variant, _code = profile.variant(env)
-                qualification_key = key_for_launch(
-                    profile,
-                    variant=variant,
-                    allowlist_digest=allowlist_digest,
-                    projection=projection,
+                    variant, code = profile.variant(env)
+                    if code is not None:
+                        return _refuses(leg, code)
+                live = seat_route._projection_for_launch(
+                    profile, env, boundary_variant=variant, subject=subject,
                 )
+                if any(seat_jail.pass_store_dir_problem(path) not in {None, "missing"}
+                       for path in _directories()):
+                    return _refuses(leg, "seat_jail_qualification_store_unsafe")
+                if read_pass(live) is None:
+                    return Verdict(leg, "unknown", reason="launch_measurement")
+            except ExecutableDependencyError as exc:
+                return _refuses(leg, exc.code)
             except Exception:  # noqa: BLE001 - doctor inventory degrades rather than raising
                 return Verdict(leg, "unknown", reason="inventory_failed")
-
-        passed = _pass_record(leg, qualification_key)
-        if passed is not None:
-            return passed
+        else:
+            passed = _pass_record(leg)
+            if passed is not None:
+                return passed
 
     else:
         try:

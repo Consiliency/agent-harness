@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+import inspect
 import json
 import os
 from types import SimpleNamespace
@@ -9,7 +10,7 @@ import rfc8785
 
 from executable_dependency_test_support import directory_identity, file_identity, sha256
 from phase_loop_runtime import (
-    sandbox_egress, seat_egress_proxy, seat_isolation_probe, seat_jail, seat_jail_qualification, seat_resource_caps,
+    sandbox_egress, seat_egress_proxy, seat_jail, seat_jail_qualification, seat_resource_caps,
     seat_route, seat_subject, seat_uid,
 )
 from phase_loop_runtime.executable_dependency import ExecutableDependencyError
@@ -303,11 +304,14 @@ def test_network_probe_source_changes_boundary(monkeypatch):
     def verify():
         return boundary_for_launch(profile_for("claude"), variant="tui", projection=None)
 
-    def updated_probe(_shape):
-        raise AssertionError("source-only test")
+    getsource = inspect.getsource
+
+    def updated_source(value):
+        source = getsource(value)
+        return source + "\n# network implementation changed\n" if value is sandbox_egress else source
 
     before = verify()
-    monkeypatch.setattr(seat_isolation_probe, "_probe_network", updated_probe)
+    monkeypatch.setattr(inspect, "getsource", updated_source)
     assert verify().boundary.digest != before.boundary.digest
 
 
@@ -372,7 +376,138 @@ def test_driver_checks_the_jail_it_exercised(monkeypatch):
     from phase_loop_runtime import seat_isolation_boundary
 
     monkeypatch.setattr(seat_isolation_boundary, "probe_contract_identity", lambda: expected.boundary.probe_contract)
-    assert seat_isolation_probe.qualify_boundary(expected) == (expected, {"result": "pass"})
+    assert seat_jail_qualification.qualify_boundary(expected) == (expected, {"result": "pass"})
     jail.dependency_projection_digest = "unexpected"
     with pytest.raises(QualificationError, match="probe binding changed"):
-        seat_isolation_probe.qualify_boundary(expected)
+        seat_jail_qualification.qualify_boundary(expected)
+
+
+def test_owned_entry_points_share_boundary_across_release_and_probe_changes(tmp_path, monkeypatch):
+    from phase_loop_runtime import panel_invoker, seat_profiles, seat_window
+    from phase_loop_runtime.seat_route_contract import RoutePolicy, RouteRequest
+
+    first = release(tmp_path, "first")
+    second = release(tmp_path, "second")
+    profile = replace(profile_for("codex"), credential_present=lambda: True, preconditions=())
+    monkeypatch.setitem(seat_profiles._REGISTRY, "codex", profile)
+    monkeypatch.setattr(seat_jail, "seat_sandbox_capable", lambda: None)
+    monkeypatch.setattr(seat_egress_proxy, "unavailable_code", lambda: None)
+    monkeypatch.setattr(panel_invoker, "_require_canonical_jail", lambda _: None)
+    monkeypatch.setattr(panel_invoker, "_compose_launch_prefix", lambda *_: ["fixture-owner"])
+    monkeypatch.setattr(panel_invoker, "_compose_seat_jail_prefix", lambda *_: ["fixture-probe"])
+    monkeypatch.setattr(panel_invoker, "_require_jailed_seat_identity", lambda *_: None)
+    monkeypatch.setattr(panel_invoker, "_require_launch_proof", lambda _: None)
+    spawned = object()
+    monkeypatch.setattr(seat_resource_caps, "capped_popen", lambda *_a, **_k: spawned)
+    calls = []
+
+    def qualify(live, *, projection):
+        assert projection.projection_digest == live.projection_digest
+        calls.append(live)
+        return live, {"result": "pass"}
+
+    monkeypatch.setattr(seat_jail_qualification, "qualify_boundary", qualify)
+
+    def route():
+        return seat_route.resolve(
+            RouteRequest("codex", "codex", "standard", "review", True, {}),
+            policy=RoutePolicy("seat_route_policy.v1", frozenset(), {}),
+            remote=seat_route.INACTIVE_REMOTE_RUNG, native=seat_route.NO_NATIVE_FILL,
+            capacity=SimpleNamespace(try_lease=lambda: object()),
+        )
+
+    def launch():
+        def check(_verify, projection):
+            jail = seat_jail.SeatJail(
+                leg="codex", process_owner=(), path_map={}, env={}, pass_fds=(),
+                seccomp_fd=-1, profile_id="fixture", profile_digest="fixture", filter_digest="",
+                dependency=projection, isolation_allowlist_digest="allow-a",
+                isolation_egress_mode="private-proxy",
+                dependency_projection_digest=projection.projection_digest,
+            )
+            assert panel_invoker.launch_provider(
+                ["/seat/bin/codex", "exec"], process_owner=jail, probe_owner=replace(jail),
+            ) is spawned
+
+        seat_route._projection_for_launch(profile, {}, boundary_variant=None, consume=check)
+
+    verifier(monkeypatch, *first)
+    first_route = route()
+    assert first_route.mode == "jailed", first_route.steps
+    data = SimpleNamespace(leg="codex")
+    record = {"qualification_keys": seat_window._launch_key(data)}
+    assert len(calls) == 1
+
+    verifier(monkeypatch, *second)
+    second_route = route()
+    assert second_route.mode == "jailed", second_route.steps
+    launch()
+    assert first_route.qualification_key.projection_digest != second_route.qualification_key.projection_digest
+    assert seat_window._key_current(record, data)
+    assert len(calls) == 1
+
+    monkeypatch.setattr(seat_jail_qualification, "_PROBE_SOURCE",
+                        seat_jail_qualification._PROBE_SOURCE + "\n# updated probe\n")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        routed, launched = pool.submit(route), pool.submit(launch)
+        assert routed.result().mode == "jailed"
+        launched.result()
+    assert len(calls) == 2
+    assert not seat_window._key_current(record, data)
+
+
+def test_boundary_lock_timeout_and_transient_backoff(monkeypatch):
+    from phase_loop_runtime import seat_isolation_pass, seat_jail_autoqualify
+
+    def verify():
+        return boundary_for_launch(profile_for("claude"), variant="tui", projection=None)
+
+    live = verify()
+    store = seat_isolation_pass._store()
+    store.mkdir(mode=0o700, parents=True)
+    lock = seat_jail_autoqualify._acquire_lock(0, path=store / f"{live.boundary.digest}.lock")
+    try:
+        with pytest.raises(seat_isolation_pass.BoundaryUnavailable, match="timeout"):
+            ensure_boundary_pass(verify, qualify=lambda _: pytest.fail("probe"), lock_wait_s=0)
+    finally:
+        os.close(lock)
+
+    now = seat_jail_autoqualify.time.time()
+    monkeypatch.setattr(seat_jail_autoqualify.time, "time", lambda: now)
+
+    def timeout(_):
+        raise TimeoutError("probe timed out")
+
+    for probe in (timeout, lambda _: pytest.fail("probe during backoff")):
+        with pytest.raises(seat_isolation_pass.BoundaryUnavailable, match="retry_exhausted"):
+            ensure_boundary_pass(verify, qualify=probe)
+        assert read_pass(live) is None
+
+    now += 301
+    ensure_boundary_pass(verify, qualify=lambda binding: (binding, {"result": "pass"}))
+    assert read_pass(live) is not None
+
+
+def test_empty_standalone_runtime_is_typed_projection_refusal(tmp_path):
+    from test_seat_codex_runtime_1952 import _make_target
+
+    target = _make_target(tmp_path)
+    with open_runtime(target / CODEX_RUNTIME_FILES[0]) as admitted:
+        admitted.runtime = replace(admitted.runtime, files=())
+        with pytest.raises(ExecutableDependencyError, match="boundary_projection_invalid"):
+            boundary_for_launch(profile_for("codex"), variant=None, projection=admitted)
+
+
+def test_doctor_reads_boundary_without_qualification(tmp_path, monkeypatch):
+    from phase_loop_runtime import seat_admission, seat_profiles
+
+    profile = replace(profile_for("codex"), credential_present=lambda: True, preconditions=())
+    monkeypatch.setitem(seat_profiles._REGISTRY, "codex", profile)
+    monkeypatch.setitem(seat_admission._GATES, "codex", [])
+    monkeypatch.setattr(seat_jail, "seat_sandbox_capable", lambda: None)
+    monkeypatch.setattr(seat_egress_proxy, "unavailable_code", lambda: pytest.fail("write-side egress check"))
+    verify = verifier(monkeypatch, *release(tmp_path, "doctor"))
+    assert seat_admission.verdict("codex", {}).reason == "launch_measurement"
+    assert read_pass(verify()) is None
+    ensure_boundary_pass(verify, qualify=lambda live: (live, {"result": "pass"}))
+    assert seat_admission.verdict("codex", {}).status == "admits"

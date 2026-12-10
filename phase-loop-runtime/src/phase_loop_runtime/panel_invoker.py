@@ -7583,28 +7583,54 @@ def _require_canonical_jail(jail: "_seat_jail.SeatJail") -> None:
                                             "jail is not the qualified profile")
 
 
+def _jail_boundary(jail):
+    """Re-derive the binding from the executable admission held by this jail."""
+    from .seat_isolation_boundary import boundary_for_launch
+
+    projection = jail.dependency if jail.dependency is not None else jail.standalone_runtime
+    live = boundary_for_launch(
+        _seat_profiles.profile_for(jail.leg), variant=jail.isolation_variant,
+        projection=projection, egress_mode=jail.isolation_egress_mode,
+    )
+    if (jail.isolation_allowlist_digest is not None
+            and jail.isolation_allowlist_digest != live.boundary.allowlist_digest):
+        raise _seat_jail.SeatSandboxRefused(_seat_jail.refused("identity"))
+    if live.projection_digest != (
+        jail.dependency_projection_digest or jail.standalone_runtime_projection_digest or None
+    ):
+        raise _seat_jail.SeatSandboxRefused(_seat_jail.refused("identity"))
+    return live
+
+
 def _require_qualified_jail(jail: "_seat_jail.SeatJail",
                             pass_recorded: "Callable[[str], bool] | None" = None) -> None:
-    """At LAUNCH, re-establish qualification against the jail actually built: it must be the
-    canonical profile, AND that profile's digest must have a recorded pass on this host.
-    The route gate admitted a digest earlier; if the host layout (or anything else) changed
-    in between, the built jail's digest differs and has no pass -- refused, never launched.
+    """Check the canonical jail and consume a pass bound to its held admission."""
+    from . import seat_isolation_pass
+    from .seat_jail_qualification import QualificationError
 
-    GROK SL-4 (grok jail contract §5.1 r7): the measurement jail of a prepared Grok
-    measurement held for this exact jail object is checked with its one declared sink bind
-    substituted back, against the production key's pass."""
     jail = _grok_measurement_production_jail(jail)
     _require_canonical_jail(jail)
-    actual = _seat_jail.actual_profile_digest(jail)
-    key = getattr(jail, "qualification_key", None)
-    if key is not None and getattr(key, "profile_digest", None) != actual:
-        raise _seat_jail.SeatSandboxRefused(_seat_jail.refused("identity"),
-                                            "jail is not the route's qualified profile")
-    refusal = _pass_refusal(key if key is not None else actual, pass_recorded)
-    if refusal is not None:
-        code, reason = refusal
-        raise _seat_jail.SeatSandboxRefused(
-            code, f"built jail has no usable recorded pass on this host ({reason})")
+    if pass_recorded is not None:
+        key = jail.qualification_key or _seat_jail.actual_profile_digest(jail)
+        refusal = _pass_refusal(key, pass_recorded)
+        if refusal is not None:
+            raise _seat_jail.SeatSandboxRefused(refusal[0])
+        return
+
+    def verify():
+        return _jail_boundary(jail)
+
+    projection = jail.dependency if jail.dependency is not None else jail.standalone_runtime
+    try:
+        qualified = seat_isolation_pass.preflight(verify, projection)
+        seat_isolation_pass.require_launch_binding(qualified, verify)
+    except seat_isolation_pass.BoundaryUnavailable as exc:
+        raise _seat_jail.SeatSandboxRefused(exc.code, str(exc)) from exc
+    except (ExecutableDependencyError, _seat_egress_proxy.EgressLayerUnavailable) as exc:
+        code = exc.code if exc.code in _seat_jail.NOTICES else _seat_jail.refused("identity")
+        raise _seat_jail.SeatSandboxRefused(code) from exc
+    except QualificationError as exc:
+        raise _seat_jail.SeatSandboxRefused(_seat_jail.refused("identity")) from exc
 
 
 def _grok_measurement_production_jail(jail: "_seat_jail.SeatJail") -> "_seat_jail.SeatJail":
@@ -18334,7 +18360,7 @@ def _standalone_claude_executable(executable: Path) -> Path:
 
 
 def _build_jail_with_owned_inputs(leg, directory, executable, *, artifact, instructions,
-                                  token=None, **kwargs):
+                                  token=None, isolation_proxy=None, **kwargs):
     """Caller owns partial input allocation; a successful jail takes all descriptors."""
     with contextlib.ExitStack() as stack:
         bundle = _seat_jail.memfd_with("seat-bundle", artifact)
@@ -18349,6 +18375,12 @@ def _build_jail_with_owned_inputs(leg, directory, executable, *, artifact, instr
             leg, directory, executable, bundle_memfd=bundle, instructions_memfd=brief,
             token_fd=token_fd, **kwargs,
         )
+        if isinstance(jail, _seat_jail.SeatJail) and isolation_proxy is not None:
+            jail = replace(
+                jail, isolation_allowlist_digest=isolation_proxy.allowlist_digest,
+                isolation_egress_mode=("private-proxy" if isolation_proxy.private_proxy_token
+                                       else "authenticated-proxy"),
+            )
         stack.pop_all()
         return jail
 
@@ -18423,53 +18455,15 @@ def _bind_route_qualification(seat: "_JailedSeat", route: object) -> "_JailedSea
     return seat
 
 
-def _window_route_qualification_key(
-    leg: str, seat: "_JailedSeat", *, proxy: object | None = None,
-) -> "_seat_route_contract.QualificationKey":
-    """Build the route's live QualificationKey for a window control launch from the leg's
-    registered profile, active variant, the running proxy's captured allowlist digest and
-    the dependency projection bound onto ``seat.jail``."""
-    from .seat_profiles import profile_for
-    from .seat_qualification_key import key_for_launch
-    from .seat_route import _allowlist_digest_for_launch
-
-    profile = profile_for(leg)
-    if profile is None:
-        raise _seat_jail.SeatSandboxRefused(
-            _seat_jail.refused("identity"), f"no jail profile registered for {leg}")
-    variant = None
-    if profile.variant is not None:
-        variant, code = profile.variant(os.environ)
-        if code is not None:
-            raise _seat_jail.SeatSandboxRefused(code)
-    if profile.allowlist_id is None:
-        allowlist_digest = None
-    elif isinstance(proxy, _seat_egress_proxy.SeatEgressProxy):
-        if proxy.allowlist_id != profile.allowlist_id or not proxy.allowlist_digest:
-            raise _seat_jail.SeatSandboxRefused(
-                _seat_jail.refused("identity"),
-                "window control proxy allowlist does not match the leg profile",
-            )
-        allowlist_digest = proxy.allowlist_digest
-    elif (proxy is not None
-          and isinstance(getattr(proxy, "allowlist_digest", None), str)
-          and proxy.allowlist_digest):
-        allowlist_digest = proxy.allowlist_digest
-    else:
-        allowlist_digest = _allowlist_digest_for_launch(profile)
-    projection = getattr(seat.jail, "dependency", None)
-    if projection is None:
-        dep_digest = getattr(seat.jail, "dependency_projection_digest", "")
-        if dep_digest:
-            projection = SimpleNamespace(projection_digest=dep_digest)
-    try:
-        return key_for_launch(
-            profile, variant=variant, allowlist_digest=allowlist_digest,
-            projection=projection,
-        )
-    except ValueError as exc:
-        raise _seat_jail.SeatSandboxRefused(
-            _seat_jail.refused("jail_unqualified"), str(exc)) from exc
+def _window_route_qualification_key(leg, seat, *, proxy=None):
+    """Capture the control launch's boundary and the proxy policy it actually uses."""
+    live = _jail_boundary(seat.jail)
+    if (
+        live.boundary.leg != leg
+        or (proxy is not None and proxy.allowlist_digest != live.boundary.allowlist_digest)
+    ):
+        raise _seat_jail.SeatSandboxRefused(_seat_jail.refused("identity"))
+    return live
 
 
 @contextmanager
@@ -18577,47 +18571,12 @@ def _fresh_window_launch_jails(seat: "_JailedSeat"):
         yield _clone_one(jail, getattr(seat, "token", b"")), _clone_one(probe, b"probe")
 
 
-def _require_window_qualification_key(
-    seat: "_JailedSeat",
-    expected_key: object | None = None,
-) -> "_seat_route_contract.QualificationKey":
-    """Require a window control seat's jail and probe jail to carry a matching route
-    QualificationKey (and match ``expected_key`` when supplied), refusing before launch
-    rather than falling back to a bare profile-digest pass lookup."""
-    jail = getattr(seat, "jail", None)
-    probe = getattr(seat, "probe_jail", None)
-    key = getattr(jail, "qualification_key", None)
-    probe_key = getattr(probe, "qualification_key", None)
-    if not isinstance(key, _seat_route_contract.QualificationKey):
-        raise _seat_jail.SeatSandboxRefused(
-            _seat_jail.refused("jail_unqualified"),
-            "window control jail has no route qualification key",
-        )
-    if probe_key != key:
-        raise _seat_jail.SeatSandboxRefused(
-            _seat_jail.refused("identity"),
-            "window control probe jail qualification key does not match",
-        )
-    if expected_key is not None and key != expected_key:
-        raise _seat_jail.SeatSandboxRefused(
-            _seat_jail.refused("identity"),
-            "window control jail is not the route's qualified profile",
-        )
-    if (isinstance(jail, _seat_jail.SeatJail)
-            and (key.profile_digest != _seat_jail.actual_profile_digest(jail)
-                 or key.projection_digest != (jail.dependency_projection_digest or None))):
-        raise _seat_jail.SeatSandboxRefused(
-            _seat_jail.refused("identity"),
-            "window control jail is not the route's qualified profile",
-        )
-    if (isinstance(probe, _seat_jail.SeatJail)
-            and (probe_key.profile_digest != _seat_jail.actual_profile_digest(probe)
-                 or probe_key.projection_digest != (probe.dependency_projection_digest or None))):
-        raise _seat_jail.SeatSandboxRefused(
-            _seat_jail.refused("identity"),
-            "window control probe jail is not the route's qualified profile",
-        )
-    return key
+def _require_window_qualification_key(seat, expected_key):
+    """Validate both control jails against the session's held admission."""
+    if (expected_key is None or _jail_boundary(seat.jail) != expected_key
+            or _jail_boundary(seat.probe_jail) != expected_key):
+        raise _seat_jail.SeatSandboxRefused(_seat_jail.refused("identity"))
+    return expected_key
 
 
 def _prepare_jailed_claude(
@@ -18725,7 +18684,7 @@ def _prepare_jailed_claude(
                 token=token, seat_ids=(seat_id, seat_id), dependency=dependency,
             )
             if isinstance(jail, _seat_jail.SeatJail):
-                jail = replace(jail, claude_code_version=claude_code_version)
+                jail = replace(jail, claude_code_version=claude_code_version, isolation_variant=transport)
             else:
                 setattr(jail, "claude_code_version", claude_code_version)
             try:
@@ -18750,7 +18709,7 @@ def _prepare_jailed_claude(
                     dependency=dependency,
                 )
                 if isinstance(probe, _seat_jail.SeatJail):
-                    probe = replace(probe, claude_code_version=claude_code_version)
+                    probe = replace(probe, claude_code_version=claude_code_version, isolation_variant=transport)
                 else:
                     setattr(probe, "claude_code_version", claude_code_version)
                 if dependency is not None and (
@@ -18800,7 +18759,7 @@ def _build_claude_auth_jail(seat: _JailedSeat, directory: Path, token: bytes) ->
         token=token, seat_ids=seat.jail.seat_ids, dependency=seat.jail.dependency,
     )
     key = getattr(seat.jail, "qualification_key", None)
-    return replace(jail, qualification_key=key) if key is not None else jail
+    return replace(jail, qualification_key=key, isolation_variant=seat.jail.isolation_variant)
 
 
 def _run_jailed_auth_probe_with_latch(
@@ -19022,11 +18981,7 @@ def _jailed_claude_auth_probe(
                 or auth.filter_digest != seat.jail.filter_digest
                 or auth.dependency_projection_digest != seat.jail.dependency_projection_digest):
             return failed
-        # Both auth jails launch under the review jail's route key; a missing or different
-        # key is the same failed probe, never a fallback to the profile-digest read.
-        key = getattr(seat.jail, "qualification_key", None)
-        if key is None or any(getattr(jail, "qualification_key", None) != key
-                              for jail in (auth, probe)):
+        if any(_jail_boundary(jail) != _jail_boundary(seat.jail) for jail in (auth, probe)):
             return failed
         if quiescence_latch is not None:
             run = _run_jailed_auth_probe_with_latch(
@@ -19735,7 +19690,7 @@ def _prepare_jailed_gemini(
             artifact=artifact.encode("utf-8"), instructions=instructions.encode("utf-8"),
             seat_ids=(seat_id, seat_id),
             gemini_config=seat_dir / _seat_jail.HOST_GEMINI_CONFIG_DIRNAME, egress_ca=ca,
-            egress_proxy=egress.proxy_url, dependency=dependency,
+            egress_proxy=egress.proxy_url, isolation_proxy=egress, dependency=dependency,
         )
         try:
             # The probe jail: the same shape over its own directories (no credential in it).
@@ -19746,7 +19701,7 @@ def _prepare_jailed_gemini(
                 "gemini", probe_dir, executable, artifact=b"", instructions=b"",
                 seat_ids=(seat_id, seat_id),
                 gemini_config=probe_dir / _seat_jail.HOST_GEMINI_CONFIG_DIRNAME,
-                egress_ca=_write_egress_ca(probe_dir, egress.ca_cert), egress_proxy=egress.proxy_url,
+                egress_ca=_write_egress_ca(probe_dir, egress.ca_cert), egress_proxy=egress.proxy_url, isolation_proxy=egress,
                 dependency=dependency,
             )
             if dependency is not None and (
@@ -19865,7 +19820,7 @@ def _prepare_jailed_codex(
         jail = _build_jail_with_owned_inputs(
             "codex", seat_dir, executable, tree=tree,
             artifact=artifact.encode(), instructions=instructions.encode(),
-            seat_ids=(seat_id, seat_id), egress_ca=ca, egress_proxy=egress.proxy_url,
+            seat_ids=(seat_id, seat_id), egress_ca=ca, egress_proxy=egress.proxy_url, isolation_proxy=egress,
             dependency=dependency, standalone_runtime=held_runtime,
         )
         jails.append(jail)
@@ -19884,7 +19839,7 @@ def _prepare_jailed_codex(
         probe = _build_jail_with_owned_inputs(
             "codex", probe_dir, executable, artifact=b"", instructions=b"",
             seat_ids=(seat_id, seat_id), egress_ca=_write_egress_ca(probe_dir, egress.ca_cert),
-            egress_proxy=egress.proxy_url, dependency=dependency, standalone_runtime=held_runtime,
+            egress_proxy=egress.proxy_url, isolation_proxy=egress, dependency=dependency, standalone_runtime=held_runtime,
         )
         jails.append(probe)
         return _JailedSeat(jail, probe, holder_pid, b"", review_dir, seat_dir,
@@ -20268,7 +20223,7 @@ def _prepare_jailed_grok(
             "grok", seat_dir, executable, tree=tree,
             artifact=artifact.encode(), instructions=instructions.encode(),
             seat_ids=(seat_id, seat_id), gemini_config=config, egress_ca=ca,
-            egress_proxy=egress.proxy_url,
+            egress_proxy=egress.proxy_url, isolation_proxy=egress,
         )
         jails.append(jail)
         grok.stub_mount_points(jail)
@@ -20284,7 +20239,7 @@ def _prepare_jailed_grok(
         probe = _build_jail_with_owned_inputs(
             "grok", probe_dir, executable, artifact=b"", instructions=b"",
             seat_ids=(seat_id, seat_id), gemini_config=shape["gemini_config"],
-            egress_ca=shape["egress_ca"], egress_proxy=egress.proxy_url,
+            egress_ca=shape["egress_ca"], egress_proxy=egress.proxy_url, isolation_proxy=egress,
         )
         jails.append(probe)
         grok.stub_mount_points(probe)
@@ -21189,6 +21144,14 @@ def _open_window_launch(spec: WindowLaunchSpec):
         os.replace(staged, tree)
         if _review_stage.staged_source_commit(tree) != commit:
             raise ValueError("stage_refused")
+        from .seat_window import _window_isolation_unavailable
+
+        isolation_code = _window_isolation_unavailable(_seat_profiles.profile_for(spec.leg))
+        if isolation_code is not None:
+            code = isolation_code if isolation_code in _seat_jail.NOTICES else _seat_jail.refused(
+                "jail_unqualified",
+            )
+            raise _seat_jail.SeatSandboxRefused(code)
         uids = _seat_uid.subordinate_range(_seat_uid.SUBUID_FILE)
         gids = _seat_uid.subordinate_range(_seat_uid.SUBGID_FILE)
         if uids is None or gids is None:
@@ -21251,12 +21214,7 @@ def _open_window_launch(spec: WindowLaunchSpec):
                 _seat_uid.holder_pid_from_prefix(prefix), (artifact, ""), proxy,
                 credential_mode=credential_mode, copy_transform=supplier.copy_transform,
             )
-        # Bind the route's live QualificationKey onto both jails before any launch
-        # (agent-harness#2111), using the same mechanism as _bind_route_qualification.
         qualification_key = _window_route_qualification_key(spec.leg, seat, proxy=proxy)
-        seat = _bind_route_qualification(
-            seat, SimpleNamespace(decision=SimpleNamespace(qualification_key=qualification_key)),
-        )
         trace_path = None
         if spec.kind in _WINDOW_CONTROL_KINDS:
             trace_path = base / _WINDOW_TRACE_FILE
@@ -22305,17 +22263,11 @@ def _window_board_digest(board: Board) -> str:
     })
 
 
-def _window_launch_key(seat) -> dict | None:
-    """The qualification key the leg's route admitted, as bound onto its jail
-    (``_bind_route_qualification``), with this host's arch and the runtime digest."""
-    from . import seat_window
-    key = getattr(seat.jail, "qualification_key", None)
-    if key is None:
-        return None
-    return {"profile_digest": key.profile_digest, "allowlist_digest": key.allowlist_digest,
-            "falsifier_layout": key.falsifier_layout, "projection_digest": key.projection_digest,
-            "variant": key.variant, "host_identity": key.host_identity,
-            "arch": _seat_jail.host_arch(), "runtime_digest": seat_window.runtime_digest()}
+def _window_launch_key(seat) -> dict:
+    """Attest the boundary derived from the jail used by the window leg."""
+    from .seat_window import _boundary_launch_key
+
+    return _boundary_launch_key(_jail_boundary(seat.jail))
 
 
 def _window_write_launch(run, attempt_id: str | None, exec_record_sha256: str | None) -> None:
@@ -25635,6 +25587,8 @@ def _legacy_seat_route_for_spawn(
     substitute), and never jailed without a recorded pass. A jail-eligible seat with no
     credential is likewise not run. An injected ``pass_recorded`` is the gate alone: no
     recorded pass is refused with ``seat_sandbox_refused:jail_unqualified``."""
+    if decide is None and pass_recorded is None and qualify_on_first_use is None:
+        return _seat_route_for_spawn(leg, review_authorization, eligible=eligible)
     if not eligible:
         return None, [], None
     route = (decide or _seat_jail.decide_seat_route)(

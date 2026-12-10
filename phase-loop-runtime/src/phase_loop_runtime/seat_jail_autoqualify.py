@@ -26,6 +26,7 @@ import os
 import re
 import secrets
 import stat
+import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
@@ -82,6 +83,7 @@ REASON_FIXES: Mapping[str, str] = {
         "run `phase-loop seat-sandbox qualify` to see which check failed, and report a defect"),
     "timeout": "another qualification is still running or hung; retry, or run "
                "`phase-loop seat-sandbox qualify`",
+    "retry_exhausted": "check host capacity and retry after the qualification backoff",
     "error": "run `phase-loop seat-sandbox qualify` to see the error",
 }
 
@@ -234,11 +236,14 @@ def _read_fd_bounded(fd: int, limit: int) -> bytes | None:
         chunks.append(chunk)
 
 
-def _read_cached_failure(digest: str, *, now: float, retry_after_s: float) -> Outcome | None:
+def _read_cached_failure(
+    digest: str, *, now: float, retry_after_s: float, store: Path | None = None,
+) -> Outcome | None:
     if not math.isfinite(now) or not math.isfinite(retry_after_s):
         return None
-    path = failure_dir() / f"{digest}.json"
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    path = (failure_dir() / f"{digest}.json" if store is None
+            else store / f"{digest}.failure.json")
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
         fd = os.open(path, flags)
     except OSError:
@@ -259,12 +264,15 @@ def _read_cached_failure(digest: str, *, now: float, retry_after_s: float) -> Ou
         return None
     reason = record.get("reason")
     failed_at = record.get("failed_at")
-    if (record.get("schema") != _SCHEMA or reason not in REASON_FIXES
+    if (record.get("schema") != _SCHEMA
+            or not isinstance(reason, str) or reason not in REASON_FIXES
+            or (store is not None and record.get("boundary_digest") != digest)
             or record.get("host_identity") != seat_jail.host_identity()
             or record.get("falsifier_layout") != seat_jail.falsifier_layout_identity()
             or isinstance(failed_at, bool) or not isinstance(failed_at, (int, float))
             or not math.isfinite(failed_at)
-            or now - failed_at >= retry_after_s):
+            or (now - failed_at >= retry_after_s
+                and (store is None or reason in {"error", "retry_exhausted"}))):
         return None
     exc_class = _valid_exception_class(record.get("exception_class"))
     raw_code = record.get("refusal_code")
@@ -297,12 +305,14 @@ def _record_failure(
     exception_class: str | None = None,
     refusal_code: str | None = None,
     refusal_message: str | None = None,
+    store: Path | None = None,
 ) -> None:
     try:
-        _private_dirs(seat_jail.state_home(), _state_dir(), failure_dir())
+        if store is None:
+            _private_dirs(seat_jail.state_home(), _state_dir(), failure_dir())
         record: dict[str, object] = {
             "schema": _SCHEMA,
-            "profile_digest": digest,
+            ("profile_digest" if store is None else "boundary_digest"): digest,
             "reason": reason,
             "failed_at": now,
             "host_identity": seat_jail.host_identity(),
@@ -315,7 +325,8 @@ def _record_failure(
             if refusal_message is not None:
                 record["refusal_message"] = refusal_message
         rendered = json.dumps(record, sort_keys=True, allow_nan=False)
-        target = failure_dir() / f"{digest}.json"
+        target = (failure_dir() / f"{digest}.json" if store is None
+                  else store / f"{digest}.failure.json")
         staged = target.with_name(f".{target.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp")
         fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
                      | getattr(os, "O_CLOEXEC", 0), 0o600)
@@ -344,12 +355,20 @@ def qualification_lock(wait_s: float = LOCK_WAIT_S) -> Iterator[None]:
         os.close(fd)
 
 
-def _acquire_lock(wait_s: float) -> int:
+def _acquire_lock(wait_s: float, *, path: Path | None = None) -> int:
     import fcntl
 
-    _private_dirs(seat_jail.state_home(), _state_dir())
-    fd = os.open(lock_path(), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    scoped = path is not None
+    if path is None:
+        _private_dirs(seat_jail.state_home(), _state_dir())
+        path = lock_path()
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
                  | getattr(os, "O_CLOEXEC", 0), 0o600)
+    if scoped:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            os.close(fd)
+            raise PermissionError("boundary qualification lock is unsafe")
     deadline = time.monotonic() + wait_s
     while True:
         try:
@@ -359,7 +378,7 @@ def _acquire_lock(wait_s: float) -> int:
             if time.monotonic() >= deadline:
                 os.close(fd)
                 raise TimeoutError("jail qualification lock") from None
-            time.sleep(0.2)
+            time.sleep(min(0.2, max(0, deadline - time.monotonic())))
 
 
 def fix_for(reason: str) -> str:
@@ -425,6 +444,8 @@ def ensure_qualified(
     now: Callable[[], float] | None = None,
     retry_after_s: float | None = None,
     lock_wait_s: float = LOCK_WAIT_S,
+    boundary_digest: str | None = None,
+    store: Path | None = None,
 ) -> Outcome:
     """Qualify this host's jail for ``leg`` on first use. Never raises."""
     verdict = verdict or seat_jail.pass_record_verdict
@@ -433,38 +454,44 @@ def ensure_qualified(
     retry_after = retry_s() if retry_after_s is None else retry_after_s
     from .seat_route_contract import key_digest
 
-    digest = (key_digest(qualification_key) if qualification_key is not None
-              else seat_jail.jail_profile_digest(leg))
+    digest = boundary_digest or (
+        key_digest(qualification_key) if qualification_key is not None
+        else seat_jail.jail_profile_digest(leg)
+    )
+    if boundary_digest is not None:
+        retry_after = min(max(retry_after, 1), 300)
+    recent_key = digest if store is None else str(store / digest)
     verdict_input = qualification_key if qualification_key is not None else digest
     passed, why = verdict(verdict_input)
     if passed:
-        return _remember(digest, Outcome(QUALIFIED))
+        return _remember(recent_key, Outcome(QUALIFIED))
     if why.startswith(("store_unsafe:", "error:")):
         # A run cannot fix these: an unsafe store refuses the pass it would write. They are
         # cheap to re-detect, so they are not cached (the chmod takes effect at once).
         if why.startswith("store_unsafe:"):
-            return _remember(digest, Outcome(FAILED, "store_unsafe"))
+            return _remember(recent_key, Outcome(FAILED, "store_unsafe"))
         exc_class = _valid_exception_class(why.split(":", 1)[1].strip())
-        return _remember(digest, Outcome(FAILED, "error", exception_class=exc_class))
-    cached = _read_cached_failure(digest, now=now(), retry_after_s=retry_after)
+        return _remember(recent_key, Outcome(FAILED, "error", exception_class=exc_class))
+    cached = _read_cached_failure(digest, now=now(), retry_after_s=retry_after, store=store)
     if cached is not None:
-        return _remember(digest, cached)
+        return _remember(recent_key, cached)
     try:
-        fd = _acquire_lock(lock_wait_s)
+        fd = (_acquire_lock(lock_wait_s) if store is None else
+              _acquire_lock(lock_wait_s, path=store / f"{digest}.lock"))
     except TimeoutError:
-        return _remember(digest, Outcome(FAILED, "timeout"))   # not cached: someone is running
+        return _remember(recent_key, Outcome(FAILED, "timeout"))   # not cached: someone is running
     except (OSError, ImportError) as exc:
         return _remember(
-            digest,
+            recent_key,
             Outcome(FAILED, "error", exception_class=_valid_exception_class(type(exc).__name__)),
         )
     try:
         # Another process may have finished while this one waited.
         if verdict(verdict_input)[0]:
-            return _remember(digest, Outcome(QUALIFIED_NOW))
-        cached = _read_cached_failure(digest, now=now(), retry_after_s=retry_after)
+            return _remember(recent_key, Outcome(QUALIFIED_NOW))
+        cached = _read_cached_failure(digest, now=now(), retry_after_s=retry_after, store=store)
         if cached is not None:
-            return _remember(digest, cached)
+            return _remember(recent_key, cached)
         exc_class: str | None = None
         refusal_code: str | None = None
         refusal_message: str | None = None
@@ -473,10 +500,19 @@ def ensure_qualified(
                         if qualify is _default_qualify else qualify(leg))
             reason = None if evidence.get("result") == "pass" else "falsifiers_failed"
         except Exception as exc:  # every failure is typed; the seat is degraded, not run
+            from .seat_isolation_pass import BoundaryUnavailable
+            from .seat_uid import SeatIdsExhausted
+
+            if store is not None and isinstance(exc, BoundaryUnavailable):
+                return _remember(recent_key, Outcome(FAILED, exc.reason))
             reason = classify_failure(exc)
+            if store is not None and isinstance(
+                exc, (TimeoutError, subprocess.TimeoutExpired, SeatIdsExhausted),
+            ):
+                reason = "retry_exhausted"
             exc_class, refusal_code, refusal_message = _failure_diagnostic(exc)
         if reason is None and verdict(verdict_input)[0]:
-            return _remember(digest, Outcome(QUALIFIED_NOW))
+            return _remember(recent_key, Outcome(QUALIFIED_NOW))
         reason = reason or "error"
         _record_failure(
             digest,
@@ -485,9 +521,10 @@ def ensure_qualified(
             exception_class=exc_class,
             refusal_code=refusal_code,
             refusal_message=refusal_message,
+            store=store,
         )
         return _remember(
-            digest,
+            recent_key,
             Outcome(
                 FAILED,
                 reason,

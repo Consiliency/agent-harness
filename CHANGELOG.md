@@ -33,6 +33,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   reviewer in president-ladder order and require one usable source-grounded review
   (agent-harness#2617).
 
+### Changed
+
+- Owned local seat launches qualify their isolation boundary on first use.
+  Equivalent runtime releases reuse the evidence and keep matching seat-window
+  records current while each launch still verifies its exact executable admission.
+
 ## [0.7.61] - 2026-12-10
 
 ### Fixed
