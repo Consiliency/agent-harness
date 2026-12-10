@@ -455,7 +455,8 @@ def test_obligations_are_exactly_the_parametrized_cases():
     assert set(EXPECTED) == set(CONFORMANCE_OBLIGATIONS)
     marks = {mark.name: mark for mark in test_obligation.pytestmark}
     assert tuple(marks["parametrize"].args[1]) == CONFORMANCE_OBLIGATIONS
-    assert {mode for mode, _ in EXPECTED.values()} == set(MODES)
+    # The retention-failure replay supplements the frozen release obligations.
+    assert {mode for mode, _ in EXPECTED.values()} | {"degraded_cleanup"} == set(MODES)
     assert all(outcome != PASSED for name, (_, outcome) in EXPECTED.items() if name.startswith("neg_"))
     assert all(outcome == PASSED for name, (_, outcome) in EXPECTED.items() if not name.startswith("neg_"))
 
