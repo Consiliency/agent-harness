@@ -7651,20 +7651,29 @@ def _require_qualified_jail(jail: "_seat_jail.SeatJail",
         return _jail_boundary(jail)
 
     projection = jail.dependency if jail.dependency is not None else jail.standalone_runtime
-    try:
-        limits = [limit for limit in (deadline_at, getattr(jail, "isolation_deadline_at", None))
-                  if limit is not None]
-        qualified = seat_isolation_pass.preflight(
-            verify, projection, **({"deadline_at": min(limits)} if limits else {}),
-        )
-        seat_isolation_pass.require_launch_binding(qualified, verify)
-    except seat_isolation_pass.BoundaryUnavailable as exc:
-        raise _seat_jail.SeatSandboxRefused(exc.code, str(exc)) from exc
-    except (ExecutableDependencyError, _seat_egress_proxy.EgressLayerUnavailable) as exc:
-        code = exc.code if exc.code in _seat_jail.NOTICES else _seat_jail.refused("identity")
-        raise _seat_jail.SeatSandboxRefused(code) from exc
-    except QualificationError as exc:
-        raise _seat_jail.SeatSandboxRefused(_seat_jail.refused("identity")) from exc
+
+    def check_boundary():
+        try:
+            limits = [limit for limit in (deadline_at, getattr(jail, "isolation_deadline_at", None))
+                      if limit is not None]
+            qualified = seat_isolation_pass.preflight(
+                verify, projection, **({"deadline_at": min(limits)} if limits else {}),
+            )
+            seat_isolation_pass.require_launch_binding(qualified, verify)
+        except seat_isolation_pass.BoundaryUnavailable as exc:
+            raise _seat_jail.SeatSandboxRefused(exc.code, str(exc)) from exc
+        except (ExecutableDependencyError, _seat_egress_proxy.EgressLayerUnavailable) as exc:
+            code = exc.code if exc.code in _seat_jail.NOTICES else _seat_jail.refused("identity")
+            raise _seat_jail.SeatSandboxRefused(code) from exc
+        except QualificationError as exc:
+            raise _seat_jail.SeatSandboxRefused(_seat_jail.refused("identity")) from exc
+
+    # The driver spends this budget only for cold qualification. A warm pass
+    # still permits launch after the qualification deadline has expired.
+    preflight = _seat_preflight.LaunchPreflight(
+        _seat_preflight.LaunchPreflightRole.REGISTERED_JAIL, cancel=_BOARD_CANCEL.get(),
+    )
+    preflight.require(check_boundary, cancelled=_ReviewOperationCancelled)
 
 
 def _grok_measurement_production_jail(jail: "_seat_jail.SeatJail") -> "_seat_jail.SeatJail":
@@ -7839,16 +7848,6 @@ def _require_seat_identity(prefix: "Sequence[str]", retain_caps=(), *, pass_fds=
         raise _sandbox_egress.SeatIdentityUnverified(
             "seat_owner_unavailable" if not seen or seen == ["TIMEOUT"]
             else "seat_identity_unverified") from timeout_error
-
-
-def _require_launch_preflight(preflight: "_seat_preflight.LaunchPreflight", check) -> None:
-    result = preflight.run(check)
-    if result.refusal is not None:
-        raise result.refusal
-    if result.status is _seat_preflight.LaunchPreflightStatus.CANCELLED:
-        raise _ReviewOperationCancelled("review_operation_cancelled")
-    if result.status is _seat_preflight.LaunchPreflightStatus.TIMED_OUT:
-        raise _sandbox_egress.SeatIdentityUnverified("seat_owner_unavailable")
 
 
 class SeatLaunchRole(str, Enum):
@@ -10263,7 +10262,7 @@ def launch_owned(argv, *, role, profile: SeatProfile, supervisor=None,
                     if preflight is None:
                         check_identity()
                     else:
-                        _require_launch_preflight(preflight, check_identity)
+                        preflight.require(check_identity, cancelled=_ReviewOperationCancelled)
                 if standalone_runtime_check is not None:
                     standalone_runtime_check()
                 command = supervisor([*prefix, *command], kwargs.get("pass_fds", ()))
@@ -10459,17 +10458,10 @@ def launch_provider(argv, *, process_owner=(), retain_caps=(), probe_owner=None,
                 raise _seat_jail.SeatSandboxRefused(_seat_jail.refused("identity"))
             _seat_jail.verify_standalone_runtime_projection(process_owner)
             _seat_jail.verify_standalone_runtime_projection(probe_owner)
-        def check_jail():
-            _require_qualified_jail(
-                process_owner, **({"deadline_at": qualification_deadline_at}
-                                 if qualification_deadline_at is not None else {}),
-            )
-
-        # The boundary driver applies the deadline to cold qualification. A warm
-        # pass still permits launch after the qualification budget has expired.
-        _require_launch_preflight(_seat_preflight.LaunchPreflight(
-            _seat_preflight.LaunchPreflightRole.REGISTERED_JAIL, cancel=_BOARD_CANCEL.get(),
-        ), check_jail)
+        _require_qualified_jail(
+            process_owner, **({"deadline_at": qualification_deadline_at}
+                             if qualification_deadline_at is not None else {}),
+        )
         # The provider's scratch decision, applied to the helper chain's own env; the probe
         # and the launch are handed this same decided object.
         env = _jail_launch_env(child_scratch)
@@ -10523,7 +10515,7 @@ def launch_provider(argv, *, process_owner=(), retain_caps=(), probe_owner=None,
         if owned_preflight is None:
             check_identity()
         else:
-            _require_launch_preflight(owned_preflight, check_identity)
+            owned_preflight.require(check_identity, cancelled=_ReviewOperationCancelled)
     if dependency is not None:
         dependency.revalidate()
     if seat_caps is None:

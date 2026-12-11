@@ -96,6 +96,18 @@ class LaunchPreflight:
             return LaunchPreflightResult(self.role, status, exc)
         return interrupted() or LaunchPreflightResult(self.role, LaunchPreflightStatus.READY)
 
+    def require(self, check: Callable[[], None], *, cancelled: Callable[[str], Exception]) -> None:
+        """Translate the result back to the launcher's established refusal types."""
+        from .sandbox_egress import SeatIdentityUnverified
+
+        result = self.run(check)
+        if result.refusal is not None:
+            raise result.refusal
+        if result.status is LaunchPreflightStatus.CANCELLED:
+            raise cancelled("review_operation_cancelled")
+        if result.status is LaunchPreflightStatus.TIMED_OUT:
+            raise SeatIdentityUnverified("seat_owner_unavailable")
+
 
 POINTER_BRIEF_UNREADABLE = "seat_pointer_brief_unreadable"
 
