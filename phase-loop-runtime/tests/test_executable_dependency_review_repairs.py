@@ -533,7 +533,7 @@ def test_second_jail_revalidation_failure_closes_all_inputs(tmp_path, monkeypatc
                 if provider == 'claude':
                     panel._prepare_jailed_claude(*args)
                 else:
-                    panel._prepare_jailed_gemini(*args, egress)
+                    panel._prepare_jailed_gemini(*args, egress, env={'HOME': str(tmp_path)})
             assert len(built) == 1
             assert not (tmp_path / 'seat').exists()
             assert _fds() == before

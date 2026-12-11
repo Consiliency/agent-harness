@@ -428,6 +428,24 @@ def _isolate_claude_seat_host_state(request, monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_gemini_seat_host_state(monkeypatch, tmp_path):
+    """Use an empty test home when a Gemini login lookup defaults to the host home."""
+    from phase_loop_runtime import panel_invoker
+
+    isolated_home = tmp_path / "gemini-home-isolated"
+    isolated_home.mkdir(mode=0o700)
+    host_home = _REAL_HOME.resolve()
+    read_credential = panel_invoker._seat_credential
+
+    def isolated_credential(home, relative):
+        if relative.startswith(".gemini/antigravity-cli/") and Path(home).resolve() == host_home:
+            home = isolated_home
+        return read_credential(home, relative)
+
+    monkeypatch.setattr(panel_invoker, "_seat_credential", isolated_credential)
+
+
+@pytest.fixture(autouse=True)
 def _gemini_seat_off_the_host_jail(monkeypatch):
     """agent-harness#1170: a Gemini seat on a host that can run the seat jail takes the jailed
     route, whose egress layer is this host's srt install and CA. The suite runs every Gemini
