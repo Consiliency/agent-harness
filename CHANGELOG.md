@@ -3911,6 +3911,18 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 - Implementation (execute/repair and the `implementer` class) now runs on `gemini-3.8-flash` at high, `gpt-6.1-sol` at medium, `claude-sonnet-5-5` at medium (on the Agent View and print routes; the default Claude Channel route binds neither model nor effort, marks the model `session_model_unbound`, and records effort without a disclaimer) and `grok-4.7` at high, on both the runner's shipped model policy and the executor defaults; the Gemini worker moves from `gemini-3.5-flash-high` to `gemini-3.8-flash-high`. A governed repair that escalates to the planner class keeps the shipped `high` effort. Planning, review, opencode and the other worker tiers are unchanged, and explicit model and effort settings still win. Extending the Channel disclaimer to effort remains agent-harness#1710.
 
+### Faster train runs and a shorter CI test suite
+
+- `fab_delta_shortcut_enabled` checked for hard-coded epoch publishers by parsing every
+  module of the package on every call: about 5 s, up to three times per train run. Each
+  file's verdict is now memoised by the sha256 of its text, so an unchanged file is not
+  parsed again and an edited one is. The verdict is unchanged.
+- The suite's longest xdist work units are split: the two HARDEN producer attack tables run
+  as four shard files each (every attack still runs exactly once), and the BAML v1 worker
+  fault, owner-death and client-invariant drivers have their own files. The BAML baton
+  sweeps freeze the inherited heap, so their `gc.collect()` calls no longer walk the
+  whole collected suite.
+
 ### The Gemini board seat runs jailed with tools (agent-harness#1170)
 
 - The Gemini (agy) seat now runs in its own seat jail with its tools, like the Claude seat:
