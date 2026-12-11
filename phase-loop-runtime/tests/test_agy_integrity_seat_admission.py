@@ -978,8 +978,9 @@ def test_owned_routes_qualify_a_cold_subject_and_reuse_the_pass(world, monkeypat
                                 proxy_url=pi._seat_egress_proxy.GEMINI_PROXY_URL)
 
         def run(index):
-            pi._prepare_jailed_gemini(world.tmp, world.tmp / f"seat-{index}", None,
-                                     1, 1, ("", ""), proxy, env=world.env, credential="none")
+            with pi._agy_jail_budget(10):
+                pi._prepare_jailed_gemini(world.tmp, world.tmp / f"seat-{index}", None,
+                                         1, 1, ("", ""), proxy, env=world.env, credential="none")
 
     for index in range(2):
         with pytest.raises(_LaunchReached):
@@ -1151,8 +1152,9 @@ def test_concrete_jail_refuses_a_replacement_with_the_exact_image_code(
                             lambda *a, **k: pytest.fail("replaced subject reached jail build"))
 
         def run():
-            pi._prepare_jailed_gemini(world.tmp, world.tmp / "seat", None, 1, 1, ("", ""),
-                                     jailed_image, env=world.env)
+            with pi._agy_jail_budget(10):
+                pi._prepare_jailed_gemini(world.tmp, world.tmp / "seat", None, 1, 1, ("", ""),
+                                         jailed_image, env=world.env)
     else:
         jail = pi._seat_jail.SeatJail(
             leg="gemini", process_owner=(), path_map={}, env={}, pass_fds=(), seccomp_fd=-1,

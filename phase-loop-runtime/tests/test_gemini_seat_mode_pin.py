@@ -51,7 +51,7 @@ def _compose_seat(tmp_path: Path, monkeypatch) -> pi._JailedSeat:
     monkeypatch.setattr(pi, "_resolved_jail_subject", lambda _leg, _env: (subject, None))
     monkeypatch.setattr(pi, "_approved_stage_or_refuse", lambda *_args: tree)
     monkeypatch.setattr(pi.gemini_heartbeat, "admit", lambda _env, **_kwargs: SimpleNamespace(
-        image=SimpleNamespace(sha256="0" * 64), admission_class="qualified",
+        image=SimpleNamespace(sha256=sha256(Path("/usr/bin/true").read_bytes()).hexdigest()), admission_class="qualified",
         path="/usr/bin/true", close=lambda: None))
     ca = tmp_path / "egress-ca.pem"
     ca.write_text("certificate\n")

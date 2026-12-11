@@ -8659,16 +8659,19 @@ def seat_profile(*, harness, executable, env, cwd, readonly_paths=(), readonly_f
     evidence = {}
     with contextlib.ExitStack() as stack:
         image = None
-        if harness == "gemini" and dependency is None and gemini_profile is None:
+
+        def admit_gemini_image():
             from . import agy_integrity
 
             bound = _BOARD_AGY_PREFLIGHT.get()
-            image = agy_integrity.admit_for_seat(
+            admitted = agy_integrity.admit_for_seat(
                 bound[0] if bound is not None else executable, env, evidence=evidence,
                 first_use=bound is None,
                 expected_sha256=bound[1] if bound is not None else None,
             )
-            stack.callback(image.close)
+            stack.callback(admitted.close)
+            return admitted
+
         dependency_projection = None
         if dependency is not None:
             dependency.revalidate()
@@ -8688,7 +8691,10 @@ def seat_profile(*, harness, executable, env, cwd, readonly_paths=(), readonly_f
                 )
                 stack.callback(refresh_image.close)
             else:
-                refresh_image = image
+                # Validate the current credential before admission. Read it again
+                # for projection after refresh, which can replace the file.
+                json.loads(_seat_credential(home, ".gemini/antigravity-cli/antigravity-oauth-token"))
+                image = refresh_image = admit_gemini_image()
             _refresh_gemini_credential(home, refresh_image)
         def directory(path):
             if path in directories or path == private_home:
@@ -8899,7 +8905,9 @@ def seat_profile(*, harness, executable, env, cwd, readonly_paths=(), readonly_f
             pass_fds.update(gemini_profile.pass_fds)
             gemini_profile.evidence["provider_agy_subscription_reference"] = "private_access_token_copy"
             evidence.update(gemini_profile.evidence)
-        elif harness == "gemini":
+        elif harness == "gemini" and SeatLaunchRole(role) is SeatLaunchRole.PROVIDER_REVIEW:
+            if image is None:
+                image = admit_gemini_image()
             descriptor = image.reopen()
             stack.callback(os.close, descriptor)
             pass_fds.add(descriptor)
@@ -12346,6 +12354,10 @@ def board_preflight_requalify(
         return
     from . import agy_qualification
 
+    if heartbeat:
+        from .executable_dependency_startup import refuse_unwired_dependency_route
+
+        refuse_unwired_dependency_route("Gemini heartbeat image admission")
     subscription_env = _broker_subscription_env(env)
     try:
         subject = integrated_seat_subject("gemini", subscription_env)
@@ -19793,14 +19805,18 @@ def _prepare_jailed_gemini(
         bound = getattr(review_monitor, "agy_subject", None) or _BOARD_AGY_PREFLIGHT.get()
         if bound is not None and subject_path != bound[0]:
             raise ValueError(gemini_heartbeat._CAPABILITY)
-        if bound is not None or dependency is not None or _measuring_qualification_candidate():
+        agy_deadline = _AGY_JAIL_DEADLINE.get()
+        # The production launch callers supply a budget. Standalone verification
+        # of a composed seat, including the doctor comparison, only reads admission.
+        if (agy_deadline is None or bound is not None or dependency is not None
+                or _measuring_qualification_candidate()):
             admission = gemini_heartbeat.admit_bound_subject(
                 subscription_env, subject_path, bound[1] if bound is not None else None,
             )
         else:
             admission = gemini_heartbeat.admit_owned_subject(
                 subscription_env, subject_path, cancel_event=getattr(review_monitor, "cancel", None),
-                deadline=_AGY_JAIL_DEADLINE.get(),
+                deadline=agy_deadline,
             )
         try:
             if dependency is not None:
@@ -25341,13 +25357,15 @@ def _exec_leg(
                         with contextlib.ExitStack() as profile_stack:
                             if review_monitor is not None:
                                 bound = getattr(review_monitor, "agy_subject", None)
+                                admission = None
                                 if bound is not None:
                                     admission = gemini_heartbeat.admit_bound_subject(env, *bound)
-                                else:
+                                elif not _measuring_qualification_candidate():
                                     _, admission = _admit_heartbeat_gemini(
                                         env, cancel_event=review_monitor.cancel,
                                     )
-                                profile_stack.callback(admission.close)
+                                if admission is not None:
+                                    profile_stack.callback(admission.close)
                                 profile = profile_stack.enter_context(gemini_heartbeat.owned_profile(
                                     env, admission=admission, settings_bytes=_broker_agy_settings_bytes(),
                                     credential_path=Path(env.get("HOME", str(Path.home()))) / ".gemini/antigravity-cli/antigravity-oauth-token",
@@ -29197,7 +29215,8 @@ def invoke_board(
         # so a cold agy qualification (>30s) cannot burn through the pre-activation
         # freshness window, while keeping pre-activation refusals and native-president
         # resume free of requalification effects (Consiliency/agent-harness#2473).
-        if monitoring_policy != "heartbeat_only" and agy_canary_capture is None:
+        if (monitoring_policy != "heartbeat_only" and agy_canary_capture is None
+                and not injected_execution_seam):
             try:
                 with _window_agy_reservation(review_authorization):
                     agy_preflight = board_preflight_requalify(
