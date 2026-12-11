@@ -1147,8 +1147,9 @@ def test_derived_review_bounded_capture_control_reaches_stage_without_auth(monke
                 )
 
             def prepare_provider_authority(
-                *, capture: object, stage: Path, providers: tuple[str, ...]
+                *, capture: object, stage: Path, providers: tuple[str, ...], agy_lookup_only: bool
             ) -> object:
+                assert agy_lookup_only
                 assert capture is bounded_capture
                 assert staged
                 index = len(prepared_chains)
@@ -1158,7 +1159,7 @@ def test_derived_review_bounded_capture_control_reaches_stage_without_auth(monke
                 assert stage == allocated_roots[index] / "review"
                 assert (stage / "review-bundle.md").read_bytes() == expected_bundle_bytes
                 authorities = original_prepare_provider_launch_authorities(
-                    capture=capture, stage=stage, providers=providers
+                    capture=capture, stage=stage, providers=providers, agy_lookup_only=agy_lookup_only
                 )
                 authority = authorities[expected_provider]
                 prepared_chains.append(

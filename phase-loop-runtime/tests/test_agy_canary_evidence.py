@@ -5627,6 +5627,8 @@ def test_provider_authority_factory_reclaims_output_when_projection_fails(monkey
     source.chmod(0o700)
     info = source.stat()
     runtime = evidence._TrustedProviderRuntime("gemini", source, info.st_dev, info.st_ino, stat.S_IMODE(info.st_mode), evidence._sha256(source.read_bytes()))
+    from phase_loop_runtime import gemini_heartbeat
+    monkeypatch.setitem(gemini_heartbeat.QUALIFIED_IMAGES, runtime.sha256, "synthetic-help")
     capture = type("Capture", (), {"root": tmp_path, "root_fd": -1})()
     customization_sources = {
         "inventory": evidence.freeze_customization_inventory(

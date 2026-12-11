@@ -837,7 +837,8 @@ def test_capture_materializes_all_provider_authorities_from_one_bound_stage(monk
         assert (kwargs["review_dir"] / "review-instructions.md").read_bytes() == pair[1]
         bindings.append(pair)
 
-    def prepare_authority(*, capture: object, stage: Path, providers: tuple[str, ...]):
+    def prepare_authority(*, capture: object, stage: Path, providers: tuple[str, ...], agy_lookup_only: bool):
+        assert agy_lookup_only
         assert capture is expected_capture
         assert len(providers) == 1
         provider = providers[0]
@@ -884,6 +885,7 @@ def test_capture_materializes_all_provider_authorities_from_one_bound_stage(monk
         return {"synthetic": True}
 
     monkeypatch.setattr(pi, "bind_staged_review_inputs", bind_stage)
+    monkeypatch.setattr(evidence, "warm_capture_runtime", lambda _capture, *, cancel_event: None)
     monkeypatch.setattr(pi, "prepare_provider_launch_authorities", prepare_authority)
     monkeypatch.setattr(pi, "seal_provider_launches", lambda **_kwargs: {"synthetic": True})
     monkeypatch.setattr(pi, "record_provider_result", seal_result)
@@ -2146,6 +2148,7 @@ def test_capture_quiescence_failure_stops_siblings_and_retains_private_roots(
         return {"synthetic": True}
 
     monkeypatch.setattr(pi, "bind_staged_review_inputs", lambda **_kwargs: None)
+    monkeypatch.setattr(evidence, "warm_capture_runtime", lambda _capture, *, cancel_event: None)
     monkeypatch.setattr(pi, "prepare_provider_launch_authorities", prepare_authority)
     monkeypatch.setattr(pi, "seal_provider_launches", lambda **_kwargs: None)
     monkeypatch.setattr(pi, "record_provider_result", seal_result)
@@ -2337,6 +2340,7 @@ def test_capture_setup_always_reclaims_scratch_and_provider_outputs(monkeypatch,
     monkeypatch.setattr(pi.tempfile, "mkdtemp", capture_mkdtemp)
     monkeypatch.setattr(Path, "write_bytes", write_bytes)
     monkeypatch.setattr(pi, "bind_staged_review_inputs", bind_stage)
+    monkeypatch.setattr(evidence, "warm_capture_runtime", lambda _capture, *, cancel_event: None)
     monkeypatch.setattr(pi, "prepare_provider_launch_authorities", prepare_authority)
     monkeypatch.setattr(
         pi, "seal_provider_launches",

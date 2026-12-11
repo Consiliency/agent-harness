@@ -3473,10 +3473,12 @@ def launch(
         run_kwargs.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if input_value is not None:
             run_kwargs["stdin"] = subprocess.PIPE
+        if action != "review" and command and Path(command[0]).name in {"agy", "gemini"}:
+            run_kwargs.update(agy_lookup_only=True, agy_cancel_event=cancel_event,
+                              agy_deadline=qualification_deadline)
         with panel_invoker.launch_owned(
             command, role=panel_invoker.SeatLaunchRole.EXECUTOR_TRUSTED,
-            profile=panel_invoker.SeatProfile(env=child_env), agy_lookup_only=True,
-            agy_cancel_event=cancel_event, agy_deadline=qualification_deadline, **run_kwargs,
+            profile=panel_invoker.SeatProfile(env=child_env), **run_kwargs,
         ) as process:
             try:
                 stdout, stderr = process.communicate(input_value)
@@ -3554,10 +3556,12 @@ def launch(
                 if action == "review":
                     role = panel_invoker.SeatLaunchRole.PROVIDER_REVIEW
                     profile = _review_profile
+                if (role is panel_invoker.SeatLaunchRole.EXECUTOR_TRUSTED and popen_command
+                        and Path(popen_command[0]).name in {"agy", "gemini"}):
+                    popen_kwargs.update(agy_lookup_only=True, agy_cancel_event=cancel_event,
+                                        agy_deadline=qualification_deadline)
                 process = panel_invoker.launch_owned(
-                    popen_command, role=role, profile=profile, supervisor=supervisor,
-                    agy_lookup_only=True, agy_cancel_event=cancel_event,
-                    agy_deadline=qualification_deadline, **popen_kwargs,
+                    popen_command, role=role, profile=profile, supervisor=supervisor, **popen_kwargs,
                 )
             except BaseException:
                 if exec_status_read is not None:
