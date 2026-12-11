@@ -581,7 +581,8 @@ def test_non_native_rung_launches_only_through_launch_provider(tmp_path, monkeyp
                 panel_invoker, "_default_spawn_via_provider", forbidden_spawn
             ):
                 seam = president_adapter.build_president_invoke(
-                    DEFAULT_BOARD, repo_dir=str(tmp_path), base_env={"CLAUDECODE": "1"}
+                    DEFAULT_BOARD, repo_dir=str(tmp_path),
+                    base_env={"CLAUDECODE": "1", "HOME": str(tmp_path)},
                 )
                 response = None
                 try:
