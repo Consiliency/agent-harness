@@ -216,6 +216,32 @@ def test_readiness_requires_hierarchy_manager_controllers_runner_bus_and_devices
     assert caps.readiness_code() == caps.CODE
 
 
+def test_resource_caps_notice_names_missing_manager_delegation(monkeypatch, tmp_path, isolated):
+    root, manager, runtime = _readiness_tree(monkeypatch, tmp_path, isolated)
+    (root / "cgroup.controllers").write_text("cpu cpuset io memory pids")
+    (manager / "cgroup.controllers").write_text("cpu cpuset memory")
+
+    code = caps.readiness_code()
+    assert code == caps.CODE
+    notice = seat_jail.render_notice(code, "claude:a")
+    assert notice.code == caps.CODE
+    assert notice.fix == (
+        "missing delegated controllers: io, pids. "
+        "Add them to the user manager's Delegate= setting in a user@.service "
+        "drop-in, then re-login. Check /etc/consiliency/tooling/seat-resource-caps.json"
+    )
+
+    (manager / "cgroup.controllers").write_text("cpu io memory pids")
+    assert caps.readiness_code() is None
+    (runtime / "bus").unlink()
+    assert caps.readiness_code() == caps.CODE
+    notice = seat_jail.render_notice(caps.CODE, "claude:a")
+    assert notice.fix == seat_jail.NOTICES[caps.CODE][2]
+
+    (manager / "cgroup.controllers").unlink()
+    assert seat_jail.render_notice(caps.CODE, "claude:a").fix == notice.fix
+
+
 def test_realized_parent_requires_every_controller_level_and_cap_file(
     monkeypatch, tmp_path, isolated,
 ):

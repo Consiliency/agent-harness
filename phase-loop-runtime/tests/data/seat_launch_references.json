@@ -11356,7 +11356,7 @@
   },
   {
     "count": 1,
-    "function": "readiness_code",
+    "function": "missing_delegated_controllers",
     "module": "seat_resource_caps",
     "primitive": "io.read_text",
     "role": "host-io"
