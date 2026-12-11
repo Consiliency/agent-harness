@@ -502,8 +502,8 @@ DEFAULT_PROVIDER_POLICY_CAPABILITIES = {
         requires_run_local_user_scope=True,
         notes=(
             "Gemini CLI fallback stays CLI-based and reason-coded; API-key execution requires an explicit command adapter.",
-            "Gemini defaults: `gemini-4-neon` (heavy, rendered `gemini-4-neon-high` at the clamped high effort; `gemini-4-argon` stays an explicit id) for planning, review and implementation. The worker class uses `gemini-3.8-flash-high`. agy exposes no flash-lite, so the matrix's gemini-3.5-flash-lite lite cell is aspirational (the worker runs 3.8 Flash high). The worker class (3.8 Flash) and the lite tier / `gemini-3.5-flash-lite` alias (3.5 Flash) intentionally point at different Flash generations.",  # model-id-source: capability note mirroring profiles.GEMINI_IMPLEMENTER/WORKER_MODEL
-            "Model-routing-v3 routes implementer to `gemini-4-neon-high` and worker to `gemini-3.8-flash-high` (canonical agy ids), but Gemini remains capped at high effort and is not max-effort planner-of-record eligible.",  # model-id-source: capability note mirroring profiles.GEMINI_IMPLEMENTER/WORKER_MODEL
+            "Gemini defaults: `gemini-4-neon` (heavy, rendered `gemini-4-neon-high` at the clamped high effort; `gemini-4-argon` stays an explicit id) for planning, review and implementation.",  # model-id-source: capability note mirroring profiles.GEMINI_HEAVY_MODEL
+            "The Gemini implementer and worker classes default to `gemini-4-neon-high` in agy. The lite tier retains the aspirational `gemini-3.5-flash-lite` id. Gemini remains capped at high effort and is ineligible as max-effort planner of record.",  # model-id-source: capability note mirroring profiles model defaults
             "Run-local user-scope modelConfigs.customAliases remain available only for explicit phase-loop thinking-level proof runs.",
             "thinkingConfig.thinkingLevel is carried by custom aliases and is not exposed as a CLI flag.",
         ),

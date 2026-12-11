@@ -10,6 +10,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   and points operators to the user manager's `Delegate=` setting in a
   `user@.service` drop-in (agent-harness#2647).
 
+### Fixed
+
+- Default Gemini worker execution to Neon High (`gemini-4-neon-high`).
+  Explicit model selections retain their existing precedence
+  (Consiliency/agent-harness#2630).
+
 ## [0.7.62] - 2026-12-11
 
 ### Added

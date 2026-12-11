@@ -176,16 +176,8 @@ CLAUDE_IMPLEMENTER_MODEL = CLAUDE_REGULAR_MODEL
 OPENAI_WORKER_MODEL = "gpt-5.6-luna"
 # OPENCODE_OPENAI_IMPLEMENTER_MODEL is hoisted near OPENCODE_OPENAI_HEAVY_MODEL (top).
 OPENCODE_OPENAI_WORKER_MODEL = "openai/gpt-5.6-luna"
-# Gemini authoring/review uses the base heavy `gemini-4-neon` id. Implementation uses the
-# same base id on both class and executor paths; the adapter appends
-# the policy-normalized effort. Worker (lite) uses the canonical agy 3.8 Flash id at
-# high (maintainer, 2026-10-14; it was 3.5 Flash high): `agy models` exposes NO
-# flash-lite, so the matrix's gemini-3.5-flash-lite lite cell is ASPIRATIONAL (target,
-# not live) — the live worker runs real 3.8 Flash, named in the deferral below (a real
-# version/family gap, like grok-4.3, NOT representational). The worker class (3.8 Flash)
-# and the lite tier / `gemini-3.5-flash-lite` alias (`advisor_board/harness_mapping.py`,
-# which still renders 3.5 Flash high) intentionally point at different Flash generations.
-GEMINI_WORKER_MODEL = "gemini-3.8-flash-high"
+# The worker fallback uses the canonical agy id with high effort embedded.
+GEMINI_WORKER_MODEL = "gemini-4-neon-high"
 
 # CLASS_MODEL_OVERRIDES + resolve_model_class are defined BELOW the tier matrix
 # (see "class↔tier bridge"), so the claude/codex class mappings can DERIVE from
@@ -399,10 +391,8 @@ def supervise_selection(vendor: str = "claude") -> TierResolution:
 #     the normalized effort to emit agy's canonical id. The planning/review path (planner/reviewer class
 #     and roadmap/plan/review actions) stores GEMINI_HEAVY_MODEL, the heavy tier cell, so it
 #     agrees with resolve("heavy"). One thing remains: LITE is ASPIRATIONAL — `agy models` exposes NO flash-lite, so
-#     the matrix's gemini-3.5-flash-lite lite cell is a TARGET, not live; the live worker
-#     runs the real agy 3.8 Flash (gemini-3.8-flash-high). This is a genuine
-#     version/family divergence (like grok-4.3), NOT representational — repin the lite cell
-#     when agy ships a flash-lite id.
+#     the matrix retains gemini-3.5-flash-lite as its target and the worker class uses
+#     GEMINI_WORKER_MODEL (Neon High). Repin the lite cell when agy ships a flash-lite id.
 #   • grok class path AND grok executor path — GROK_DEFAULT_MODEL (grok-4.7) for every
 #     class/action by grok's documented SINGLE-MODEL design; the per-tier matrix ids
 #     (grok-4.3/grok-build-0.1, all volatile) are the taxonomy target, not yet live.

@@ -2,7 +2,7 @@
 
 Implementation (execute / repair, the ``implementer`` class) runs on
 ``gemini-4-neon`` at high, ``gpt-6.2-sol`` at medium (Sol 6.1 until 2026-11-19), ``claude-sonnet-5-5`` at
-medium and ``grok-4.7`` at high. The Gemini worker runs ``gemini-3.8-flash-high``.
+medium and ``grok-4.7`` at high. The Gemini worker runs ``gemini-4-neon-high``.
 The roster must hold on BOTH resolution paths -- the executor defaults
 (``resolve_profile_for_executor``) and the runner's shipped model policy -- and must be
 LAUNCHED (the rendered argv), not only spelled (agent-harness#777). Planning, review,
@@ -90,7 +90,7 @@ def test_planner_and_reviewer_classes_are_unchanged_by_the_roster():
 
 
 def test_workers():
-    assert profiles.resolve_model_class("gemini", "worker") == "gemini-3.8-flash-high"
+    assert profiles.resolve_model_class("gemini", "worker") == "gemini-4-neon-high"
     assert profiles.resolve_model_class("codex", "worker") == "gpt-5.6-luna"
     assert profiles.resolve_model_class("claude", "worker") == "claude-haiku-4-5-20251001"
     assert profiles.resolve_model_class("grok", "worker") == "grok-4.7"
