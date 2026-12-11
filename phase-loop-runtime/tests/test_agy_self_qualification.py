@@ -2158,21 +2158,34 @@ def test_opt_out_is_exactly_todays_require_capability(world, monkeypatch, image)
         with gh.owned_profile(world.env, settings_bytes=b"{}\n", credential_path=world.token):
             return golden[1]
 
+    def president_launch(*args, gemini_profile, **kwargs):
+        assert golden[0] == "ok", "a refused subject reached the provider"
+        assert gemini_profile.evidence["provider_image_sha256"] == world.digest
+        return panel._LegRun(1, "", "")
+
+    monkeypatch.setattr(panel, "_run_leg_with_liveness", president_launch)
+
     def president():
         from phase_loop_runtime import president_adapter
-        try:
-            president_adapter.PresidentInvoke._launch_gemini(
-                SimpleNamespace(base_env=world.env), "gemini-3.8-flash-high", "prompt", world.tmp, monitor=object())
-        except ValueError:
-            raise
-        except Exception:  # noqa: BLE001 - admitted; the fake monitor stops the launch after admission
-            return golden[1]
+
+        result = president_adapter.PresidentInvoke._launch_gemini(
+            SimpleNamespace(base_env=world.env, invocation="opt-out"),
+            "gemini-3.8-flash-high", "prompt", world.tmp, monitor=object(),
+        )
+        assert result == (1, "", "")
+        return golden[1]
+
+    def preflight():
+        path, digest = panel._preflight_gemini_heartbeat(DEFAULT_BOARD, "heartbeat_only")
+        assert path == world.agy.resolve()
+        assert digest == world.digest
+        return golden[1]
 
     paths = {
         "per_leg": lambda: gh.require_capability(world.env),
         "leg_profile": leg_profile,
         "president": president,
-        "preflight": lambda: panel._preflight_gemini_heartbeat(DEFAULT_BOARD, "heartbeat_only") or golden[1],
+        "preflight": preflight,
     }
     for name, call in paths.items():
         outcome = _outcome(call)

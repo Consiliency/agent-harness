@@ -12339,7 +12339,10 @@ def board_preflight_requalify(
 def _admit_heartbeat_gemini(env, bound=None):
     """Look up the resolved heartbeat subject without executing qualification."""
     if bound is None:
-        subject = integrated_seat_subject("gemini", env)
+        try:
+            subject = integrated_seat_subject("gemini", env)
+        except FileNotFoundError as exc:
+            raise ValueError(gemini_heartbeat._CAPABILITY) from exc
         path, expected_sha256 = subject.subject_path, subject.binary_sha256
     else:
         path, expected_sha256 = bound
