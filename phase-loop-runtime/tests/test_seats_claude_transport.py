@@ -706,8 +706,11 @@ def test_an_auth_probe_past_its_cap_is_still_scanned(monkeypatch, tmp_path, plan
 def test_the_leg_runner_stops_the_group_when_the_stderr_guard_says_so(tmp_path, monkeypatch):
     from phase_loop_runtime import seat_resource_caps
 
-    def launch(argv, *, role, profile, retain_caps, seat_caps, child_scratch, **kwargs):
+    def launch(argv, *, role, profile, retain_caps, seat_caps, child_scratch,
+               qualification_deadline_at, preflight_cancel, **kwargs):
         assert argv[0] == "/run/phase-loop-seat/provider"
+        assert qualification_deadline_at > time.monotonic()
+        assert preflight_cancel is None
         return seat_resource_caps.capped_popen([sys.executable, *argv[1:]], seat_key=seat_caps, **kwargs)
 
     monkeypatch.setattr(pi._sandbox_egress, "isolated_network",

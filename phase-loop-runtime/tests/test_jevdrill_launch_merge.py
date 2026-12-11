@@ -133,7 +133,8 @@ def test_a_seat_credential_line_is_redacted_before_every_sink(tmp_path, monkeypa
     script = tmp_path / "child.py"
     script.write_text(f"print('LEAK {secret}', flush=True)\n")
 
-    def fake_owned(argv, *, role, profile, supervisor=None, **kwargs):
+    def fake_owned(argv, *, role, profile, supervisor=None, qualification_deadline_at=None,
+                   preflight_cancel=None, **kwargs):
         assert role is panel_invoker.SeatLaunchRole.PROVIDER_REVIEW
         return subprocess.Popen([sys.executable, str(script)], **kwargs)
 

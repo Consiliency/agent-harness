@@ -510,7 +510,8 @@ def test_a_cancel_during_the_probe_kills_it_and_the_leg_ends_cancelled(tmp_path,
         yield command, None
 
     def launch(command, **kwargs):
-        for key in ("role", "profile", "retain_caps", "seat_caps", "child_scratch"):
+        for key in ("role", "profile", "retain_caps", "seat_caps", "child_scratch",
+                    "qualification_deadline_at", "preflight_cancel"):
             kwargs.pop(key, None)
         child = subprocess.Popen(["/usr/bin/python3", "-c", "import time; time.sleep(10)"], **kwargs)
         children.append(child)
@@ -716,7 +717,8 @@ def test_probe_requires_nonzero_exit_in_addition_to_launcher_diagnostic(tmp_path
     probe_rc = [0]
 
     def fake_launch(command, **kwargs):
-        for key in ("role", "profile", "retain_caps", "seat_caps", "child_scratch"):
+        for key in ("role", "profile", "retain_caps", "seat_caps", "child_scratch",
+                    "qualification_deadline_at", "preflight_cancel"):
             kwargs.pop(key, None)
         assert command[:2] == ["codex", "sandbox"], command
         code = (
@@ -759,7 +761,8 @@ def test_probe_forwards_retain_caps_to_launch_owned_and_exec_leg_matches_seat(
     def fake_launch(command, **kwargs):
         retain_caps = tuple(kwargs.pop("retain_caps", ()))
         recorded.append((list(command), retain_caps))
-        for key in ("role", "profile", "seat_caps", "child_scratch"):
+        for key in ("role", "profile", "seat_caps", "child_scratch",
+                    "qualification_deadline_at", "preflight_cancel"):
             kwargs.pop(key, None)
         if command[:2] == ["codex", "exec"]:
             out_file = command[command.index("--output-last-message") + 1]
@@ -812,7 +815,8 @@ def test_probe_forwards_caller_env_to_seat_profile_and_launch(tmp_path, monkeypa
     def fake_launch(command, **kwargs):
         launch_envs.append((list(command), dict(kwargs["env"])))
         assert kwargs["env"] is not caller_env, "launch_owned should receive a copied env dict"
-        for key in ("role", "profile", "retain_caps", "seat_caps", "child_scratch"):
+        for key in ("role", "profile", "retain_caps", "seat_caps", "child_scratch",
+                    "qualification_deadline_at", "preflight_cancel"):
             kwargs.pop(key, None)
         if command[:2] == ["codex", "exec"]:
             out_file = command[command.index("--output-last-message") + 1]

@@ -897,7 +897,8 @@ def test_error_result_exiting_zero_on_sigterm_still_returns_nonzero_and_never_ok
         yield list(command), types.SimpleNamespace(evidence={})
 
     def direct_launch(command, **kwargs):
-        for key in ("role", "profile", "retain_caps", "seat_caps", "child_scratch"):
+        for key in ("role", "profile", "retain_caps", "seat_caps", "child_scratch",
+                    "qualification_deadline_at", "preflight_cancel"):
             kwargs.pop(key, None)
         return subprocess.Popen(command, **kwargs)
 
