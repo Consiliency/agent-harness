@@ -6095,8 +6095,14 @@ class _HarnessCode(str):
         return obj
 
 
+class _AgyBoardDependencyDetail(_HarnessCode):
+    """A dependency refusal issued by owned agy board preflight."""
+
+    __slots__ = ()
+
+
 def _is_harness_code(value: str) -> bool:
-    return value in _HARNESS_DETAIL_CODES or value in _EXEC_DEPENDENCY_CODES or any(
+    return value in _HARNESS_DETAIL_CODES or any(
         p.fullmatch(value) for p in _HARNESS_DETAIL_CODE_TEMPLATES
     )
 
@@ -6171,6 +6177,11 @@ def _finalize_leg_detail(value: object) -> _HarnessCode | None:
         return None
     if type(value) is _LegFailure:
         value = value.rendered()
+    if type(value) is _AgyBoardDependencyDetail:
+        canonical = str.__str__(value)
+        if canonical in _EXEC_DEPENDENCY_CODES:
+            return _AgyBoardDependencyDetail(canonical)
+        return _HarnessCode(_UNKNOWN_DETAIL)
     if type(value) is _HarnessCode:
         canonical = str.__str__(value)
         if not canonical:
@@ -12306,19 +12317,19 @@ class _AgyBoardRefusal:
     error: Exception
 
     @property
-    def detail(self) -> str:
+    def detail(self) -> _HarnessCode:
         if isinstance(self.error, ExecutableDependencyError) and self.error.code in _EXEC_DEPENDENCY_CODES:
-            return self.error.code
+            return _AgyBoardDependencyDetail(self.error.code)
         if isinstance(self.error, _seat_egress_proxy.EgressLayerUnavailable):
             if self.error.code in _HARNESS_DETAIL_CODES:
-                return self.error.code
-            return "seat_filtered_egress_unavailable"
+                return _HarnessCode(self.error.code)
+            return _HarnessCode("seat_filtered_egress_unavailable")
         detail = _exception_failure(self.error)
         if isinstance(detail, str):
-            return detail
+            return _HarnessCode(detail)
         if isinstance(self.error, _sandbox_egress.EgressUnavailable):
-            return "seat_filtered_egress_unavailable"
-        return "agy_image_unqualified"
+            return _HarnessCode("seat_filtered_egress_unavailable")
+        return _HarnessCode("agy_image_unqualified")
 
 
 def board_preflight_requalify(
@@ -29451,7 +29462,7 @@ def invoke_board(
                     and agy_preflight_refusal is not None and spawn is None):
                 return PanelLegResult(
                     leg=leg, seat_key=seat.seat_key, status="UNAVAILABLE",
-                    detail=_HarnessCode(agy_preflight_refusal.detail),
+                    detail=agy_preflight_refusal.detail,
                 )
             # Render effort (proves the mapping is frozen for this lane) + resolve the
             # actively-scrubbed env BEFORE spawning. A breadth lane raises

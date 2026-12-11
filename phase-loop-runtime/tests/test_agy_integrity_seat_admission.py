@@ -1231,3 +1231,13 @@ def test_local_dispatch_admits_the_cold_jailed_image(world, monkeypatch, cold_im
         assert result[0] == "OK", result
     assert seen == [world.digest, world.digest]
     assert cold_image == [world.digest]
+
+
+
+def test_board_dependency_detail_is_local_to_the_preflight_refusal():
+    error = pi.ExecutableDependencyError("subject_mismatch", "fixture detail")
+    refusal = pi._AgyBoardRefusal(error)
+    result = pi.PanelLegResult("gemini", "UNAVAILABLE", detail=refusal.detail)
+    assert result.detail == "subject_mismatch"
+    assert pi.replace(result).detail == "subject_mismatch"
+    assert pi.PanelLegResult("gemini", "UNAVAILABLE", detail="subject_mismatch").detail == pi._UNKNOWN_DETAIL
