@@ -6855,6 +6855,13 @@
   },
   {
     "count": 1,
+    "function": "_capture_compatibility_command",
+    "module": "panel_invoker",
+    "primitive": "subprocess.Popen",
+    "role": "owned"
+  },
+  {
+    "count": 1,
     "function": "_claude_code_support_status",
     "module": "panel_invoker",
     "primitive": "run_provider",
@@ -6877,6 +6884,13 @@
   {
     "count": 3,
     "function": "_cleanup_broker_claude_transcript",
+    "module": "panel_invoker",
+    "primitive": "io.stat",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_compatibility_subject.identity",
     "module": "panel_invoker",
     "primitive": "io.stat",
     "role": "host-io"
@@ -7023,6 +7037,13 @@
   },
   {
     "count": 1,
+    "function": "_observe_provider_cli.invoke",
+    "module": "panel_invoker",
+    "primitive": "run_provider",
+    "role": "owned"
+  },
+  {
+    "count": 1,
     "function": "_open_window_launch",
     "module": "panel_invoker",
     "primitive": "io.open",
@@ -7033,6 +7054,13 @@
     "function": "_outside_any_git_work_tree",
     "module": "panel_invoker",
     "primitive": "io.lstat",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_owned_claude_discovery",
+    "module": "panel_invoker",
+    "primitive": "io.open",
     "role": "host-io"
   },
   {
@@ -10723,13 +10751,6 @@
     "module": "seat_preflight",
     "primitive": "io.stat",
     "role": "host-io"
-  },
-  {
-    "count": 1,
-    "function": "codex_admission_gate",
-    "module": "seat_profile_codex",
-    "primitive": "run_provider",
-    "role": "qualification"
   },
   {
     "count": 1,

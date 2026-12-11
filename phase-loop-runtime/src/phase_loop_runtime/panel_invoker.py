@@ -6102,6 +6102,18 @@ class _AgyBoardDependencyDetail(_HarnessCode):
     __slots__ = ()
 
 
+class _ProviderCompatibilityDetail(_HarnessCode):
+    """A reason from the local provider compatibility check."""
+
+    __slots__ = ()
+
+
+def _compatibility_details():
+    from .seat_provider_compatibility import ACTIONS
+
+    return {f"provider_compatibility_{reason} ({action})" for reason, action in ACTIONS.items()}
+
+
 def _is_harness_code(value: str) -> bool:
     return value in _HARNESS_DETAIL_CODES or any(
         p.fullmatch(value) for p in _HARNESS_DETAIL_CODE_TEMPLATES
@@ -6147,6 +6159,8 @@ class _LegFailure:
                 and self.template not in _claude_seat_transport.mode_line_codes())
 
     def rendered(self, log_ref: str | None = None) -> _HarnessCode:
+        if type(self.template) is _ProviderCompatibilityDetail and not self.unknown:
+            return self.template
         body = _unknown_detail(self.rc, log_ref) if self.unknown else self.template
         notice_cause: str | None = (
             self.template._notice_cause
@@ -6182,6 +6196,11 @@ def _finalize_leg_detail(value: object) -> _HarnessCode | None:
         canonical = str.__str__(value)
         if canonical in _EXEC_DEPENDENCY_CODES:
             return _AgyBoardDependencyDetail(canonical)
+        return _HarnessCode(_UNKNOWN_DETAIL)
+    if type(value) is _ProviderCompatibilityDetail:
+        canonical = str.__str__(value)
+        if canonical in _compatibility_details():
+            return _ProviderCompatibilityDetail(canonical)
         return _HarnessCode(_UNKNOWN_DETAIL)
     if type(value) is _HarnessCode:
         canonical = str.__str__(value)
@@ -6349,6 +6368,13 @@ def _exception_failure(exc: BaseException) -> object:
     """An exception as a leg failure. Its message is never PARSED into a detail: it is kept
     only when it EQUALS one of our fixed literals; otherwise it is an unknown failure whose
     text goes only to the private per-leg log (a full staging disk gets its own template)."""
+    from . import seat_provider_compatibility as compatibility
+
+    if (type(exc) in {compatibility.CompatibilityUnavailable, compatibility.CompatibilityTimedOut}
+            and exc.reason in compatibility.ACTIONS):
+        return _ProviderCompatibilityDetail(
+            f"provider_compatibility_{exc.reason} ({compatibility.ACTIONS[exc.reason]})",
+        )
     if type(exc) is _seat_jail.SeatSandboxRefused and exc.code in _HARNESS_DETAIL_CODES:
         # agent-harness#1132: a seat-jail refusal carries exactly one code of our own.
         return exc.code
@@ -7827,12 +7853,15 @@ def _require_seat_identity(prefix: "Sequence[str]", retain_caps=(), *, pass_fds=
     with _seat_probe_marker() as marker:
         if callable(prefix):
             prefix = prefix(marker)
+        env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
+        if ("--tmpfs", "/tmp") in zip(prefix, prefix[1:]):
+            env = _sandbox_policy.child_scratch_env(env, _sandbox_policy.CHILD_SCRATCH_PRIVATE_TMP)
         try:
             seen = subprocess.run(
                 [*prefix, "/bin/sh", "-c", _SEAT_PROBE, "sh", marker],
                 capture_output=True, text=True,
                 timeout=30 if deadline_at is None else min(30, max(0, deadline_at - time.monotonic())),
-                env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}, stdin=subprocess.DEVNULL,
+                env=env, stdin=subprocess.DEVNULL,
                 **({"pass_fds": pass_fds} if pass_fds else {}),
             ).stdout.splitlines()
         except subprocess.TimeoutExpired as exc:
@@ -7979,6 +8008,9 @@ class SeatProfile:
     #: agent-harness#1682: typed seat notices from composing this profile (for example
     #: ``claude_seat_override_other_subscription`` when a stored override was ignored).
     notices: tuple[str, ...] = ()
+    compatibility_check: Callable[..., Callable[[], None] | None] | None = field(
+        default=None, repr=False, compare=False,
+    )
 
 
 _OWNED_LAUNCH = ContextVar("owned_provider_launch", default=False)
@@ -8370,11 +8402,175 @@ def _refresh_gemini_credential(home, image):
                 raise _sandbox_egress.SeatIdentityUnverified("gemini_credential_near_expiry")
 
 
+def _claude_discovery_route(argv) -> bool:
+    return any(arg.partition("=")[0] in {"--tools", "--input-format", "--output-format"}
+               for arg in argv)
+
+
+def _compatibility_subject(executable, subject):
+    from .seat_provider_compatibility import CompatibilityUnavailable
+
+    if subject is not None:
+        return subject.revalidate
+    if not os.path.isabs(executable):
+        raise CompatibilityUnavailable("subject_changed")
+    def identity():
+        info = os.stat(executable, follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode):
+            raise CompatibilityUnavailable("subject_changed")
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    expected = identity()
+
+    def revalidate():
+        if identity() != expected:
+            raise CompatibilityUnavailable("subject_changed")
+
+    return revalidate
+
+
+def _capture_compatibility_command(prefix, argv, *, env, pass_fds, discovery):
+    """Capture metadata through the verified owner with a fresh lifecycle witness."""
+    if _sandbox_policy.decided_scratch(env) is None:
+        env = _sandbox_policy.child_scratch_env(env, _sandbox_policy.CHILD_SCRATCH_PRIVATE_TMP)
+    witness = _tree_proof.BwrapLaunch()
+    try:
+        command = [*_with_bwrap_lifecycle_fds(prefix, witness.info_fd, witness.block_fd), *argv]
+        kwargs = witness.popen_kwargs(dict(env=env, pass_fds=pass_fds, start_new_session=True,
+                                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                           stderr=subprocess.PIPE))
+        discovery.remaining()
+        process = subprocess.Popen(command, **kwargs)
+    except BaseException:
+        witness.abandon()
+        raise
+    try:
+        process = witness.complete(
+            process, timeout=min(_tree_proof.PIN_TIMEOUT_S,
+                                 max(0, discovery.deadline_at - time.monotonic())),
+            before_gate=lambda started: _require_launch_proof(started, owned=True),
+        )
+    except _tree_proof.WitnessUnavailable as exc:
+        discovery.remaining()
+        raise _sandbox_egress.SeatIdentityUnverified("seat_owner_unavailable") from exc
+    with process:
+        try:
+            stdout, stderr = discovery.capture(process)
+        finally:
+            _terminate_process_group(process)
+    return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+
+
+def _owned_claude_discovery(prefix, argv, *, wrapper, env, pass_fds, discovery):
+    # bwrap consumes the data descriptors. Give the help process independent offsets
+    # while keeping the approved mount destinations and immutable file contents.
+    with contextlib.ExitStack() as resources:
+        prefix = list(prefix)
+        fds = set(pass_fds)
+        for index, arg in enumerate(prefix[:-1]):
+            if arg in {"--ro-bind-data", "--file"}:
+                original = int(prefix[index + 1])
+                descriptor = os.open(f"/proc/self/fd/{original}", os.O_RDONLY | os.O_CLOEXEC)
+                resources.callback(os.close, descriptor)
+                prefix[index + 1] = str(descriptor)
+                fds.discard(original)
+                fds.add(descriptor)
+        return _capture_compatibility_command(
+            prefix, [*wrapper, *argv], env=env, pass_fds=tuple(sorted(fds)), discovery=discovery,
+        )
+
+
+def _observe_provider_cli(executable, env, commands, *, discovery, revalidate,
+                          dependency=None, standalone_runtime=None, invoke=None):
+    from .seat_provider_compatibility import observe_commands
+
+    if invoke is None:
+        def invoke(args, budget):
+            return run_provider(
+                [str(executable), *args], env=dict(env), capture_output=True, count_spawn=False,
+                discovery=budget,
+                **({"dependency": dependency} if dependency is not None else {}),
+                **({"standalone_runtime": standalone_runtime} if standalone_runtime is not None else {}),
+            )
+
+    return observe_commands(
+        commands, discovery=discovery, invoke=lambda args: invoke(args, discovery),
+        revalidate=revalidate,
+    )
+
+
+def _discover_review_cli(harness, executable, argv, env, *, dependency=None,
+                         standalone_runtime=None, deadline_at=None, cancel=None, invoke=None):
+    from . import seat_provider_compatibility as compatibility
+
+    discovery = compatibility.Discovery(deadline_at=deadline_at, cancel=cancel)
+    commands = compatibility.CODEX_COMMANDS if harness == "codex" else (("--help",),)
+
+    try:
+        discovery.remaining()
+        revalidate = _compatibility_subject(executable, dependency or standalone_runtime)
+        observations = _observe_provider_cli(
+            executable, env, commands, discovery=discovery, revalidate=revalidate,
+            dependency=dependency, standalone_runtime=standalone_runtime, invoke=invoke,
+        )
+        if harness == "claude":
+            compatibility.require_claude(observations[0], argv)
+        else:
+            compatibility.require_owned_codex(*observations, argv)
+        return revalidate
+    except compatibility.CompatibilityUnavailable as exc:
+        if exc.reason == "cancelled":
+            raise _ReviewOperationCancelled("review_operation_cancelled") from None
+        raise
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise compatibility.CompatibilityUnavailable("transport") from exc
+
+
+def _require_agy_compatibility(image, env, argv, *, deadline_at=None, cancel=None, dependency=None):
+    from . import agy_qualification, seat_provider_compatibility as compatibility
+
+    discovery = compatibility.Discovery(deadline_at=deadline_at, cancel=cancel)
+    observe = None
+    if dependency is not None:
+        if image.sha256 != dependency.subject_sha256:
+            raise compatibility.CompatibilityUnavailable("subject_changed")
+
+        def observe():
+            help_observation, = _observe_provider_cli(
+                dependency.subject_source, env, (("--help",),), discovery=discovery,
+                revalidate=dependency.revalidate, dependency=dependency,
+            )
+            return help_observation.text.encode()
+
+    try:
+        discovery.remaining()
+        token = _EXEC_OBSERVATION.set(None)
+        try:
+            with _bind_spawn_counter(None):
+                help_bytes = agy_qualification.measure_help(
+                    image, env, agy_qualification.agy_profile_digest(), discovery=discovery,
+                    **({"observe": observe} if observe is not None else {}),
+                )
+        finally:
+            _EXEC_OBSERVATION.reset(token)
+        discovery.remaining()
+        compatibility.require_agy(compatibility.observed_help(0, help_bytes), argv)
+    except compatibility.CompatibilityUnavailable as exc:
+        if exc.reason == "cancelled":
+            raise _ReviewOperationCancelled("review_operation_cancelled") from None
+        raise
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        if cancel is not None and cancel.is_set():
+            raise _ReviewOperationCancelled("review_operation_cancelled") from None
+        discovery.remaining()
+        raise compatibility.CompatibilityUnavailable("transport") from exc
+
+
 def _gemini_launch_needs_login(command, gemini_profile=None) -> bool:
     """Whether a Gemini seat launch will talk to the provider. The image's ``--help``
     measurement (``agy_qualification._run_help``) makes no request, so the state of the login
     cannot matter to it; every other launch needs a login that outlasts it."""
-    return not (gemini_profile is not None and list(command[1:]) == ["--help"])
+    return list(command[1:]) != ["--help"]
 
 
 def _claude_launch_needs_login(command) -> bool:
@@ -8593,7 +8789,7 @@ def seat_profile(*, harness, executable, env, cwd, readonly_paths=(), readonly_f
                  role=SeatLaunchRole.PROVIDER_REVIEW, writable_trees=(), private_dirs=(),
                  needs_login=True, dependency=None, grok_sessions=None,
                  standalone_runtime=None, research_runtime=None, has_research_seat=False,
-                 egress_proxy=None):
+                 egress_proxy=None, agy_stream_argv=None):
     """Copy declared subscription state into a per-launch private home.
 
     ``needs_login`` is False only for a launch that makes no provider request
@@ -8883,7 +9079,8 @@ def seat_profile(*, harness, executable, env, cwd, readonly_paths=(), readonly_f
                 if observation is not None:
                     observation["scan_secrets"] = tuple(item.encode() for item in redactions)
         elif harness == "gemini":
-            credential(".gemini/antigravity-cli/antigravity-oauth-token", access_only=True)
+            if needs_login:
+                credential(".gemini/antigravity-cli/antigravity-oauth-token", access_only=True)
             if gemini_profile is None:
                 data_file(".gemini/antigravity-cli/settings.json", _broker_agy_settings_bytes())
         elif harness == "opencode":
@@ -9011,6 +9208,25 @@ def seat_profile(*, harness, executable, env, cwd, readonly_paths=(), readonly_f
                 profile_env["PATH"] = f"{_research_runtime.RESEARCH_RUNTIME_BIN}:{base_path}"
         token = _SEAT_REDACTIONS.set(tuple(redactions))
         stack.callback(_SEAT_REDACTIONS.reset, token)
+        check_compatibility = None
+        if agy_stream_argv is not None:
+            if dependency_projection is not None:
+                projected = next(file for file in dependency_projection.files
+                                 if file.destination == dependency.subject_destination)
+                image = gemini_heartbeat.VerifiedImage(os.dup(projected.fd), dependency.subject_sha256)
+                stack.callback(image.close)
+            elif gemini_profile is not None:
+                image = gemini_heartbeat.VerifiedImage(
+                    os.dup(gemini_profile.image_fd), gemini_profile.evidence["provider_image_sha256"],
+                )
+                stack.callback(image.close)
+
+            def check_compatibility(*, deadline_at, cancel, launch_help=None):
+                _require_agy_compatibility(
+                    image, env, agy_stream_argv, deadline_at=deadline_at, cancel=cancel,
+                    dependency=dependency,
+                )
+
         yield destination, SeatProfile(
             env=profile_env, mount_args=tuple(mounts), readonly_paths=tuple(readonly_paths),
             readonly_files=tuple(readonly_files),
@@ -9018,6 +9234,7 @@ def seat_profile(*, harness, executable, env, cwd, readonly_paths=(), readonly_f
             keep_fds=tuple(sorted(keep_fds)), broker_socket=broker_socket,
             writable_trees=tuple(writable_trees),
             private_dirs=tuple(private_dirs),
+            compatibility_check=check_compatibility,
             evidence=evidence,
             dependency=dependency,
             dependency_projection_digest=(
@@ -9659,6 +9876,27 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
             profile_exit.callback(
                 lambda: None if holder_exited else _remove_seat_output_holder(holder)
             )
+        check_compatibility = None
+        agy_stream_argv = None
+        if SeatLaunchRole(role) is SeatLaunchRole.PROVIDER_REVIEW and executable is not None:
+            discover_cli = False
+            if harness == "claude" and _claude_discovery_route(command):
+                discover_cli = True
+            elif harness == "codex" and (dependency is not None or standalone_runtime is not None):
+                discover_cli = "exec" in command and "--json" in command
+            elif (harness == "gemini" and not _measuring_qualification_candidate()
+                  and "--input-format" in command
+                  and list(command[command.index("--input-format") + 1:][:1]) == ["stream-json"]):
+                agy_stream_argv = command
+            if discover_cli:
+                def check_compatibility(*, deadline_at, cancel, launch_help=None):
+                    return _discover_review_cli(
+                        harness, executable, command, env, dependency=dependency,
+                        standalone_runtime=standalone_runtime,
+                        deadline_at=deadline_at, cancel=cancel,
+                        invoke=(lambda args, budget: launch_help(provider, args, budget))
+                        if harness == "claude" else None,
+                    )
         provider, profile = profile_exit.enter_context(seat_profile(
             harness=harness, executable=executable, env=env, cwd=cwd,
             readonly_paths=readonly,
@@ -9672,9 +9910,12 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
             standalone_runtime=standalone_runtime,
             research_runtime=research_runtime,
             has_research_seat=(research_seat is not None),
+            **({"agy_stream_argv": agy_stream_argv} if agy_stream_argv is not None else {}),
             **({"egress_proxy": grok_egress_proxy} if grok_egress_proxy is not None else {})))
         profile = replace(profile, output_dirs=tuple(
             (source, directory) for directory, source in private.items()))
+        if check_compatibility is not None:
+            profile = replace(profile, compatibility_check=check_compatibility)
         if frozen_basis:
             profile = replace(profile, grok_launch_context=_grok_surface.ProvisionalContext(
                 tuple(command)))
@@ -10216,8 +10457,30 @@ def launch_owned(argv, *, role, profile: SeatProfile, supervisor=None,
                                                    set(profile.pass_fds) | {descriptor}))
                 kwargs["process_owner"] = _seat_owner(view, filtered_network=filtered_network)
                 kwargs["probe_owner"] = probe_owner
-                command = ["/usr/bin/python3", "-I", "-S", key_destination, str(descriptor),
-                           *_seat_fd_closer(profile.keep_fds, profile.terminal_fd), *command]
+                owner_wrapper = ["/usr/bin/python3", "-I", "-S", key_destination, str(descriptor)]
+                command = [*owner_wrapper, *_seat_fd_closer(profile.keep_fds, profile.terminal_fd), *command]
+            compatibility_check = getattr(profile, "compatibility_check", None)
+            owned_compatibility = None
+            if (preflight is not None
+                    and preflight.role is _seat_preflight.LaunchPreflightRole.REVIEW
+                    and compatibility_check is not None):
+                def owned_compatibility(prefix):
+                    def launch_help(provider, args, discovery):
+                        return _owned_claude_discovery(
+                            prefix, [provider, *args],
+                            wrapper=[*owner_wrapper, *_seat_fd_closer()],
+                            env=kwargs["env"], pass_fds=kwargs["pass_fds"], discovery=discovery,
+                        )
+
+                    revalidate = None
+
+                    def check():
+                        nonlocal revalidate
+                        revalidate = compatibility_check(deadline_at=preflight.deadline_at,
+                                                         cancel=preflight.cancel, launch_help=launch_help)
+
+                    preflight.require(check, cancelled=_ReviewOperationCancelled)
+                    return revalidate
             standalone_runtime_check = None
             if profile.standalone_runtime is not None or profile.research_runtime is not None:
                 owner_for_check = tuple(kwargs.get("process_owner", ()))
@@ -10265,6 +10528,11 @@ def launch_owned(argv, *, role, profile: SeatProfile, supervisor=None,
                         check_identity()
                     else:
                         preflight.require(check_identity, cancelled=_ReviewOperationCancelled)
+                if owned_compatibility is not None:
+                    revalidate = owned_compatibility(prefix)
+                    if revalidate is not None:
+                        revalidate()
+                    owned_compatibility = None
                 if standalone_runtime_check is not None:
                     standalone_runtime_check()
                 command = supervisor([*prefix, *command], kwargs.get("pass_fds", ()))
@@ -10278,6 +10546,7 @@ def launch_owned(argv, *, role, profile: SeatProfile, supervisor=None,
                 dependency=profile.dependency,
                 seat_caps=seat_caps,
                 **({"owned_preflight": preflight} if preflight is not None and supervisor is None else {}),
+                **({"owned_compatibility": owned_compatibility} if owned_compatibility is not None else {}),
                 **({"standalone_runtime_check": standalone_runtime_check}
                    if standalone_runtime_check is not None else {}),
                 **kwargs,
@@ -10377,6 +10646,7 @@ def launch_provider(argv, *, process_owner=(), retain_caps=(), probe_owner=None,
                     trace_output: str | None = None,
                     qualification_deadline_at: float | None = None,
                     owned_preflight: "_seat_preflight.LaunchPreflight | None" = None,
+                    owned_compatibility=None,
                     spawn_hook: "Callable[[], None] | None" = None,
                     standalone_runtime_check: "Callable[[], None] | None" = None,
                     **kwargs) -> "subprocess.Popen[bytes]":
@@ -10471,6 +10741,35 @@ def launch_provider(argv, *, process_owner=(), retain_caps=(), probe_owner=None,
                                       probe_owner.pass_fds, env)
         if process_owner.dependency is not None:
             process_owner.dependency.revalidate()
+        revalidate_subject = None
+        if (process_owner.leg == "claude" and process_owner.provider_argv0 in argv
+                and _claude_discovery_route(argv) and trace_output is None):
+            if (probe_owner.provider_path != process_owner.provider_path
+                    or probe_owner.provider_argv0 != process_owner.provider_argv0):
+                raise _seat_jail.SeatSandboxRefused(_seat_jail.refused("identity"))
+            preflight = _seat_preflight.LaunchPreflight(
+                _seat_preflight.LaunchPreflightRole.REGISTERED_JAIL,
+                qualification_deadline_at, _BOARD_CANCEL.get(),
+            )
+
+            def check_claude():
+                nonlocal revalidate_subject
+                def launch_help(args, discovery):
+                    template = SimpleNamespace(jail=probe_owner, probe_jail=None)
+                    with _fresh_window_launch_jails(template) as (help_jail, _):
+                        return _owned_claude_discovery(
+                            _compose_seat_jail_prefix(help_jail),
+                            [help_jail.provider_argv0, *args], wrapper=[], env=env,
+                            pass_fds=help_jail.pass_fds, discovery=discovery,
+                        )
+
+                revalidate_subject = _discover_review_cli(
+                    "claude", process_owner.provider_path, argv, env,
+                    dependency=process_owner.dependency, deadline_at=preflight.deadline_at,
+                    cancel=preflight.cancel, invoke=launch_help,
+                )
+
+            preflight.require(check_claude, cancelled=_ReviewOperationCancelled)
         kwargs.pop("cwd", None)
         kwargs["pass_fds"] = tuple(process_owner.pass_fds)
         kwargs["close_fds"] = True
@@ -10481,6 +10780,14 @@ def launch_provider(argv, *, process_owner=(), retain_caps=(), probe_owner=None,
             if trace_output is not None else [*prefix, *argv]
         )
         jailed_before_spawn = _caps_spawn_hook(spawn_hook) if spawn_hook is not None else None
+        if revalidate_subject is not None:
+            previous_hook = jailed_before_spawn
+
+            def jailed_before_spawn():
+                if previous_hook is not None:
+                    previous_hook()
+                revalidate_subject()
+
         if process_owner.standalone_runtime is not None:
             _prev_hook = jailed_before_spawn
 
@@ -10518,6 +10825,7 @@ def launch_provider(argv, *, process_owner=(), retain_caps=(), probe_owner=None,
             check_identity()
         else:
             owned_preflight.require(check_identity, cancelled=_ReviewOperationCancelled)
+    revalidate_subject = owned_compatibility(prefix) if owned_compatibility is not None else None
     if dependency is not None:
         dependency.revalidate()
     if seat_caps is None:
@@ -10535,6 +10843,8 @@ def launch_provider(argv, *, process_owner=(), retain_caps=(), probe_owner=None,
                 standalone_runtime_check()
             if spawn_hook is not None:
                 spawn_hook()  # the spawn boundary: every argument above is settled
+            if revalidate_subject is not None:
+                revalidate_subject()
             process = subprocess.Popen(command, **spawn_kwargs)
         except BaseException:
             if witness is not None:
@@ -10555,6 +10865,14 @@ def launch_provider(argv, *, process_owner=(), retain_caps=(), probe_owner=None,
                 if _prev_owned_hook is not None:
                     _prev_owned_hook()
 
+        if revalidate_subject is not None:
+            preceding_hook = owned_before_spawn
+
+            def owned_before_spawn():
+                if preceding_hook is not None:
+                    preceding_hook()
+                revalidate_subject()
+
         process = capped_popen(
             [*prefix, *argv], seat_key=seat_caps,
             **({"before_spawn": owned_before_spawn} if owned_before_spawn is not None else {}),
@@ -10567,7 +10885,7 @@ def launch_provider(argv, *, process_owner=(), retain_caps=(), probe_owner=None,
 
 def run_provider(argv, *, child_scratch=_sandbox_policy.CHILD_SCRATCH_RELOCATE,
                  executor: bool = False, standalone_runtime=None, dependency=None,
-                 count_spawn: bool = True, **kwargs) -> "subprocess.CompletedProcess[str]":
+                 count_spawn: bool = True, discovery=None, **kwargs) -> "subprocess.CompletedProcess[str]":
     """THE one place a review provider is started and waited on. See `launch_provider`.
 
     Every argv but a trusted ``nsenter`` observer runs through the seat-launch owner, whose
@@ -10597,6 +10915,11 @@ def run_provider(argv, *, child_scratch=_sandbox_policy.CHILD_SCRATCH_RELOCATE,
     if not executor:
         # A seat never reads the operator's terminal: stdin is closed unless given.
         kwargs.setdefault("stdin", subprocess.DEVNULL)
+    if discovery is not None:
+        discovery.remaining()
+        kwargs.update(start_new_session=True, qualification_deadline_at=discovery.deadline_at,
+                      preflight_cancel=discovery.cancel,
+                      spawn_hook=discovery.remaining)
     with contextlib.ExitStack() as stack:
         if not count_spawn:
             stack.enter_context(_bind_spawn_counter(None))
@@ -10626,12 +10949,18 @@ def run_provider(argv, *, child_scratch=_sandbox_policy.CHILD_SCRATCH_RELOCATE,
             process = stack.enter_context(launch_owned(
                 command, role=SeatLaunchRole.PROVIDER_ADMIN, profile=profile, **kwargs,
             ))
-        try:
-            stdout, stderr = process.communicate(input_value, timeout=timeout)
-        except BaseException:
-            process.kill()
-            process.wait()
-            raise
+        if discovery is None:
+            try:
+                stdout, stderr = process.communicate(input_value, timeout=timeout)
+            except BaseException:
+                process.kill()
+                process.wait()
+                raise
+        else:
+            try:
+                stdout, stderr = discovery.capture(process)
+            finally:
+                _terminate_process_group(process)
         stdout = _redact_seat_credentials(stdout) if isinstance(stdout, str) else stdout
         stderr = _redact_seat_credentials(stderr) if isinstance(stderr, str) else stderr
         result = subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
@@ -14702,6 +15031,7 @@ def _run_leg_with_liveness(
     duplex: "_ClaudeSdkDuplex | None" = None,
     native_run: dict[str, object] | None = None,
     research_seat: ResearchSeatConfig | None = None,
+    compatibility_discovery=None,
 ) -> "_LegRun":
     """Run a print-mode CLI leg, killing it on HEARTBEAT EXTINCTION, not a blind clock.
 
@@ -14818,14 +15148,19 @@ def _run_leg_with_liveness(
             # board leg (the agy --help measurement) holds none: it holds one for this
             # launch only, so trusted host work around it stays in the parent.
             prefix = profile_stack.enter_context(
-                _sandbox_egress.isolated_network(timeout_s=None, required=True))
+                _sandbox_egress.isolated_network(
+                    timeout_s=compatibility_discovery.remaining() if compatibility_discovery else None,
+                    required=True,
+                ))
             token = _EGRESS_LAUNCH_PREFIX.set(tuple(prefix))
             profile_stack.callback(_EGRESS_LAUNCH_PREFIX.reset, token)
         proc = launch_owned(
             owned_command, role=SeatLaunchRole.PROVIDER_REVIEW, profile=profile,
             retain_caps=retain_caps, seat_caps=seat_caps,
-            qualification_deadline_at=qualification_deadline_at,
+            qualification_deadline_at=(compatibility_discovery.deadline_at
+                                       if compatibility_discovery is not None else qualification_deadline_at),
             preflight_cancel=review_monitor.cancel if review_monitor is not None else None,
+            **({"spawn_hook": compatibility_discovery.remaining} if compatibility_discovery is not None else {}),
             # The heartbeat jail mounts its own private /tmp (agent-harness#1181); a host
             # scratch dir would not exist inside it. Every other leg is relocated unless
             # the caller names its decision (the frozen capture route).
@@ -14882,13 +15217,19 @@ def _run_leg_with_liveness(
         )
 
     try:
+        if compatibility_discovery is not None:
+            compatibility_discovery.remaining()
         if quiescence_latch is None:
             proc = _popen()
             _anchor_process_group(proc)
         else:
             proc = quiescence_latch.launch(_popen)
         if gemini_profile is not None:
-            gemini_profile.admit(proc, review_monitor.cancel)
+            gemini_profile.admit(
+                proc, review_monitor.cancel,
+                **({"admission_s": compatibility_discovery.remaining()}
+                   if compatibility_discovery is not None else {}),
+            )
             pending = _tree_proof.proof_of(proc)
             if pending is not None and pending.status == _tree_proof.PENDING and (
                     gemini_profile.init_fd is None
@@ -14906,6 +15247,9 @@ def _run_leg_with_liveness(
                         pipe.close()
         raise
     try:
+        if compatibility_discovery is not None:
+            stdout, stderr = compatibility_discovery.capture(proc)
+            return _LegRun(proc.returncode, stdout, stderr)
         if duplex is not None and duplex.attach(proc):
             # The bridge refused before the CLI said anything (its start action).
             _terminate_process_group(proc)
@@ -16279,6 +16623,10 @@ def _run_claude_tui_session(
         if master_fd is not None:
             os.close(master_fd)
         _note_exec_unlaunched(command, env)
+        from .seat_provider_compatibility import CompatibilityUnavailable
+
+        if isinstance(exc, CompatibilityUnavailable):
+            raise
         if type(exc) is _seat_jail.SeatSandboxRefused:
             # A jailed launch's pre-launch refusal keeps its ONE code (J7/J13), never the
             # generic launch-error template.
@@ -18388,6 +18736,12 @@ def _cleanup_jailed_seat(
     """
     failures: list[BaseException] = []
     retained: list[Path] = []
+    image = getattr(seat, "compatibility_image", None)
+    if image is not None:
+        try:
+            image.close()
+        except BaseException as exc:
+            failures.append(exc)
     for jail in (seat.jail, seat.probe_jail):
         try:
             _seat_jail.close_jail_fds(jail)
@@ -19786,19 +20140,22 @@ def _window_expired_gemini_copy(copy: bytes) -> tuple[bytes, float]:
 
 @dataclass
 class _JailedGeminiSeat(_JailedSeat):
-    pass
+    compatibility_image: gemini_heartbeat.VerifiedImage | None = field(default=None, repr=False)
+    compatibility_env: Mapping[str, str] = field(default_factory=dict, repr=False)
 
 
-_AGY_JAIL_DEADLINE: ContextVar[float | None] = ContextVar("_AGY_JAIL_DEADLINE", default=None)
+_AGY_JAIL_BUDGET: ContextVar[tuple[float | None, bool]] = ContextVar(
+    "_AGY_JAIL_BUDGET", default=(None, False),
+)
 
 
 @contextmanager
-def _agy_jail_budget(timeout_s):
-    token = _AGY_JAIL_DEADLINE.set(time.monotonic() + timeout_s)
+def _agy_jail_budget(timeout_s, *, discover_compatibility=True):
+    token = _AGY_JAIL_BUDGET.set((time.monotonic() + timeout_s, discover_compatibility))
     try:
         yield
     finally:
-        _AGY_JAIL_DEADLINE.reset(token)
+        _AGY_JAIL_BUDGET.reset(token)
 
 
 def _prepare_jailed_gemini(
@@ -19844,6 +20201,7 @@ def _prepare_jailed_gemini(
         seat_dir.mkdir(mode=0o700)
     except OSError as exc:
         raise _seat_jail.SeatSandboxRefused(_seat_jail.refused("jail_build")) from exc
+    admission = None
     try:
         tree = _approved_stage_or_refuse(review_dir, review_authorization)
         proxy_token = _require_gemini_proxy_token(egress)
@@ -19854,7 +20212,7 @@ def _prepare_jailed_gemini(
         bound = getattr(review_monitor, "agy_subject", None) or _BOARD_AGY_PREFLIGHT.get()
         if bound is not None and subject_path != bound[0]:
             raise ValueError(gemini_heartbeat._CAPABILITY)
-        agy_deadline = _AGY_JAIL_DEADLINE.get()
+        agy_deadline, discover_compatibility = _AGY_JAIL_BUDGET.get()
         # The production launch callers supply a budget. Standalone verification
         # of a composed seat, including the doctor comparison, only reads admission.
         if (agy_deadline is None or bound is not None or dependency is not None
@@ -19867,28 +20225,25 @@ def _prepare_jailed_gemini(
                 subscription_env, subject_path, cancel_event=getattr(review_monitor, "cancel", None),
                 deadline=agy_deadline,
             )
-        try:
-            if dependency is not None:
-                if admission.image.sha256 != dependency.subject_sha256:
-                    raise ValueError("gemini_heartbeat_capability_unavailable")
-                executable = Path(dependency.subject_source)
-            elif admission.path is None or subject.subject_path is None:
+        if dependency is not None:
+            if admission.image.sha256 != dependency.subject_sha256:
                 raise ValueError("gemini_heartbeat_capability_unavailable")
-            else:
-                executable = Path(os.path.realpath(admission.path))
-            image_sha256, admission_class = admission.image.sha256, admission.admission_class
-            _note_exec_stage("credential")
-            if credential != "none":
-                _await_gemini_login(
-                    ["agy"],
-                    {"HOME": str(home)},
-                    review_monitor=review_monitor,
-                    quiescence_latch=quiescence_latch,
-                )
-                if not _gemini_credential_fresh(home):
-                    _refresh_gemini_credential(home, admission.image)
-        finally:
-            admission.close()
+            executable = Path(dependency.subject_source)
+        elif admission.path is None or subject.subject_path is None:
+            raise ValueError("gemini_heartbeat_capability_unavailable")
+        else:
+            executable = Path(os.path.realpath(admission.path))
+        image_sha256, admission_class = admission.image.sha256, admission.admission_class
+        _note_exec_stage("credential")
+        if credential != "none":
+            _await_gemini_login(
+                ["agy"],
+                {"HOME": str(home)},
+                review_monitor=review_monitor,
+                quiescence_latch=quiescence_latch,
+            )
+            if not _gemini_credential_fresh(home):
+                _refresh_gemini_credential(home, admission.image)
         copy, token, expires_at = b"", b"", None
         if credential != "none":
             copy = _seat_jail.build_gemini_seat_copy(
@@ -19944,13 +20299,22 @@ def _prepare_jailed_gemini(
         except BaseException:
             _seat_jail.close_jail_fds(jail)
             raise
-        return _JailedGeminiSeat(
+        retain_image = (
+            discover_compatibility and isinstance(jail, _seat_jail.SeatJail)
+            and agy_deadline is not None and not _measuring_qualification_candidate()
+        )
+        seat = _JailedGeminiSeat(
             jail=jail, probe_jail=probe, holder_pid=holder_pid, token=token,
             review_dir=review_dir, seat_dir=seat_dir,
             source=_seat_credentials.SOURCE_LOGIN, expires_at=expires_at,
             image_sha256=image_sha256, admission_class=admission_class,
             delivered_copy=copy, private_proxy_token=proxy_token,
+            compatibility_image=admission.image if retain_image else None,
+            compatibility_env=subscription_env if retain_image else {},
         )
+        if retain_image:
+            admission = None
+        return seat
     except BaseException as primary:
         if dependency is not None:
             try:
@@ -19960,6 +20324,9 @@ def _prepare_jailed_gemini(
             if getattr(dependency, "_jailcore_owned", False):
                 dependency.close()
         raise
+    finally:
+        if admission is not None:
+            admission.close()
 
 
 _CODEX_CONTAINMENT_CODES: frozenset[str] = frozenset({
@@ -21433,7 +21800,7 @@ def _open_window_launch(spec: WindowLaunchSpec):
         )
         latch = _ProviderQuiescenceLatch()
         if supplier is None:
-            with _agy_jail_budget(spec.timeout_s):
+            with _agy_jail_budget(spec.timeout_s, discover_compatibility=False):
                 seat = _prepare_jailed_gemini(
                     review_dir, base / "seat", authorization, seat_id,
                     _seat_uid.holder_pid_from_prefix(prefix), (artifact, ""), proxy,
@@ -23093,6 +23460,30 @@ def _exec_jailed_gemini_leg(
 
             raise AgyImageUnqualified("agy_image_unqualified", reason="image_changed")
         command = _jailed_gemini_command(model)
+        image = getattr(seat, "compatibility_image", None)
+        if image is not None:
+            seat.compatibility_image = None
+            try:
+                if window_board is None:
+                    cancel = review_monitor.cancel if review_monitor is not None else _BOARD_CANCEL.get()
+                    deadline_at = None if review_monitor is not None else time.monotonic() + deadline_s
+                    preflight = _seat_preflight.LaunchPreflight(
+                        _seat_preflight.LaunchPreflightRole.REGISTERED_JAIL, deadline_at, cancel,
+                    )
+                    preflight.require(
+                        lambda: _require_agy_compatibility(
+                            image, seat.compatibility_env, command,
+                            deadline_at=preflight.deadline_at, cancel=preflight.cancel,
+                            dependency=jail.dependency,
+                        ),
+                        cancelled=_ReviewOperationCancelled,
+                    )
+            finally:
+                image.close()
+            if window_board is None and _window_bound_image_sha256(seat) != image.sha256:
+                from .agy_integrity import AgyImageUnqualified
+
+                raise AgyImageUnqualified("agy_image_unqualified", reason="image_changed")
         protocol = _broker_gemini_stream_protocol(
             prompt, tooled=True, qualification_board=window_board is not None,
         )
@@ -23170,6 +23561,10 @@ def _exec_jailed_gemini_leg(
             **({"review_monitor": review_monitor} if review_monitor is not None else {}),
         )
     except subprocess.TimeoutExpired as exc:
+        from .seat_provider_compatibility import CompatibilityTimedOut
+
+        if isinstance(exc, CompatibilityTimedOut):
+            raise
         if broker_evidence is not None and isinstance(exc.stdout, str):
             _retain_agy_stream_progress(broker_evidence, exc.stdout, protocol, tooled=True)
         proc = None
@@ -27095,7 +27490,7 @@ def _default_spawn(
                         if window_board is not None:
                             window_board.proxy = gemini_egress
                         try:
-                            with _agy_jail_budget(leg_deadline):
+                            with _agy_jail_budget(leg_deadline, discover_compatibility=window_board is None):
                                 seat = _prepare_jailed_gemini(
                                     review_dir, base / "seat", review_authorization, seat_id,
                                     _seat_uid.holder_pid_from_prefix(_EGRESS_LAUNCH_PREFIX.get()),
@@ -27184,7 +27579,7 @@ def _default_spawn(
                             ).value
                         gemini_detail = (
                             "review_monitoring_write_failed" if review_monitor is not None and review_monitor.write_failed
-                            else failure if typed
+                            else failure if typed or type(failure) is _ProviderCompatibilityDetail
                             else str(exc) if str(exc) in _GEMINI_BROKER_DETAILS
                             else "Gemini broker local provider failure"
                         )
