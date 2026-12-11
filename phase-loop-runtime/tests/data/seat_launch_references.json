@@ -11363,6 +11363,13 @@
   },
   {
     "count": 1,
+    "function": "readiness_code",
+    "module": "seat_resource_caps",
+    "primitive": "io.read_text",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
     "function": "_own_cgroup",
     "module": "seat_resource_caps_enter",
     "primitive": "io.read_text",
