@@ -1,9 +1,14 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import replace
 import inspect
 import json
 import os
+import subprocess
+from threading import Event
+import time
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import rfc8785
@@ -755,6 +760,19 @@ def test_warm_jail_launches_after_qualification_deadline(monkeypatch, capsys, wa
         qualification_deadline_at=time.monotonic() - 1,
     ) is proc
 
+    cancel = Event()
+    cancel.set()
+    token = panel_invoker._BOARD_CANCEL.set(cancel)
+    try:
+        monkeypatch.setattr(seat_resource_caps, "capped_popen",
+                            lambda *_a, **_k: pytest.fail("cancelled jail spawned"))
+        with pytest.raises(panel_invoker._ReviewOperationCancelled, match="^review_operation_cancelled$"):
+            panel_invoker.launch_provider(
+                ["/seat/bin/claude"], process_owner=jail, probe_owner=replace(jail),
+            )
+    finally:
+        panel_invoker._BOARD_CANCEL.reset(token)
+
 
 def test_success_resets_failure_count_even_if_unlink_fails(monkeypatch):
     from pathlib import Path
@@ -967,3 +985,93 @@ def test_launch_preflight_returns_typed_outcomes(role_name):
     preflight = seat_preflight.LaunchPreflight(role, cancel=cancel)
     assert preflight.run(cancel.set).status is status.CANCELLED
     assert preflight.run(unexpected).status is status.CANCELLED
+
+
+@pytest.fixture
+def owned_preflight_route(monkeypatch, tmp_path):
+    from phase_loop_runtime import panel_invoker as panel
+
+    monkeypatch.setattr(panel, "_filtered_holder_namespace", lambda: "fixture-network")
+    monkeypatch.setattr(panel, "_seat_owner", lambda *_a, **_kw: ("fixture-owner",))
+    monkeypatch.setattr(panel, "_compose_launch_prefix", lambda _cwd, owner, *_a: list(owner))
+    monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_kw: pytest.fail("unexpected provider spawn"))
+    profile = panel.SeatProfile(env={})
+    return panel, profile, tmp_path / "fixture-provider"
+
+
+def test_owned_review_expired_deadline_refuses_before_probe(monkeypatch, owned_preflight_route):
+    panel, profile, provider = owned_preflight_route
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_kw: pytest.fail("expired preflight probed"))
+    with pytest.raises(sandbox_egress.SeatIdentityUnverified, match="^seat_owner_unavailable$"):
+        panel.launch_owned(
+            [str(provider)], role=panel.SeatLaunchRole.PROVIDER_REVIEW, profile=profile,
+            qualification_deadline_at=time.monotonic() - 1,
+        )
+
+
+def test_owned_review_preset_cancel_refuses_before_probe(monkeypatch, owned_preflight_route):
+    panel, profile, provider = owned_preflight_route
+    cancel = Event()
+    cancel.set()
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_kw: pytest.fail("cancelled preflight probed"))
+    with pytest.raises(panel._ReviewOperationCancelled, match="^review_operation_cancelled$"):
+        panel.launch_owned(
+            [str(provider)], role=panel.SeatLaunchRole.PROVIDER_REVIEW, profile=profile,
+            preflight_cancel=cancel,
+        )
+
+
+@pytest.mark.parametrize("probe_times_out", [True, False])
+def test_owned_review_bounds_probe_and_preserves_typed_refusal(
+    monkeypatch, owned_preflight_route, probe_times_out,
+):
+    panel, profile, provider = owned_preflight_route
+    deadline = time.monotonic() + 10
+
+    def probe(argv, *, timeout, **_kwargs):
+        assert argv[:2] == ["fixture-owner", "/bin/sh"]
+        assert 0 < timeout <= 10
+        if probe_times_out:
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return SimpleNamespace(stdout="")
+
+    monkeypatch.setattr(subprocess, "run", probe)
+    with pytest.raises(sandbox_egress.SeatIdentityUnverified, match="^seat_owner_unavailable$") as refusal:
+        panel.launch_owned(
+            [str(provider)], role=panel.SeatLaunchRole.PROVIDER_REVIEW, profile=profile,
+            qualification_deadline_at=deadline,
+        )
+    if probe_times_out:
+        assert isinstance(refusal.value.__cause__, subprocess.TimeoutExpired)
+
+
+def test_admin_command_timeout_and_board_cancel_are_separate_from_preflight(
+    monkeypatch, owned_preflight_route,
+):
+    panel, profile, provider = owned_preflight_route
+    cancel = Event()
+    cancel.set()
+    command = [str(provider), "--version"]
+    monkeypatch.setattr(panel, "_seat_command_profile", lambda *_a, **_kw: nullcontext((command, profile)))
+    probe = MagicMock(return_value=SimpleNamespace(
+        stdout="\n".join(panel._expected_seat_identity(["fixture-owner"])),
+    ))
+    monkeypatch.setattr(subprocess, "run", probe)
+    process = MagicMock(returncode=0)
+    process.communicate.return_value = ("fixture", "")
+    spawn = MagicMock(return_value=nullcontext(process))
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+
+    token = panel._BOARD_CANCEL.set(cancel)
+    try:
+        assert panel.run_provider(command, timeout=10).stdout == "fixture"
+        assert probe.call_args.kwargs["timeout"] == 30
+        process.communicate.assert_called_once_with(None, timeout=10)
+        with pytest.raises(panel._ReviewOperationCancelled, match="^review_operation_cancelled$"):
+            panel.launch_owned(
+                command, role=panel.SeatLaunchRole.PROVIDER_ADMIN, profile=profile,
+                preflight_cancel=cancel,
+            )
+    finally:
+        panel._BOARD_CANCEL.reset(token)
+    assert probe.call_count == spawn.call_count == 1

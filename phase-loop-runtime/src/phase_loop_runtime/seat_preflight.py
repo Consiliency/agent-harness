@@ -14,8 +14,8 @@ for uncounted legs (``agy_qualification``): a non-blocking verdict is not counte
 blocking ``DISAGREE`` is kept as a review, so marking a seat never removes an objection.
 
 The invoker supplies the route facts. Launch preflight below runs the applicable
-check at its existing launch boundary and records the outcome separately from
-the board notices.
+check at its existing launch boundary and maps its typed outcome to the
+launcher's established refusal types.
 """
 
 from __future__ import annotations

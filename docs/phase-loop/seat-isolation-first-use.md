@@ -33,9 +33,11 @@ probe contract, first use measures the boundary.
 Owned review profiles, including heartbeat, Claude PTY, launcher and local
 convergence reviews, verify identity for each launch against the held profile.
 Provider administration uses its existing admin profile and identity check.
-These routes share preflight outcomes for readiness, timeout, cancellation
-and unavailability. A reusable boundary pass applies to a canonical registered
-jail. The optional warmer is for those jails.
+These routes share typed preflight outcomes. A caller-supplied launch deadline
+can shorten the identity probe's 30-second ceiling. Provider admin commands
+keep that ceiling independently of their command timeout and use cancellation
+only when the caller explicitly supplies it. A reusable boundary pass applies
+to a canonical registered jail. The optional warmer is for those jails.
 
 Skill-eval sandbox probes and the owned Grok tool-surface measurement and its
 isolation canary use the measurement role and keep their launch identity check.

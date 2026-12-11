@@ -9926,9 +9926,10 @@ def launch_owned(argv, *, role, profile: SeatProfile, supervisor=None,
         purpose = (_seat_preflight.LaunchPreflightRole.PROVIDER_ADMIN
                    if role is SeatLaunchRole.PROVIDER_ADMIN
                    else preflight_role or _seat_preflight.LaunchPreflightRole.REVIEW)
+        if preflight_cancel is None and role is not SeatLaunchRole.PROVIDER_ADMIN:
+            preflight_cancel = _BOARD_CANCEL.get()
         preflight = _seat_preflight.LaunchPreflight(
-            purpose, qualification_deadline_at,
-            preflight_cancel if preflight_cancel is not None else _BOARD_CANCEL.get(),
+            purpose, qualification_deadline_at, preflight_cancel,
         )
     grok_context = getattr(profile, "grok_launch_context", None)
     if (require_grok_admission(argv, kwargs.get("env"), context=grok_context)
@@ -10622,9 +10623,7 @@ def run_provider(argv, *, child_scratch=_sandbox_policy.CHILD_SCRATCH_RELOCATE,
                 dependency=dependency,
             ))
             process = stack.enter_context(launch_owned(
-                command, role=SeatLaunchRole.PROVIDER_ADMIN, profile=profile,
-                qualification_deadline_at=time.monotonic() + timeout if timeout is not None else None,
-                **kwargs,
+                command, role=SeatLaunchRole.PROVIDER_ADMIN, profile=profile, **kwargs,
             ))
         try:
             stdout, stderr = process.communicate(input_value, timeout=timeout)
