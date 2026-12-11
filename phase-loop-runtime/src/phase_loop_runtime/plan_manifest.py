@@ -416,7 +416,9 @@ def _is_valid_repo_relative_posix_path(value: Any) -> bool:
     return True
 
 
-def _frozen_inputs_errors(frozen_inputs: Any, label: str) -> list[str]:
+def _frozen_inputs_errors(
+    frozen_inputs: Any, label: str, *, allow_historical: bool = False
+) -> list[str]:
     if not isinstance(frozen_inputs, dict):
         return [f"{label} must be an object mapping path to sha256 seal"]
     errors: list[str] = []
@@ -428,7 +430,14 @@ def _frozen_inputs_errors(frozen_inputs: Any, label: str) -> list[str]:
             continue
         if (
             not isinstance(seal, dict)
-            or set(seal) != {"sha256"}
+            or (
+                set(seal) != {"sha256"}
+                and not (
+                    allow_historical
+                    and set(seal) == {"sha256", "historical"}
+                    and seal["historical"] is True
+                )
+            )
             or not isinstance(seal.get("sha256"), str)
             or _SHA256_RE.fullmatch(seal["sha256"]) is None
         ):
@@ -491,7 +500,7 @@ def update_lifecycle(repo: Path, slug: str, transition: str, by: str, metadata: 
             if has_existing_frozen:
                 existing_frozen = rows[index]["frozen_inputs"]
                 existing_errors = _frozen_inputs_errors(
-                    existing_frozen, "manifest entry frozen_inputs"
+                    existing_frozen, "manifest entry frozen_inputs", allow_historical=True
                 )
                 if existing_errors:
                     raise ValueError("; ".join(existing_errors))
@@ -502,7 +511,10 @@ def update_lifecycle(repo: Path, slug: str, transition: str, by: str, metadata: 
                     dict(existing_frozen) if existing_frozen is not None else {}
                 )
                 for path, seal in new_frozen.items():
-                    if path in merged_frozen_inputs and merged_frozen_inputs[path] != seal:
+                    if (
+                        path in merged_frozen_inputs
+                        and merged_frozen_inputs[path]["sha256"] != seal["sha256"]
+                    ):
                         raise ValueError(
                             f"frozen_inputs already seals {path!r} with a different digest"
                         )

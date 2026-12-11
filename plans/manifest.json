@@ -15234,7 +15234,8 @@
       "file": "plans/phase-plan-v13-LANEEXEC.md",
       "frozen_inputs": {
         "plans/artifacts/v13-LANEEXEC-contract-v1.schema.json": {
-          "sha256": "57bc376cc629e762130a3f43aa5bef8cfaeebb1042a3963fc54a5708d5adba7d"
+          "sha256": "57bc376cc629e762130a3f43aa5bef8cfaeebb1042a3963fc54a5708d5adba7d",
+          "historical": true
         },
         "plans/artifacts/v13-PLACECLI-contract-v1.schema.json": {
           "sha256": "130a894df327ddca2eebf83c8b52e068b25176320af3e0a4e15319a315ba83ea"
@@ -15644,7 +15645,8 @@
       "file": "plans/phase-plan-v12-WORKER.md",
       "frozen_inputs": {
         "plans/artifacts/v12-WORKER-contract.md": {
-          "sha256": "19ff72eaa79e09c0b2a768bcc07cdfc6caff1f81a9bace42abc20ce21a35781e"
+          "sha256": "19ff72eaa79e09c0b2a768bcc07cdfc6caff1f81a9bace42abc20ce21a35781e",
+          "historical": true
         }
       },
       "gate_status": "declared_not_produced",
@@ -15732,7 +15734,8 @@
       "file": "plans/phase-plan-v1-agyroll-RECBIND.md",
       "frozen_inputs": {
         "plans/artifacts/agyroll-v1-contract.md": {
-          "sha256": "60fd406574d87f512a94a373fa22cddc56f9c455147a2ec8ad0c5f398ca39102"
+          "sha256": "60fd406574d87f512a94a373fa22cddc56f9c455147a2ec8ad0c5f398ca39102",
+          "historical": true
         },
         "plans/seats-teamhost-contract.md": {
           "sha256": "91a7261323a12e2455ef8445b736a6a7749d06e162b4b34be85e525e046b1818"
@@ -15888,7 +15891,8 @@
       "amends": "plans/phase-plan-v12-WORKER.md",
       "frozen_inputs": {
         "plans/artifacts/v12-WORKER-contract.md": {
-          "sha256": "2b9c1f95308fe517a3897f85acca1c3b2d7ba52aa9060060b5a8afa65be1b95b"
+          "sha256": "2b9c1f95308fe517a3897f85acca1c3b2d7ba52aa9060060b5a8afa65be1b95b",
+          "historical": true
         }
       },
       "gate_status": "declared_not_produced",
@@ -15924,7 +15928,8 @@
       "file": "plans/artifacts/v12-WORKER-contract.md",
       "frozen_inputs": {
         "plans/artifacts/v12-WORKER-contract.md": {
-          "sha256": "222c6c07695f91e7bbaf47c5ff5fbc4590b4b677d6c31a4885d67646146da523"
+          "sha256": "222c6c07695f91e7bbaf47c5ff5fbc4590b4b677d6c31a4885d67646146da523",
+          "historical": true
         }
       },
       "gate_status": "declared_not_produced",
@@ -16033,7 +16038,7 @@
       "file": "plans/phase-plan-v1-agyroll-HOLD.md",
       "frozen_inputs": {
         "plans/artifacts/agyfresh-contract.md": {
-          "sha256": "a8c1616a13dca51c70cd8aeb22abf744882a20641d435d501d7f962383505ad9"
+          "sha256": "0ff821471a7bbb2aa1bd6068c967fce6354c1343d381dfa159074bdffa717c62"
         },
         "plans/artifacts/agyfresh-hold-amendment.md": {
           "sha256": "e024b8b505c3f83bfbc837873150c8ba07f901d7eea15d61b888a53550320a8e"
@@ -16109,7 +16114,8 @@
       "file": "plans/amendments/agyroll-HOLD-jailbind-v2.md",
       "frozen_inputs": {
         "plans/artifacts/agyfresh-contract.md": {
-          "sha256": "9832286b9eab398b652f3d36d592568b27816cd447f93b19ec491e5ee17571b5"
+          "sha256": "9832286b9eab398b652f3d36d592568b27816cd447f93b19ec491e5ee17571b5",
+          "historical": true
         },
         "plans/artifacts/agyfresh-jailbind-v2.md": {
           "sha256": "4a6530c7640b14dac6cd7659bc48e9d9450237fb5d0e915d962d0d95075abd52"

@@ -24,8 +24,9 @@ Inputs. RECBIND implements:
 The artifact is read-only during execution. A needed change goes back through an artifact
 repin.
 
-The `plans/seats-teamhost-contract.md` seal in the completed RECBIND manifest entry is
-historical. It attests to the contract bytes from the revision that recorded the seal.
+The `plans/seats-teamhost-contract.md` and `plans/artifacts/agyroll-v1-contract.md`
+seals in the completed RECBIND manifest entry are historical. They attest to
+the contract bytes from the revisions that recorded the seals.
 
 **Today's coupling** (main at this revision; the catalog holds agy 1.5.3 from
 agent-harness#1923):
