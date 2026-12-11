@@ -30,7 +30,7 @@ def _source(obj) -> str:
 def _falsifier_layout() -> str:
     try:
         return seat_jail.falsifier_layout_identity()
-    except (OSError, TypeError) as exc:
+    except (AttributeError, OSError, TypeError) as exc:
         raise ExecutableDependencyError("boundary_probe_source_unavailable") from exc
 
 
