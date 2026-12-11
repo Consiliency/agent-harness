@@ -502,7 +502,8 @@ emit('' if mode in ('empty','denied-empty','empty-timeout') else '<truncated 123
 @pytest.mark.parametrize("missing", ["image", "memfd", "pidfd", "pidfd_enosys"])
 def test_missing_capability_refuses_whole_board_before_effects(fixture_cli, monkeypatch, missing, tmp_path, capsys):
     gh = fixture_cli.module
-    if missing == "image": fixture_cli.path.unlink()
+    if missing == "image":
+        monkeypatch.setattr(panel, "integrated_seat_subject", lambda *_: SimpleNamespace(subject_path=None))
     if missing == "memfd": monkeypatch.delattr(gh.os, "memfd_create", raising=False)
     if missing == "pidfd": monkeypatch.delattr(gh.os, "pidfd_open", raising=False)
     if missing == "pidfd_enosys":

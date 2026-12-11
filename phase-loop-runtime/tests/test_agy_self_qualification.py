@@ -2680,6 +2680,7 @@ def test_the_bound_president_entry_uses_lookup_only(world, monkeypatch, tmp_path
     from phase_loop_runtime import president_adapter
     from phase_loop_runtime import panel_invoker as panel
     monkeypatch.setattr(panel, "_broker_subscription_env", lambda env=None: dict(world.env))
+    monkeypatch.setattr(prov, "find_provenance", lambda *a, **k: pytest.fail("bound lookup started first use"))
     fake_self = SimpleNamespace(base_env=world.env)
     with pytest.raises(ValueError, match=gh._CAPABILITY):
         president_adapter.PresidentInvoke._launch_gemini(fake_self, "gemini-3.8-flash-high", "prompt", tmp_path,
@@ -3075,7 +3076,8 @@ def test_agy_store_hardening_strict_json_bounded_read_and_write_cleanup(tmp_path
 
 
 @pytest.mark.parametrize("execute", [False, True])
-def test_doctor_does_not_qualify_a_cold_image(world, execute):
+def test_doctor_does_not_qualify_a_cold_image(world, monkeypatch, execute):
+    monkeypatch.setattr(prov, "find_provenance", lambda *a, **k: pytest.fail("doctor started first use"))
     verdict = q.admission_verdict(world.env, world.agy, execute=execute)
     assert verdict.status == "refuses"
     assert world.counter.help == world.counter.qualify == 0
