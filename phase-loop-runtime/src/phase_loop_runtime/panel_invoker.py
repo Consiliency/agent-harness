@@ -26021,9 +26021,6 @@ def _default_spawn(
                         review_monitor.agy_subject = path, admission.image.sha256
                     finally:
                         admission.close()
-                except ExecutableDependencyError as exc:
-                    code = exc.code if exc.code in _EXEC_DEPENDENCY_CODES else gemini_heartbeat._CAPABILITY
-                    return _BrokeredSpawnResult("UNAVAILABLE", "", code)
                 except (ValueError, OSError, _sandbox_egress.EgressUnavailable) as exc:
                     reason = getattr(exc, "_verdict_reason", None)
                     evidence = ({"agy_admission_reason": reason}

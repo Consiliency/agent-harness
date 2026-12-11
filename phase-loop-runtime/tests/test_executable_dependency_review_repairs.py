@@ -381,8 +381,8 @@ def test_default_spawn_heartbeat_refuses_before_capability(tmp_path, monkeypatch
             monkeypatch.setattr(panel, 'revalidate_review_isolation_authorization', _unreached)
             monkeypatch.setattr(panel.subprocess, 'Popen', _unreached)
             monitor = panel._ReviewMonitor(tmp_path / 'm.json', 't', 0, threading.Event())
-            result = panel._default_spawn('gemini', 'artifact', repo_dir=tmp_path, review_monitor=monitor)
-            assert result == ("UNAVAILABLE", "", "dependency_route_unwired")
+            with pytest.raises(ExecutableDependencyError, match="dependency_route_unwired"):
+                panel._default_spawn('gemini', 'artifact', repo_dir=tmp_path, review_monitor=monitor)
     finally:
         fixture.close()
 

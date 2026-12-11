@@ -1336,7 +1336,8 @@ def test_default_spawn_rechecks_capability_before_scratch_effects(fixture_cli, t
     assert "gemini" in result[2] and "capability" in result[2]
 
 
-def test_heartbeat_board_uses_preflight_image_ahead_of_path_wrapper(fixture_cli, tmp_path, monkeypatch):
+@pytest.mark.parametrize("harness", ["gemini", "GeMiNi"])
+def test_heartbeat_board_uses_preflight_image_ahead_of_path_wrapper(fixture_cli, tmp_path, monkeypatch, harness):
     # TODO(Consiliency/agent-harness#2632): exercise the same path with a Carbon seat after admission.
     fixture_cli.mode.write_text("ok")
     wrapper = tmp_path / "wrapper"
@@ -1349,8 +1350,17 @@ def test_heartbeat_board_uses_preflight_image_ahead_of_path_wrapper(fixture_cli,
     subject = resolve("gemini", panel._broker_subscription_env())
     assert subject.subject_path == fixture_cli.path
     monkeypatch.setattr(panel, "integrated_seat_subject", lambda *_: subject)
+    real_admit = panel._admit_heartbeat_gemini
+
+    def admit(env, bound):
+        assert bound == (subject.subject_path, sha256(fixture_cli.path.read_bytes()).hexdigest())
+        return real_admit(env, bound)
+
+    monkeypatch.setattr(panel, "_admit_heartbeat_gemini", admit)
+    board = gemini_board()
+    board = replace(board, seats=(replace(board.seats[0], harness=harness),))
     result = panel.invoke_board(
-        gemini_board(), "synthetic review input", mode="review", monitoring_policy="heartbeat_only",
+        board, "synthetic review input", mode="review", monitoring_policy="heartbeat_only",
         repo_dir=_fixture_repo(tmp_path / "authority"), stream_dir=tmp_path / "records",
         base_env=env, gateway_available=False,
     )
@@ -1439,9 +1449,34 @@ def test_heartbeat_missing_subject_refuses_before_launch(monkeypatch, dependency
     monkeypatch.setattr(panel, "integrated_seat_subject", resolve)
     monkeypatch.setattr(panel, "revalidate_review_isolation_authorization",
                         lambda *a, **k: pytest.fail("reached launch preparation"))
-    outcome = panel._default_spawn("gemini", "fixture", review_monitor=SimpleNamespace())
-    code = "subject_mismatch" if dependency_error else "gemini_heartbeat_capability_unavailable"
-    assert outcome == ("UNAVAILABLE", "", code)
+    if dependency_error:
+        with pytest.raises(panel.ExecutableDependencyError, match="subject_mismatch"):
+            panel._default_spawn("gemini", "fixture", review_monitor=SimpleNamespace())
+    else:
+        outcome = panel._default_spawn("gemini", "fixture", review_monitor=SimpleNamespace())
+        assert outcome == ("UNAVAILABLE", "", "gemini_heartbeat_capability_unavailable")
+
+
+def test_heartbeat_board_retains_typed_dependency_route_refusal(fixture_cli, tmp_path, monkeypatch):
+    from phase_loop_runtime import executable_dependency_startup
+
+    def refuse(route):
+        if route == "Gemini heartbeat":
+            raise panel.ExecutableDependencyError("dependency_route_unwired", route)
+
+    monkeypatch.setattr(executable_dependency_startup, "refuse_unwired_dependency_route", refuse)
+    result = panel.invoke_board(
+        gemini_board(), "synthetic review input", mode="review", monitoring_policy="heartbeat_only",
+        repo_dir=_fixture_repo(tmp_path / "authority"), stream_dir=tmp_path / "records",
+        gateway_available=False,
+    )
+    leg, = result.legs
+    assert leg.status == "ERROR"
+    assert leg.detail is None
+    assert leg._leg_exec_metadata["recorded_refusal"] == (
+        "ExecutableDependencyError:dependency_route_unwired"
+    )
+    assert not fixture_cli.attempts.exists()
 
 
 def test_bwrap_gate_eof_really_releases_a_synthetic_command(tmp_path):
