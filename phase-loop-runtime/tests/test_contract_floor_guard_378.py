@@ -502,20 +502,6 @@ def test_installed_case_metadata_governs_without_mocking_helper(tmp_path, monkey
     ), "with no adjacent pyproject the REAL helper returns None and metadata governs."
 
 
-def test_check_fires_on_a_stale_ambient_install(monkeypatch):
-    # Injection-anchor proof for the wiring the conftest hook depends on: feed the
-    # check a stale ambient version and a readable floor, and it must raise. This
-    # is the env-independent stand-in for the collection-time abort.
-    import phase_loop_runtime.consiliency_layout as cl
-
-    # Below the synthetic floor; the installed operand is the IMPORTED contract
-    # version (see test_floor_is_checked_against_imported_contract_version...).
-    monkeypatch.setattr(cl, "installed_contract_version", lambda: "1.0")
-    monkeypatch.setattr(cl, "declared_contract_requirement", lambda: _SYNTHETIC_REQ)
-    with pytest.raises(ContractFloorError):
-        cl.check_installed_contract_floor()
-
-
 def test_check_warns_and_noops_when_state_is_unprovable(monkeypatch):
     # Never fail on an unprovable state -- but never SILENTLY no-op either (board
     # #382 ruling). If the declared floor or the installed version cannot be read,
@@ -625,13 +611,15 @@ def test_check_does_not_spuriously_abort_under_metadata_module_divergence(monkey
 
 def test_floor_is_checked_against_imported_contract_version_not_dist_metadata(monkeypatch):
     # FALSIFIER for the same class on the higher-stakes operand (board #382 r1
-    # advisor note): the schemas that fan out #378's failures come from the
-    # IMPORTED consiliency_contract module (CONTRACT_VERSION), not its dist
-    # metadata. The discriminator is that the code reads the IMPORTED version via
-    # ``installed_contract_version`` -- so this monkeypatches that seam below a
-    # SYNTHETIC floor (not the real one: a scenario constant, board #382 r2
-    # Finding 2) and requires a raise. RED on be92ae2: that code read the
-    # DIST-metadata version and ignored this patch of installed_contract_version.
+    # advisor note), and the env-independent injection-anchor proof for the
+    # conftest collection-time abort wiring: the schemas that fan out #378's
+    # failures come from the IMPORTED consiliency_contract module
+    # (CONTRACT_VERSION), not its dist metadata. The discriminator is that the
+    # code reads the IMPORTED version via ``installed_contract_version`` -- so
+    # this monkeypatches that seam below a SYNTHETIC floor (not the real one: a
+    # scenario constant, board #382 r2 Finding 2) and requires a raise. RED on
+    # be92ae2: that code read the DIST-metadata version and ignored this patch
+    # of installed_contract_version.
     import phase_loop_runtime.consiliency_layout as cl
 
     monkeypatch.setattr(cl, "installed_contract_version", lambda: "1.0")  # below the synthetic floor

@@ -57,13 +57,6 @@ def test_manifest_done_vs_snapshot_blocked_is_reported():
     assert out == [("P", "blocked", "completed")]
 
 
-def test_manifest_failed_vs_snapshot_done_is_deliberately_silent():
-    """Documents a DELIBERATE exclusion: done-vs-done outcome disagreement is outside this
-    detector's declared scope and has a legitimate staleness reading (a superseded failed
-    plan should be orphaned). Pinned so widening it later is a conscious choice."""
-    assert phase_status_disagreements({"P": "complete"}, [_entry("P", "failed")]) == []
-
-
 def test_manifest_executing_vs_snapshot_complete_is_reported():
     """The mirror case — neither store is privileged."""
     out = phase_status_disagreements({"X": "complete"}, [_entry("X", "executing")])
@@ -308,7 +301,10 @@ def test_imported_and_committed_were_the_two_that_were_missing():
 
 
 def test_a_failed_plan_against_a_complete_snapshot_stays_silent():
-    """Unchanged by ah#830: done-vs-done is outside this detector's declared scope."""
+    """Documents a DELIBERATE exclusion (unchanged by ah#830): done-vs-done outcome
+    disagreement is outside this detector's declared scope and has a legitimate
+    staleness reading (a superseded failed plan should be orphaned). Pinned so
+    widening it later is a conscious choice."""
     assert phase_status_disagreements({"P": "complete"}, [_entry("P", "failed")]) == []
     assert phase_status_disagreements({"P": "complete"}, [_entry("P", "orphaned")]) == []
 
@@ -593,20 +589,6 @@ def test_settlement_r2_a_DIFFERENT_roadmaps_completed_must_not_settle():
         roadmap_slug="v2") == [("P", "complete", "committed")]
 
 
-def test_settlement_r3_same_file_with_a_legacy_null_roadmap_ref():
-    """r3, codex: the r2 scoping fix reintroduced r1's false positive in a narrower case.
-
-    A legacy record carries `roadmap_ref: None`; with the alias appearing twice the
-    ambiguous-alias rule excluded it from the siblings, so it could no longer settle its
-    own plan file. The ambiguous-alias rule is right to refuse to GUESS a roadmap — but
-    it is not guessing when the record names the same plan file, which is a stronger
-    association than the frontmatter it is missing.
-    """
-    assert phase_status_disagreements(
-        {"P": "complete"}, [_rec("P", "committed", "v2", _A), _rec("P", "completed", None, _A)],
-        roadmap_slug="v2") == []
-
-
 def test_a_DIFFERENT_phases_completed_record_must_not_settle_this_one():
     """The settlement rule is per PHASE first, and that was unpinned.
 
@@ -769,7 +751,10 @@ def test_a_record_with_no_plan_file_is_not_attributable_by_file():
         ]
         out = phase_status_disagreements({"P": "complete"}, entries, roadmap_slug="v2")
         assert out == [("P", "complete", "committed")], (absent, out)
-    # control: a REAL shared file must still settle
+    # control (r3, codex): a REAL shared plan file must still settle even when the
+    # legacy record carries `roadmap_ref: None`. The ambiguous-alias rule refuses to
+    # GUESS a roadmap, but naming the same plan file is not guessing — it is a stronger
+    # association than the missing frontmatter.
     assert phase_status_disagreements(
         {"P": "complete"},
         [_rec("P", "committed", "v2", _A), _rec("P", "completed", None, _A)],

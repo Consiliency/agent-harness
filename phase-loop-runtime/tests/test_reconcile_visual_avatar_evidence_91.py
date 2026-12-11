@@ -222,17 +222,8 @@ class ReconcileVisualAvatarEvidenceTest(unittest.TestCase):
         event = read_events(repo)[-1]
         self.assertTrue(event["metadata"]["manual_repair"].get("visual_evidence_missing_or_blank"))
 
-    # --- opt-in-block: missing evidence refuses the promotion ---
-
-    def test_matching_phase_missing_evidence_blocks_on_opt_in(self):
-        repo, roadmap = self._setup(VISIBLE_AVATAR_BODY)
-        self._declare(repo, roadmap, "RUNNER", True)
-        with patch.dict(os.environ, {"PHASE_LOOP_REVIEW": "block"}):
-            code, _, stderr = _run(
-                self._args(repo, roadmap, "RUNNER", "--verification-status", "passed", "--allow-dirty")
-            )
-        self.assertEqual(code, 2)
-        self.assertIn("visual-avatar evidence", stderr)
+    # --- opt-in-block: valid evidence promotes; missing-evidence block is tested
+    #     by test_persisted_declared_true_missing_evidence_blocks_on_opt_in below ---
 
     def test_matching_phase_valid_evidence_promotes_on_opt_in(self):
         pytest.importorskip("PIL")  # _write_committed_artifact decodes a real PNG
@@ -669,6 +660,11 @@ class ReconcileVisualAvatarEvidenceTest(unittest.TestCase):
     # --- FAV #272: the persisted declared bool is the ONLY block trigger ---
 
     def test_persisted_declared_true_missing_evidence_blocks_on_opt_in(self):
+        # Covers the common same-root case: identical absolute roadmap path
+        # (via_relative == False) with no roadmap_sha256 on the declaring event
+        # (mirrors _declare, which never sets it) -- must remain gated purely on
+        # declared=True, with NO SHA backstop required, and refuse missing evidence
+        # under opt-in `block`.
         repo, roadmap = self._setup(VISIBLE_AVATAR_BODY)
         self._declare(repo, roadmap, "RUNNER", True)
         with patch.dict(os.environ, {"PHASE_LOOP_REVIEW": "block"}):
@@ -868,20 +864,6 @@ class ReconcileVisualAvatarEvidenceTest(unittest.TestCase):
         manual_repair = read_events(repo)[-1]["metadata"]["manual_repair"]
         self.assertNotIn("visual_evidence_missing_or_blank", manual_repair)
         self.assertTrue(manual_repair.get("visual_render_undeclared_surface"))
-
-    def test_same_root_absolute_match_unaffected_by_sha_backstop(self):
-        # The common case: identical absolute roadmap path (via_relative ==
-        # False) -- must remain gated purely on declared=True, with NO SHA
-        # check, even though nothing here supplies a roadmap_sha256 on the
-        # declaring event (mirrors _declare, which never sets it).
-        repo, roadmap = self._setup(VISIBLE_AVATAR_BODY)
-        self._declare(repo, roadmap, "RUNNER", True)
-        with patch.dict(os.environ, {"PHASE_LOOP_REVIEW": "block"}):
-            code, _, stderr = _run(
-                self._args(repo, roadmap, "RUNNER", "--verification-status", "passed", "--allow-dirty")
-            )
-        self.assertEqual(code, 2)
-        self.assertIn("visual-avatar evidence", stderr)
 
 
 if __name__ == "__main__":

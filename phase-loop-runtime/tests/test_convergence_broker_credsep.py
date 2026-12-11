@@ -81,6 +81,8 @@ def _same_repo_pr(*, url="https://github.com/owner/repo/pull/9", head=_HEAD, bas
 
 
 def test_remote_head_match_returns_effect_observed_with_real_url(tmp_path):
+    # Positive case (Consiliency/agent-harness#250): headRefOid AND baseRefName
+    # both equal the request's -> accepted with observed effect and real URL/SHA.
     run = _FakeRun(_base_responses() + [
         (("ls-remote",), f"{_HEAD}\trefs/heads/{_BRANCH}", 0),
         (("list",), json.dumps([_same_repo_pr()]), 0),
@@ -594,17 +596,6 @@ def test_pr_head_match_but_base_mismatch_fails_closed_to_ambiguous(tmp_path):
     assert result is None
     assert evidence.terminal_state == "outcome_ambiguous_blocked"
     assert evidence.evidence_reference == "pr-base-unconfirmed"
-
-
-def test_pr_head_and_base_both_match_returns_effect_observed(tmp_path):
-    # Positive case: headRefOid AND baseRefName both equal the request's -> accepted.
-    run = _FakeRun(_base_responses() + [
-        (("ls-remote",), f"{_HEAD}\trefs/heads/{_BRANCH}", 0),
-        (("list",), json.dumps([_same_repo_pr()]), 0),
-    ])
-    result, evidence = GitHubBrokerAdapter(tmp_path, run=run).execute(_request())
-    assert evidence.terminal_state == "effect_terminal_observed"
-    assert result is not None and result.pr_url == "https://github.com/owner/repo/pull/9"
 
 
 def test_pr_head_match_but_base_mismatch_on_non_default_base_fails_closed(tmp_path):

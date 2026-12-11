@@ -330,20 +330,6 @@ def test_the_claude_adapter_still_gets_the_live_repo_when_unsandboxed(tmp_path):
 
 # --- the guard that makes the next harness safe ---------------------------------
 
-def test_every_known_leg_has_sandbox_delivery_wired():
-    """Adding a leg without a sandbox must fail here, not ship blind.
-
-    The first pass covered codex and gemini and silently left grok out, because the defect
-    had been described as "codex and gemini cannot read the code". `opencode` and `pi` are
-    expected next -- the installer already targets five harnesses -- and the same omission
-    would be just as invisible.
-    """
-    assert panel_invoker.legs_without_sandbox_delivery() == (), (
-        "these legs would review code they cannot open: "
-        f"{panel_invoker.legs_without_sandbox_delivery()}"
-    )
-
-
 def test_the_completeness_guard_would_actually_catch_a_missing_leg():
     """The instrument needs its own falsifier: a green guard and a vacuous one look alike."""
     assert panel_invoker.legs_without_sandbox_delivery(("codex", "opencode", "pi")) == (
@@ -386,10 +372,17 @@ def test_an_incapable_seat_gets_the_historical_sealed_preamble(tmp_path):
 
 
 def test_the_completeness_guard_covers_both_claude_routes():
-    """The guard named only the non-brokered builder, so it passed while the route claude
-    actually takes in production had no delivery at all. A completeness check that names
-    the wrong function reports coverage it never had."""
-    assert panel_invoker.legs_without_sandbox_delivery() == ()
+    """Adding a leg without a sandbox must fail here, not ship blind.
+
+    The first pass covered codex and gemini and silently left grok out, because the defect
+    had been described as "codex and gemini cannot read the code". `opencode` and `pi` are
+    expected next -- the installer already targets five harnesses -- and the same omission
+    would be just as invisible. The guard also originally named only the non-brokered
+    builder, so it passed while the route claude actually takes in production had no
+    delivery at all. A completeness check that names the wrong function reports coverage
+    it never had."""
+    missing = panel_invoker.legs_without_sandbox_delivery()
+    assert missing == (), f"these legs would review code they cannot open: {missing}"
     assert "claude:brokered" in panel_invoker._SANDBOX_DELIVERY_BUILDERS
 
 

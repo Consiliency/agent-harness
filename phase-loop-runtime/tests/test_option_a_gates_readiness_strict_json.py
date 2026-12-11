@@ -6,6 +6,11 @@ from __future__ import annotations
 
 import pytest
 
+from _strict_json_vectors import (
+    STRICT_JSON_INVALID_PAYLOADS,
+    assert_loads_strict_accepts_escaped_brackets,
+)
+
 from phase_loop_runtime import (
     activate_readiness,
     consiliency_gates,
@@ -27,19 +32,7 @@ MODULES = [
 
 
 @pytest.mark.parametrize("mod", MODULES)
-@pytest.mark.parametrize(
-    "payload",
-    [
-        '{"a": 1, "a": 2}',
-        '{"v": NaN}',
-        '{"v": Infinity}',
-        '{"v": -Infinity}',
-        '{"v": 1e400}',
-        "[" * 129 + "]" * 129,
-        "{" * 129 + "}" * 129,
-        b"\xff\xfe",
-    ],
-)
+@pytest.mark.parametrize("payload", STRICT_JSON_INVALID_PAYLOADS)
 def test_loads_strict_rejects_ambiguous_or_deep_json(mod, payload):
     with pytest.raises((ValueError, UnicodeError)):
         mod._loads_strict(payload)
@@ -47,10 +40,7 @@ def test_loads_strict_rejects_ambiguous_or_deep_json(mod, payload):
 
 @pytest.mark.parametrize("mod", MODULES)
 def test_loads_strict_accepts_escaped_brackets_in_strings(mod):
-    raw = '{"text": "' + ("[" * 200) + '", "n": 1.5}'
-    parsed = mod._loads_strict(raw)
-    assert parsed["n"] == 1.5
-    assert len(parsed["text"]) == 200
+    assert_loads_strict_accepts_escaped_brackets(mod, bracket="[", expected_number=1.5)
 
 
 def test_activate_readiness_read_json_rejects_duplicate_keys(tmp_path):

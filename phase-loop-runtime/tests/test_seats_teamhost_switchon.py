@@ -113,8 +113,10 @@ def _launch_verdict(env):
     ("state", "resolver_code", "authority_code", "expected"),
     [
         ("valid", None, None, ("admits", None)),
-        ("missing_pin", "authority_missing", None, ("refuses", "authority_missing")),
-        ("missing_entry", "authority_missing", None, ("refuses", "authority_missing")),
+        # Both absent-pin and missing-release-entry inputs are tested separately in
+        # test_seats_teamhost_subject.py; at this agreement layer both surface the
+        # same resolver authority_missing refusal.
+        ("resolver_refusal", "authority_missing", None, ("refuses", "authority_missing")),
         ("missing_authority", None, "authority_missing", ("refuses", "authority_missing")),
         ("digest_mismatch", None, "authority_invalid", ("refuses", "authority_invalid")),
     ],

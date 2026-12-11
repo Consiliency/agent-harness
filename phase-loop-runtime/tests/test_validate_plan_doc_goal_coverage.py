@@ -81,10 +81,6 @@ class GoalCoverageCheckTest(unittest.TestCase):
             plan_path.write_text(src, encoding="utf-8")
             return self.mod._check_p_goal_id_coverage(src, plan_path, repo)
 
-    def test_all_declared_ids_referenced_is_clean(self):
-        findings = self._run(_roadmap(_EC_EXIT), "- [ ] EC-P1-1 — proven by `a`, falsified by `fails if a fails`\n- [ ] EC-P1-2 — proven by `b`, falsified by `fails if b fails`")
-        self.assertEqual(findings, [])
-
     def test_one_item_may_reference_several_ids(self):
         # 1:many — a single proving command discharges two goals (runtime supports this).
         findings = self._run(_roadmap(_EC_EXIT), "- [ ] EC-P1-1, EC-P1-2 — proven by `pytest ab`, falsified by `fails if ab fails`")
@@ -116,7 +112,8 @@ class GoalCoverageCheckTest(unittest.TestCase):
         self.assertIn("EC-P1-2", findings[0])
 
     def test_stray_ec_checkbox_in_later_section_not_counted_as_declared(self):
-        # The `## Verification` section's EC-P1-9 checkbox must NOT inflate `declared`
+        # Covers both all-declared-IDs-referenced cleanliness and section boundaries:
+        # the `## Verification` section's EC-P1-9 checkbox must NOT inflate `declared`
         # (phase body ends at the next `## ` heading).
         findings = self._run(_roadmap(_EC_EXIT), "- [ ] EC-P1-1 — proven by `a`, falsified by `fails if a fails`\n- [ ] EC-P1-2 — proven by `b`, falsified by `fails if b fails`")
         self.assertEqual(findings, [])  # EC-P1-9 is not a declared goal of P1
