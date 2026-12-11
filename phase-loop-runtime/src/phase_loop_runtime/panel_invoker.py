@@ -12336,6 +12336,18 @@ def board_preflight_requalify(
     return None
 
 
+def _admit_heartbeat_gemini(env, bound=None):
+    """Look up the resolved heartbeat subject without executing qualification."""
+    if bound is None:
+        subject = integrated_seat_subject("gemini", env)
+        path, expected_sha256 = subject.subject_path, subject.binary_sha256
+    else:
+        path, expected_sha256 = bound
+    if path is None:
+        raise ValueError(gemini_heartbeat._CAPABILITY)
+    return path, gemini_heartbeat.admit_bound_subject(env, path, expected_sha256)
+
+
 def _preflight_gemini_heartbeat(
     board, monitoring_policy, env=None, cancel_event=None, stream_dir=None
 ):
@@ -25997,25 +26009,34 @@ def _default_spawn(
                 raise ValueError("review_monitoring_unsupported_route")
             if review_monitor is not None and leg == "gemini":
                 from .executable_dependency_startup import refuse_unwired_dependency_route
-                refuse_unwired_dependency_route("Gemini heartbeat")
-                from .agy_qualification import VERDICT_REFUSAL_REASONS
+                from . import agy_qualification
 
                 subscription_env = _broker_subscription_env(env)
                 try:
-                    bound = getattr(review_monitor, "agy_subject", None)
-                    if bound is None:
-                        subject = integrated_seat_subject("gemini", subscription_env)
-                        bound = (subject.subject_path, subject.binary_sha256)
-                    path, expected_sha256 = bound
-                    if path is None:
-                        raise ValueError(gemini_heartbeat._CAPABILITY)
-                    gemini_heartbeat.require_capability(
-                        subscription_env, subject_path=path, expected_sha256=expected_sha256,
+                    refuse_unwired_dependency_route("Gemini heartbeat")
+                    path, admission = _admit_heartbeat_gemini(
+                        subscription_env, getattr(review_monitor, "agy_subject", None),
                     )
+                    try:
+                        review_monitor.agy_subject = path, admission.image.sha256
+                    finally:
+                        admission.close()
+                except ExecutableDependencyError as exc:
+                    code = exc.code if exc.code in _EXEC_DEPENDENCY_CODES else gemini_heartbeat._CAPABILITY
+                    return _BrokeredSpawnResult("UNAVAILABLE", "", code)
                 except (ValueError, OSError, _sandbox_egress.EgressUnavailable) as exc:
                     reason = getattr(exc, "_verdict_reason", None)
-                    evidence = {"agy_admission_reason": reason} if reason in VERDICT_REFUSAL_REASONS else None
-                    return _BrokeredSpawnResult("UNAVAILABLE", "", gemini_heartbeat._CAPABILITY, evidence=evidence)
+                    evidence = ({"agy_admission_reason": reason}
+                                if reason in agy_qualification.VERDICT_REFUSAL_REASONS else None)
+                    code = str(exc)
+                    if code not in {
+                        agy_qualification.SELF_QUALIFICATION_FAILED,
+                        agy_qualification.SELF_QUALIFICATION_UNAVAILABLE,
+                        agy_qualification.STORE_UNSAFE,
+                        agy_qualification.CANCELLED,
+                    }:
+                        code = gemini_heartbeat._CAPABILITY
+                    return _BrokeredSpawnResult("UNAVAILABLE", "", code, evidence=evidence)
             revalidate_review_isolation_authorization(
                 review_authorization, None, artifact, mode=mode,
                 monitoring_policy="heartbeat_only" if review_monitor is not None else "bounded",
@@ -29544,7 +29565,7 @@ def invoke_board(
             )
             monitor = _ReviewMonitor(monitor_root / invocation_id / f"seat-{index}.json",
                                      invocation_id, index, operation_cancel)
-            if seat.harness == "gemini":
+            if (seat.harness or "").lower() == "gemini":
                 monitor.agy_subject = agy_subject
             broker_evidence = None
             codex_run = None

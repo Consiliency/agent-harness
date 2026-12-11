@@ -618,3 +618,58 @@ def test_jailed_standalone_route_refuses_a_held_admission_before_any_jail(hold_w
     assert [(item.source, item.path, item.image.sha256) for item in issued] == [("lkg", None, _sha(MEMBER))]
     assert _closed(issued[0].image)
     assert built == []
+
+
+def test_jailed_heartbeat_refuses_subject_path_drift(managed, monkeypatch):
+    monkeypatch.setattr(gh, "admit_bound_subject", lambda *a: pytest.fail("admitted a different path"))
+    monitor = SimpleNamespace(agy_subject=(managed.held, _sha(PINNED)))
+    with pytest.raises(ValueError, match="^gemini_heartbeat_capability_unavailable$"):
+        panel._prepare_jailed_gemini(
+            managed.review, managed.seat, managed.authorization, 1, os.getpid(),
+            ("artifact", "instructions"), managed.egress, env=managed.env,
+            credential="none", review_monitor=monitor,
+        )
+
+
+def test_heartbeat_leg_and_president_resolve_the_managed_frontdoor(managed, tmp_path, monkeypatch):
+    from phase_loop_runtime import president_adapter
+
+    monkeypatch.setattr(gh, "QUALIFIED_IMAGES", {_sha(PINNED): _sha(HELP)})
+    release = managed.native.parents[1]
+    _write(release / "bin" / "agy", (tmp_path / "bin" / "agy").read_bytes(), 0o755)
+    env = {**managed.env, "PATH": str(release / "bin")}
+    assert seat_subject.resolve_seat_subject("gemini", env).subject_path == managed.native
+
+    class StopBeforeLaunch(Exception):
+        pass
+
+    def stop(*args, **kwargs):
+        raise StopBeforeLaunch()
+
+    monitor = SimpleNamespace()
+    monkeypatch.setattr(panel, "revalidate_review_isolation_authorization", stop)
+    with pytest.raises(StopBeforeLaunch):
+        panel._default_spawn("gemini", "fixture", env=env, review_monitor=monitor)
+    assert monitor.agy_subject == (managed.native, _sha(PINNED))
+
+    token = tmp_path / ".gemini/antigravity-cli/antigravity-oauth-token"
+    _write(token, b"synthetic", 0o600)
+
+    def assert_profile(argv, *, gemini_profile, **kwargs):
+        assert argv[0] == gemini_profile.executable
+        assert gemini_profile.evidence["provider_image_sha256"] == _sha(PINNED)
+        return panel._LegRun(1, "", "")
+
+    monkeypatch.setattr(panel, "_run_leg_with_liveness", assert_profile)
+    president = SimpleNamespace(base_env=env, invocation="fixture")
+    result = president_adapter.PresidentInvoke._launch_gemini(
+        president, "gemini-4-neon-high", "fixture", tmp_path, monitor=SimpleNamespace(),
+    )
+    assert result[0] == 1
+
+def test_managed_lookup_refusal_keeps_real_admission_reason(managed, monkeypatch):
+    monkeypatch.setattr(gh, "QUALIFIED_IMAGES", {})
+    monkeypatch.setattr(q, "self_qualification_enabled", lambda: False)
+    result = panel._default_spawn("gemini", "fixture", env=managed.env, review_monitor=SimpleNamespace())
+    assert result == ("UNAVAILABLE", "", gh._CAPABILITY)
+    assert result.harden_isolation_evidence == {"agy_admission_reason": "self_qualification_disabled"}
