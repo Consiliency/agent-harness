@@ -1545,7 +1545,8 @@ def test_sentinel_cancelled_before_dependency_cleanup(tmp_path, monkeypatch):
     from threading import Event
 
     _patched_sentinel_run(tmp_path, monkeypatch)
-    monkeypatch.setattr(seat_isolation_probe, "_sentinel_repo", qualification._sentinel_repo)
+    monkeypatch.setattr(seat_isolation_probe, "_sentinel_repo", lambda base, _: qualification._sentinel_repo(base))
+    monkeypatch.setattr(seat_isolation_probe, "_sentinel_pid", lambda _: 42)
     cancelled = Event()
 
     def sentinel(*, staged, dependencies, cancel, **kwargs):

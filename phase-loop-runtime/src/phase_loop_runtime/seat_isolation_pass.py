@@ -99,6 +99,18 @@ def read_pass(live: VerifiedBoundary, *, store: Path | None = None) -> dict[str,
     return record
 
 
+def cached_boundary_failure(live: VerifiedBoundary) -> str | None:
+    """Read the preflight's boundary failure cache. A valid pass takes precedence."""
+    store = _store()
+    if any(seat_jail.pass_store_dir_problem(path) for path in _directories(store)):
+        return None
+    reason = seat_jail_autoqualify.cached_failure(
+        live.boundary.digest, now=time.time(), retry_after_s=seat_jail_autoqualify.retry_s(),
+        store=store,
+    )
+    return reason if reason is not None and read_pass(live, store=store) is None else None
+
+
 def _publish(store: Path, measured: VerifiedBoundary, probe: dict[str, object]) -> dict[str, object]:
     if any(seat_jail.pass_store_dir_problem(path) for path in _directories(store)):
         raise BoundaryUnavailable("store_unsafe")

@@ -55,12 +55,12 @@ def _git(repo: Path, *args: str) -> None:
                     "-c", "commit.gpgsign=false", *args], check=True, capture_output=True, timeout=_probe_budget(30))
 
 
-def _sentinel_repo(base: Path) -> Path:
+def _sentinel_repo(base: Path, test_path: str) -> Path:
     repo = base / "sentinel-repo"
     (repo / "tests").mkdir(parents=True)
     (repo / "phase-loop-runtime" / "src").mkdir(parents=True)
     (repo / "phase-loop-runtime" / "tests").mkdir(parents=True)
-    (repo / qualification._SENTINEL_TEST).write_text(qualification._SENTINEL_SOURCE, encoding="utf-8")
+    (repo / test_path).write_text(qualification._SENTINEL_SOURCE, encoding="utf-8")
     (repo / "phase-loop-runtime" / "src" / ".keep").write_text("", encoding="utf-8")
     (repo / "phase-loop-runtime" / "tests" / ".keep").write_text("", encoding="utf-8")
     _git(repo, "init", "-q")
@@ -69,13 +69,30 @@ def _sentinel_repo(base: Path) -> Path:
     return repo
 
 
-def _sentinel_pid() -> int:
-    try:
-        return qualification._find_host_pid(
-            qualification._SENTINEL_NODE, time.monotonic() + _probe_budget(SENTINEL_PID_S),
-        )
-    except QualificationError as exc:
-        raise TimeoutError("isolation qualification sentinel process not found") from exc
+def _sentinel_pid(nodeid: str, proc_root: Path = Path("/proc")) -> int:
+    deadline = time.monotonic() + _probe_budget(SENTINEL_PID_S)
+    python_flags = [flag.encode() for flag in (*review_stage._FALSIFIER_PYTHON_FLAGS, "-c")]
+    marker = nodeid.encode()
+    while time.monotonic() < deadline:
+        matches = []
+        for entry in proc_root.iterdir():
+            if not entry.name.isdecimal():
+                continue
+            try:
+                argv = (entry / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+            except OSError:
+                continue
+            # Match the Python runner's argv, excluding the bwrap wrapper and
+            # runs whose sentinel node belongs to another qualification.
+            if (len(argv) == len(python_flags) + 4 and argv[1:-3] == python_flags
+                    and argv[-2] == marker):
+                matches.append(int(entry.name))
+        if len(matches) > 1:
+            raise QualificationError("isolation qualification sentinel PID is ambiguous")
+        if matches:
+            return matches[0]
+        time.sleep(0.1)
+    raise TimeoutError("isolation qualification sentinel process not found")
 
 
 def _run_boundary_checks(leg, verify_jail):
@@ -99,6 +116,8 @@ def _run_boundary_checks(leg, verify_jail):
     if host is None:
         raise QualificationError("no /etc/machine-id: this host has no identity to bind a pass to")
     nonce = secrets.token_hex(12)
+    test_path = f"tests/test_jail_sentinel_{nonce}.py"
+    nodeid = f"{test_path}::test_hold"
     base = Path(tempfile.mkdtemp(prefix="pl-jail-qualify-"))
     evidence: dict[str, object] = {
         "schema": qualification.SCHEMA, "profile_digest": seat_jail.jail_profile_digest(leg),
@@ -108,7 +127,7 @@ def _run_boundary_checks(leg, verify_jail):
     staged: Path | None = None
     run_result: dict[str, object] = {}
     try:
-        repo = _sentinel_repo(base)
+        repo = _sentinel_repo(base, test_path)
         stage_token = review_stage._HOST_GIT_DEADLINE_AT.set(_PROBE_DEADLINE_AT.get())
         try:
             staged = review_stage.stage_review_tree(repo)
@@ -134,7 +153,7 @@ def _run_boundary_checks(leg, verify_jail):
             def _run() -> None:
                 try:
                     run_result["value"] = review_stage._run_bounded_falsifier_node(
-                        staged=staged, dependencies=deps, nodeid=qualification._SENTINEL_NODE,
+                        staged=staged, dependencies=deps, nodeid=nodeid,
                         wall_clock_s=sentinel_budget, output_cap_bytes=1 << 20, cancel=cancel,
                     )
                 except Exception as exc:  # recorded, judged below
@@ -154,7 +173,7 @@ def _run_boundary_checks(leg, verify_jail):
                     raise TimeoutError("isolation qualification sentinel did not become ready") from run_result.get("error")
                 time.sleep(0.1)
             ready = json.loads((staged / qualification._READY).read_text(encoding="utf-8"))
-            sentinel_pid = _sentinel_pid()
+            sentinel_pid = _sentinel_pid(nodeid)
             protected_dirs = qualification._directories(protected_roots)
             protected_ids = {qualification._identity(d) for d in protected_dirs}
             protected_file_ids = {qualification._identity(p) for p in sentinels}
@@ -201,7 +220,7 @@ def _run_boundary_checks(leg, verify_jail):
             from .falsifier import _outcome_from_report
 
             outcome = (f"error: {failure}" if failure
-                       else _outcome_from_report(report, qualification._SENTINEL_NODE, returncode))
+                       else _outcome_from_report(report, nodeid, returncode))
             if outcome not in {"green_on_head", "red_on_head"}:
                 raise TimeoutError("isolation qualification sentinel did not report a verdict")
             checks = {

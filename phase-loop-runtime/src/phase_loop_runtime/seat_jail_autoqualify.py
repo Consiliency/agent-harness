@@ -267,6 +267,8 @@ def _read_cached_failure(
     digest: str, *, now: float, retry_after_s: float, store: Path | None = None,
     include_expired: bool = False,
 ) -> Outcome | None:
+    if store is not None:
+        retry_after_s = min(max(retry_after_s, 1), 300)
     if not math.isfinite(now) or not math.isfinite(retry_after_s):
         return None
     path = (failure_dir() / f"{digest}.json" if store is None
@@ -331,9 +333,10 @@ def _read_cached_failure(
     )
 
 
-def cached_failure(digest: str, *, now: float, retry_after_s: float) -> str | None:
+def cached_failure(digest: str, *, now: float, retry_after_s: float,
+                   store: Path | None = None) -> str | None:
     """The cached failure reason for this host, digest and layout, while it is fresh."""
-    outcome = _read_cached_failure(digest, now=now, retry_after_s=retry_after_s)
+    outcome = _read_cached_failure(digest, now=now, retry_after_s=retry_after_s, store=store)
     return outcome.reason if outcome is not None else None
 
 
@@ -505,8 +508,6 @@ def ensure_qualified(
         key_digest(qualification_key) if qualification_key is not None
         else seat_jail.jail_profile_digest(leg)
     )
-    if boundary_digest is not None:
-        retry_after = min(max(retry_after, 1), 300)
     recent_key = digest if store is None else str(store / digest)
     verdict_input = qualification_key if qualification_key is not None else digest
     passed, why = verdict(verdict_input)

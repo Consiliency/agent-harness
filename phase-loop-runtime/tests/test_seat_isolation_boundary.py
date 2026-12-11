@@ -856,3 +856,25 @@ def test_jail_build_refuses_missing_proxy_digest_and_closes_inputs(monkeypatch, 
     for fd in descriptors:
         with pytest.raises(OSError):
             os.fstat(fd)
+
+
+def test_sentinel_pid_is_unique_to_the_current_qualification(tmp_path):
+    first = "tests/test_jail_sentinel_first.py::test_hold"
+    second = "tests/test_jail_sentinel_second.py::test_hold"
+
+    def register(pid, node, *, wrapper=False):
+        entry = tmp_path / str(pid)
+        entry.mkdir()
+        argv = ["/usr/bin/python3", "-s", "-S", "-c", "wrapper source", node, "runner token"]
+        if wrapper:
+            argv[:0] = ["/usr/bin/bwrap", "--new-session"]
+        (entry / "cmdline").write_bytes(b"\0".join(arg.encode() for arg in argv) + b"\0")
+
+    register(101, first)
+    register(102, second, wrapper=True)
+    register(103, second)
+    assert seat_isolation_probe._sentinel_pid(second, tmp_path) == 103
+    assert seat_isolation_probe._sentinel_pid(first, tmp_path) == 101
+    register(104, second)
+    with pytest.raises(QualificationError, match="ambiguous"):
+        seat_isolation_probe._sentinel_pid(second, tmp_path)
