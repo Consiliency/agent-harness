@@ -334,6 +334,7 @@ def _no_real_seat_resource_caps(monkeypatch, request):
         return process
 
     monkeypatch.setattr(seat_resource_caps, "readiness_code", lambda: None)
+    monkeypatch.setattr(seat_resource_caps, "missing_delegated_controllers", lambda: None)
     monkeypatch.setattr(seat_resource_caps, "capped_popen", capped)
 
 

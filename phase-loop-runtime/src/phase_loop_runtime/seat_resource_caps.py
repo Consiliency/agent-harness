@@ -500,6 +500,14 @@ def _systemd_run_ready() -> bool:
             and bool(stat.S_IMODE(info.st_mode) & 0o111))
 
 
+def missing_delegated_controllers() -> frozenset[str] | None:
+    """Report missing required controllers for the notice, or None without cgroup v2."""
+    if not (_CGROUP_ROOT / "cgroup.controllers").is_file():
+        return None
+    controllers = (_manager_cgroup() / "cgroup.controllers").read_text(encoding="ascii").split()
+    return REQUIRED_CONTROLLERS.difference(controllers)
+
+
 def readiness_code(*, inventory_only: bool = False) -> str | None:
     try:
         if not (_CGROUP_ROOT / "cgroup.controllers").is_file():
