@@ -425,6 +425,7 @@ def _run_probe_in_jail(leg, base: Path, config: dict, provider: Path | None, mut
     """The probe, as the seat, in the production jail on the D8 chain."""
     import contextlib
     from . import panel_invoker as pi
+    from .seat_isolation_probe import _probe_network
 
     review = base / "seat" / "review"
     tree = review / seat_jail.HOST_TREE_DIRNAME
@@ -482,7 +483,7 @@ def _run_probe_in_jail(leg, base: Path, config: dict, provider: Path | None, mut
             shape["standalone_runtime"] = standalone_runtime
     try:
         with seat_uid.lease_seat_id(seat_uid.seat_id_count(uids, gids)) as n, \
-                sandbox_egress.isolated_network(timeout_s=900, required=True, seat_uid_map=True) as egress:
+                _probe_network(shape) as egress:
             token = pi._EGRESS_LAUNCH_PREFIX.set(tuple(egress))
             try:
                 holder = seat_uid.holder_pid_from_prefix(egress)
