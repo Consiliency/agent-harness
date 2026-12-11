@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 
 
 # codex heavy (roadmap/plan/review) model: GPT-6.3 Astra (owner directive, 2026-12-11).
-# The prior default gpt-6-astra stays registered as an explicit seat.
+# The prior defaults gpt-6.2-astra and gpt-6-astra stay registered as explicit seats.
 OPENAI_HEAVY_MODEL = "gpt-6.3-astra"
 # codex regular (implementer) model — hoisted here so EXECUTOR_MODEL_OVERRIDES below
 # can reference it. Equals CODEX_REGULAR_MODEL in the tier matrix (single source).

@@ -497,7 +497,7 @@ purpose = "code-review"
 research_enabled = true                 # optional; default false, exact PMCP profile
 
   [[boards.seats]]
-  model = "gpt-6.2-astra"                # must be a registered model…
+  model = "gpt-6.3-astra"                # must be a registered model…
   effort = "high"                    # …at/under its effort ceiling…
   harness = "codex"                  # …on a compatible lane (else config-time reject)
 
@@ -548,7 +548,7 @@ a two-same-vendor board is not collapsed.
 
    - **One intentional result-shape enrichment:** `invoke_board` populates
      `PanelLegResult.seat_key` with a richer per-seat label (e.g.
-     `codex:gpt-6.2-astra:high:red-team`) instead of the bare leg (`codex`). `.leg` is preserved, so
+     `codex:gpt-6.3-astra:high:red-team`) instead of the bare leg (`codex`). `.leg` is preserved, so
      any caller keying on `.leg` / `.status` / `.usable` is unaffected; this only
      *adds* the ability to tell two same-vendor seats apart. This is the sole
      contract-sanctioned delta (ABDRESOLVE finding 4), asserted explicitly in the
