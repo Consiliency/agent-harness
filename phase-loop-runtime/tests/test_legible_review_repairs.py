@@ -21,6 +21,7 @@ legible_evidence = pytest.importorskip(
 )
 from phase_loop_runtime import (
     discovery,
+    panel_invoker,
     docs_freshness,
     plan_manifest,
     roadmap_assumptions,
@@ -454,10 +455,8 @@ def _operational_fixture(
     bundle_path = evidence_dir / "implementation-review-bundle.md"
     bundle_path.write_text(f"exact head: {expected_head}\n", encoding="utf-8")
     panel_models = {
-        "claude": "claude-opus-5-5",
-        "codex": "gpt-6.2-astra",
-        "gemini": "gemini-4-neon",
-        "grok": "grok-4.7",
+        leg: panel_invoker.DEFAULT_LEG_MODELS[leg]
+        for leg in ("claude", "codex", "gemini", "grok")
     }
     leg_records = []
     leg_paths: list[Path] = []
