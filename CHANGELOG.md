@@ -45,7 +45,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Changed
 
-- Gemini execute and repair launches and the implementer class default to Gemini 4 Neon (`gemini-4-neon-high`). Existing model overrides, including explicit Flash selections, retain their precedence.
+- Gemini execute and repair launches and the implementer class default to
+  Gemini 4 Neon (`gemini-4-neon-high`). Existing model overrides, including
+  explicit Flash selections, retain their precedence
+  (Consiliency/agent-harness#2619, part A).
 
 - Owned local seat launches qualify their isolation boundary on first use.
   Equivalent runtime releases reuse the evidence and keep matching seat-window
