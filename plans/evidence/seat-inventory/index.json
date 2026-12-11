@@ -1,5 +1,5 @@
 {
-  "roadmap_sha256": "9d1d149a4709dbf7c67dbdbb957228ff8a06d36570e1f9cb77bcc039b96a7ac4",
+  "roadmap_sha256": "24930d405aa079a8ff8e2b0728da60f9dd6bc5a80fd57e575a817de9338ec4c5",
   "rows": [
     {"number": 826, "part": "whole", "kind": "reference", "owner_ec": null, "rationale": "Cited as the source of the standing no-silence-kill policy under OD-11.", "links": ["https://github.com/Consiliency/agent-harness/issues/826"]},
     {"number": 848, "part": "whole", "kind": "owned", "owner_ec": "EC-INVENTORY-4", "rationale": "The proposal issue this phase marks superseded.", "links": ["https://github.com/Consiliency/agent-harness/issues/848"]},

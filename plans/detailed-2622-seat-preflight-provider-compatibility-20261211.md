@@ -2,7 +2,7 @@
 phase_loop_plan_version: 1
 phase: JAILCORE
 roadmap: specs/phase-plans-seats-v1.md
-roadmap_sha256: 9d1d149a4709dbf7c67dbdbb957228ff8a06d36570e1f9cb77bcc039b96a7ac4
+roadmap_sha256: 24930d405aa079a8ff8e2b0728da60f9dd6bc5a80fd57e575a817de9338ec4c5
 ---
 
 # JAILCORE: Shared seat preflight and provider compatibility
@@ -175,14 +175,13 @@ SL-4 — Documentation and installed evidence
 
 ### SL-4 — Documentation and installed evidence
 
-- **Owned files**: `docs/phase-loop/seat-isolation-first-use.md`, `CHANGELOG.md`, `specs/phase-plans-seats-v1.md`
+- **Owned files**: `docs/phase-loop/seat-isolation-first-use.md`, `CHANGELOG.md`
 - **Tasks**
   - test: Compare the operator guide and deployment entry points with AC-4's
     cold-start results. Check each documented reason and action against the
-    typed fixtures.
-  - impl: Apply relevant guide and Unreleased changes in each implementation
-    PR. Apply the EC-JAILCORE-4 spec delta below and refresh affected
-    roadmap digest references using the repository's repin process.
+    typed fixtures. Verify the EC-JAILCORE-4 amendment is present in the
+    pinned roadmap.
+  - impl: Apply relevant guide and Unreleased changes in each implementation PR.
     Reconcile published release evidence after publication and record
     the observed package identities and results in issue closeout.
 
@@ -269,7 +268,10 @@ boundary contract from Consiliency/agent-harness#2626.
 Run each lane's named test files one at a time from `phase-loop-runtime`
 with `timeout 300 uv run --frozen --python 3.12 python -m pytest -q -p no:cacheprovider`,
 after headroom checks. Include QCI as specified above. SL-2 also uses
-`test_launchspec_golden.py` as a read-only regression check. Use offline
+`test_launchspec_golden.py` as a read-only regression check. For SL-3 also run
+`test_seat_profiles.py` (parent V3), including the architecture digest
+goldens for `jail_profile_digest`. In the SL-3 update fixture, also compare
+the derived `credential_environment` digest before and after the change. Use offline
 fixtures and hosted CI for broader checks. Collect published evidence in an
 authorized operator window using metadata only: package identity, route,
 boundary and evidence digests, probe count and typed outcome.
@@ -282,15 +284,4 @@ boundary and evidence digests, probe count and typed outcome.
   regression references, and the seat isolation first-use operator guide.
 - evidence paths: targeted CI reports and installed-release acceptance records.
 
-**EC-JAILCORE-4 delta for the active reusable isolation pass.** Replace
-`dependency_projection_digest` as a key input with the normalized effective
-projection layout. Derive the layout only after verifying that the concrete
-projection conforms to it. Record the exact projection digest as launch
-binding and provenance. The active pass keys on effective mounts and
-permissions, seccomp, egress allowlist, credential delivery, transport,
-host enforcement capability and probe-contract identity. Update the
-falsifier to reject reuse across any changed effective boundary input or
-probe-contract change, and to require reuse across a change confined to
-release or executable identity when the verified effective boundary is
-unchanged. The dependency projection requirement and historical record
-interpretation retain their original wording.
+The plan PR carries the EC-JAILCORE-4 amendment in the canonical roadmap.

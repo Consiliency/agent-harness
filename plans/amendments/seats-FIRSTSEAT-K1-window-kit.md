@@ -2,7 +2,7 @@
 phase_loop_plan_version: 1
 phase: FIRSTSEAT
 roadmap: specs/phase-plans-seats-v1.md
-roadmap_sha256: 9d1d149a4709dbf7c67dbdbb957228ff8a06d36570e1f9cb77bcc039b96a7ac4
+roadmap_sha256: 24930d405aa079a8ff8e2b0728da60f9dd6bc5a80fd57e575a817de9338ec4c5
 automation:
   suite_command: ["bash", "-lc", "cd phase-loop-runtime && timeout 900 env PYTEST_ADDOPTS= python3 -m pytest -p no:cacheprovider -q tests/test_seat_window_vendor_neutral.py tests/test_seat_window_grants.py tests/test_seat_window_supply_codex.py tests/test_seat_qualification_host_context.py tests/test_seat_jail_qualification_entry.py tests/test_seat_profile_codex.py tests/test_seat_reference_inventory.py tests/test_agy_qci.py"]
 ---

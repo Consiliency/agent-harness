@@ -2,7 +2,7 @@
 phase_loop_plan_version: 1
 phase: CODEX
 roadmap: specs/phase-plans-seats-v1.md
-roadmap_sha256: 9d1d149a4709dbf7c67dbdbb957228ff8a06d36570e1f9cb77bcc039b96a7ac4
+roadmap_sha256: 24930d405aa079a8ff8e2b0728da60f9dd6bc5a80fd57e575a817de9338ec4c5
 automation:
   suite_command: ["timeout", "900", "env", "PYTEST_ADDOPTS=", "python3", "-m", "pytest", "-p", "no:cacheprovider", "-q", "phase-loop-runtime/tests/test_seat_codex_vocabulary.py", "phase-loop-runtime/tests/test_seat_codex_runtime.py", "phase-loop-runtime/tests/test_seat_codex_credential.py", "phase-loop-runtime/tests/test_executor_availability.py", "phase-loop-runtime/tests/test_seat_egress_allowlist_codex.py", "phase-loop-runtime/tests/test_seat_codex_cli_shape.py", "phase-loop-runtime/tests/test_seat_profile_codex.py", "phase-loop-runtime/tests/test_seat_codex_evidence.py", "phase-loop-runtime/tests/test_seat_codex_leg.py", "phase-loop-runtime/tests/test_seat_codex_route_gate.py", "phase-loop-runtime/tests/test_seat_reference_inventory.py"]
 ---
