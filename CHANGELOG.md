@@ -5,6 +5,9 @@ All notable changes to `agent-harness` (the `phase-loop-runtime` package + the
 versioning; the release tag, the package `version`, and this file are kept in lockstep.
 
 ## [Unreleased]
+
+## [0.7.62] - 2026-12-11
+
 ### Added
 
 - Admit explicit Gemini 4 Carbon review seats at low, medium and high effort
@@ -41,6 +44,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   isolation refusals retain their typed reason in leg records.
 
 ### Changed
+
+- Gemini execute and repair launches and the implementer class default to
+  Gemini 4 Neon (`gemini-4-neon-high`). Existing model overrides, including
+  explicit Flash selections, retain their precedence
+  (Consiliency/agent-harness#2619, part A).
 
 - Owned local seat launches qualify their isolation boundary on first use.
   Equivalent runtime releases reuse the evidence and keep matching seat-window

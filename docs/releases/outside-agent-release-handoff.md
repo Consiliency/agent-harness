@@ -18,6 +18,41 @@ publication. The qualification host installs the released
 `phase-loop-runtime[agy-watch]`, since the job signs its App token with the extra's
 `cryptography`.
 
+## 0.7.62 release preparation
+
+Expected unpublished artifacts are `phase_loop_runtime-0.7.62-py3-none-any.whl`
+and `phase_loop_runtime-0.7.62.tar.gz`. The runtime requires Python 3.12 or newer.
+The lock is unchanged apart from the package version.
+
+Changes since `v0.7.61`:
+
+- Consiliency/agent-harness#2618 composes one source-grounded advisor-board reviewer for tests-only and docs-only landings.
+- Consiliency/agent-harness#2620 defaults Gemini execute and repair launches and the implementer class to Neon High.
+- Consiliency/agent-harness#2623 keys host-local seat isolation qualification by verified boundary layout.
+- Consiliency/agent-harness#2626 qualifies owned seat jail boundaries on first use and reuses evidence across equivalent runtime releases.
+- Consiliency/agent-harness#2628 consolidates redundant tests, shares strict JSON test vectors, and expands OpenShell C10 coverage.
+- Consiliency/agent-harness#2631 qualifies newly installed agy images on first executor and canary use.
+- Consiliency/agent-harness#2632 admits explicit Gemini Carbon review seats under validator v1.
+- Consiliency/agent-harness#2634 keeps Gemini heartbeat reviews bound to the image admitted during board preflight.
+
+The qualification-input comparison uses the bumped release-prep tree and the
+`v0.7.61` tag. Six of 11 `JAIL_PROFILE_SOURCES` moved: `seat_jail.py`,
+`seat_profiles.py`, `seat_resource_caps.py`, `seat_route_contract.py`,
+`seat_admission.py` and `executable_dependency.py`. All eight production jail
+profile digests (four seats on x86_64 and aarch64) are unchanged.
+
+| Seat | Inputs that moved | Stable inputs |
+| --- | --- | --- |
+| Claude | Seat-window runtime digest, release identity and `seat_launch_references.json`. `sdk_proof_bindings` has 100 of 109 identical bindings. The changed bindings are `seat_profiles.py`, `seat_resource_caps.py`, `seat_route.py`, `seat_route_contract.py`, `tests/test_seats_claude_transport.py`, `phase-loop-runtime/uv.lock` (package version line) and the `panel_invoker.py` regions `_prepare_jailed_claude`, `_run_leg_with_liveness` and `launch_provider`. | Production Claude jail profile digest. |
+| Gemini | Seat-window runtime digest, release identity and `seat_launch_references.json`. The `agy_validator_v1` closure has 146 of 150 identical bindings. The four that moved are `_AGY_BASE_GEMINI`, `_AGY_CANONICAL_GEMINI` and `render_agy_model` in `advisor_board/harness_mapping.py` and `_MODEL_DEFS` in `advisor_board/registries.py` (Consiliency/agent-harness#2632). The validator remains `agy_validator_v1`, and its closure pin is updated to match. | Production Gemini jail profile digest, `seat_egress_proxy.py`, `seat_egress/proxy.mjs` and the seat QCI. |
+| Codex | Seat-window runtime digest, release identity and `seat_launch_references.json`. | Production Codex jail profile digest, `seat_egress_proxy.py` and `seat_egress/proxy.mjs`. |
+| Grok | Seat-window runtime digest, release identity and `seat_launch_references.json`. Live qualification remains disabled by default (`enabled=False`). | Production Grok jail profile digest, `grok_offline_preflight.py` and `seat_egress/proxy.mjs`. |
+
+The seat QCI remains
+`9124a4d288e04a365f8fa76d4669464bcaa2fc86ad208df9eb7fea80fa10469c`.
+`seat_launch_references.json` adds 6 entries across 44 lines with no removals:
+`seat_isolation_probe` (4), `maintenance` (1) and `skill_eval_runner` (1).
+
 ## 0.7.61 release preparation
 
 Expected unpublished artifacts are `phase_loop_runtime-0.7.61-py3-none-any.whl`
