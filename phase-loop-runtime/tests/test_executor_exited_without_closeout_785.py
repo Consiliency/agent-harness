@@ -54,6 +54,14 @@ def test_final_response_schema_excludes_interim_without_changing_lifecycle(tmp_p
 
 def test_golden_delta_is_only_final_schema_exclusion():
     golden = json.loads((Path(__file__).parent / "data/launchspec_golden/launchspec_golden.json").read_text())
+    # Consiliency/agent-harness#2658 changes only the command executor's selected_model.
+    pre_2658 = json.loads(
+        (Path(__file__).parent / "data/launchspec_golden/pre_2658_openai_63_defaults.json").read_text()
+    )
+    for change in pre_2658["changes"]:
+        case = golden[change["case"]]
+        assert case[change["field"]] == change["current"]
+        case[change["field"]] = change["pre_2658"]
     # The nineteenth permitted delta (Consiliency/agent-harness#2619): the Gemini
     # executor default moves from Flash to Neon, changing only the gemini case's
     # model argv entry and selected_model. Bind the current values, then restore

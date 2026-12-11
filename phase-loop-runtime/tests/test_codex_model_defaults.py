@@ -1,12 +1,12 @@
-"""The OpenAI defaults are GPT-6.2 Astra and GPT-6.2 Sol (owner decision D1, 2026-11-19).
+"""The OpenAI defaults are GPT-6.3 Astra and GPT-6.2 Sol (owner directive, 2026-12-11).
 
-``gpt-6.2-astra`` is the codex heavy model (roadmap / plan / review, ``skill-maintenance``
+``gpt-6.3-astra`` is the codex heavy model (roadmap / plan / review, ``skill-maintenance``
 and the ``command`` executor's ``DEFAULT_PROFILES`` fallback) and the panel's OpenAI seat
 on every shipped board. ``gpt-6.2-sol`` is the codex regular tier, so codex execute and
 repair run it at medium. Every consumer must LAUNCH the new id, not merely spell it
 (agent-harness#777): the executor argv, the class map, the tier matrix, the panel leg, the
 composed and named boards, the HARDEN broker route and the brokered codex argv, the
-review-seat alias and the president's ``sol`` rung. The prior defaults ``gpt-6-astra`` and
+review-seat alias and the president's ``sol`` rung. The prior defaults ``gpt-6.2-astra``, ``gpt-6-astra`` and
 ``gpt-6.1-sol`` stay registered explicit seats, so rollback is a revert.
 """
 
@@ -27,10 +27,11 @@ from phase_loop_runtime.advisor_board.schema import Board, Seat
 from phase_loop_runtime.launcher import build_codex_command
 from phase_loop_runtime.president_adapter import seat_for_rung
 
-ASTRA = "gpt-6.2-astra"  # model-id-source: test pins the codex heavy / panel default under test
+ASTRA = "gpt-6.3-astra"  # model-id-source: test pins the codex heavy / panel default under test
 SOL = "gpt-6.2-sol"  # model-id-source: test pins the codex implementer default under test
 PRIOR_ASTRA = "gpt-6-astra"  # model-id-source: test pins the prior heavy default staying accepted
 PRIOR_SOL = "gpt-6.1-sol"  # model-id-source: test pins the prior implementer default staying accepted
+ASTRA_62 = "gpt-6.2-astra"  # model-id-source: test pins the explicit previous board default
 
 
 def _codex_seats(board: Board) -> list[Seat]:
@@ -50,6 +51,15 @@ def _codex_seats(board: Board) -> list[Seat]:
 def test_codex_executor_defaults(action, expected):
     selection = profiles.resolve_profile_for_executor(action=action, executor="codex")
     assert (selection.model, selection.effort) == expected
+
+
+def test_codex_executor_keeps_explicit_astra_62():
+    selection = profiles.resolve_profile_for_executor(
+        action="review", executor="codex", model=ASTRA_62, effort="medium",
+    )
+    assert (selection.model, selection.effort, selection.source) == (
+        ASTRA_62, "medium", "user_override",
+    )
 
 
 @pytest.mark.parametrize(("action", "model", "effort"), [
@@ -149,12 +159,13 @@ def test_gpt_6_2_sol_is_not_a_board_default():
     assert SOL not in {s.model for s in DEFAULT_BOARD.seats}
 
 
-@pytest.mark.parametrize("model", [PRIOR_ASTRA, PRIOR_SOL])
+@pytest.mark.parametrize("model", [ASTRA_62, PRIOR_ASTRA, PRIOR_SOL])
 def test_prior_defaults_stay_accepted_explicit_seats(model):
     spec = DEFAULT_MODEL_REGISTRY.get(model)
     assert (spec.default_lane, spec.effort_ceiling) == ("codex", "max")
     assert pi.DEFAULT_REVIEW_SEAT_ALIASES[model] == "sol"
     assert backing.harden_subscription_model("codex", model, "high") == model
+    assert render_seat_invocation("codex", model, "max").model == model
     board = Board(name="explicit-prior", purpose="premerge-review",
                   seats=(Seat(model=model, effort="high", harness="codex", lens="red-team"),))
     assert seat_for_rung(board, "sol").model == model

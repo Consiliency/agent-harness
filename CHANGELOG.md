@@ -6,6 +6,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+- Default OpenAI heavy, planner, reviewer and board seats to `gpt-6.3-astra`.
+  Codex implementation continues to use `gpt-6.2-sol`, and explicit
+  `gpt-6.2-astra` seats remain supported (Consiliency/agent-harness#2658).
+
 - The per-seat resource caps notice names missing delegated cgroup controllers
   and points operators to the user manager's `Delegate=` setting in a
   `user@.service` drop-in (agent-harness#2647).
