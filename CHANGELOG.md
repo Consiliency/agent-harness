@@ -6,6 +6,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+### Changed
+
+- Owned seat launches share typed preflight outcomes while measuring identity on
+  each launch. Registered jails retain their boundary passes and can be warmed
+  with `phase-loop seat-sandbox qualify` (Consiliency/agent-harness#2622).
+
 ## [0.7.62] - 2026-12-11
 
 ### Added

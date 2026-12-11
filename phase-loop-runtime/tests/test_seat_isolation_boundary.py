@@ -694,7 +694,8 @@ def test_consecutive_crashes_get_a_longer_backoff(monkeypatch):
     )[0]["result"] == "pass"
 
 
-def test_warm_jail_launches_after_qualification_deadline(monkeypatch):
+@pytest.mark.parametrize("warm_with_cli", [False, True])
+def test_warm_jail_launches_after_qualification_deadline(monkeypatch, capsys, warm_with_cli):
     import datetime as dt
     import time
 
@@ -712,7 +713,22 @@ def test_warm_jail_launches_after_qualification_deadline(monkeypatch):
         lambda leg, env: seat_subject.SeatSubject(leg, "standalone", None, None, None),
     )
     live = boundary_for_launch(profile, variant="tui", projection=None)
-    ensure_boundary_pass(lambda: live, qualify=lambda binding: (binding, {"result": "pass"}))
+    if warm_with_cli:
+        from phase_loop_runtime import seat_qualification_entry
+
+        probes = []
+
+        def qualify(binding, *, projection):
+            assert projection is None
+            probes.append(binding)
+            return binding, {"result": "pass"}
+
+        monkeypatch.setattr(seat_isolation_probe, "qualify_boundary", qualify)
+        assert seat_qualification_entry.main(["--leg", "claude"]) == 0
+        assert probes == [live]
+        assert json.loads(capsys.readouterr().out)["boundary_digest"] == live.boundary.digest
+    else:
+        ensure_boundary_pass(lambda: live, qualify=lambda binding: (binding, {"result": "pass"}))
     monkeypatch.setattr(seat_isolation_probe, "qualify_boundary",
                         lambda *_a, **_k: pytest.fail("warm launch started a probe"))
     expiry = dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=1)
@@ -736,6 +752,7 @@ def test_warm_jail_launches_after_qualification_deadline(monkeypatch):
     )
     assert panel_invoker.launch_provider(
         ["/seat/bin/claude"], process_owner=jail, probe_owner=replace(jail),
+        qualification_deadline_at=time.monotonic() - 1,
     ) is proc
 
 
@@ -921,3 +938,32 @@ def test_sentinel_pid_is_unique_to_the_current_qualification(tmp_path, monkeypat
     clock += 11
     assert ensure_boundary_pass(verify, qualify=qualify)[0]["result"] == "pass"
     assert seat_isolation_pass.cached_boundary_failure(verify()) is None
+
+
+@pytest.mark.parametrize("role_name", ["REVIEW", "PROVIDER_ADMIN", "MEASUREMENT", "REGISTERED_JAIL"])
+def test_launch_preflight_returns_typed_outcomes(role_name):
+    from threading import Event
+    from phase_loop_runtime import sandbox_egress, seat_preflight
+
+    role = seat_preflight.LaunchPreflightRole[role_name]
+    status = seat_preflight.LaunchPreflightStatus
+    preflight = seat_preflight.LaunchPreflight(role)
+    assert preflight.run(lambda: None) == seat_preflight.LaunchPreflightResult(role, status.READY)
+
+    refusal = sandbox_egress.SeatIdentityUnverified("seat_identity_unverified")
+
+    def unavailable():
+        raise refusal
+
+    result = preflight.run(unavailable)
+    assert result.status is status.UNAVAILABLE
+    assert result.refusal is refusal
+
+    def unexpected():
+        pytest.fail("an interrupted preflight entered the check")
+
+    assert seat_preflight.LaunchPreflight(role, deadline_at=0).run(unexpected).status is status.TIMED_OUT
+    cancel = Event()
+    preflight = seat_preflight.LaunchPreflight(role, cancel=cancel)
+    assert preflight.run(cancel.set).status is status.CANCELLED
+    assert preflight.run(unexpected).status is status.CANCELLED

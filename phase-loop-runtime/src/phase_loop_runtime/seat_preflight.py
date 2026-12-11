@@ -13,8 +13,9 @@ counts as a passing grounded seat. :func:`counts_as_grounded_vote` is the landin
 for uncounted legs (``agy_qualification``): a non-blocking verdict is not counted, while a
 blocking ``DISAGREE`` is kept as a review, so marking a seat never removes an objection.
 
-This module decides policy only. It launches nothing and never changes a seat's route; the
-route facts are passed in by the invoker.
+The invoker supplies the route facts. Launch preflight below runs the applicable
+check at its existing launch boundary and records the outcome separately from
+the board notices.
 """
 
 from __future__ import annotations
@@ -27,10 +28,74 @@ import stat
 import tempfile
 import time
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
-from typing import Callable, Iterable, Mapping, Sequence
+from typing import Callable, Iterable, Mapping, Protocol, Sequence
 
 from .cli_qualification import CLASSES as CLI_ADMISSION_CLASSES
+
+class LaunchPreflightRole(Enum):
+    REVIEW = "review"
+    PROVIDER_ADMIN = "provider_admin"
+    MEASUREMENT = "measurement"
+    REGISTERED_JAIL = "registered_jail"
+
+
+class LaunchPreflightStatus(Enum):
+    READY = "ready"
+    TIMED_OUT = "timed_out"
+    CANCELLED = "cancelled"
+    UNAVAILABLE = "unavailable"
+
+
+class Cancellation(Protocol):
+    def is_set(self) -> bool: ...
+
+
+@dataclass(frozen=True)
+class LaunchPreflightResult:
+    role: LaunchPreflightRole
+    status: LaunchPreflightStatus
+    refusal: Exception | None = None
+
+
+@dataclass(frozen=True)
+class LaunchPreflight:
+    role: LaunchPreflightRole
+    deadline_at: float | None = None
+    cancel: Cancellation | None = None
+
+    def run(self, check: Callable[[], None]) -> LaunchPreflightResult:
+        """Run the route's existing check against the held launch inputs."""
+        import subprocess
+
+        from .sandbox_egress import EgressUnavailable
+        from .seat_jail import SeatSandboxRefused
+
+        def interrupted() -> LaunchPreflightResult | None:
+            if self.cancel is not None and self.cancel.is_set():
+                return LaunchPreflightResult(self.role, LaunchPreflightStatus.CANCELLED)
+            if self.deadline_at is not None and time.monotonic() >= self.deadline_at:
+                return LaunchPreflightResult(self.role, LaunchPreflightStatus.TIMED_OUT)
+            return None
+
+        if (result := interrupted()) is not None:
+            return result
+        try:
+            check()
+        except subprocess.TimeoutExpired as exc:
+            return LaunchPreflightResult(self.role, LaunchPreflightStatus.TIMED_OUT, exc)
+        except (EgressUnavailable, SeatSandboxRefused, OSError) as exc:
+            status = LaunchPreflightStatus.UNAVAILABLE
+            if isinstance(exc.__cause__, subprocess.TimeoutExpired) or (
+                isinstance(exc, SeatSandboxRefused)
+                and exc.code in {"seat_jail_qualification_timeout",
+                                 "seat_jail_qualification_deadline_insufficient"}
+            ):
+                status = LaunchPreflightStatus.TIMED_OUT
+            return LaunchPreflightResult(self.role, status, exc)
+        return interrupted() or LaunchPreflightResult(self.role, LaunchPreflightStatus.READY)
+
 
 POINTER_BRIEF_UNREADABLE = "seat_pointer_brief_unreadable"
 

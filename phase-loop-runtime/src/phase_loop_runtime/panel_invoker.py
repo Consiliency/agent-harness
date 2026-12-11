@@ -7802,7 +7802,8 @@ def _seat_probe_marker():
         os.unlink(marker)
 
 
-def _require_seat_identity(prefix: "Sequence[str]", retain_caps=(), *, pass_fds=()) -> None:
+def _require_seat_identity(prefix: "Sequence[str]", retain_caps=(), *, pass_fds=(),
+                           deadline_at: float | None = None) -> None:
     """Launch only on POSITIVE evidence that the seat is the operator, locked down.
 
     The probe runs through the very prefix the provider will run through (owner wrapper,
@@ -7812,17 +7813,20 @@ def _require_seat_identity(prefix: "Sequence[str]", retain_caps=(), *, pass_fds=
     mode -- a namespace that is up but not what it must be is a defect, not a missing
     host capability. ``prefix`` may be a callable that builds the prefix for the marker.
     """
+    timeout_error = None
     with _seat_probe_marker() as marker:
         if callable(prefix):
             prefix = prefix(marker)
         try:
             seen = subprocess.run(
                 [*prefix, "/bin/sh", "-c", _SEAT_PROBE, "sh", marker],
-                capture_output=True, text=True, timeout=30,
+                capture_output=True, text=True,
+                timeout=30 if deadline_at is None else min(30, max(0, deadline_at - time.monotonic())),
                 env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}, stdin=subprocess.DEVNULL,
                 **({"pass_fds": pass_fds} if pass_fds else {}),
             ).stdout.splitlines()
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
+            timeout_error = exc
             seen = ["TIMEOUT"]
     expected = _expected_seat_identity(prefix, retain_caps)
     if seen != expected:
@@ -7834,7 +7838,17 @@ def _require_seat_identity(prefix: "Sequence[str]", retain_caps=(), *, pass_fds=
             "seat identity probe refused the launch (expected %s, saw %s)", expected, seen)
         raise _sandbox_egress.SeatIdentityUnverified(
             "seat_owner_unavailable" if not seen or seen == ["TIMEOUT"]
-            else "seat_identity_unverified")
+            else "seat_identity_unverified") from timeout_error
+
+
+def _require_launch_preflight(preflight: "_seat_preflight.LaunchPreflight", check) -> None:
+    result = preflight.run(check)
+    if result.refusal is not None:
+        raise result.refusal
+    if result.status is _seat_preflight.LaunchPreflightStatus.CANCELLED:
+        raise _ReviewOperationCancelled("review_operation_cancelled")
+    if result.status is _seat_preflight.LaunchPreflightStatus.TIMED_OUT:
+        raise _sandbox_egress.SeatIdentityUnverified("seat_owner_unavailable")
 
 
 class SeatLaunchRole(str, Enum):
@@ -9905,8 +9919,18 @@ def _filtered_holder_namespace() -> int:
 
 def launch_owned(argv, *, role, profile: SeatProfile, supervisor=None,
                  seat_caps: str | None = None, agy_cancel_event=None, agy_deadline=None,
-                 agy_lookup_only=False, **kwargs):
+                 agy_lookup_only=False, preflight_role=None,
+                 qualification_deadline_at=None, preflight_cancel=None, **kwargs):
     role = SeatLaunchRole(role)
+    preflight = None
+    if role is not SeatLaunchRole.EXECUTOR_TRUSTED:
+        purpose = (_seat_preflight.LaunchPreflightRole.PROVIDER_ADMIN
+                   if role is SeatLaunchRole.PROVIDER_ADMIN
+                   else preflight_role or _seat_preflight.LaunchPreflightRole.REVIEW)
+        preflight = _seat_preflight.LaunchPreflight(
+            purpose, qualification_deadline_at,
+            preflight_cancel if preflight_cancel is not None else _BOARD_CANCEL.get(),
+        )
     grok_context = getattr(profile, "grok_launch_context", None)
     if (require_grok_admission(argv, kwargs.get("env"), context=grok_context)
             and role is SeatLaunchRole.EXECUTOR_TRUSTED):
@@ -10226,12 +10250,20 @@ def launch_owned(argv, *, role, profile: SeatProfile, supervisor=None,
                 probe_owner = kwargs.pop("probe_owner", None)
                 prefix = _compose_launch_prefix(kwargs.get("cwd"), owner)
                 if _probes_seat(prefix, owner):
-                    _require_seat_identity(
-                        lambda marker: _compose_launch_prefix(kwargs.get("cwd"), probe_owner(marker))
-                        if callable(probe_owner) else prefix,
-                        **({"pass_fds": kwargs["probe_pass_fds"]}
-                           if kwargs.get("probe_pass_fds") else {}),
-                    )
+                    def check_identity():
+                        _require_seat_identity(
+                            lambda marker: _compose_launch_prefix(kwargs.get("cwd"), probe_owner(marker))
+                            if callable(probe_owner) else prefix,
+                            **({"pass_fds": kwargs["probe_pass_fds"]}
+                               if kwargs.get("probe_pass_fds") else {}),
+                            **({"deadline_at": qualification_deadline_at}
+                               if qualification_deadline_at is not None else {}),
+                        )
+
+                    if preflight is None:
+                        check_identity()
+                    else:
+                        _require_launch_preflight(preflight, check_identity)
                 if standalone_runtime_check is not None:
                     standalone_runtime_check()
                 command = supervisor([*prefix, *command], kwargs.get("pass_fds", ()))
@@ -10244,6 +10276,7 @@ def launch_owned(argv, *, role, profile: SeatProfile, supervisor=None,
                 command,
                 dependency=profile.dependency,
                 seat_caps=seat_caps,
+                **({"owned_preflight": preflight} if preflight is not None and supervisor is None else {}),
                 **({"standalone_runtime_check": standalone_runtime_check}
                    if standalone_runtime_check is not None else {}),
                 **kwargs,
@@ -10342,6 +10375,7 @@ def launch_provider(argv, *, process_owner=(), retain_caps=(), probe_owner=None,
                     child_scratch=_sandbox_policy.CHILD_SCRATCH_RELOCATE,
                     trace_output: str | None = None,
                     qualification_deadline_at: float | None = None,
+                    owned_preflight: "_seat_preflight.LaunchPreflight | None" = None,
                     spawn_hook: "Callable[[], None] | None" = None,
                     standalone_runtime_check: "Callable[[], None] | None" = None,
                     **kwargs) -> "subprocess.Popen[bytes]":
@@ -10425,10 +10459,17 @@ def launch_provider(argv, *, process_owner=(), retain_caps=(), probe_owner=None,
                 raise _seat_jail.SeatSandboxRefused(_seat_jail.refused("identity"))
             _seat_jail.verify_standalone_runtime_projection(process_owner)
             _seat_jail.verify_standalone_runtime_projection(probe_owner)
-        _require_qualified_jail(
-            process_owner, **({"deadline_at": qualification_deadline_at}
-                             if qualification_deadline_at is not None else {}),
-        )
+        def check_jail():
+            _require_qualified_jail(
+                process_owner, **({"deadline_at": qualification_deadline_at}
+                                 if qualification_deadline_at is not None else {}),
+            )
+
+        # The boundary driver applies the deadline to cold qualification. A warm
+        # pass still permits launch after the qualification budget has expired.
+        _require_launch_preflight(_seat_preflight.LaunchPreflight(
+            _seat_preflight.LaunchPreflightRole.REGISTERED_JAIL, cancel=_BOARD_CANCEL.get(),
+        ), check_jail)
         # The provider's scratch decision, applied to the helper chain's own env; the probe
         # and the launch are handed this same decided object.
         env = _jail_launch_env(child_scratch)
@@ -10472,9 +10513,17 @@ def launch_provider(argv, *, process_owner=(), retain_caps=(), probe_owner=None,
                 return _compose_launch_prefix(cwd, probe_owner(marker), retain_caps)
         else:
             probe = _compose_launch_prefix(cwd, probe_owner, retain_caps)
-        _require_seat_identity(
-            probe, retain_caps, **({"pass_fds": probe_pass_fds} if probe_pass_fds else {}),
-        )
+        def check_identity():
+            deadline = owned_preflight.deadline_at if owned_preflight is not None else None
+            _require_seat_identity(
+                probe, retain_caps, **({"pass_fds": probe_pass_fds} if probe_pass_fds else {}),
+                **({"deadline_at": deadline} if deadline is not None else {}),
+            )
+
+        if owned_preflight is None:
+            check_identity()
+        else:
+            _require_launch_preflight(owned_preflight, check_identity)
     if dependency is not None:
         dependency.revalidate()
     if seat_caps is None:
@@ -10581,7 +10630,9 @@ def run_provider(argv, *, child_scratch=_sandbox_policy.CHILD_SCRATCH_RELOCATE,
                 dependency=dependency,
             ))
             process = stack.enter_context(launch_owned(
-                command, role=SeatLaunchRole.PROVIDER_ADMIN, profile=profile, **kwargs,
+                command, role=SeatLaunchRole.PROVIDER_ADMIN, profile=profile,
+                qualification_deadline_at=time.monotonic() + timeout if timeout is not None else None,
+                **kwargs,
             ))
         try:
             stdout, stderr = process.communicate(input_value, timeout=timeout)
@@ -14781,6 +14832,8 @@ def _run_leg_with_liveness(
         proc = launch_owned(
             owned_command, role=SeatLaunchRole.PROVIDER_REVIEW, profile=profile,
             retain_caps=retain_caps, seat_caps=seat_caps,
+            qualification_deadline_at=qualification_deadline_at,
+            preflight_cancel=review_monitor.cancel if review_monitor is not None else None,
             # The heartbeat jail mounts its own private /tmp (agent-harness#1181); a host
             # scratch dir would not exist inside it. Every other leg is relocated unless
             # the caller names its decision (the frozen capture route).
@@ -16179,6 +16232,9 @@ def _run_claude_tui_session(
                 return launch_owned(
                     owned_command, role=SeatLaunchRole.PROVIDER_REVIEW, profile=profile,
                     seat_caps=seat_caps, cwd=str(cwd),
+                    qualification_deadline_at=(min(deadline, start_monotonic + timeout_s)
+                                               if review_monitor is None else None),
+                    preflight_cancel=review_monitor.cancel if review_monitor is not None else None,
                     env=dict(env),
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
