@@ -832,3 +832,27 @@ def test_missing_review_stage_entry_point_refuses_before_pass_lookup(monkeypatch
             lambda: boundary_for_launch(profile_for("claude"), variant="tui", projection=None),
             qualify=lambda _: pytest.fail("probe"),
         )
+
+
+def test_jail_build_refuses_missing_proxy_digest_and_closes_inputs(monkeypatch, tmp_path):
+    from phase_loop_runtime import panel_invoker
+
+    descriptors = []
+
+    def build(*_args, bundle_memfd, instructions_memfd, **_kwargs):
+        descriptors.extend((bundle_memfd, instructions_memfd))
+        return seat_jail.SeatJail(
+            leg="gemini", process_owner=(), path_map={}, env={}, pass_fds=tuple(descriptors),
+            seccomp_fd=-1, profile_id="fixture", profile_digest="fixture", filter_digest="",
+        )
+
+    monkeypatch.setattr(seat_jail, "build_seat_jail", build)
+    with pytest.raises(seat_jail.SeatSandboxRefused, match="identity"):
+        panel_invoker._build_jail_with_owned_inputs(
+            "gemini", tmp_path, "/usr/bin/true", artifact=b"", instructions=b"",
+            isolation_proxy=SimpleNamespace(private_proxy_token=b"fixture"),
+        )
+    assert len(descriptors) == 2
+    for fd in descriptors:
+        with pytest.raises(OSError):
+            os.fstat(fd)

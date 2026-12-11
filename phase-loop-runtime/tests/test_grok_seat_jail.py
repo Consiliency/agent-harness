@@ -499,7 +499,8 @@ def _live_seat(tmp_path, monkeypatch, *, proxy=None):
         ca = tmp_path / "ca.pem"
         ca.write_bytes(b"stand-in certificate\n")
         proxy = SimpleNamespace(ca_cert=ca, proxy_url="http://127.0.0.1:3128",
-                                private_proxy_token=b"fixture")
+                                private_proxy_token=b"fixture",
+                                allowlist_digest=pi._seat_egress_proxy.allowlist_ref("grok-review").content_digest)
     return review, staged, token, proxy
 
 

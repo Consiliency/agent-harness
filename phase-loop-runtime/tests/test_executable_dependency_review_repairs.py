@@ -493,7 +493,8 @@ def _synthetic_credentials(monkeypatch, tmp_path):
     monkeypatch.setattr(seat_jail, 'build_gemini_seat_copy', lambda _: json.dumps(document).encode())
     ca = tmp_path / 'ca.pem'
     ca.write_bytes(b'synthetic CA')
-    return SimpleNamespace(ca_cert=ca, proxy_url='http://127.0.0.1:3128', private_proxy_token=b'fixture')
+    return SimpleNamespace(ca_cert=ca, proxy_url='http://127.0.0.1:3128', private_proxy_token=b'fixture',
+                           allowlist_digest=panel._seat_egress_proxy.allowlist_ref("gemini").content_digest)
 
 
 @pytest.mark.parametrize('provider', ['claude', 'gemini'])

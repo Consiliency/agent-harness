@@ -18389,6 +18389,13 @@ def _standalone_claude_executable(executable: Path) -> Path:
         raise _seat_jail.SeatSandboxRefused(_seat_jail.refused("jail_build")) from exc
 
 
+def _isolation_proxy_digest(proxy) -> str:
+    digest = getattr(proxy, "allowlist_digest", None)
+    if not isinstance(digest, str) or not digest:
+        raise _seat_jail.SeatSandboxRefused(_seat_jail.refused("identity"))
+    return digest
+
+
 def _build_jail_with_owned_inputs(leg, directory, executable, *, artifact, instructions,
                                   token=None, isolation_proxy=None, **kwargs):
     """Caller owns partial input allocation; a successful jail takes all descriptors."""
@@ -18405,13 +18412,21 @@ def _build_jail_with_owned_inputs(leg, directory, executable, *, artifact, instr
             leg, directory, executable, bundle_memfd=bundle, instructions_memfd=brief,
             token_fd=token_fd, **kwargs,
         )
+        stack.pop_all()
         if isinstance(jail, _seat_jail.SeatJail) and isolation_proxy is not None:
+            try:
+                digest = _isolation_proxy_digest(isolation_proxy)
+                proxy_token = getattr(isolation_proxy, "private_proxy_token", None)
+                if not isinstance(proxy_token, bytes):
+                    raise _seat_jail.SeatSandboxRefused(_seat_jail.refused("identity"))
+            except _seat_jail.SeatSandboxRefused:
+                _seat_jail.close_jail_fds(jail)
+                raise
             jail = replace(
-                jail, isolation_allowlist_digest=isolation_proxy.allowlist_digest,
-                isolation_egress_mode=("private-proxy" if isolation_proxy.private_proxy_token
+                jail, isolation_allowlist_digest=digest,
+                isolation_egress_mode=("private-proxy" if proxy_token
                                        else "authenticated-proxy"),
             )
-        stack.pop_all()
         return jail
 
 
@@ -18492,7 +18507,7 @@ def _window_route_qualification_key(leg, seat, *, proxy=None):
     live = _jail_boundary(seat.jail)
     if (
         live.boundary.leg != leg
-        or (proxy is not None and proxy.allowlist_digest != live.boundary.allowlist_digest)
+        or (proxy is not None and _isolation_proxy_digest(proxy) != live.boundary.allowlist_digest)
     ):
         raise _seat_jail.SeatSandboxRefused(_seat_jail.refused("identity"))
     return live

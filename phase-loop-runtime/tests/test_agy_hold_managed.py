@@ -243,7 +243,8 @@ def managed(tmp_path, monkeypatch):
         review=review, seat=tmp_path / "seat",
         authorization=SimpleNamespace(staged_tree_sha256=staged),
         egress=SimpleNamespace(ca_cert=cert, proxy_url="http://127.0.0.1:3128",
-                               private_proxy_token=b"fixture"),
+                               private_proxy_token=b"fixture",
+                               allowlist_digest=panel._seat_egress_proxy.allowlist_ref("gemini").content_digest),
     )
 
 
