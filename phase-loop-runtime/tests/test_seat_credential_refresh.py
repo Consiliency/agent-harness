@@ -133,8 +133,17 @@ def test_administrative_profile_does_not_request_a_refresh(tmp_path, monkeypatch
 
     _state(tmp_path, datetime.now(timezone.utc) - timedelta(minutes=1))
 
-    monkeypatch.setattr(agy_integrity, 'admit_for_seat',
-                        lambda *a, **k: pytest.fail('administrative probe requested image admission'))
+    class Image(_Image):
+        def close(self):
+            pass
+
+    def admit(executable, env, *, evidence, first_use, expected_sha256):
+        assert executable == '/usr/bin/true'
+        assert first_use is False and expected_sha256 is None
+        evidence["provider_image_sha256"] = "a" * 64
+        return Image()
+
+    monkeypatch.setattr(agy_integrity, 'admit_for_seat', admit)
     monkeypatch.setattr(panel_invoker, '_refresh_gemini_credential',
                         lambda *a, **k: pytest.fail('administrative probe requested a refresh'))
     with panel_invoker.seat_profile(
@@ -142,6 +151,8 @@ def test_administrative_profile_does_not_request_a_refresh(tmp_path, monkeypatch
         cwd=tmp_path, role=panel_invoker.SeatLaunchRole.PROVIDER_ADMIN,
     ) as (_command, profile):
         assert profile.env['HOME'] != str(tmp_path)
+        assert profile.evidence["provider_image_sha256"] == "a" * 64
+        assert "--ro-bind-data" in profile.mount_args
 
 
 def test_refresh_timeout_is_typed_and_reclaims_the_operation(tmp_path, monkeypatch):

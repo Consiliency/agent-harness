@@ -8663,10 +8663,11 @@ def seat_profile(*, harness, executable, env, cwd, readonly_paths=(), readonly_f
         def admit_gemini_image():
             from . import agy_integrity
 
-            bound = _BOARD_AGY_PREFLIGHT.get()
+            review = SeatLaunchRole(role) is SeatLaunchRole.PROVIDER_REVIEW
+            bound = _BOARD_AGY_PREFLIGHT.get() if review else None
             admitted = agy_integrity.admit_for_seat(
                 bound[0] if bound is not None else executable, env, evidence=evidence,
-                first_use=bound is None,
+                first_use=review and bound is None,
                 expected_sha256=bound[1] if bound is not None else None,
             )
             stack.callback(admitted.close)
@@ -8905,7 +8906,7 @@ def seat_profile(*, harness, executable, env, cwd, readonly_paths=(), readonly_f
             pass_fds.update(gemini_profile.pass_fds)
             gemini_profile.evidence["provider_agy_subscription_reference"] = "private_access_token_copy"
             evidence.update(gemini_profile.evidence)
-        elif harness == "gemini" and SeatLaunchRole(role) is SeatLaunchRole.PROVIDER_REVIEW:
+        elif harness == "gemini":
             if image is None:
                 image = admit_gemini_image()
             descriptor = image.reopen()

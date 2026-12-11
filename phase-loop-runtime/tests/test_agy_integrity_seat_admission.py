@@ -1243,3 +1243,10 @@ def test_board_dependency_detail_is_local_to_the_preflight_refusal():
     assert result.detail == "subject_mismatch"
     assert pi.replace(result).detail == "subject_mismatch"
     assert pi.PanelLegResult("gemini", "UNAVAILABLE", detail="subject_mismatch").detail == pi._UNKNOWN_DETAIL
+
+
+
+def test_missing_seat_environment_keeps_the_typed_refusal():
+    with pytest.raises(agy_integrity.AgyImageUnqualified, match="^agy_image_unqualified$") as refusal:
+        agy_integrity.admit_for_seat("/unused/agy", None)
+    assert refusal.value.reason == "admission_error"

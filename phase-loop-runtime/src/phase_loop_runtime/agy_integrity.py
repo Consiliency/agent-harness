@@ -329,6 +329,8 @@ def admit_for_seat(path, env, *, evidence=None, qualification_receipt=None, firs
                    cancel_event=None, deadline=None, expected_sha256=None):
     """Admission for owned review-seat sites (``context="seat"``)."""
     if qualification_receipt is None:
+        if env is None:
+            raise AgyImageUnqualified("agy_image_unqualified", reason="admission_error")
         return _admitted_for_seat(
             path, env, evidence, first_use=first_use, cancel_event=cancel_event,
             deadline=deadline, expected_sha256=expected_sha256,
