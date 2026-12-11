@@ -9828,7 +9828,8 @@ def _filtered_holder_namespace() -> int:
 
 
 def launch_owned(argv, *, role, profile: SeatProfile, supervisor=None,
-                 seat_caps: str | None = None, **kwargs):
+                 seat_caps: str | None = None, agy_cancel_event=None, agy_deadline=None,
+                 agy_lookup_only=False, **kwargs):
     role = SeatLaunchRole(role)
     grok_context = getattr(profile, "grok_launch_context", None)
     if (require_grok_admission(argv, kwargs.get("env"), context=grok_context)
@@ -9932,8 +9933,17 @@ def launch_owned(argv, *, role, profile: SeatProfile, supervisor=None,
                 from .agy_integrity import admitted_command
 
                 launch_env = kwargs.get("env") if kwargs.get("env") is not None else profile.env
-                command, image_fds = stack.enter_context(admitted_command(command, env=launch_env))
+                command, image_fds = stack.enter_context(admitted_command(
+                    command, env=launch_env, cancel_event=agy_cancel_event,
+                    deadline=agy_deadline, lookup_only=agy_lookup_only or supervisor is not None,
+                ))
                 if image_fds:
+                    if kwargs.get("executable") is not None:
+                        if _provider_file_hash(kwargs["executable"]) != _provider_file_hash(command[0]):
+                            from .agy_integrity import AgyImageUnqualified
+                            raise AgyImageUnqualified("agy_image_unqualified", reason="image_changed")
+                        kwargs["executable"] = command[0]
+                        command = list(argv)
                     kwargs["pass_fds"] = tuple(sorted(set(kwargs.get("pass_fds", ())) |
                                                        set(image_fds)))
             if role is not SeatLaunchRole.EXECUTOR_TRUSTED:
@@ -10151,6 +10161,9 @@ def launch_owned(argv, *, role, profile: SeatProfile, supervisor=None,
                 command = supervisor([*prefix, *command], kwargs.get("pass_fds", ()))
                 egress_token = _EGRESS_LAUNCH_PREFIX.set(())
                 stack.callback(_EGRESS_LAUNCH_PREFIX.reset, egress_token)
+            if role is SeatLaunchRole.EXECUTOR_TRUSTED and image_fds:
+                # The sealed descriptor and supervisor can hide the provider name.
+                stack.enter_context(_seat_profiles.window_provider_start(argv, boundary="run"))
             return launch_provider(
                 command,
                 dependency=profile.dependency,
@@ -10470,7 +10483,9 @@ def run_provider(argv, *, child_scratch=_sandbox_policy.CHILD_SCRATCH_RELOCATE,
         if executor:
             process = stack.enter_context(launch_owned(
                 argv, role=SeatLaunchRole.EXECUTOR_TRUSTED, profile=SeatProfile(env=env),
-                child_scratch=child_scratch, **kwargs,
+                child_scratch=child_scratch,
+                agy_deadline=time.monotonic() + timeout if timeout is not None else None,
+                **kwargs,
             ))
         elif argv and Path(argv[0]).name == "nsenter":
             # Qualification observers are trusted host helpers, not provider probes.
@@ -28931,6 +28946,21 @@ def invoke_board(
                     )))
             if explicit_spawn_refusal:
                 return review_refusal("unbound_direct_review_invocation_refused")
+            if agy_canary_capture is not None and not injected_capture_preparation_seam:
+                from . import seat_window_supply
+                from .agy_canary_evidence import warm_capture_runtime
+                from .agy_integrity import AgyImageUnqualified
+
+                run = _registered_window_board(review_authorization)
+                ledger = getattr(run, "ledger", None)
+                try:
+                    with (seat_window_supply.ledger_scope(ledger) if ledger is not None
+                          else contextlib.nullcontext()):
+                        warm_capture_runtime(agy_canary_capture, cancel_event=cancel_event)
+                except AgyImageUnqualified:
+                    return review_refusal(_HarnessCode("agy_image_unqualified"))
+                except _WindowRefused as exc:
+                    return review_refusal(str(exc))
             # Claim the review lease HERE, immediately after independent revalidation and
             # before the first host effect: the live availability matrix, the gateway
             # catalog, research materialization, and capture staging all run below.  The
@@ -29083,7 +29113,8 @@ def invoke_board(
                             generator_identity="phase_loop_runtime.panel_invoker._resolve_brief.v1",
                         )
                     authority = prepare_provider_launch_authorities(
-                        capture=agy_canary_capture, stage=stage, providers=(provider,)
+                        capture=agy_canary_capture, stage=stage, providers=(provider,),
+                        **({"agy_lookup_only": True} if review_lease_active else {}),
                     )[provider]
                 except Exception:
                     _cleanup_capture_resources()

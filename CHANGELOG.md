@@ -13,6 +13,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Gemini executor and canary launches automatically qualify a newly installed agy
+  image on first use and refuse an image that fails qualification
+  (agent-harness#2622 PR-1a).
+
 - `advisor-board --landing-tier tests_only` and `docs_only` compose one eligible
   reviewer in president-ladder order and require one usable source-grounded review
   (agent-harness#2617).

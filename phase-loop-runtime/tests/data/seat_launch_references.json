@@ -6398,6 +6398,14 @@
     "role": "host-io"
   },
   {
+    "count": 2,
+    "function": "run_maintenance",
+    "module": "maintenance",
+    "primitive": "launcher.launch",
+    "role": "owned",
+    "route": "codex-executor"
+  },
+  {
     "count": 1,
     "function": "_candidate_latest_files",
     "module": "migrate_handoffs",
@@ -11884,6 +11892,14 @@
     "module": "skill_eval_runner",
     "primitive": "io.stat",
     "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "run_trial",
+    "module": "skill_eval_runner",
+    "primitive": "launcher.launch",
+    "role": "owned",
+    "route": "review-seat"
   },
   {
     "count": 1,

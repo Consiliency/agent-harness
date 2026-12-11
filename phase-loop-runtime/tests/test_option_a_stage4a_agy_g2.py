@@ -223,7 +223,7 @@ def test_executor_and_canary_reject_lkg_or_held_substitution(
 
     seen_allow_lkg: list[bool] = []
 
-    def fake_lookup(env, data, path, *, store=None, allow_lkg=True):
+    def fake_lookup(env, data, path, *, store=None, allow_lkg=True, help_measure=None):
         seen_allow_lkg.append(allow_lkg)
         data.close()
         return gemini_heartbeat.Admission(FakeOldImage(), "h" * 64, "locally_qualified", older_path, source="lkg")
@@ -245,7 +245,7 @@ def test_admit_for_canary_admits_exact_subject_locally_qualified_without_hold(
     monkeypatch.setattr(gemini_heartbeat, "QUALIFIED_IMAGES", {})
     image_path, digest = _write_script(tmp_path / "agy")
 
-    def fake_lookup(env, data, path, *, store=None, allow_lkg=True):
+    def fake_lookup(env, data, path, *, store=None, allow_lkg=True, help_measure=None):
         assert allow_lkg is False
         assert data.sha256 == digest
         return gemini_heartbeat.Admission(data, "b" * 64, "locally_qualified", Path(path), source="subject")
@@ -299,7 +299,7 @@ def test_trusted_provider_runtime_admits_receipt_and_uses_account_home_for_canar
     #    allow_lkg=False and HOME bound to _account_home().
     seen_envs: list[dict[str, str]] = []
 
-    def fake_lookup(env, data, path, *, store=None, allow_lkg=True):
+    def fake_lookup(env, data, path, *, store=None, allow_lkg=True, help_measure=None):
         seen_envs.append(dict(env))
         assert allow_lkg is False
         assert data.sha256 == digest
@@ -309,12 +309,14 @@ def test_trusted_provider_runtime_admits_receipt_and_uses_account_home_for_canar
     runtime_local = agy_canary_evidence._trusted_provider_runtime("gemini")
     assert runtime_local.source == image_path
     assert runtime_local.sha256 == digest
-    assert seen_envs == [{"HOME": str(account)}]
+    assert len(seen_envs) == 1
+    assert seen_envs[0]["HOME"] == str(account)
+    assert seen_envs[0]["PATH"].split(os.pathsep)[0] == str(image_path.parent)
 
     # 3. Any held/LKG substitution returned by lookup is refused fail-closed.
     other_path, _other_digest = _write_script(tmp_path / "older-agy", b"#!/bin/sh\necho old\n")
 
-    def fake_lkg_lookup(env, data, path, *, store=None, allow_lkg=True):
+    def fake_lkg_lookup(env, data, path, *, store=None, allow_lkg=True, help_measure=None):
         data.close()
         older = gemini_heartbeat.VerifiedImage.from_bytes(other_path.read_bytes(), other_path)
         return gemini_heartbeat.Admission(older, "d" * 64, "locally_qualified", other_path, source="lkg")

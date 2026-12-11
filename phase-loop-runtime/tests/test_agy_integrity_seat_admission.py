@@ -76,7 +76,7 @@ def world(tmp_path, monkeypatch):
     _token(home, datetime.now(timezone.utc) + timedelta(hours=1))
     helps = []
 
-    def fake_help(verified, env):
+    def fake_help(verified, env, **kwargs):
         helps.append(verified.sha256)
         return HELP
 
@@ -695,3 +695,198 @@ def test_a_help_refusal_keeps_its_outcome_through_the_brokered_gemini_seat(
         assert code in result.seat_notices
     assert _open_fds() == before
     assert not world.marker.exists()
+
+
+@pytest.mark.parametrize("route", [
+    "launcher", "adapter", "direct", "canary", "canary_probe", "capture", "capture_after_board", "env_none",
+])
+@pytest.mark.parametrize("outcome", ["passed", "failed"])
+def test_exact_subject_qualifies_before_launch(world, monkeypatch, route, outcome):
+    import threading
+
+    from phase_loop_runtime import agy_canary_evidence as canary, launcher
+    from phase_loop_runtime.convergence.adapters import base
+
+    account = world.tmp / "account"
+    account_bin = account / ".local/bin"
+    account_bin.mkdir(parents=True)
+    world.agy.rename(account_bin / "agy")
+    image = account_bin / "agy"
+    monkeypatch.setattr(canary, "_account_home", lambda: account)
+    monkeypatch.setenv("HOME", str(world.home))
+    monkeypatch.setenv("GEMINI_API_KEY", "synthetic-secret")
+    steps = []
+
+    def provenance(digest, **kwargs):
+        assert digest == world.digest and not world.marker.exists()
+        steps.append("provenance")
+        asset = SimpleNamespace(name=HOST.asset, version="9.9.9", digest="sha256:" + "0" * 64)
+        return SimpleNamespace(image_sha256=digest, platform=HOST.name, asset=asset)
+
+    def help_probe(verified, env, **kwargs):
+        assert verified.sha256 == world.digest and not world.marker.exists()
+        assert env["HOME"] == str(account if route in {"canary", "canary_probe", "capture", "capture_after_board"} else world.home)
+        assert "GEMINI_API_KEY" not in env
+        steps.append("help")
+        return HELP
+
+    def qualify(verified, help_bytes, **kwargs):
+        assert verified.sha256 == world.digest and help_bytes == HELP
+        assert not world.marker.exists()
+        steps.append("qualify")
+        return {"status": outcome, "operation": q.OPERATIONS[0], "reason": "qualification_failed"}
+
+    monkeypatch.setattr(prov, "find_provenance", provenance)
+    monkeypatch.setattr(q, "_run_help", help_probe)
+    monkeypatch.setattr(q, "qualify_image", qualify)
+    monkeypatch.setattr(q, "_hold_or_refuse", lambda *a, **k: pytest.fail("seat hold reached"))
+    monkeypatch.setattr(q, "_retain_admitted", lambda *a, **k: pytest.fail("seat retention reached"))
+
+    def run():
+        if route == "launcher":
+            return launcher.launch([str(image)], cwd=world.tmp, env={"HOME": "/ignored"})
+        if route == "adapter":
+            return base.run_bounded_capture(
+                base.CaptureRequest("test", (str(image),), world.tmp, 10, b"", 1024,
+                                    {**world.env, "PATH": "/usr/bin:/bin"}),
+                before_spawn=lambda: None, cancel=threading.Event(),
+            )
+        if route == "direct":
+            return pi.run_provider([str(image)], cwd=world.tmp, executor=True, capture_output=True)
+        if route == "canary":
+            return canary._trusted_provider_runtime("gemini")
+        if route == "canary_probe":
+            def probe_run(argv, **kwargs):
+                assert steps[:3] == ["provenance", "help", "qualify"]
+                steps.append(argv[-1])
+                return SimpleNamespace(stdout="9.9.9", stderr="", returncode=0)
+
+            monkeypatch.setattr(canary.subprocess, "run", probe_run)
+            monkeypatch.setattr(canary, "_validate_private_root",
+                                lambda path: (path, os.open(path, os.O_RDONLY | os.O_DIRECTORY)))
+            return canary.probe_capability(evidence_root=world.tmp)
+        if route in {"capture", "capture_after_board"}:
+            runtime = canary._trusted_agy_runtime()
+            record = canary._agy_runtime_record(runtime, "9.9.9")
+            monkeypatch.setattr(canary, "_require_prepare_authority",
+                                lambda **kw: (None, None, {"agy_runtime": record}))
+            if route == "capture_after_board":
+                board = SimpleNamespace(seats=[SimpleNamespace(harness="gemini")])
+                with monkeypatch.context() as seat:
+                    seat.setattr(pi, "integrated_seat_subject",
+                                 lambda *a, **k: SimpleNamespace(subject_path=image))
+                    seat.setattr(q, "_retain_admitted", lambda *a, **k: None)
+                    def seat_refusal(env, refused, *args, **kwargs):
+                        raise refused.refusal
+
+                    seat.setattr(q, "_hold_or_refuse", seat_refusal)
+                    pi.board_preflight_requalify(board, {"HOME": str(account)})
+            canary.warm_capture_runtime(object())
+            canary._admit_canary_runtime(runtime, lookup_only=True)
+            return runtime
+        with agy_integrity.admitted_command([str(image)], env=None) as (_, descriptors):
+            return os.pread(descriptors[0], len(world.image), 0)
+
+    if outcome == "failed":
+        if route == "adapter":
+            assert run() == base.SpawnRefused("qualification_failed")
+        else:
+            with pytest.raises(agy_integrity.AgyImageUnqualified) as refusal:
+                run()
+            assert refusal.value.reason == "qualification_failed"
+        assert not world.marker.exists()
+        assert image.read_bytes() == world.image
+    else:
+        assert run() is not None
+        assert world.marker.exists() == (route in {"launcher", "adapter", "direct"})
+    expected_steps = ["provenance", "help", "qualify"]
+    if route == "canary_probe" and outcome == "passed":
+        expected_steps += ["--version", "--help"]
+    assert steps == expected_steps
+
+
+@pytest.mark.parametrize("blocked", ["lease", "cancel", "deadline"])
+def test_executor_boundary_refuses_before_qualification(world, monkeypatch, blocked):
+    import threading
+    import time
+
+    monkeypatch.setattr(prov, "find_provenance", lambda *a, **k: pytest.fail("provenance started"))
+    cancel = threading.Event()
+    if blocked == "cancel":
+        cancel.set()
+    deadline = time.monotonic() - 1 if blocked == "deadline" else None
+    with pytest.raises(agy_integrity.AgyImageUnqualified) as refusal:
+        with agy_integrity.admitted_command(
+            [str(world.agy)], lookup_only=blocked == "lease", cancel_event=cancel, deadline=deadline,
+        ):
+            pytest.fail("executor admitted")
+    assert refusal.value.reason == (
+        "qualification_requires_preflight" if blocked == "lease" else "qualification_cancelled"
+    )
+    assert not world.marker.exists()
+
+
+def test_first_use_reserves_nested_window_starts_once(world, monkeypatch):
+    from phase_loop_runtime import seat_window_supply as supply
+
+    events = []
+
+    class Ledger:
+        def reserve(self, item, units):
+            events.append(("reserve", item, units))
+
+        def start(self, item, **kwargs):
+            events.append(("start", item))
+
+        def dispatch(self, item, **kwargs):
+            events.append(("dispatch", item))
+
+    def help_probe(*args, **kwargs):
+        supply.provider_start(["agy"])
+        return HELP
+
+    def qualify(*args, **kwargs):
+        for _ in range(3):
+            supply.provider_start(["agy"])
+        return {"status": "passed"}
+
+    def provenance(digest, **kwargs):
+        asset = SimpleNamespace(name=HOST.asset, version="9.9.9", digest="sha256:" + "0" * 64)
+        return SimpleNamespace(image_sha256=digest, platform=HOST.name, asset=asset)
+
+    monkeypatch.setattr(q, "_run_help", help_probe)
+    monkeypatch.setattr(q, "qualify_image", qualify)
+    monkeypatch.setattr(prov, "find_provenance", provenance)
+    with supply.ledger_scope(Ledger()), supply.item_scope("executor"):
+        with supply.provider_start(["agy"], boundary="run"):
+            agy_integrity.trusted_command([str(world.agy)])
+            with agy_integrity.admitted_command([str(world.agy)], lookup_only=True):
+                supply.provider_start(["agy"])
+    assert events == [
+        ("dispatch", "executor"),
+        ("reserve", "agy_cold_help", 1),
+        ("start", "agy_cold_help"),
+        ("reserve", "agy_first_use", 3),
+        *[("start", "agy_first_use")] * 3,
+    ]
+
+
+def test_lookup_only_admits_qualified_image_with_cold_help(world, monkeypatch):
+    from phase_loop_runtime import seat_window_supply as supply
+
+    _seed(world)
+    q._HELP_MEMO.clear()
+    events = []
+    ledger = SimpleNamespace(reserve=lambda item, units: events.append((item, units)))
+    monkeypatch.setattr(q, "qualify_image", lambda *a, **kw: pytest.fail("qualification under lease"))
+    with supply.ledger_scope(ledger):
+        for _ in range(2):
+            with agy_integrity.admitted_command([str(world.agy)], lookup_only=True) as (_, fds):
+                assert os.pread(fds[0], len(world.image), 0) == world.image
+    assert events == [("agy_cold_help", 1)]
+    assert world.helps == [world.digest]
+
+
+def test_canary_admission_refusal_is_a_public_harness_code():
+    detail = pi._finalize_leg_detail(pi._HarnessCode("agy_image_unqualified"))
+    assert detail == "agy_image_unqualified"

@@ -3042,6 +3042,7 @@ def _launch_with_lease_supervisor(
     review_profile: object | None,
     _codex_usage_observer=None,
     _launch_deadline=None,
+    cancel_event=None,
     run_tmp_dir: Path | None = None,
 ) -> LaunchResult:
     """Run an executor under a subreaping supervisor that retains a live lease."""
@@ -3065,6 +3066,7 @@ def _launch_with_lease_supervisor(
         _supervisor_lease_fd=lease_fd,
         _codex_usage_observer=_codex_usage_observer,
         _launch_deadline=_launch_deadline,
+        cancel_event=cancel_event,
         run_tmp_dir=run_tmp_dir,
     )
     return replace(
@@ -3326,9 +3328,16 @@ def launch(
         apply_run_tmp_env(child_env, effective_run_tmp, include_claude=True)
     # The executor's scratch decision, stamped like every agent-CLI launch's (agent-harness#1147).
     child_env = child_scratch_env(child_env, CHILD_SCRATCH_RELOCATE)
-    if action != "review" and not dry_run:
+    qualification_deadline = None
+    if action != "review" and not dry_run and (lease_authority is None or _native_windows()):
         from .agy_integrity import trusted_command
-        command = trusted_command(command, child_env)
+        qualification_budget = _review_login_wait_deadline_s(timeout_seconds, _launch_deadline)
+        qualification_deadline = (time.monotonic() + qualification_budget
+                                  if qualification_budget is not None else None)
+        command = trusted_command(
+            command, child_env, cancel_event=cancel_event, deadline=qualification_deadline,
+            lookup_only=lease_authority is not None or _supervisor_lease_fd is not None,
+        )
     if caller_run_id:
         child_env["PHASE_LOOP_CALLER_RUN_ID"] = caller_run_id
     if sys.platform == "darwin" and lease_authority is not None and not dry_run:
@@ -3352,7 +3361,7 @@ def launch(
                     lease_authority=lease_authority, _supervisor_lease_fd=_supervisor_lease_fd,
                     action=action, _review_profile=_review_profile,
                     _codex_usage_observer=_codex_usage_observer, _launch_deadline=_launch_deadline,
-                    run_tmp_dir=effective_run_tmp)
+                    cancel_event=cancel_event, run_tmp_dir=effective_run_tmp)
             return replace(result, log_path=None, heartbeat_path=None, terminal_path=None)
         if _supervisor_lease_fd is not None:
             return LaunchResult(
@@ -3386,6 +3395,7 @@ def launch(
             review_profile=_review_profile,
             _codex_usage_observer=_codex_usage_observer,
             _launch_deadline=_launch_deadline,
+            cancel_event=cancel_event,
             run_tmp_dir=effective_run_tmp,
         )
     # #61/#86: an UNOBSERVED (--no-observe) executor child would otherwise fall to
@@ -3463,6 +3473,9 @@ def launch(
         run_kwargs.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if input_value is not None:
             run_kwargs["stdin"] = subprocess.PIPE
+        if action != "review" and command and Path(command[0]).name in {"agy", "gemini"}:
+            run_kwargs.update(agy_lookup_only=True, agy_cancel_event=cancel_event,
+                              agy_deadline=qualification_deadline)
         with panel_invoker.launch_owned(
             command, role=panel_invoker.SeatLaunchRole.EXECUTOR_TRUSTED,
             profile=panel_invoker.SeatProfile(env=child_env), **run_kwargs,
@@ -3522,7 +3535,10 @@ def launch(
                     from . import panel_invoker
                     if action != "review" and panel_invoker.require_grok_admission(command, child_env):
                         command = [panel_invoker._grok_binary_identity(command, child_env)[0], *command[1:]]
-                    popen_command = _lease_supervisor_command(command, _supervisor_lease_fd, exec_status_write)
+                    if action != "review" and Path(command[0]).name not in {"agy", "gemini"}:
+                        popen_command = _lease_supervisor_command(
+                            command, _supervisor_lease_fd, exec_status_write,
+                        )
                     popen_kwargs.update(
                         close_fds=True,
                         pass_fds=(_supervisor_lease_fd, exec_status_write),
@@ -3531,14 +3547,19 @@ def launch(
                 role = panel_invoker.SeatLaunchRole.EXECUTOR_TRUSTED
                 profile = panel_invoker.SeatProfile(env=child_env)
                 supervisor = None
+                if exec_status_write is not None and popen_command is command:
+                    supervisor = lambda owned, fds: _lease_supervisor_command(
+                        owned, _supervisor_lease_fd, exec_status_write,
+                        seat_fds=tuple(fd for fd in fds if fd not in
+                                       (_supervisor_lease_fd, exec_status_write)),
+                    )
                 if action == "review":
                     role = panel_invoker.SeatLaunchRole.PROVIDER_REVIEW
                     profile = _review_profile
-                    if exec_status_write is not None:
-                        popen_command = command
-                        supervisor = lambda owned, fds: _lease_supervisor_command(
-                            owned, _supervisor_lease_fd, exec_status_write, seat_fds=tuple(fds),
-                        )
+                if (role is panel_invoker.SeatLaunchRole.EXECUTOR_TRUSTED and popen_command
+                        and Path(popen_command[0]).name in {"agy", "gemini"}):
+                    popen_kwargs.update(agy_lookup_only=True, agy_cancel_event=cancel_event,
+                                        agy_deadline=qualification_deadline)
                 process = panel_invoker.launch_owned(
                     popen_command, role=role, profile=profile, supervisor=supervisor, **popen_kwargs,
                 )

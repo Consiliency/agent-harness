@@ -365,9 +365,9 @@ class _Scope:
 _SCOPE: contextvars.ContextVar[_Scope | None] = contextvars.ContextVar(
     "seat_window_scope", default=None)
 #: Set while ``run_provider`` holds its reservation, so the ``launch_provider`` it reaches
-#: does not debit the same start twice.
-_BOUNDARY_HELD: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "seat_window_boundary_held", default=False)
+#: does not debit the same start twice. A nested item is a separate start.
+_BOUNDARY_HELD: contextvars.ContextVar[_Scope | None] = contextvars.ContextVar(
+    "seat_window_boundary_held", default=None)
 
 
 def active_ledger() -> WindowLedger | None:
@@ -442,9 +442,10 @@ def provider_start(argv, *, boundary: str = "launch") -> contextlib.AbstractCont
     unit), and a start with no scoped item is refused ``window_unbudgeted_start``.
     Starts that name no provider (trusted helpers, observers) are not provider starts."""
     ledger = _LEDGER.get()
-    if ledger is None or _BOUNDARY_HELD.get() or not _names_provider(argv):
-        return contextlib.nullcontext()
     scope = _SCOPE.get()
+    if (ledger is None or (scope is not None and _BOUNDARY_HELD.get() is scope)
+            or not _names_provider(argv)):
+        return contextlib.nullcontext()
     if scope is None:
         raise WindowRefused("window_unbudgeted_start")
     with scope.lock:
@@ -455,7 +456,7 @@ def provider_start(argv, *, boundary: str = "launch") -> contextlib.AbstractCont
             ledger.dispatch(scope.item, actual=scope.route)
     if boundary != "run":
         return contextlib.nullcontext()
-    token = _BOUNDARY_HELD.set(True)
+    token = _BOUNDARY_HELD.set(scope)
 
     @contextlib.contextmanager
     def _held():

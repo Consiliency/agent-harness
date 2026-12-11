@@ -28,6 +28,7 @@ def static_references(source):
     """Count references, including defaults and partials, by lexical owner."""
     tree = ast.parse(source)
     primitives = {
+        'launcher.launch',
         'subprocess.Popen', 'subprocess.run', 'subprocess.call',
         'subprocess.check_call', 'subprocess.check_output', 'subprocess.getoutput',
         'subprocess.getstatusoutput', '_posixsubprocess.fork_exec',
@@ -57,7 +58,7 @@ def static_references(source):
                 aliases[item.asname or item.name.split('.')[0]] = item.name if item.asname else item.name.split('.')[0]
         elif isinstance(node, ast.ImportFrom):
             for item in node.names:
-                aliases[item.asname or item.name] = (node.module or '') + '.' + item.name
+                aliases[item.asname or item.name] = '.'.join(filter(None, (node.module, item.name)))
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign) and qualified(node.value) in primitives:
             for target in node.targets:

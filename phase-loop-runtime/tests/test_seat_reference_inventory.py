@@ -110,3 +110,64 @@ def test_review_launch_stays_owned_at_each_site(tmp_path,monkeypatch,request):
     finally:pi._terminate_process_group(process)
     assert process.returncode==0,err
     assert json.loads(out)['namespace']!=os.stat('/proc/self/ns/pid').st_ino
+
+
+def test_agy_admission_callers_remain_on_the_classified_boundaries():
+    import ast
+    from collections import Counter
+
+    from phase_loop_runtime import agy_integrity
+
+    root = Path(agy_integrity.__file__).parent
+    actual = Counter()
+
+    class AdmissionCalls(ast.NodeVisitor):
+        def __init__(self, module):
+            self.module = module
+            self.owner = []
+
+        def visit_FunctionDef(self, node):
+            self.owner.append(node.name)
+            self.generic_visit(node)
+            self.owner.pop()
+
+        visit_AsyncFunctionDef = visit_FunctionDef
+
+        def visit_Call(self, node):
+            name = ast.unparse(node.func).split(".")[-1]
+            keywords = {kw.arg: kw.value for kw in node.keywords}
+            receiver = ast.unparse(node.func).removesuffix("." + name)
+            if name in {"admit_seat", "_lookup_subject_without_hold", "admit_exact_subject"}:
+                if getattr(keywords.get("first_use"), "value", None) is not True:
+                    self.record(name)
+            elif name == "lookup" and (self.module == "agy_qualification"
+                                       or receiver == "agy_qualification"):
+                self.record(name)
+            elif name == "check":
+                context = getattr(keywords.get("context"), "value", None)
+                if context in {"executor", "canary"}:
+                    self.record(f"check:{context}")
+            self.generic_visit(node)
+
+        def record(self, name):
+            actual[(self.module, ".".join(self.owner), name)] += 1
+
+    for source in root.rglob("*.py"):
+        module = source.relative_to(root).with_suffix("").as_posix()
+        AdmissionCalls(module).visit(ast.parse(source.read_text()))
+    assert actual == {
+        ("agy_integrity", "_admit_exact_subject", "admit_exact_subject"): 1,
+        ("agy_integrity", "_admitted_for_seat", "admit_seat"): 1,
+        ("agy_integrity", "admit_for_canary", "check:canary"): 1,
+        ("agy_integrity", "admitted_command", "check:executor"): 1,
+        ("agy_integrity", "trusted_command", "check:executor"): 1,
+        ("agy_qualification", "_admit_subject", "lookup"): 1,
+        ("agy_qualification", "admit_exact_subject", "lookup"): 1,
+        ("agy_watch", "renew_login", "admit_seat"): 1,
+        ("gemini_heartbeat", "admit", "admit_seat"): 1,
+    }
+    rows = json.loads((Path(__file__).parent / "data/seat_launch_references.json").read_text())
+    assert {(row["module"], row["route"]) for row in rows if row["primitive"] == "launcher.launch"} == {
+        ("maintenance", "codex-executor"),
+        ("skill_eval_runner", "review-seat"),
+    }
