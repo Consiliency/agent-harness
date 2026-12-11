@@ -285,3 +285,11 @@ boundary and evidence digests, probe count and typed outcome.
 - evidence paths: targeted CI reports and installed-release acceptance records.
 
 The plan PR carries the EC-JAILCORE-4 amendment in the canonical roadmap.
+
+The [TEAMHOST contract](seats-teamhost-contract.md#inputs-pinned-never-outputs-of-this-phase)
+deliberately retains roadmap digest `9d1d149a…` as a frozen input because
+the [AGYROLL roadmap](../specs/phase-plans-agyroll-v1.md#external-inputs)
+pins the contract itself and editing it would cascade into dependent pins.
+The contract's `QualificationKey.projection_digest` text at lines 110–111
+describes the one-time G-A switch-on. The amended EC-JAILCORE-4 supersedes
+that historical rule for the active reusable pass.
