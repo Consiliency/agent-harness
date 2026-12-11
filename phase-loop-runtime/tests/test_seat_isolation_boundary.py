@@ -858,7 +858,9 @@ def test_jail_build_refuses_missing_proxy_digest_and_closes_inputs(monkeypatch, 
             os.fstat(fd)
 
 
-def test_sentinel_pid_is_unique_to_the_current_qualification(tmp_path):
+def test_sentinel_pid_is_unique_to_the_current_qualification(tmp_path, monkeypatch):
+    from phase_loop_runtime import seat_isolation_pass, seat_jail_autoqualify
+
     first = "tests/test_jail_sentinel_first.py::test_hold"
     second = "tests/test_jail_sentinel_second.py::test_hold"
 
@@ -876,5 +878,27 @@ def test_sentinel_pid_is_unique_to_the_current_qualification(tmp_path):
     assert seat_isolation_probe._sentinel_pid(second, tmp_path) == 103
     assert seat_isolation_probe._sentinel_pid(first, tmp_path) == 101
     register(104, second)
-    with pytest.raises(QualificationError, match="ambiguous"):
+    with pytest.raises(TimeoutError, match="ambiguous"):
         seat_isolation_probe._sentinel_pid(second, tmp_path)
+
+    clock = 1000
+    monkeypatch.setattr(seat_jail_autoqualify.time, "time", lambda: clock)
+    monkeypatch.setenv(seat_jail_autoqualify.RETRY_ENV, "10")
+
+    def verify():
+        return boundary_for_launch(profile_for("claude"), variant="tui", projection=None)
+
+    def qualify(live):
+        seat_isolation_probe._sentinel_pid(second, tmp_path)
+        return live, {"result": "pass"}
+
+    with pytest.raises(seat_isolation_pass.BoundaryUnavailable, match="retry_exhausted"):
+        ensure_boundary_pass(verify, qualify=qualify)
+    assert read_pass(verify()) is None
+    assert seat_isolation_pass.cached_boundary_failure(verify()) == "retry_exhausted"
+    (tmp_path / "104" / "cmdline").unlink()
+    with pytest.raises(seat_isolation_pass.BoundaryUnavailable, match="retry_exhausted"):
+        ensure_boundary_pass(verify, qualify=lambda _: pytest.fail("probe during backoff"))
+    clock += 11
+    assert ensure_boundary_pass(verify, qualify=qualify)[0]["result"] == "pass"
+    assert seat_isolation_pass.cached_boundary_failure(verify()) is None

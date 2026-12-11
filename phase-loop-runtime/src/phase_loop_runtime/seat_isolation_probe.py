@@ -88,7 +88,7 @@ def _sentinel_pid(nodeid: str, proc_root: Path = Path("/proc")) -> int:
                     and argv[-2] == marker):
                 matches.append(int(entry.name))
         if len(matches) > 1:
-            raise QualificationError("isolation qualification sentinel PID is ambiguous")
+            raise TimeoutError("isolation qualification sentinel PID is ambiguous")
         if matches:
             return matches[0]
         time.sleep(0.1)
