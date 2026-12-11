@@ -920,7 +920,9 @@ def notice_text(
             fix = (
                 f"missing delegated controllers: {', '.join(sorted(missing))}. "
                 "Add them to the user manager's Delegate= setting in a user@.service "
-                "drop-in, then re-login. Check /etc/consiliency/tooling/seat-resource-caps.json"
+                "drop-in. Run systemctl daemon-reload, then restart the user manager "
+                "(log out of every session, or reboot). "
+                "Check /etc/consiliency/tooling/seat-resource-caps.json"
             )
             return what, why, fix
     return NOTICES[code]

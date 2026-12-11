@@ -228,7 +228,9 @@ def test_resource_caps_notice_names_missing_manager_delegation(monkeypatch, tmp_
     assert notice.fix == (
         "missing delegated controllers: io, pids. "
         "Add them to the user manager's Delegate= setting in a user@.service "
-        "drop-in, then re-login. Check /etc/consiliency/tooling/seat-resource-caps.json"
+        "drop-in. Run systemctl daemon-reload, then restart the user manager "
+        "(log out of every session, or reboot). "
+        "Check /etc/consiliency/tooling/seat-resource-caps.json"
     )
 
     (manager / "cgroup.controllers").write_text("cpu io memory pids")
@@ -238,7 +240,13 @@ def test_resource_caps_notice_names_missing_manager_delegation(monkeypatch, tmp_
     notice = seat_jail.render_notice(caps.CODE, "claude:a")
     assert notice.fix == seat_jail.NOTICES[caps.CODE][2]
 
-    (manager / "cgroup.controllers").unlink()
+    controllers = manager / "cgroup.controllers"
+    controllers.write_bytes(b"\xff")
+    assert seat_jail.render_notice(caps.CODE, "claude:a").fix == notice.fix
+    controllers.unlink()
+    assert seat_jail.render_notice(caps.CODE, "claude:a").fix == notice.fix
+    controllers.write_text("cpu memory pids")
+    (root / "cgroup.controllers").unlink()
     assert seat_jail.render_notice(caps.CODE, "claude:a").fix == notice.fix
 
 
@@ -908,6 +916,7 @@ def test_code_is_terminal_ordinary_and_every_profile_carries_caps_last():
 
 
 def test_caps_refusal_path_enters_the_real_resolver_and_no_later_rung(monkeypatch):
+    monkeypatch.setattr(caps, "missing_delegated_controllers", lambda: None)
     profile = replace(
         seat_profiles.profile_for("gemini"),
         credential_present=lambda: True,
