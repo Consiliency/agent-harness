@@ -18,6 +18,25 @@ publication. The qualification host installs the released
 `phase-loop-runtime[agy-watch]`, since the job signs its App token with the extra's
 `cryptography`.
 
+## 0.7.62 release preparation
+
+Expected unpublished artifacts are `phase_loop_runtime-0.7.62-py3-none-any.whl`
+and `phase_loop_runtime-0.7.62.tar.gz`. The runtime requires Python 3.12 or newer.
+The lock is unchanged apart from the package version.
+
+Changes since `v0.7.61`:
+
+- Consiliency/agent-harness#2618 composes one source-grounded advisor-board reviewer for tests-only and docs-only landings.
+- Consiliency/agent-harness#2620 defaults Gemini execute and repair launches and the implementer class to Neon High.
+- Consiliency/agent-harness#2623 keys host-local seat isolation qualification by verified boundary layout.
+- Consiliency/agent-harness#2626 qualifies owned seat jail boundaries on first use and reuses evidence across equivalent runtime releases.
+- Consiliency/agent-harness#2628 consolidates redundant tests, shares strict JSON test vectors, and expands OpenShell C10 coverage.
+- Consiliency/agent-harness#2631 qualifies newly installed agy images on first executor and canary use.
+- Consiliency/agent-harness#2632 admits explicit Gemini Carbon review seats under validator v1.
+- Consiliency/agent-harness#2634 keeps Gemini heartbeat reviews bound to the image admitted during board preflight.
+
+The qualification-input comparison against `v0.7.61` was not run.
+
 ## 0.7.61 release preparation
 
 Expected unpublished artifacts are `phase_loop_runtime-0.7.61-py3-none-any.whl`
