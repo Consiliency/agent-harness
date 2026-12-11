@@ -425,7 +425,7 @@ def _run_probe_in_jail(leg, base: Path, config: dict, provider: Path | None, mut
     """The probe, as the seat, in the production jail on the D8 chain."""
     import contextlib
     from . import panel_invoker as pi
-    from .seat_isolation_probe import _probe_network
+    from .seat_isolation_probe import _BOUNDARY_PROBE, _probe_budget, _probe_network, D8_PROBE_S
 
     review = base / "seat" / "review"
     tree = review / seat_jail.HOST_TREE_DIRNAME
@@ -515,7 +515,9 @@ def _run_probe_in_jail(leg, base: Path, config: dict, provider: Path | None, mut
                     prefix = pi._compose_seat_jail_prefix(jail)
                     done = subprocess.run(
                         [*prefix, "/usr/bin/python3", "-I", "-c", _PROBE_SOURCE, json.dumps(config)],
-                        capture_output=True, text=True, timeout=600, pass_fds=jail.pass_fds,
+                        capture_output=True, text=True,
+                        timeout=_probe_budget(D8_PROBE_S if _BOUNDARY_PROBE.get() is not None else 600),
+                        pass_fds=jail.pass_fds,
                         env=pi._jail_launch_env(), stdin=subprocess.DEVNULL)
                 finally:
                     seat_jail.close_jail_fds(jail)
@@ -531,6 +533,8 @@ def _run_probe_in_jail(leg, base: Path, config: dict, provider: Path | None, mut
         if grok is not None:
             grok.remove_staged(seat_dir)
     if done.returncode != 0:
+        if _BOUNDARY_PROBE.get() is not None:
+            raise OSError("isolation qualification probe exited without a verdict")
         raise QualificationError(f"probe failed to run: {done.stderr[-400:]}")
     return json.loads(done.stdout.strip().splitlines()[-1])
 

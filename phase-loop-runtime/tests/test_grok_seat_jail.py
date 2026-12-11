@@ -199,9 +199,9 @@ def test_the_route_passes_l6_only_with_all_five_conditions(leg, monkeypatch):
     monkeypatch.setattr(panel_invoker, "_resolved_jail_subject", lambda name, env: (
         SimpleNamespace(subject_path=Path(STAND_IN), source="standalone"), None))
     monkeypatch.setattr(gjs, "resolve_subject", _REAL_RESOLVE)
-    from phase_loop_runtime import seat_route
+    from test_seat_route import _admitted_projection
 
-    monkeypatch.setattr(seat_route, "_projection_for_launch", lambda profile, env: None)
+    _admitted_projection(monkeypatch)
     assert gjs.precondition_code() is None
     decision, _refusal = _resolve(monkeypatch, {"PATH": "/usr/bin:/bin"})
     assert all(step.step != "L6" for step in decision.steps), decision.steps
@@ -499,7 +499,8 @@ def _live_seat(tmp_path, monkeypatch, *, proxy=None):
         ca = tmp_path / "ca.pem"
         ca.write_bytes(b"stand-in certificate\n")
         proxy = SimpleNamespace(ca_cert=ca, proxy_url="http://127.0.0.1:3128",
-                                private_proxy_token=b"fixture")
+                                private_proxy_token=b"fixture",
+                                allowlist_digest=pi._seat_egress_proxy.allowlist_ref("grok-review").content_digest)
     return review, staged, token, proxy
 
 

@@ -44,6 +44,23 @@ PREFIX = "grok_seat_"
 # `sandbox_placement_at_capacity`, `sandbox_placement_workload_unsupported`,
 # `sandbox_placement_operation_timeout`, and `seat_placement_waiting` — text only; codes
 # and classes unchanged).
+BOUNDARY_QUALIFICATION_CODES = frozenset({
+    "seat_jail_qualification_timeout",
+    "seat_jail_qualification_deadline_insufficient",
+    "seat_jail_qualification_retry_exhausted",
+    "seat_jail_qualification_prerequisite_missing",
+    "seat_jail_qualification_falsifiers_failed",
+    "seat_jail_qualification_store_unsafe",
+    "seat_jail_qualification_private_dir_unsafe",
+    "seat_jail_qualification_sandbox_refused",
+    "seat_jail_qualification_uid_switch_denied",
+    "seat_jail_qualification_binding_changed",
+    "seat_jail_qualification_error",
+    "boundary_projection_invalid",
+    "boundary_egress_unavailable",
+    "boundary_probe_source_unavailable",
+})
+
 BASE_NOTICES = (116, "65e7f04281df373afc0ac16645e688882024a351543a114e8ba1048a5eb8c7c8")
 BASE_OD10_CLASSES = (140, "480be40e425717ff8c5a0698093290da67908c93c782e7737cdac0b91b1f084e")
 
@@ -149,15 +166,16 @@ def test_descend_and_capacity_sets_keep_their_literal_values():
 
 def test_existing_notice_rows_are_byte_identical():
     base = {code: list(row) for code, row in seat_jail.NOTICES.items()
-            if not code.startswith(PREFIX) and code in seat_jail.NOTICE_CODES}
+            if not code.startswith(PREFIX) and code in seat_jail.NOTICE_CODES
+            and code not in BOUNDARY_QUALIFICATION_CODES}
     assert (len(base), _digest(base)) == BASE_NOTICES
 
 
 def test_existing_od10_classes_are_unchanged_and_the_grok_entries_are_the_only_additions():
     base = {code: cls for code, cls in contract.OD10_CLASSES.items()
-            if not code.startswith(PREFIX)}
+            if not code.startswith(PREFIX) and code not in BOUNDARY_QUALIFICATION_CODES}
     assert (len(base), _digest(base)) == BASE_OD10_CLASSES
-    assert set(contract.OD10_CLASSES) - set(base) == set(GROK_CODES)
+    assert set(contract.OD10_CLASSES) - set(base) == set(GROK_CODES) | BOUNDARY_QUALIFICATION_CODES
     assert not contract._SECURITY_CODES & contract._ORDINARY_CODES
     contract._validate_contract()
 

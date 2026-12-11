@@ -71,7 +71,8 @@ def prepare(tmp_path, monkeypatch, *, expiry=None):
     ca = tmp_path / "ca.pem"
     ca.write_bytes(b"certificate")
     proxy = SimpleNamespace(ca_cert=ca, proxy_url="http://127.0.0.1:3128",
-                            private_proxy_token=b"synthetic-proxy-password")
+                            private_proxy_token=b"synthetic-proxy-password",
+                            allowlist_digest=pi._seat_egress_proxy.allowlist_ref("codex").content_digest)
     authorization = SimpleNamespace(staged_tree_sha256=digest)
     seat = pi._prepare_jailed_codex(review, tmp_path / "seat", authorization, 1, 1,
                                    ("bundle", "instructions"), proxy,

@@ -518,6 +518,19 @@ def _install_firstseat_supplier_double(monkeypatch):
     """Install only lane A's frozen constructors and observation verbs."""
     from phase_loop_runtime import seat_jail_qualification as qualification
 
+    from phase_loop_runtime import panel_invoker as pi, seat_jail, seat_window
+
+    monkeypatch.setattr(seat_window, "_window_isolation_unavailable", lambda profile: None)
+
+    real_boundary = pi._jail_boundary
+
+    def boundary(jail):
+        if isinstance(jail, seat_jail.SeatJail):
+            return real_boundary(jail)
+        return getattr(jail, "qualification_key", _window_fixture_key())
+
+    monkeypatch.setattr(pi, "_jail_boundary", boundary)
+
     @dataclass(frozen=True, slots=True, kw_only=True)
     class JailedStep:
         exit_code: int | None
@@ -602,15 +615,13 @@ def _install_firstseat_supplier_double(monkeypatch):
 
 
 def _window_fixture_key(profile_digest="f" * 64, allowlist_digest="b" * 64):
-    from phase_loop_runtime.seat_route_contract import QualificationKey
-
-    return QualificationKey(
-        profile_digest=profile_digest,
-        allowlist_digest=allowlist_digest,
-        falsifier_layout="1" * 64,
+    return SimpleNamespace(
+        boundary=SimpleNamespace(
+            leg="gemini", profile_digest=profile_digest,
+            allowlist_id="gemini", allowlist_digest=allowlist_digest,
+            digest=profile_digest,
+        ),
         projection_digest=None,
-        variant=None,
-        host_identity="2" * 64,
     )
 
 
@@ -642,7 +653,8 @@ def _window_session(events, *, delivered=b'{"token":{"access_token":"fixture","e
         delivered_credential=Path("/host/seat/gemini-config/antigravity-cli/antigravity-oauth-token"),
     )
     return Session(
-        seat=seat, proxy=SimpleNamespace(allowlist_sha256="b" * 64),
+        seat=seat, proxy=SimpleNamespace(allowlist_sha256="b" * 64, allowlist_id="gemini",
+                                          allowlist_digest="b" * 64),
         prefix=("ns",), paths=paths,
         authorization=SimpleNamespace(staged_tree_sha256="c" * 64),
         quiescence_latch=SimpleNamespace(is_quiescent=lambda: True),
@@ -978,7 +990,7 @@ def test_seats_firstseat_exec_record_window_jailed_run_exact_env(monkeypatch):
         return SimpleNamespace(returncode=7, stdout="x" * 70000, stderr="")
 
     monkeypatch.setattr(pi, "_run_leg_with_liveness", run)
-    done = pi._WindowJailedRun(session.seat, session.quiescence_latch)(
+    done = pi._WindowJailedRun(session.seat, session.quiescence_latch, session.qualification_key)(
         ["/usr/bin/fixture", "arg"], env={"PATH": "/usr/bin", "MARK": "ok"},
         use_proxy=True, timeout_s=4.0,
     )
@@ -1018,7 +1030,7 @@ def test_seats_firstseat_exec_record_window_jailed_run_bad_env_fails_closed(
     monkeypatch.setattr(
         pi, "_run_leg_with_liveness", lambda *a, **k: pytest.fail("launched"),
     )
-    done = pi._WindowJailedRun(session.seat, session.quiescence_latch)(
+    done = pi._WindowJailedRun(session.seat, session.quiescence_latch, session.qualification_key)(
         ["/usr/bin/fixture"], env=bad_env, use_proxy=False, timeout_s=4.0,
     )
     assert done == qualification.JailedStep(exit_code=None, timed_out=False, stdout=b"")
@@ -1143,6 +1155,8 @@ def test_seats_firstseat_exec_record_window_launch_uses_fresh_seat_directory(
     class Proxy:
         socket: str
         allowlist_sha256: str
+        allowlist_id: str = "gemini"
+        allowlist_digest: str = "b" * 64
 
     @dataclass
     class Seat:
@@ -1216,14 +1230,14 @@ def test_seats_firstseat_exec_record_window_launch_uses_fresh_seat_directory(
     monkeypatch.setattr(pi._review_stage, "stage_review_tree", stage_review_tree)
     monkeypatch.setattr(pi._review_stage, "staged_source_commit", staged_source_commit)
     monkeypatch.setattr(pi._review_stage, "remove_review_stage", lambda path: None)
-    monkeypatch.setattr(pi._seat_uid, "subordinate_range", lambda path: (1, 2))
+    monkeypatch.setattr(pi._seat_uid, "subordinate_range", lambda path, uid=None: (1, 2))
     monkeypatch.setattr(pi._seat_uid, "seat_id_count", lambda uids, gids: 1)
     monkeypatch.setattr(pi._seat_uid, "lease_seat_id", lease_seat_id)
     monkeypatch.setattr(pi._seat_uid, "holder_pid_from_prefix", lambda prefix: 71)
     monkeypatch.setattr(pi._seat_egress_proxy, "start_private_gemini_proxy", start_proxy)
     monkeypatch.setattr(pi._sandbox_egress, "isolated_network", isolated_network)
     monkeypatch.setattr(pi, "_prepare_jailed_gemini", prepare_gemini)
-    monkeypatch.setattr(pi, "_cleanup_jailed_seat", lambda seat: None)
+    monkeypatch.setattr(pi, "_cleanup_jailed_seat", lambda seat, **_: None)
 
     spec = pi.WindowLaunchSpec(
         kind=kind,
@@ -1424,7 +1438,7 @@ def test_seats_firstseat_exec_record_window_board_uses_fresh_gemini_seat(
     monkeypatch.setattr(pi, "_record_sandbox_facts", lambda *a, **k: None)
     monkeypatch.setattr(pi._advisor_board_backing, "_revalidate_staged_tree", lambda *a, **k: None)
     monkeypatch.setattr(pi, "revalidate_review_isolation_authorization", lambda *a, **k: None)
-    monkeypatch.setattr(pi._seat_uid, "subordinate_range", lambda path: (1, 2))
+    monkeypatch.setattr(pi._seat_uid, "subordinate_range", lambda path, uid=None: (1, 2))
     monkeypatch.setattr(pi._seat_uid, "seat_id_count", lambda uids, gids: 1)
     monkeypatch.setattr(pi._seat_uid, "lease_seat_id", lease_seat_id)
     monkeypatch.setattr(pi._seat_uid, "holder_pid_from_prefix", lambda prefix: 71)
@@ -1729,24 +1743,23 @@ def test_seats_firstseat_exec_record_window_help_and_plugin(tmp_path, monkeypatc
     ("codex", "tree_control"),
     ("codex", "expired_copy"),
 ])
-def test_window_control_launch_admitted_with_only_v2_qualification_key_pass(
+def test_window_control_launch_reuses_a_boundary_pass(
     tmp_path, monkeypatch, leg, kind,
 ):
-    """agent-harness#2111: a window control launch whose host pass store has ONLY a v2
-    QualificationKey pass (no bare profile-digest pass) carries that route key onto both
-    its jail and probe jail, uses the started proxy's allowlist_digest, and gives every
-    invocation (both watch sentinels, provider launch, and bracket step) fresh offset-0
-    launch descriptors so real _require_qualified_jail / installed_filter_sha256 admits all."""
+    """Every control invocation reuses the pass and has fresh launch descriptors."""
     import os
     from phase_loop_runtime import (
         panel_invoker as pi,
         seat_egress_proxy,
         seat_jail,
-        seat_jail_qualification,
+        seat_isolation_pass,
+        seat_isolation_probe,
         seat_profiles,
-        seat_qualification_key,
+        seat_window,
         seat_window_supply,
     )
+
+    monkeypatch.setattr(seat_window, "_window_isolation_unavailable", lambda profile: None)
 
     state_root = tmp_path / "state"
     state_root.mkdir(mode=0o700)
@@ -1758,20 +1771,11 @@ def test_window_control_launch_admitted_with_only_v2_qualification_key_pass(
     profile = seat_profiles.profile_for(leg)
     assert profile is not None
     captured_allowlist_digest = seat_egress_proxy.allowlist_ref(profile.allowlist_id).content_digest
-    expected_key = seat_qualification_key.key_for_launch(
-        profile,
-        variant=None,
-        allowlist_digest=captured_allowlist_digest,
-        projection=None,
+    monkeypatch.setattr(pi._sandbox_egress, "egress_required", lambda: True)
+    monkeypatch.setattr(
+        seat_isolation_probe, "qualify_boundary",
+        lambda *_a, **_k: pytest.fail("window launched a second qualification probe"),
     )
-    seat_jail_qualification._record_pass({
-        "result": "pass",
-        "profile_digest": expected_key.profile_digest,
-        "host_identity": expected_key.host_identity,
-        "falsifier_layout": expected_key.falsifier_layout,
-    }, expected_key)
-    # Bare profile-digest pass lookup cannot match a v2-only pass store.
-    assert seat_jail.pass_record_verdict(expected_key.profile_digest)[0] is False
 
     commit = "d" * 40
     repo = tmp_path / "repo"
@@ -1825,7 +1829,7 @@ def test_window_control_launch_admitted_with_only_v2_qualification_key_pass(
     monkeypatch.setattr(pi._review_stage, "stage_review_tree", stage)
     monkeypatch.setattr(pi._review_stage, "staged_source_commit", lambda tree: commit)
     monkeypatch.setattr(pi._review_stage, "remove_review_stage", lambda base: None)
-    monkeypatch.setattr(pi._seat_uid, "subordinate_range", lambda path: (1, 2))
+    monkeypatch.setattr(pi._seat_uid, "subordinate_range", lambda path, uid=None: (1, 2))
     monkeypatch.setattr(pi._seat_uid, "seat_id_count", lambda u, g: 1)
     monkeypatch.setattr(pi._seat_uid, "lease_seat_id", lambda n: contextmanager(lambda: (yield 2))())
     monkeypatch.setattr(pi._seat_uid, "holder_pid_from_prefix", lambda prefix: 71)
@@ -1861,7 +1865,12 @@ def test_window_control_launch_admitted_with_only_v2_qualification_key_pass(
         elif standalone_runtime is not None:
             kwargs["standalone_runtime"] = standalone_runtime
         jail = pi._build_jail_with_owned_inputs(
-            leg, subdir, provider_bin, artifact=b"bundle", instructions=b"instr", **kwargs,
+            leg, subdir, provider_bin, artifact=b"bundle", instructions=b"instr",
+            isolation_proxy=make_proxy(), **kwargs,
+        )
+        seat_isolation_pass.ensure_boundary_pass(
+            lambda: pi._jail_boundary(jail),
+            qualify=lambda live: (live, {"result": "pass"}),
         )
         built_jails.append(jail)
         return jail
@@ -1972,10 +1981,7 @@ def test_window_control_launch_admitted_with_only_v2_qualification_key_pass(
     admitted: list[tuple[int, int]] = []
 
     def gated_run(command, *, seat_jail: seat_jail.SeatJail, probe_jail: seat_jail.SeatJail, **kwargs):
-        assert seat_jail.qualification_key == expected_key
-        assert probe_jail.qualification_key == expected_key
-        # Exercise the REAL _require_qualified_jail -> actual_profile_digest ->
-        # installed_filter_sha256 (offset == 0 check) against the v2-only pass store.
+        assert pi._jail_boundary(seat_jail) == pi._jail_boundary(probe_jail)
         pi._require_qualified_jail(seat_jail)
         pi._require_qualified_jail(probe_jail)
         # Simulate bwrap reading both inherited seccomp memfds to EOF (advancing offsets).
@@ -2012,7 +2018,7 @@ def test_window_control_launch_admitted_with_only_v2_qualification_key_pass(
 
 
 @pytest.mark.parametrize("tamper,expected_code", [
-    ("missing", "seat_sandbox_refused:jail_unqualified"),
+    ("missing", "seat_sandbox_refused:identity"),
     ("other_session_key", "seat_sandbox_refused:identity"),
     ("probe_missing", "seat_sandbox_refused:identity"),
     ("probe_other", "seat_sandbox_refused:identity"),
@@ -2116,8 +2122,9 @@ def test_window_route_qualification_key_uses_started_proxy_allowlist_digest(monk
         process=SimpleNamespace(),
         allowlist_id="gemini", allowlist_digest="e" * 64, allowlist_sha256="0" * 64,
     )
+    monkeypatch.setattr(pi, "_jail_boundary", lambda jail: _window_fixture_key(allowlist_digest="e" * 64))
     key = pi._window_route_qualification_key("gemini", seat, proxy=proxy)
-    assert key.allowlist_digest == "e" * 64
+    assert key.boundary.allowlist_digest == "e" * 64
 
     wrong_proxy = seat_egress_proxy.SeatEgressProxy(
         socket="sock", proxy_url=seat_egress_proxy.GEMINI_PROXY_URL,
@@ -2159,7 +2166,7 @@ def test_open_window_launch_cleans_up_seat_when_qualification_key_unavailable(
     monkeypatch.setattr(pi._review_stage, "stage_review_tree", stage)
     monkeypatch.setattr(pi._review_stage, "staged_source_commit", lambda tree: commit)
     monkeypatch.setattr(pi._review_stage, "remove_review_stage", lambda base: None)
-    monkeypatch.setattr(pi._seat_uid, "subordinate_range", lambda path: (1, 2))
+    monkeypatch.setattr(pi._seat_uid, "subordinate_range", lambda path, uid=None: (1, 2))
     monkeypatch.setattr(pi._seat_uid, "seat_id_count", lambda u, g: 1)
     monkeypatch.setattr(pi._seat_uid, "lease_seat_id", lambda n: contextmanager(lambda: (yield 2))())
     monkeypatch.setattr(pi._seat_uid, "holder_pid_from_prefix", lambda prefix: 71)
@@ -2178,7 +2185,11 @@ def test_open_window_launch_cleans_up_seat_when_qualification_key_unavailable(
         pi, "_cleanup_jailed_seat",
         lambda seat, *, primary=None: cleaned.append((seat, primary)),
     )
-    monkeypatch.setattr(seat_jail, "host_identity", lambda: None)
+    def unavailable(jail):
+        assert jail is seat_obj.jail
+        raise seat_jail.SeatSandboxRefused("boundary_probe_source_unavailable")
+
+    monkeypatch.setattr(pi, "_jail_boundary", unavailable)
 
     spec = pi.WindowLaunchSpec(
         kind="measured",
@@ -2191,7 +2202,7 @@ def test_open_window_launch_cleans_up_seat_when_qualification_key_unavailable(
     with pytest.raises(seat_jail.SeatSandboxRefused) as exc:
         with pi._open_window_launch(spec):
             pass
-    assert exc.value.code == "seat_sandbox_refused:jail_unqualified"
+    assert exc.value.code == "boundary_probe_source_unavailable"
     assert cleaned == [(seat_obj, exc.value)]
 
 
@@ -2268,7 +2279,7 @@ def test_open_window_launch_preserves_qualification_refusal_when_teardown_fails(
     monkeypatch.setattr(pi._review_stage, "stage_review_tree", stage)
     monkeypatch.setattr(pi._review_stage, "staged_source_commit", lambda tree: commit)
     monkeypatch.setattr(pi._review_stage, "remove_review_stage", lambda base: None)
-    monkeypatch.setattr(pi._seat_uid, "subordinate_range", lambda path: (1, 2))
+    monkeypatch.setattr(pi._seat_uid, "subordinate_range", lambda path, uid=None: (1, 2))
     monkeypatch.setattr(pi._seat_uid, "seat_id_count", lambda u, g: 1)
     monkeypatch.setattr(pi._seat_uid, "lease_seat_id", lambda n: contextmanager(lambda: (yield 2))())
     monkeypatch.setattr(pi._seat_uid, "holder_pid_from_prefix", lambda prefix: 71)
@@ -2297,7 +2308,11 @@ def test_open_window_launch_preserves_qualification_refusal_when_teardown_fails(
         )
     else:
         monkeypatch.setattr(pi, "_cleanup_jailed_seat", lambda seat, *, primary=None: None)
-    monkeypatch.setattr(seat_jail, "host_identity", lambda: None)
+    def unavailable(jail):
+        assert jail is seat_obj.jail
+        raise seat_jail.SeatSandboxRefused("boundary_probe_source_unavailable")
+
+    monkeypatch.setattr(pi, "_jail_boundary", unavailable)
 
     spec = pi.WindowLaunchSpec(
         kind="measured",
@@ -2310,7 +2325,7 @@ def test_open_window_launch_preserves_qualification_refusal_when_teardown_fails(
     with pytest.raises(seat_jail.SeatSandboxRefused) as exc:
         with pi._open_window_launch(spec):
             pass
-    assert exc.value.code == "seat_sandbox_refused:jail_unqualified"
+    assert exc.value.code == "boundary_probe_source_unavailable"
     assert any(expected_note in note for note in getattr(exc.value, "__notes__", ()))
 
 

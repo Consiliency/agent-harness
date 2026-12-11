@@ -1,0 +1,29 @@
+# Seat isolation first use
+
+Lane 2 jail work for Consiliency/agent-harness#2622.
+
+| Entry point | Disposition |
+| --- | --- |
+| Local route resolution (`seat_route.resolve`) | Runs preflight after policy, host, credential, egress and executable admission. The admitted projection remains open through first use. The existing route ladder controls degradation and capacity offload. |
+| Board and panel dispatch (`panel_invoker._seat_route_for_spawn`) | Uses the local resolver for local route selection. Before the common jailed spawn, the concrete jail re-derives the boundary using its held admission and verifies both boundary and exact projection. |
+| Direct and non-board local jail dispatch | The common jailed spawn checks the concrete jail and uses the same preflight. Provider-executor routes outside the seat jail keep their separate admission. |
+| Seat-window controls and board measurements | Window qualification runs first use before leasing a seat ID. Controls also reach the common jailed spawn. Board measurements attest the boundary from their jail. R8 checks the boundary on the designated host and keeps the exact projection and runtime digests as provenance. |
+| Resumed or refreshed jailed seats, including Claude login proof | The common spawn checks each concrete jail. A refreshed subject is admitted and can reuse an equivalent isolation boundary. |
+| `panel_invoker._legacy_seat_route_for_spawn` | Default dispatch uses the production route. The legacy pass seam remains available to explicit injected callers. |
+| Codex and Grok key builders in `seat_jail_qualification.qualify` | Explicit historical receipt paths still construct their legacy keys. The boundary driver in `seat_isolation_probe` supplies the held projection to the D8 launcher and records boundary evidence. |
+| `seat_admission` doctor and seat-window status | Re-derive the boundary to read the corresponding pass. Inventory does not start first use. Offline doctor reports measurements it cannot establish. |
+| `phase-loop seat-sandbox qualify` | Uses the same preflight and prints the boundary, projection and evidence digests. |
+| Grok tool-surface measurement | Qualifies before leasing a seat ID, then checks the pass for the prepared jail at L8. The final spawn checks the held boundary again. |
+| Qualification probe child | Uses the canonical-jail and projection checks directly inside the reducer. It does not call the production pass gate. |
+| `agy_integrity.trusted_command` | Executor image verification outside the seat jail. The agy image gate, refresh integration and board preflight fold remain in Lane 2 and are coordinated separately from Consiliency/agent-harness#2624. |
+
+The store is `$XDG_STATE_HOME/phase-loop/seat-isolation-passes` with the usual
+fallback under the user's home directory. Each boundary has its own lock, pass
+and failure record. The pass references the complete evidence by its digest.
+Lock contention returns a timeout without changing the cached failure.
+A transient probe failure suppresses another attempt for up to five minutes.
+A deterministic refusal remains cached for the same boundary.
+After fixing the cause, use `phase-loop seat-sandbox qualify --leg LEG --force`
+to retry under the boundary lock. Legacy v2 receipts remain available to
+historical readers. Without retained proof of the full exercised boundary and
+probe contract, first use measures the boundary.

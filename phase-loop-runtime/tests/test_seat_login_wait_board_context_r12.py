@@ -24,7 +24,6 @@ import pytest
 
 from phase_loop_runtime import panel_invoker as pi
 from phase_loop_runtime import seat_credentials as sc
-from phase_loop_runtime import seat_jail_autoqualify as aq
 from phase_loop_runtime.advisor_board.fixtures import DEFAULT_SEATS
 from phase_loop_runtime.advisor_board.matrix import default_matrix
 from phase_loop_runtime.advisor_board.schema import Board
@@ -46,7 +45,6 @@ def test_login_wait_preserves_board_context(monkeypatch, tmp_path, case):
     monkeypatch.setattr(pi, "_under_claude_code", lambda *a: False)
     monkeypatch.setattr(pi, "_claude_code_support_status", lambda *a, **k: (True, "supported"))
     _route_claude_jailed(monkeypatch)
-    monkeypatch.setattr(aq, "ensure_qualified", lambda *a, **k: aq.Outcome(aq.QUALIFIED))
     claude = next(s for s in DEFAULT_SEATS if s.harness == "claude")
     board = Board(name="claude-only", purpose="premerge-review", seats=(claude,))
     if case == "pointer_timeout":
@@ -160,7 +158,6 @@ def test_the_board_pointer_preflight_uses_the_legs_timeout(monkeypatch, tmp_path
     monkeypatch.setattr(pi, "_under_claude_code", lambda *a: False)
     monkeypatch.setattr(pi, "_claude_code_support_status", lambda *a, **k: (True, "supported"))
     _route_claude_jailed(monkeypatch)
-    monkeypatch.setattr(aq, "ensure_qualified", lambda *a, **k: aq.Outcome(aq.QUALIFIED))
     claude = next(s for s in DEFAULT_SEATS if s.harness == "claude")
     board = Board(name="claude-only", purpose="premerge-review", seats=(claude,))
     captured = {}

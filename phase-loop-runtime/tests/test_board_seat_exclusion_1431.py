@@ -568,24 +568,44 @@ def test_grounded_tier_uses_only_the_selected_seat(monkeypatch, tmp_path, capsys
     assert json.loads(capsys.readouterr().out)["legs"][0]["text"] == review
 
 
-@pytest.mark.parametrize(("age_s", "selected"), [(10, "codex"), (70, "claude")])
-def test_grounded_composition_honors_qualification_retry_window(monkeypatch, tmp_path, capsys, age_s, selected):
+@pytest.mark.parametrize(("age_s", "legacy", "warm", "selected"), [
+    (10, False, False, "codex"),
+    (70, False, False, "claude"),
+    (10, True, False, "claude"),
+    (10, False, True, "claude"),
+])
+def test_grounded_composition_reads_boundary_retry_window(
+    monkeypatch, tmp_path, capsys, age_s, legacy, warm, selected,
+):
     import time
-    from phase_loop_runtime import seat_jail, seat_jail_autoqualify, seat_profiles, seat_route
-    from phase_loop_runtime.seat_qualification_key import key_for_launch
+    from phase_loop_runtime import seat_isolation_pass, seat_jail_autoqualify, seat_profiles, seat_route
+    from phase_loop_runtime.seat_isolation_boundary import boundary_for_launch
     from phase_loop_runtime.seat_route_contract import key_digest
 
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     monkeypatch.setenv(seat_jail_autoqualify.RETRY_ENV, "60")
-    monkeypatch.setattr(seat_route, "_projection_for_launch", lambda *_args: None)
-    monkeypatch.setattr(seat_route, "_allowlist_digest_for_launch", lambda _profile: None)
-    monkeypatch.setattr(seat_jail, "pass_record_verdict", lambda _key: (False, "no_record"))
-    profile = seat_profiles.profile_for("claude")
-    variant = profile.variant({})[0]
-    key = key_for_launch(profile, variant=variant, allowlist_digest=None, projection=None)
     monkeypatch.delenv("PHASE_LOOP_PANEL_CLAUDE_ROUTE", raising=False)
-    seat_jail_autoqualify._record_failure(key_digest(key), "falsifiers_failed", time.time() - age_s)
-    assert (seat_jail_autoqualify.failure_dir() / f"{key_digest(key)}.json").is_file()
+
+    def admitted(profile, env, *, boundary_variant):
+        if profile.leg != "claude":
+            raise FileNotFoundError(profile.leg)
+        return boundary_for_launch(profile, variant=boundary_variant, projection=None)
+
+    monkeypatch.setattr(seat_route, "_projection_for_launch", admitted)
+    profile = seat_profiles.profile_for("claude")
+    live = admitted(profile, {}, boundary_variant=profile.variant({})[0])
+    store = seat_isolation_pass._store()
+    seat_isolation_pass.ensure_boundary_pass(
+        lambda: live, qualify=lambda binding: (binding, {"result": "pass"}),
+    )
+    if not warm:
+        (store / f"{live.boundary.digest}.json").unlink()
+    if legacy:
+        seat_jail_autoqualify._record_failure(key_digest(live.legacy_key()), "error", time.time() - age_s)
+    else:
+        seat_jail_autoqualify._record_failure(
+            live.boundary.digest, "error", time.time() - age_s, store=store,
+        )
 
     rc, invoked, _ = _cli(monkeypatch, tmp_path, FOUR, ["--landing-tier", "tests_only", "--json"])
     assert rc == 0

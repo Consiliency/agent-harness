@@ -253,7 +253,10 @@ def test_removing_the_codex_entries_leaves_the_base_table():
     vocabulary (``LATER_SEAT_PREFIXES``) is held by that lane's test and set aside here."""
     from phase_loop_runtime import claude_seat_transport
 
+    from test_grok_seat_vocabulary import BOUNDARY_QUALIFICATION_CODES
+
     later = {code for code in contract.OD10_CLASSES if code.startswith(LATER_SEAT_PREFIXES)}
+    later |= BOUNDARY_QUALIFICATION_CODES
     base = {code: cls for code, cls in contract.OD10_CLASSES.items()
             if not code.startswith("codex_seat_") and code not in later}
     assert len(BASE_OD10_CLASSES) == 131

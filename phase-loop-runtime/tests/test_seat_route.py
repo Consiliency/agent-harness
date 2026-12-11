@@ -15,7 +15,7 @@ import pytest
 from test_seats_teamhost_subject import _managed_grok, managed_fs  # noqa: F401
 
 from phase_loop_runtime import seat_egress_proxy, seat_jail, seat_profiles, seat_route
-from phase_loop_runtime import panel_invoker, seat_jail_autoqualify, seat_uid, seat_window
+from phase_loop_runtime import panel_invoker, seat_isolation_pass, seat_uid, seat_window
 from phase_loop_runtime.seat_route_contract import (
     CapacityGrant,
     NamedException,
@@ -91,6 +91,21 @@ def request(leg="gemini", **changes):
     return RouteRequest(**values)
 
 
+def _admitted_projection(monkeypatch, *, resolve_subject=True):
+    from phase_loop_runtime.seat_isolation_boundary import boundary_for_launch
+
+    if resolve_subject:
+        def project(profile, env, *, boundary_variant, consume=None):
+            def verify():
+                try:
+                    return boundary_for_launch(profile, variant=boundary_variant, projection=None)
+                except Exception as exc:
+                    pytest.fail(f"could not construct the fixture boundary: {exc!r}")
+            return verify() if consume is None else consume(verify, None)
+        monkeypatch.setattr(seat_route, "_projection_for_launch", project)
+    monkeypatch.setattr(seat_isolation_pass, "preflight", lambda verify, projection, **_: ({}, verify()))
+
+
 @pytest.fixture
 def ready_gemini(monkeypatch):
     profile = dataclasses.replace(
@@ -103,14 +118,7 @@ def ready_gemini(monkeypatch):
     from phase_loop_runtime import sandbox_egress
     monkeypatch.setattr(sandbox_egress, "egress_required", lambda: True)
     monkeypatch.setattr(seat_egress_proxy, "unavailable_code", lambda: None)
-    monkeypatch.setattr(seat_route, "_projection_for_launch", lambda *_: None)
-    monkeypatch.setattr(
-        seat_jail_autoqualify,
-        "ensure_qualified",
-        lambda *a, **k: seat_jail_autoqualify.Outcome(
-            seat_jail_autoqualify.QUALIFIED
-        ),
-    )
+    _admitted_projection(monkeypatch)
     return profile
 
 
@@ -420,11 +428,7 @@ def test_claude_open_egress_window_and_expiry(monkeypatch):
     )
     monkeypatch.setitem(seat_profiles._REGISTRY, "claude", profile)
     monkeypatch.setattr(seat_jail, "seat_sandbox_capable", lambda: None)
-    monkeypatch.setattr(seat_route, "_projection_for_launch", lambda *_: None)
-    monkeypatch.setattr(
-        seat_jail_autoqualify, "ensure_qualified",
-        lambda *a, **k: seat_jail_autoqualify.Outcome(seat_jail_autoqualify.QUALIFIED),
-    )
+    _admitted_projection(monkeypatch)
     now = dt.datetime.now(dt.timezone.utc)
     exception = NamedException(
         "claude", "open egress", now + dt.timedelta(minutes=1), "fixture",
@@ -574,6 +578,21 @@ def test_capacity_gate_then_released_lease_is_held_until_route_teardown(
             replacement.release()
         first.release()
         second.release()
+
+
+def test_boundary_admission_preserves_a_typed_sandbox_refusal(monkeypatch, ready_gemini):
+    code = seat_jail.refused("identity")
+
+    def refuse(*_args, **_kwargs):
+        raise seat_jail.SeatSandboxRefused(code)
+
+    monkeypatch.setattr(seat_route, "_projection_for_launch", refuse)
+    capacity = Capacity()
+    result = seat_route.resolve(
+        request(), policy=policy(), remote=Remote(), native=Native(), capacity=capacity,
+    )
+    assert (result.mode, result.code) == ("degraded", code)
+    assert capacity.calls == 0
 
 
 def test_registered_profile_readiness_mismatch_is_terminal(
@@ -774,27 +793,27 @@ def test_record_pass_refuses_evidence_that_disagrees_with_the_key():
     assert seat_jail.pass_record_verdict(key)[0] is False
 
 
-def test_launch_gate_honours_the_route_key_it_was_built_under(monkeypatch):
-    key = _store_key()
-    _record_keyed_pass(key)
+def test_launch_gate_refuses_when_held_exact_binding_changes(monkeypatch):
+    from phase_loop_runtime.seat_isolation_boundary import boundary_for_launch
+
+    live = boundary_for_launch(seat_profiles.profile_for("gemini"), variant=None, projection=None)
     monkeypatch.setattr(panel_invoker, "_require_canonical_jail", lambda _jail: None)
-    monkeypatch.setattr(
-        panel_invoker._seat_jail, "actual_profile_digest", lambda _jail: key.profile_digest,
-    )
-    # The route admitted K: the launch re-establishes exactly K's v2 pass.
-    panel_invoker._require_qualified_jail(SimpleNamespace(leg="gemini", qualification_key=key))
-    # A built jail whose digest is not K's profile is refused before any store read.
+
+    def preflight(verify, projection):
+        assert verify() == live
+        return {"boundary_digest": live.boundary.digest}, live
+
+    monkeypatch.setattr(seat_isolation_pass, "preflight", preflight)
+    jail = SimpleNamespace(dependency=None, standalone_runtime=None)
+    monkeypatch.setattr(panel_invoker, "_jail_boundary", lambda _: live)
+    panel_invoker._require_qualified_jail(jail)
+
+    changed = dataclasses.replace(live, projection_digest="d" * 64)
+    bindings = iter([live, changed])
+    monkeypatch.setattr(panel_invoker, "_jail_boundary", lambda _: next(bindings))
     with pytest.raises(seat_jail.SeatSandboxRefused) as caught:
-        panel_invoker._require_qualified_jail(SimpleNamespace(
-            leg="gemini", qualification_key=_store_key(profile_digest="c" * 64),
-        ))
+        panel_invoker._require_qualified_jail(jail)
     assert caught.value.code == seat_jail.refused("identity")
-    # A key the store has no pass for is refused typed.
-    with pytest.raises(seat_jail.SeatSandboxRefused) as caught:
-        panel_invoker._require_qualified_jail(SimpleNamespace(
-            leg="gemini", qualification_key=_store_key(allowlist_digest="d" * 64),
-        ))
-    assert caught.value.code == seat_jail.refused("jail_unqualified")
 
 
 def test_spawn_binds_the_route_key_onto_both_jails(tmp_path):
@@ -950,11 +969,7 @@ def test_claude_open_egress_renewal_at_board_admission(
     )
     monkeypatch.setitem(seat_profiles._REGISTRY, "claude", profile)
     monkeypatch.setattr(seat_jail, "seat_sandbox_capable", lambda: None)
-    monkeypatch.setattr(seat_route, "_projection_for_launch", lambda *_a, **_k: None)
-    monkeypatch.setattr(
-        seat_jail_autoqualify, "ensure_qualified",
-        lambda *a, **k: seat_jail_autoqualify.Outcome(seat_jail_autoqualify.QUALIFIED),
-    )
+    _admitted_projection(monkeypatch)
     capacity = Capacity(True)
     monkeypatch.setattr(panel_invoker._seat_uid, "SeatIdCapacity", lambda: capacity)
     monkeypatch.setattr(seat_route, "_policy_path", lambda: tmp_path / "no-overlay")
@@ -1194,8 +1209,7 @@ def ready_managed_grok_route(monkeypatch):
     monkeypatch.setattr(seat_jail, "seat_sandbox_capable", lambda: None)
     monkeypatch.setattr(sandbox_egress, "egress_required", lambda: True)
     monkeypatch.setattr(seat_egress_proxy, "unavailable_code", lambda: None)
-    monkeypatch.setattr(seat_jail_autoqualify, "ensure_qualified", lambda *_a, **_k:
-                        seat_jail_autoqualify.Outcome(seat_jail_autoqualify.QUALIFIED))
+    _admitted_projection(monkeypatch, resolve_subject=False)
 
     return profile
 
@@ -1299,3 +1313,95 @@ def test_route_policy_host_admin_and_seat_uid_reject_duplicate_non_finite_and_ov
         SimpleNamespace(buffer=io.BytesIO(b'{"rows": {}, "x": NaN}')),
     )
     assert seat_uid._scan_main(["/seat", "/tree", "1024", "1000"]) == 2
+
+
+def test_mode_line_reads_qualified_now_by_boundary(monkeypatch, ready_gemini):
+    from phase_loop_runtime import seat_jail_autoqualify
+
+    def prepared(verify, projection, **_):
+        live = verify()
+        seat_jail_autoqualify._remember(
+            str(seat_isolation_pass._store() / live.boundary.digest),
+            seat_jail_autoqualify.Outcome(seat_jail_autoqualify.QUALIFIED_NOW),
+        )
+        return {}, live
+
+    monkeypatch.setattr(seat_isolation_pass, "preflight", prepared)
+    monkeypatch.setattr(panel_invoker._seat_uid, "SeatIdCapacity", Capacity)
+    monkeypatch.setattr(seat_route, "load_route_policy", policy)
+    auth = SimpleNamespace(staged_tree_sha256="a" * 64)
+    board = SimpleNamespace(seats=[
+        SimpleNamespace(harness="gemini", seat_key="gemini:boundary-mode", model="m"),
+    ])
+    try:
+        (mode,) = panel_invoker._seat_launch_modes(
+            board, mode="review", review_authorization=auth, base_env={},
+        )
+        assert mode.qualified_now
+    finally:
+        panel_invoker._release_cached_routes(auth)
+
+
+def test_launch_keeps_the_route_qualification_deadline(monkeypatch):
+    from phase_loop_runtime.seat_isolation_boundary import boundary_for_launch
+
+    clock = 100.0
+    monkeypatch.setattr(panel_invoker.time, "monotonic", lambda: clock)
+    live = boundary_for_launch(seat_profiles.profile_for("gemini"), variant=None, projection=None)
+    monkeypatch.setattr(panel_invoker, "_require_canonical_jail", lambda _: None)
+    monkeypatch.setattr(panel_invoker, "_jail_boundary", lambda _: live)
+    used = []
+
+    def preflight(verify, projection, *, deadline_at):
+        used.append(deadline_at)
+        return {"boundary_digest": live.boundary.digest}, verify()
+
+    monkeypatch.setattr(seat_isolation_pass, "preflight", preflight)
+    jail = seat_jail.SeatJail(
+        leg="gemini", process_owner=(), path_map={}, env={}, pass_fds=(),
+        seccomp_fd=-1, profile_id="fixture", profile_digest="fixture", filter_digest="",
+    )
+    seat = SimpleNamespace(jail=jail, probe_jail=jail)
+    route = SimpleNamespace(decision=SimpleNamespace(
+        qualification_key=live.legacy_key(), qualification_deadline_at=120.0,
+    ))
+    panel_invoker._bind_route_qualification(seat, route)
+    panel_invoker._require_qualified_jail(seat.jail, deadline_at=200.0)
+    assert used == [120.0]
+
+    clock = 120.0
+    panel_invoker._require_qualified_jail(seat.jail, deadline_at=200.0)
+    assert used == [120.0, 120.0]
+
+
+def test_heartbeat_mode_resolution_has_no_qualification_deadline(monkeypatch, ready_gemini):
+    received = []
+
+    def preflight(verify, projection, **kwargs):
+        received.append(kwargs)
+        return {}, verify()
+
+    monkeypatch.setattr(seat_isolation_pass, "preflight", preflight)
+    monkeypatch.setattr(panel_invoker._seat_uid, "SeatIdCapacity", Capacity)
+    monkeypatch.setattr(seat_route, "load_route_policy", policy)
+    auth = SimpleNamespace(staged_tree_sha256="a" * 64)
+    seat_key = "gemini:heartbeat"
+    board = SimpleNamespace(seats=[
+        SimpleNamespace(harness="gemini", seat_key=seat_key, model="m"),
+    ])
+    try:
+        (mode,) = panel_invoker._publish_seat_modes(
+            board, mode="review", review_authorization=auth, base_env={},
+            stream_dir=None, on_seat_modes=None, timeouts_by_leg={"gemini": 20},
+            heartbeat_only=True,
+        )
+        assert mode.mode == "jailed"
+        assert received == [{}]
+        route, _, refusal = panel_invoker._seat_route_for_spawn(
+            "gemini", auth, eligible=True, seat_key=seat_key,
+        )
+        assert refusal is None
+        assert route.decision.qualification_deadline_at is None
+        panel_invoker._release_seat_route(route)
+    finally:
+        panel_invoker._release_cached_routes(auth)

@@ -455,9 +455,21 @@ from types import MappingProxyType, SimpleNamespace
 
 ROW_NOW = dt.datetime(2026, 11, 25, 12, tzinfo=dt.timezone.utc)
 FIXTURE_LAUNCH_KEY = {
-    "profile_digest": "7" * 64, "allowlist_digest": "6" * 64, "falsifier_layout": "1" * 64,
-    "projection_digest": None, "variant": None, "host_identity": "fixture-host",
+    "boundary_digest": "1" * 64, "profile_digest": "7" * 64, "allowlist_digest": "6" * 64,
+    "projection_digest": None,
     "arch": "x86_64", "runtime_digest": "e" * 64}
+
+
+def _fixture_boundary(leg="codex", key=FIXTURE_LAUNCH_KEY):
+    from phase_loop_runtime.seat_profiles import profile_for
+
+    return SimpleNamespace(
+        boundary=SimpleNamespace(
+            leg=leg, digest=key["boundary_digest"], profile_digest=key["profile_digest"],
+            allowlist_id=profile_for(leg).allowlist_id, allowlist_digest=key["allowlist_digest"],
+        ),
+        projection_digest=key["projection_digest"],
+    )
 
 
 def _fixture_supplier(vendor="codex"):
@@ -602,7 +614,11 @@ def _row_world(tmp_path, monkeypatch, vendor="codex", *, grok_degraded=False, di
     monkeypatch.setattr(w_pa(), "write_private_record", _REAL_WRITE)
     monkeypatch.setattr(w, "_now", lambda: ROW_NOW)
     monkeypatch.setattr(w, "runtime_digest", lambda: "e" * 64)
-    monkeypatch.setattr(w, "_launch_key", lambda data: dict(FIXTURE_LAUNCH_KEY))
+    from phase_loop_runtime import seat_isolation_pass
+    monkeypatch.setattr(w, "_route_qualification_key", lambda profile: _fixture_boundary(profile.leg))
+    monkeypatch.setattr(w.seat_jail, "host_arch", lambda: FIXTURE_LAUNCH_KEY["arch"])
+    monkeypatch.setattr(seat_isolation_pass, "read_pass", lambda _: {})
+    monkeypatch.setattr(panel, "_jail_boundary", lambda _: _fixture_boundary())
     monkeypatch.setattr(panel, "window_reference_stage", lambda qi: "d" * 64)
     if board_input is None:
         monkeypatch.setattr(panel, "window_board_input_sha256", lambda: "a" * 64)
@@ -929,26 +945,28 @@ def test_k1_r3_both_gemini_partitions_later_completion_sets_the_row(monkeypatch,
 
 # --- F11 (R8): every stale key part fails, and the exec record's launch inputs bind. ---
 
-@pytest.mark.parametrize("part", ["profile_digest", "allowlist_digest", "falsifier_layout",
-                                  "projection_digest", "variant", "host_identity", "arch"])
+@pytest.mark.parametrize("part", ["profile_digest", "allowlist_digest", "boundary_digest", "arch"])
 def test_k1_f11_a_stale_key_part_fails(row_world, monkeypatch, part):
     from phase_loop_runtime import seat_window as w
     current = dict(FIXTURE_LAUNCH_KEY, **{part: "stale"})
-    monkeypatch.setattr(w, "_launch_key", lambda data: current)
+    monkeypatch.setattr(w, "_route_qualification_key", lambda profile: _fixture_boundary(profile.leg, current))
+    monkeypatch.setattr(w.seat_jail, "host_arch", lambda: current["arch"])
     result = row_world.verify()
     assert result["passed"] is False and result["code"] == "window_key_stale"
 
 
 def test_k1_f11_no_recorded_execfind_pass_fails(row_world, monkeypatch):
-    from phase_loop_runtime import seat_window as w
-    monkeypatch.setattr(w.seat_jail, "pass_record_verdict", lambda _: (False, "no_record"))
+    from phase_loop_runtime import seat_isolation_pass
+    monkeypatch.setattr(seat_isolation_pass, "read_pass", lambda _: None)
     assert row_world.verify()["code"] == "window_key_stale"
 
 
 def test_k1_f11_runtime_digest_is_provenance_only(row_world, monkeypatch):
     from phase_loop_runtime import seat_window as w
-    monkeypatch.setattr(w, "_launch_key", lambda data: dict(FIXTURE_LAUNCH_KEY,
-                                                            runtime_digest="0" * 64))
+    monkeypatch.setattr(w, "runtime_digest", lambda: "0" * 64)
+    monkeypatch.setattr(w, "_route_qualification_key", lambda profile: _fixture_boundary(
+        profile.leg, dict(FIXTURE_LAUNCH_KEY, projection_digest="2" * 64),
+    ))
     assert row_world.verify()["passed"] is True
 
 
@@ -1757,7 +1775,11 @@ def test_k1_claude_seam_live_none_and_expired(tmp_path, monkeypatch):
 
 def _codex_open_stubs(monkeypatch, tmp_path, *, proxy_error=None):
     from phase_loop_runtime import panel_invoker as panel
+    from phase_loop_runtime import seat_window
+
+    monkeypatch.setattr(seat_window, "_window_isolation_unavailable", lambda _: None)
     seen = _codex_prepare_stubs(monkeypatch, tmp_path)
+    monkeypatch.setattr(panel, "_jail_boundary", lambda _: _fixture_boundary())
     seen.update(proxies=[], spawned=[])
     authorization = SimpleNamespace(staged_tree_sha256="d" * 64)
     monkeypatch.setattr(panel._review_stage, "host_git", lambda *a, **k: SimpleNamespace(
@@ -1786,7 +1808,8 @@ def _codex_open_stubs(monkeypatch, tmp_path, *, proxy_error=None):
             raise proxy_error
         seen["proxies"].append((allowlist_id, refuse_all))
         seen.setdefault("named", []).append(tuple(named))
-        yield SimpleNamespace(socket="sock", allowlist_sha256="6" * 64, ca_cert=b"ca",
+        yield SimpleNamespace(socket="sock", allowlist_sha256="6" * 64,
+                              allowlist_id=allowlist_id, allowlist_digest="6" * 64, ca_cert=b"ca",
                               proxy_url="http://127.0.0.1:3128", private_proxy_token=b"fixture")
     monkeypatch.setattr(panel._seat_egress_proxy, "start_private_proxy", start_proxy)
     monkeypatch.setattr(panel._sandbox_egress, "isolated_network",
@@ -2029,13 +2052,16 @@ def test_k1_t8_the_runtime_binding_digests_the_spawned_argv(tmp_path, monkeypatc
     events = []
     seat = _codex_leg_world(monkeypatch, tmp_path, events)
     seat.image_sha256, seat.admission_class = "b" * 64, "release_qualified"
+    monkeypatch.setattr(panel, "_jail_boundary", lambda _: _fixture_boundary())
     _watch_stub(fixture_vendor, monkeypatch)
     monkeypatch.setattr(panel._seat_egress_proxy, "fence",
                         lambda *a, **k: SimpleNamespace(acknowledged=True))
     monkeypatch.setattr(panel._sandbox_egress, "wait_bridge_exit", lambda prefix: True)
     runtime = panel._WindowBoardLegRuntime(SimpleNamespace(layout=SimpleNamespace()),
                                            leg="codex")
-    runtime.proxy = SimpleNamespace(allowlist_sha256="6" * 64)
+    runtime.proxy = SimpleNamespace(allowlist_sha256="6" * 64,
+                                        allowlist_id=_fixture_boundary().boundary.allowlist_id,
+                                        allowlist_digest="6" * 64)
     panel._exec_jailed_codex_leg(
         seat, deadline_s=3, model="m", prompt="frame", broker_evidence=None,
         quiescence_latch=panel._ProviderQuiescenceLatch(), window_board=runtime,
@@ -2251,9 +2277,11 @@ def test_k1_g3_degraded_grok_co_seat(tmp_path, monkeypatch, fixture_vendor):
     monkeypatch.setattr(panel._seat_egress_proxy, "fence",
                         lambda *a, **k: SimpleNamespace(acknowledged=True))
     monkeypatch.setattr(panel._sandbox_egress, "wait_bridge_exit", lambda prefix: True)
-    key = QualificationKey(**{k: FIXTURE_LAUNCH_KEY[k] for k in (
-        "profile_digest", "allowlist_digest", "falsifier_layout", "projection_digest",
-        "variant", "host_identity")})
+    monkeypatch.setattr(panel, "_jail_boundary", lambda _: _fixture_boundary())
+    key = QualificationKey(
+        profile_digest="7" * 64, allowlist_digest="6" * 64, falsifier_layout="1" * 64,
+        projection_digest=None, variant=None, host_identity="fixture-host",
+    )
     inner = {}
     starts = []
 
@@ -2273,7 +2301,9 @@ def test_k1_g3_degraded_grok_co_seat(tmp_path, monkeypatch, fixture_vendor):
                                jail=SimpleNamespace(profile_digest="7" * 64,
                                                     qualification_key=key),
                                probe_jail=None)
-        runtime.proxy = SimpleNamespace(allowlist_sha256="6" * 64)
+        runtime.proxy = SimpleNamespace(allowlist_sha256="6" * 64,
+                                        allowlist_id=_fixture_boundary().boundary.allowlist_id,
+                                        allowlist_digest="6" * 64)
         command = ["/seat/bin/codex", "exec", "--json"]
         latch = panel._ProviderQuiescenceLatch()
         # The leg is handed the launcher's own authorization (``window_board_launch``
@@ -2546,7 +2576,7 @@ def test_k1_check4_the_exec_sources_launch_attestation_binds_the_key(row_world, 
         if change == "exec":
             value["exec_record_sha256"] = "0" * 64
         elif change == "key":
-            value["launch"]["qualification_key"]["falsifier_layout"] = "2" * 64
+            value["launch"]["qualification_key"]["boundary_digest"] = "2" * 64
         elif change == "attempt":
             value["attempt_id"] = "0" * 32
         else:
@@ -2584,6 +2614,7 @@ def test_k1_check4_the_runtime_attests_the_key_its_route_admitted(tmp_path, monk
     events = []
     seat = _codex_leg_world(monkeypatch, tmp_path, events)
     seat.image_sha256, seat.admission_class = "b" * 64, "release_qualified"
+    monkeypatch.setattr(panel, "_jail_boundary", lambda _: _fixture_boundary())
     seat.jail.qualification_key = QualificationKey(
         profile_digest="7" * 64, allowlist_digest="6" * 64, falsifier_layout="1" * 64,
         projection_digest=None, variant=None, host_identity="fixture-host")
@@ -2593,16 +2624,17 @@ def test_k1_check4_the_runtime_attests_the_key_its_route_admitted(tmp_path, monk
     monkeypatch.setattr(panel._sandbox_egress, "wait_bridge_exit", lambda prefix: True)
     runtime = panel._WindowBoardLegRuntime(SimpleNamespace(layout=SimpleNamespace()),
                                            leg="codex")
-    runtime.proxy = SimpleNamespace(allowlist_sha256="6" * 64)
+    runtime.proxy = SimpleNamespace(allowlist_sha256="6" * 64,
+                                        allowlist_id=_fixture_boundary().boundary.allowlist_id,
+                                        allowlist_digest="6" * 64)
     panel._exec_jailed_codex_leg(
         seat, deadline_s=3, model="m", prompt="frame", broker_evidence=None,
         quiescence_latch=panel._ProviderQuiescenceLatch(), window_board=runtime,
         review_authorization=SimpleNamespace(staged_tree_sha256="d" * 64))
     key = runtime.launch["qualification_key"]
-    assert {k: key[k] for k in ("profile_digest", "allowlist_digest", "falsifier_layout",
-                                "host_identity")} == {
-        "profile_digest": "7" * 64, "allowlist_digest": "6" * 64,
-        "falsifier_layout": "1" * 64, "host_identity": "fixture-host"}
+    assert key["boundary_digest"] == FIXTURE_LAUNCH_KEY["boundary_digest"]
+    assert key["profile_digest"] == FIXTURE_LAUNCH_KEY["profile_digest"]
+    assert key["allowlist_digest"] == FIXTURE_LAUNCH_KEY["allowlist_digest"]
     assert runtime.launch["binding"]["stage_manifest_sha256"] == "d" * 64
     assert runtime.launch["binding"]["argv_sha256"] == runtime.binding.argv_sha256
 
@@ -3165,3 +3197,12 @@ def test_window_ledger_dispatch_units_naive_clock_seq_atomicity_and_envelope_har
     with pytest.raises(supply.WindowRefused) as start_err:
         naive_ledger.start("subject", actual=actual)
     assert start_err.value.code == "window_exception_expired"
+
+
+def test_legacy_row_reports_boundary_requalification(tmp_path, monkeypatch, fixture_vendor):
+    older_key = dict(FIXTURE_LAUNCH_KEY, falsifier_layout="old", variant=None, host_identity="host")
+    older_key.pop("boundary_digest")
+    monkeypatch.setattr(sys.modules[__name__], "FIXTURE_LAUNCH_KEY", older_key)
+    monkeypatch.setattr(_w_module, "_launch_key", lambda _: older_key)
+    world = completed_row_world(tmp_path, monkeypatch)
+    assert world.verify()["code"] == "window_boundary_requalification_required"

@@ -10383,6 +10383,34 @@
   },
   {
     "count": 1,
+    "function": "_git",
+    "module": "seat_isolation_probe",
+    "primitive": "subprocess.run",
+    "role": "qualification"
+  },
+  {
+    "count": 2,
+    "function": "_run_boundary_checks",
+    "module": "seat_isolation_probe",
+    "primitive": "io.read_bytes",
+    "role": "host-io"
+  },
+  {
+    "count": 2,
+    "function": "_run_boundary_checks",
+    "module": "seat_isolation_probe",
+    "primitive": "io.read_text",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_sentinel_pid",
+    "module": "seat_isolation_probe",
+    "primitive": "io.read_bytes",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
     "function": "_own_seccomp_filters",
     "module": "seat_jail",
     "primitive": "io.read_text",

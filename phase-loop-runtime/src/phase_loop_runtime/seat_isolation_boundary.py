@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import ast
 from dataclasses import asdict, dataclass
 import hashlib
 import inspect
 from pathlib import Path
+from types import CodeType, FunctionType
 
 import rfc8785
 
@@ -28,8 +30,58 @@ def _source(obj) -> str:
 def _falsifier_layout() -> str:
     try:
         return seat_jail.falsifier_layout_identity()
-    except (OSError, TypeError) as exc:
+    except (AttributeError, OSError, TypeError) as exc:
         raise ExecutableDependencyError("boundary_probe_source_unavailable") from exc
+
+
+def _code_names(code: CodeType):
+    yield from code.co_names
+    for constant in code.co_consts:
+        if isinstance(constant, CodeType):
+            yield from _code_names(constant)
+
+
+def _review_stage_contract() -> dict[str, object]:
+    """Bind the probe entry points and their module-local helpers, including nested calls."""
+    from . import review_stage
+
+    module_source = _source(review_stage)
+    try:
+        statements = ast.parse(module_source).body
+    except SyntaxError as exc:
+        raise ExecutableDependencyError("boundary_probe_source_unavailable") from exc
+    definitions = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    top_level = [
+        ast.get_source_segment(module_source, statement)
+        for statement in statements if not isinstance(statement, definitions)
+    ]
+    namespace = vars(review_stage)
+    pending = [
+        "stage_review_tree", "remove_review_stage", "falsifier_distribution_available",
+        "_snapshot_falsifier_dependencies", "_require_single_link_files", "_run_bounded_falsifier_node",
+    ]
+    sources = {}
+    while pending:
+        name = pending.pop()
+        if name in sources:
+            continue
+        if name not in namespace:
+            raise ExecutableDependencyError("boundary_probe_source_unavailable", name)
+        function = inspect.unwrap(namespace[name])
+        sources[name] = _source(function)
+        for referenced in set(_code_names(function.__code__)):
+            helper = inspect.unwrap(namespace.get(referenced))
+            # Bind external imports and aliases through their calling module's source.
+            # Their implementations belong to the standard library or dependencies.
+            if isinstance(helper, FunctionType) and helper.__globals__ is namespace:
+                pending.append(referenced)
+    # The falsifier layout already binds the interpreter flags and system roots.
+    return {
+        "sources": sources,
+        "top_level": top_level,
+        "clone_depth": review_stage.CLONE_DEPTH,
+        "stage_prefix": review_stage.REVIEW_STAGE_DIR_PREFIX,
+    }
 
 
 def probe_contract_identity() -> str:
@@ -37,6 +89,7 @@ def probe_contract_identity() -> str:
     from . import seat_isolation_probe, seat_jail_qualification as qualification, seat_profile_grok
     return _digest({
         "schema": "org.agent-harness.seat-isolation-probe.v1",
+        "review_stage": _review_stage_contract(),
         "layout": _falsifier_layout(),
         "source": [_source(module) for module in (
             qualification, seat_isolation_probe, sandbox_egress, seat_egress_proxy, seat_profile_grok,
@@ -65,8 +118,8 @@ class IsolationBoundary:
     credential_environment: str
     variant: str | None
     host_identity: str
-    seat_uid_available: bool
-    egress_isolation_available: bool
+    seat_uid_available: bool | None
+    egress_isolation_available: bool | None
     resource_caps_status: str | None
     probe_contract: str
 
@@ -159,6 +212,7 @@ def boundary_for_launch(
     profile: JailProfile, *, variant: str | None,
     projection: AdmittedExecutableDependency | AdmittedStandaloneRuntime | None,
     egress_mode: str | None = None,
+    measure_host: bool = True,
 ) -> VerifiedBoundary:
     """Verify projection conformance before discarding release IDs and file bytes."""
     if profile is not profile_for(profile.leg):
@@ -167,6 +221,8 @@ def boundary_for_launch(
         layout = _dependency_layout(profile, projection)
     elif (isinstance(projection, AdmittedStandaloneRuntime)
           and profile.leg == "codex" and profile.projection == "optional"):
+        if not projection.runtime.files or len(projection.entries) != len(projection.runtime.files):
+            raise ExecutableDependencyError("boundary_projection_invalid", "standalone runtime layout")
         projection.revalidate()
         if any(
             Path(item.source) != projection.runtime.target / item.relpath
@@ -194,7 +250,7 @@ def boundary_for_launch(
         if allowlist is None:
             egress_mode = "filtered-uplink"
         else:
-            egress_mode = "authenticated-proxy" if profile.leg == "grok" else "private-proxy"
+            egress_mode = "private-proxy"
     if allowlist is None:
         valid_mode = egress_mode == "filtered-uplink"
         rules = (sandbox_egress.egress_rules, sandbox_egress.ipv6_egress_rules)
@@ -218,9 +274,9 @@ def boundary_for_launch(
         egress_policy=_digest([_source(rule) for rule in rules]),
         credential_channel=profile.credential.channel, token_fd=profile.token_fd,
         credential_environment=_digest(dict(environment)),
-        variant=variant, host_identity=host, seat_uid_available=seat_uid.seat_uid_available(),
-        egress_isolation_available=sandbox_egress.egress_isolation_available(),
-        resource_caps_status=seat_resource_caps.readiness_code(),
+        variant=variant, host_identity=host, seat_uid_available=seat_uid.seat_uid_available() if measure_host else None,
+        egress_isolation_available=sandbox_egress.egress_isolation_available() if measure_host else None,
+        resource_caps_status=seat_resource_caps.readiness_code() if measure_host else None,
         probe_contract=probe_contract_identity(),
     )
     return VerifiedBoundary(

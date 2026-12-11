@@ -486,6 +486,48 @@ NOTICES: Mapping[str, tuple[str, str, str]] = {
         "this host's seat jail is not qualified: the automatic first-use qualification "
         "failed or could not run (the mode line names the reason); the seat does not run",
         "run `phase-loop seat-sandbox qualify` to see why"),
+    "seat_jail_qualification_timeout": (
+        "leg refused", "Another qualification holds this boundary lock.",
+        "retry after the other qualification finishes"),
+    "seat_jail_qualification_deadline_insufficient": (
+        "leg refused", "The remaining seat time is too short for first-use jail qualification.",
+        "run `phase-loop seat-sandbox qualify --leg LEG` to warm this seat's boundary"),
+    "seat_jail_qualification_retry_exhausted": (
+        "leg refused", "The first-use qualification attempt could not finish.",
+        "check host capacity and retry after the qualification backoff"),
+    "seat_jail_qualification_prerequisite_missing": (
+        "leg refused", "A seat isolation prerequisite is unavailable.",
+        "run `phase-loop doctor --json` to identify missing prerequisites"),
+    "seat_jail_qualification_falsifiers_failed": (
+        "leg refused", "The seat isolation checks refused this boundary.",
+        "inspect the jail qualification on this host before retrying"),
+    "seat_jail_qualification_store_unsafe": (
+        "leg refused", "The seat isolation pass store is unavailable.",
+        "check ownership and permissions of the seat-isolation-passes state directory"),
+    "seat_jail_qualification_private_dir_unsafe": (
+        "leg refused", "The seat runtime directory has unsafe permissions.",
+        "check ownership and permissions of the private seat runtime directory"),
+    "seat_jail_qualification_sandbox_refused": (
+        "leg refused", "The host refused a seat isolation requirement.",
+        "run `phase-loop doctor --json` to check this host"),
+    "seat_jail_qualification_uid_switch_denied": (
+        "leg refused", "The host denied the seat UID switch.",
+        "check the host seat UID and user namespace policy"),
+    "seat_jail_qualification_binding_changed": (
+        "leg refused", "Seat admission changed during qualification.",
+        "retry with the current executable and route"),
+    "seat_jail_qualification_error": (
+        "leg refused", "The seat isolation preflight could not complete.",
+        "check the seat isolation state directory and try again"),
+    "boundary_projection_invalid": (
+        "leg refused", "The executable projection does not match the seat isolation profile.",
+        "repair or reinstall the selected seat runtime"),
+    "boundary_egress_unavailable": (
+        "leg refused", "The seat requires enforced egress isolation.",
+        "enable the required seat egress enforcement"),
+    "boundary_probe_source_unavailable": (
+        "leg refused", "The installed runtime cannot verify the isolation probe contract.",
+        "reinstall the packaged seat runtime"),
     "claude_seat_login_token_expiring": (
         "leg refused",
         "the Claude login's access token expires before the seat's deadline and was not "
@@ -1095,16 +1137,19 @@ def tiocsti_safe(path: Path = TIOCSTI_SYSCTL) -> bool:
         return False
 
 
-def _host_capable() -> bool:
-    from . import sandbox_egress
-
+def _host_inventory_capable() -> bool:
     return (
         sys.platform.startswith("linux")
         and os.access(BWRAP, os.X_OK)
         and os.access("/usr/bin/setpriv", os.X_OK)
         and os.access("/usr/bin/nsenter", os.X_OK)
-        and sandbox_egress.egress_isolation_available()
     )
+
+
+def _host_capable() -> bool:
+    from . import sandbox_egress
+
+    return _host_inventory_capable() and sandbox_egress.egress_isolation_available()
 
 
 def seat_sandbox_capable(
@@ -1622,9 +1667,12 @@ class SeatJail:
     standalone_runtime_mount_args: tuple[str, ...] = field(default=(), repr=False)
     standalone_runtime_projection_digest: str = ""
     standalone_runtime: object | None = field(default=None, repr=False)
+    isolation_allowlist_digest: str | None = field(default=None, repr=False, compare=False)
+    isolation_egress_mode: str | None = field(default=None, repr=False, compare=False)
+    isolation_deadline_at: float | None = field(default=None, repr=False, compare=False)
+    isolation_variant: str | None = field(default=None, repr=False, compare=False)
     #: The route's JAILCORE qualification key (contract section 5). The launch gate
-    #: re-establishes the v2 pass for exactly this key; ``None`` keeps the profile-digest
-    #: read for callers that do not carry a route decision.
+    #: derives the live boundary separately from the held executable admission.
     qualification_key: object | None = field(default=None, repr=False, compare=False)
     #: Content-free Claude Code package version resolved from package.json (agent-harness#2170).
     claude_code_version: str = field(default="", compare=False)

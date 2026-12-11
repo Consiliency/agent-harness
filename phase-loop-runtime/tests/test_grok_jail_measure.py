@@ -1149,11 +1149,23 @@ def test_the_verifier_does_not_consume_again(mleg):
 
 @pytest.fixture
 def qualified(tmp_path, monkeypatch):
+    from phase_loop_runtime import seat_isolation_pass
+
     built = _build(tmp_path / "q")
+    built.jail = dataclasses.replace(
+        built.jail, isolation_egress_mode="private-proxy",
+        isolation_allowlist_digest=pi._seat_egress_proxy.allowlist_ref("grok-review").content_digest,
+    )
     measured = dataclasses.replace(built.jail, process_owner=gjs.measurement_owner(built.jail))
     seen: list = []
     monkeypatch.setattr(pi, "_require_canonical_jail", lambda jail: seen.append(jail))
-    monkeypatch.setattr(pi, "_pass_refusal", lambda key, recorded=None: None)
+    monkeypatch.setattr(pi._sandbox_egress, "egress_required", lambda: True)
+
+    def preflight(verify, projection):
+        live = verify()
+        return {"boundary_digest": live.boundary.digest}, live
+
+    monkeypatch.setattr(seat_isolation_pass, "preflight", preflight)
     reservation = gjs.MeasurementReservation("g", "0001-00000000000000aa", "pilot", "0" * 64,
                                              1, str(tmp_path))
     launch = gjs.JailedMeasurementLaunch(reservation, (), MappingProxyType({}),
@@ -1797,13 +1809,12 @@ def test_the_procedure_script_runs_end_to_end(bench):
 
 def test_a_launch_without_a_hook_keeps_its_old_call_shape(tmp_path, monkeypatch):
     """Only a prepared Grok measurement passes ``spawn_hook``; every other jailed launch
-    reaches ``launch_provider`` with exactly the keywords it had before SL-4, so a launch
-    callable that does not accept ``spawn_hook`` still works."""
+    reaches ``launch_provider`` without the measurement-specific keyword."""
     built = _build(tmp_path / "shape")
     seen: list = []
 
     def launch_provider(argv, *, process_owner, probe_owner, env, stdin, stdout, stderr,
-                        start_new_session, trace_output, seat_caps):
+                        start_new_session, trace_output, seat_caps, qualification_deadline_at):
         seen.append(sorted(locals()))
         return subprocess.Popen(["/bin/echo", "shape"], stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,

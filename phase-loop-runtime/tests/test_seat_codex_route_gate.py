@@ -13,7 +13,7 @@ import pytest
 from phase_loop_runtime import panel_invoker as pi, seat_admission, seat_codex_credential as cred
 from phase_loop_runtime import seat_egress_proxy, seat_jail, seat_profiles, seat_route, seat_subject
 from phase_loop_runtime.seat_route_contract import NamedException
-from test_seat_route import Capacity, Native, Remote, policy, request
+from test_seat_route import Capacity, Native, Remote, _admitted_projection, policy, request
 from test_seat_codex_credential import NOW, _claims, _login
 from test_seat_codex_cli_shape import EXEC_HELP_0_167_0, FEATURES_0_167_0
 
@@ -55,7 +55,7 @@ def test_registered_evidence_resolves_to_committed_records():
 
 @pytest.fixture
 def ready_codex(tmp_path, monkeypatch):
-    from phase_loop_runtime import sandbox_egress, seat_jail_autoqualify
+    from phase_loop_runtime import sandbox_egress, seat_isolation_pass
     from phase_loop_runtime import seat_profile_codex
     home = tmp_path / "operator"
     auth = home / ".codex/auth.json"
@@ -71,10 +71,8 @@ def ready_codex(tmp_path, monkeypatch):
     monkeypatch.setattr(seat_jail, "seat_sandbox_capable", lambda: None)
     monkeypatch.setattr(sandbox_egress, "egress_required", lambda: True)
     monkeypatch.setattr(seat_egress_proxy, "unavailable_code", lambda: None)
-    monkeypatch.setattr(seat_route, "_projection_for_launch", lambda *_: None)
-    monkeypatch.setattr(seat_jail, "pass_record_verdict", lambda *a, **k: (True, "ok"))
-    monkeypatch.setattr(seat_jail_autoqualify, "ensure_qualified", lambda *a, **k:
-                        seat_jail_autoqualify.Outcome(seat_jail_autoqualify.QUALIFIED))
+    _admitted_projection(monkeypatch, resolve_subject=False)
+    monkeypatch.setattr(seat_isolation_pass, "read_pass", lambda _live: {})
     from phase_loop_runtime import seat_codex_runtime
 
     root = tmp_path / "vendor/x86_64-unknown-linux-musl"

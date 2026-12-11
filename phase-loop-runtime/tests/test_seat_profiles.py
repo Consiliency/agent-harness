@@ -374,7 +374,8 @@ def test_jailcore_synthetic_third_profile_builds_digests_and_resolves(
     from types import MappingProxyType, SimpleNamespace
 
     from phase_loop_runtime import sandbox_egress, seat_egress_proxy
-    from phase_loop_runtime import seat_jail_autoqualify, seat_profiles, seat_route
+    from phase_loop_runtime import seat_profiles, seat_route
+    from test_seat_route import _admitted_projection
     from phase_loop_runtime.seat_route_contract import RoutePolicy, RouteRequest
 
     profile = dataclasses.replace(
@@ -413,11 +414,7 @@ def test_jailcore_synthetic_third_profile_builds_digests_and_resolves(
     monkeypatch.setattr(seat_jail, "seat_sandbox_capable", lambda: None)
     monkeypatch.setattr(sandbox_egress, "egress_required", lambda: True)
     monkeypatch.setattr(seat_egress_proxy, "unavailable_code", lambda: None)
-    monkeypatch.setattr(seat_route, "_projection_for_launch", lambda *_: None)
-    monkeypatch.setattr(
-        seat_jail_autoqualify, "ensure_qualified",
-        lambda *a, **k: seat_jail_autoqualify.Outcome(seat_jail_autoqualify.QUALIFIED),
-    )
+    _admitted_projection(monkeypatch)
     lease = SimpleNamespace(seat_id=23, release=lambda: None)
     decision = seat_route.resolve(
         RouteRequest("fixture", "fixture:a", "standard", "review", True, {}),

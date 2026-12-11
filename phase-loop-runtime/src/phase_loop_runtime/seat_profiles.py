@@ -100,7 +100,10 @@ def register(profile: JailProfile) -> JailProfile:
         profile,
         preconditions=(
             *(item for item in profile.preconditions if item.name != "resource_caps"),
-            Precondition("resource_caps", lambda: caps.readiness_code()),
+            Precondition(
+                "resource_caps", lambda: caps.readiness_code(), requires_execution=True,
+                inventory_check=lambda: caps.readiness_code(inventory_only=True),
+            ),
         ),
         notice_codes=frozenset((*profile.notice_codes, caps.CODE)),
     )

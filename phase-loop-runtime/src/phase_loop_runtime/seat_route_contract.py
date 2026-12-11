@@ -45,6 +45,8 @@ class ContainmentEvidence:
 class Precondition:
     name: str
     check: Callable[..., str | None]
+    requires_execution: bool = False
+    inventory_check: Callable[..., str | None] | None = None
 
 
 @dataclass(frozen=True)
@@ -174,6 +176,7 @@ class RouteRequest:
     staged_tree_approved: bool
     env: Mapping[str, str]
     deadline_s: float | None = None
+    qualification_deadline_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -241,6 +244,8 @@ class RouteDecision:
     qualification_key: QualificationKey | None
     also: tuple[str, ...]
     lease: SeatLease | None
+    boundary_digest: str | None = None
+    qualification_deadline_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -382,6 +387,20 @@ _ORDINARY_CODES = frozenset({
     "seat_dependency_authority_missing",
     "seat_filesystem_unconfined", "seat_filtered_egress_unavailable",
     "seat_identity_unverified", "seat_jail_qualification_failed",
+    "seat_jail_qualification_timeout",
+    "seat_jail_qualification_deadline_insufficient",
+    "seat_jail_qualification_retry_exhausted",
+    "seat_jail_qualification_prerequisite_missing",
+    "seat_jail_qualification_falsifiers_failed",
+    "seat_jail_qualification_store_unsafe",
+    "seat_jail_qualification_private_dir_unsafe",
+    "seat_jail_qualification_sandbox_refused",
+    "seat_jail_qualification_uid_switch_denied",
+    "seat_jail_qualification_binding_changed",
+    "seat_jail_qualification_error",
+    "boundary_projection_invalid",
+    "boundary_egress_unavailable",
+    "boundary_probe_source_unavailable",
     "seat_keyring_unavailable", "seat_launch_owner_required",
     "seat_output_inside_readonly_input", "seat_output_path_unavailable",
     "seat_owner_unavailable", "seat_placement_waiting", "seat_profile_unavailable",

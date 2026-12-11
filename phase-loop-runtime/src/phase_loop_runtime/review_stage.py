@@ -18,6 +18,7 @@ import csv
 import hashlib
 import hmac
 from functools import lru_cache
+from contextvars import ContextVar
 import importlib.metadata
 import json
 import os
@@ -31,6 +32,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from threading import Event
 import time
 from pathlib import Path
 from pathlib import PurePosixPath
@@ -935,6 +937,7 @@ def _falsifier_repo_exposed_by_system_mount(repo: Path) -> bool:
 def _run_bounded_falsifier_node(
     *, staged: Path, dependencies: Path, nodeid: str,
     wall_clock_s: float, output_cap_bytes: int, interpreter: Path | None = None,
+    cancel: Event | None = None,
 ) -> tuple[int | None, bytes, bytes, str | None, dict[str, object] | None]:
     if wall_clock_s <= 0 or output_cap_bytes <= 0:
         raise ValueError("falsifier bounds must be positive")
@@ -1055,6 +1058,9 @@ def _run_bounded_falsifier_node(
     failure: str | None = None
     try:
         while selector.get_map():
+            if cancel is not None and cancel.is_set():
+                failure = "falsifier cancelled"
+                break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 failure = "falsifier wall-clock bound expired"
@@ -1070,12 +1076,16 @@ def _run_bounded_falsifier_node(
                     break
             if failure:
                 break
-        if failure is None and proc.poll() is None:
-            remaining = deadline - time.monotonic()
-            try:
-                proc.wait(timeout=max(0, remaining))
-            except subprocess.TimeoutExpired:
+        while failure is None and proc.poll() is None:
+            if cancel is not None and cancel.is_set():
+                failure = "falsifier cancelled"
+            elif (remaining := deadline - time.monotonic()) <= 0:
                 failure = "falsifier wall-clock bound expired"
+            else:
+                try:
+                    proc.wait(timeout=min(remaining, 0.1))
+                except subprocess.TimeoutExpired:
+                    continue
     finally:
         selector.close()
         if proc.poll() is None:
@@ -1168,6 +1178,9 @@ def host_git_env(*, offline: bool = False) -> dict[str, str]:
     if offline:
         env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="file")
     return env
+
+
+_HOST_GIT_DEADLINE_AT: ContextVar[float | None] = ContextVar("_HOST_GIT_DEADLINE_AT", default=None)
 
 
 def host_git(repo: Path, *args: str, **kwargs):
@@ -1281,8 +1294,16 @@ def host_git(repo: Path, *args: str, **kwargs):
     return subprocess.run([executable, *options, "-C", str(repo), *command], **kwargs)
 
 
+def _stage_host_git(repo: Path, *args: str, timeout: float | None = None, **kwargs):
+    deadline = _HOST_GIT_DEADLINE_AT.get()
+    if deadline is not None:
+        remaining = max(0, deadline - time.monotonic())
+        timeout = remaining if timeout is None else min(timeout, remaining)
+    return host_git(repo, *args, timeout=timeout, **kwargs)
+
+
 def _git(repo: Path, *args: str, check: bool = True, timeout: float | None = 30.0) -> str:
-    return host_git(
+    return _stage_host_git(
         repo, *args, capture_output=True, text=True, check=check, timeout=timeout, offline=True,
     ).stdout
 
@@ -1371,8 +1392,10 @@ def stage_review_tree(repo: Path, parent: Path | None = None) -> Path:
 
     try:
         _refuse_escaping_symlinks(root, root)
-        resolved_head = host_git(root, "rev-parse", "--verify", "HEAD",
-                                 capture_output=True, text=True, check=False, offline=True)
+        resolved_head = _stage_host_git(
+            root, "rev-parse", "--verify", "HEAD",
+            capture_output=True, text=True, check=False, offline=True,
+        )
         head = resolved_head.stdout.strip() if resolved_head.returncode == 0 else ""
         if not head:
             # Not a git checkout (or no commits yet): fall back to a contained copy so a
@@ -1380,13 +1403,17 @@ def stage_review_tree(repo: Path, parent: Path | None = None) -> Path:
             _copy_selected(root, staged)
             return staged
 
-        promisor = host_git(root, "config", "--get-regexp", r"^(remote\..*\.promisor|extensions\.partialclone)$",
-                            capture_output=True, text=True, check=False, offline=True)
+        promisor = _stage_host_git(
+            root, "config", "--get-regexp", r"^(remote\..*\.promisor|extensions\.partialclone)$",
+            capture_output=True, text=True, check=False, offline=True,
+        )
         depth = 1 if promisor.stdout.strip() else CLONE_DEPTH
         try:
-            host_git(root, "clone", "--quiet", "--no-checkout", "--depth", str(depth),
-                     "--single-branch", f"file://{root}", str(staged),
-                     capture_output=True, text=True, check=True, offline=True)
+            _stage_host_git(
+                root, "clone", "--quiet", "--no-checkout", "--depth", str(depth),
+                "--single-branch", f"file://{root}", str(staged),
+                capture_output=True, text=True, check=True, offline=True,
+            )
         except subprocess.CalledProcessError:
             if promisor.stdout.strip():
                 raise RuntimeError("sandbox_source_partial_clone") from None

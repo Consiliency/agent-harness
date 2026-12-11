@@ -107,14 +107,38 @@ def qualify(leg: str = "claude", *, _mutate_jail=None) -> dict[str, object]:
     return evidence
 
 
-def main(argv: list[str]) -> int:
-    if argv and argv not in (["--leg", "claude"], ["--leg", "gemini"]):
+def main(argv: list[str], *, force: bool = False) -> int:
+    from functools import partial
+    from .seat_isolation_pass import _store, preflight
+    from .seat_profiles import registered_legs
+    from .seat_route import _projection_for_launch
+
+    if argv and (len(argv) != 2 or argv[0] != "--leg" or argv[1] not in registered_legs()):
         return reducer.main(argv)
-    evidence = qualify(argv[1]) if argv else qualify()
-    summary = {key: evidence.get(key) for key in (
-        "result", "profile_digest", "falsifier_layout", "checks", "run_outcome", "recorded_pass",
-    )}
-    if argv:
-        summary.update(leg=evidence.get("leg"), key_digest=evidence.get("key_digest"))
-    print(json.dumps(summary, indent=2, sort_keys=True, allow_nan=False))
-    return 0 if evidence["result"] == "pass" else 1
+    leg = argv[1] if argv else "claude"
+    profile = profile_for(leg)
+    variant = None
+    if profile.variant is not None:
+        variant, code = profile.variant(os.environ)
+        if code is not None:
+            raise reducer.QualificationError(code)
+    try:
+        record, live = _projection_for_launch(
+            profile, os.environ, boundary_variant=variant,
+            consume=partial(preflight, force=True) if force else preflight,
+        )
+    except (ExecutableDependencyError, seat_egress_proxy.EgressLayerUnavailable) as exc:
+        raise reducer.QualificationError(exc.code) from exc
+    except FileNotFoundError as exc:
+        raise reducer.QualificationError("seat_provider_unavailable") from exc
+    digest = live.boundary.digest
+    print(json.dumps({
+        "result": "pass",
+        "leg": leg,
+        "profile_digest": live.boundary.profile_digest,
+        "boundary_digest": digest,
+        "projection_digest": live.projection_digest,
+        "evidence_sha256": record["evidence_sha256"],
+        "recorded_pass": str(_store() / f"{digest}.json"),
+    }, sort_keys=True))
+    return 0

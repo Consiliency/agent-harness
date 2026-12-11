@@ -56,7 +56,8 @@ def _compose_seat(tmp_path: Path, monkeypatch) -> pi._JailedSeat:
     ca = tmp_path / "egress-ca.pem"
     ca.write_text("certificate\n")
     egress = SimpleNamespace(ca_cert=ca, proxy_url="http://127.0.0.1:3128",
-                            private_proxy_token=b"fixture-session")
+                            private_proxy_token=b"fixture-session",
+                           allowlist_digest=pi._seat_egress_proxy.allowlist_ref("gemini").content_digest)
     return pi._prepare_jailed_gemini(
         tmp_path / "review", tmp_path / "seat", SimpleNamespace(staged_tree_sha256="0" * 64),
         3, os.getpid(), ("artifact", "instructions"), egress,

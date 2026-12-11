@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import datetime as dt
+from dataclasses import replace
+from functools import partial
 import hashlib
 import inspect
 import json
 import math
 import os
+import time
 from pathlib import Path
 from types import MappingProxyType
 from typing import Mapping
@@ -236,6 +239,7 @@ def _decision(
     qualification_key=None,
     also: tuple[str, ...] = (),
     lease=None,
+    boundary_digest=None,
 ) -> RouteDecision:
     return RouteDecision(
         leg=request.leg,
@@ -248,6 +252,8 @@ def _decision(
         qualification_key=qualification_key,
         also=also,
         lease=lease,
+        boundary_digest=boundary_digest,
+        qualification_deadline_at=request.qualification_deadline_at,
     )
 
 
@@ -420,7 +426,8 @@ _LEGACY_PROJECTION = object()
 
 
 def _projection_for_launch(
-    profile, env: Mapping[str, str], *, boundary_variant=_LEGACY_PROJECTION, egress_mode=None,
+    profile, env: Mapping[str, str], *, boundary_variant=_LEGACY_PROJECTION,
+    egress_mode=None, consume=None, subject=None, measure_host=True,
 ):
     """Resolve the subject and optionally derive its boundary while admission is held."""
     from .executable_dependency import ExecutableDependencyError
@@ -433,11 +440,15 @@ def _projection_for_launch(
             return legacy_result
         from .seat_isolation_boundary import boundary_for_launch
 
-        return boundary_for_launch(
-            profile, variant=boundary_variant, projection=projection, egress_mode=egress_mode,
-        )
+        def verify():
+            return boundary_for_launch(
+                profile, variant=boundary_variant, projection=projection, egress_mode=egress_mode, measure_host=measure_host,
+            )
 
-    subject = resolve_seat_subject(profile.leg, env)
+        return verify() if consume is None else consume(verify, projection)
+
+    if subject is None:
+        subject = resolve_seat_subject(profile.leg, env)
     if subject.source == "session_lease":
         current = current_dependency_for_provider(profile.leg)
         if current is None:
@@ -479,15 +490,11 @@ def _projection_for_launch(
 
 
 def cached_qualification_failure(leg: str, env: Mapping[str, str]) -> str | None:
-    """Read the retry-window failure for the same qualification key used at launch."""
-    import time
-
-    from . import seat_jail_autoqualify
+    """Read the cached refusal for the isolation boundary used at launch."""
     from .executable_dependency import ExecutableDependencyError
     from .seat_egress_proxy import EgressLayerUnavailable
+    from .seat_isolation_pass import cached_boundary_failure
     from .seat_profiles import profile_for
-    from .seat_qualification_key import key_for_launch
-    from .seat_route_contract import key_digest
 
     profile = profile_for(leg)
     if profile is None:
@@ -496,21 +503,12 @@ def cached_qualification_failure(leg: str, env: Mapping[str, str]) -> str | None
         variant, refusal = profile.variant(env) if profile.variant is not None else (None, None)
         if refusal is not None:
             return None
-        key = key_for_launch(
-            profile, variant=variant, allowlist_digest=_allowlist_digest_for_launch(profile),
-            projection=_projection_for_launch(profile, env),
-        )
+        live = _projection_for_launch(profile, env, boundary_variant=variant)
     except (OSError, ValueError, ExecutableDependencyError, EgressLayerUnavailable,
             seat_jail.SeatSandboxRefused):
-        # An unresolved identity cannot prove a matching cached failure. Launch
-        # still applies its own route checks and reports the actual refusal.
+        # Without a live binding, leave the decision to launch admission.
         return None
-    reason = seat_jail_autoqualify.cached_failure(
-        key_digest(key), now=time.time(), retry_after_s=seat_jail_autoqualify.retry_s(env),
-    )
-    if reason is not None and not seat_jail.pass_record_verdict(key)[0]:
-        return reason
-    return None
+    return cached_boundary_failure(live)
 
 
 def resolve(
@@ -522,9 +520,11 @@ def resolve(
     capacity: SeatCapacity,
 ) -> RouteDecision:
     """Walk L0-L9 once, then only the explicitly admitted later rungs."""
-    from . import sandbox_egress, seat_egress_proxy, seat_jail_autoqualify
+    from . import sandbox_egress, seat_egress_proxy, seat_isolation_pass
     from .seat_profiles import profile_for, window_data_for
-    from .seat_qualification_key import key_for_launch
+
+    if request.qualification_deadline_at is None and request.deadline_s is not None:
+        request = replace(request, qualification_deadline_at=time.monotonic() + request.deadline_s)
 
     also = (("seat_route_policy_ignored",)
             if _IGNORED_POLICIES.get(id(policy)) is policy else ())
@@ -599,7 +599,6 @@ def resolve(
                 request, vendor, code, "L6", variant=variant, also=also,
             )
 
-    allowlist_digest = None
     if profile.allowlist_id is None:
         if exception is None or exception.kind != "open egress":
             return _local_failure(
@@ -629,14 +628,28 @@ def resolve(
                 request, vendor, code, "L7", variant=variant, also=also,
             )
         try:
-            allowlist_digest = _allowlist_digest_for_launch(profile)
+            _allowlist_digest_for_launch(profile)
         except seat_egress_proxy.EgressLayerUnavailable as exc:
             return _local_failure(
                 request, vendor, exc.code, "L7", variant=variant, also=also,
             )
 
     try:
-        projection = _projection_for_launch(profile, request.env)
+        consume = seat_isolation_pass.preflight
+        if request.qualification_deadline_at is not None:
+            consume = partial(consume, deadline_at=request.qualification_deadline_at)
+        qualified = _projection_for_launch(
+            profile, request.env, boundary_variant=variant, consume=consume,
+        )
+        qualification_key = qualified[1].legacy_key()
+        boundary_digest = qualified[1].boundary.digest
+    except seat_isolation_pass.BoundaryUnavailable as exc:
+        return _local_failure(request, vendor, exc.code, "L8", variant=variant, also=also)
+    except seat_egress_proxy.EgressLayerUnavailable as exc:
+        return _local_failure(request, vendor, exc.code, "L7", variant=variant, also=also)
+    except seat_jail.SeatSandboxRefused as exc:
+        code = exc.code if exc.code in OD10_CLASSES else "seat_sandbox_refused:identity"
+        return _local_failure(request, vendor, code, "L6", variant=variant, also=also)
     except FileNotFoundError:
         return _local_failure(
             request, vendor, "seat_provider_unavailable", "L6",
@@ -649,6 +662,7 @@ def resolve(
             code = (
                 "seat_dependency_authority_missing"
                 if exc.code == "authority_missing"
+                else exc.code if exc.code in OD10_CLASSES
                 else "seat_sandbox_refused:identity"
             )
             return _local_failure(
@@ -659,28 +673,6 @@ def resolve(
             request, vendor, "seat_route_identity_invalid", "L6",
             variant=variant, also=also,
         )
-    qualification_key = key_for_launch(
-        profile,
-        variant=variant,
-        allowlist_digest=allowlist_digest,
-        projection=projection,
-    )
-    outcome = seat_jail_autoqualify.ensure_qualified(
-        profile.leg,
-        qualification_key=qualification_key,
-    )
-    if not outcome.qualified:
-        reason = seat_jail.pass_record_verdict(qualification_key)[1]
-        code = ("seat_sandbox_refused:pass_store_unsafe"
-                if reason.startswith("store_unsafe:")
-                else "seat_jail_qualification_failed"
-                if outcome.reason is not None
-                else "seat_sandbox_refused:jail_unqualified")
-        return _local_failure(
-            request, vendor, code, "L8", variant=variant,
-            qualification_key=qualification_key, also=also,
-        )
-
     lease = capacity.try_lease()
     if lease is None:
         code = "seat_local_capacity_exhausted"
@@ -706,6 +698,7 @@ def resolve(
         request, vendor, "jailed", None,
         [_step("local", "L9", "selected", None)],
         variant=variant, qualification_key=qualification_key, also=also, lease=lease,
+        boundary_digest=boundary_digest,
     )
 
 
