@@ -24,6 +24,9 @@ Inputs. RECBIND implements:
 The artifact is read-only during execution. A needed change goes back through an artifact
 repin.
 
+The `plans/seats-teamhost-contract.md` seal in the completed RECBIND manifest entry is
+historical. It attests to the contract bytes from the revision that recorded the seal.
+
 **Today's coupling** (main at this revision; the catalog holds agy 1.5.3 from
 agent-harness#1923):
 - `gemini_heartbeat.QUALIFIED_IMAGES` is a literal in a route-core file.
