@@ -377,11 +377,11 @@ def test_default_spawn_heartbeat_refuses_before_capability(tmp_path, monkeypatch
     fixture = build_fixture(tmp_path / 'fixture', provider='gemini')
     try:
         with _managed(monkeypatch, fixture):
-            monkeypatch.setattr(gemini_heartbeat, 'require_capability', _unreached)
+            monkeypatch.setattr(panel, '_admit_heartbeat_gemini', _unreached)
             monkeypatch.setattr(panel, 'revalidate_review_isolation_authorization', _unreached)
             monkeypatch.setattr(panel.subprocess, 'Popen', _unreached)
             monitor = panel._ReviewMonitor(tmp_path / 'm.json', 't', 0, threading.Event())
-            with pytest.raises(ExecutableDependencyError, match='Gemini heartbeat'):
+            with pytest.raises(ExecutableDependencyError, match="dependency_route_unwired"):
                 panel._default_spawn('gemini', 'artifact', repo_dir=tmp_path, review_monitor=monitor)
     finally:
         fixture.close()

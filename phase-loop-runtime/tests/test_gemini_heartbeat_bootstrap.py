@@ -1336,6 +1336,149 @@ def test_default_spawn_rechecks_capability_before_scratch_effects(fixture_cli, t
     assert "gemini" in result[2] and "capability" in result[2]
 
 
+@pytest.mark.parametrize("harness", ["gemini", "GeMiNi"])
+def test_heartbeat_board_uses_preflight_image_ahead_of_path_wrapper(fixture_cli, tmp_path, monkeypatch, harness):
+    # TODO(Consiliency/agent-harness#2632): exercise the same path with a Carbon seat after admission.
+    fixture_cli.mode.write_text("ok")
+    wrapper = tmp_path / "wrapper"
+    wrapper.mkdir()
+    shadow = wrapper / "agy"
+    shadow.write_text("#!/bin/sh\nexit 91\n")
+    shadow.chmod(0o700)
+    env = {**os.environ, "PATH": str(wrapper) + os.pathsep + os.environ["PATH"]}
+    resolve = panel.integrated_seat_subject
+    subject = resolve("gemini", panel._broker_subscription_env())
+    assert subject.subject_path == fixture_cli.path
+    monkeypatch.setattr(panel, "integrated_seat_subject", lambda *_: subject)
+    real_admit = panel._admit_heartbeat_gemini
+
+    def admit(env, bound):
+        assert bound == (subject.subject_path, sha256(fixture_cli.path.read_bytes()).hexdigest())
+        return real_admit(env, bound)
+
+    monkeypatch.setattr(panel, "_admit_heartbeat_gemini", admit)
+    board = gemini_board()
+    board = replace(board, seats=(replace(board.seats[0], harness=harness),))
+    result = panel.invoke_board(
+        board, "synthetic review input", mode="review", monitoring_policy="heartbeat_only",
+        repo_dir=_fixture_repo(tmp_path / "authority"), stream_dir=tmp_path / "records",
+        base_env=env, gateway_available=False,
+    )
+    leg, = result.legs
+    assert leg.status == "OK", leg.detail
+    assert leg.harden_isolation_evidence["provider_image_sha256"] == sha256(fixture_cli.path.read_bytes()).hexdigest()
+    assert fixture_cli.attempts.read_text().splitlines() == ["attempt"]
+
+
+def test_bound_subject_refuses_even_a_qualified_replacement(fixture_cli, monkeypatch):
+    gh = fixture_cli.module
+    original = sha256(fixture_cli.path.read_bytes()).hexdigest()
+    fixture_cli.path.write_bytes(b"#!/bin/sh\nexit 0\n")
+    replacement = sha256(fixture_cli.path.read_bytes()).hexdigest()
+    monkeypatch.setattr(gh, "QUALIFIED_IMAGES", {original: "d" * 64, replacement: "e" * 64})
+    with pytest.raises(ValueError, match="gemini_heartbeat_capability_unavailable"):
+        gh.require_capability(
+            panel._broker_subscription_env(), subject_path=fixture_cli.path, expected_sha256=original,
+        )
+    assert not fixture_cli.attempts.exists()
+
+
+@pytest.mark.parametrize(("reason", "known_code"), [
+    ("no_qualification_record", None),
+    ("PRIVATE_FIXTURE_SENTINEL", None),
+    ("qualification_failed", "gemini_heartbeat_self_qualification_failed"),
+    (None, "gemini_heartbeat_self_qualification_unavailable"),
+])
+def test_heartbeat_leg_verdict_keeps_only_allowlisted_admission_reason(
+    fixture_cli, tmp_path, monkeypatch, reason, known_code,
+):
+    private = "PRIVATE_FIXTURE_SENTINEL"
+
+    def refuse(*args, **kwargs):
+        exc = ValueError(known_code or private)
+        exc._verdict_reason = reason
+        raise exc
+
+    monkeypatch.setattr(fixture_cli.module, "admit_bound_subject", refuse)
+    result = panel.invoke_board(
+        gemini_board(), "synthetic review input", mode="review", monitoring_policy="heartbeat_only",
+        repo_dir=_fixture_repo(tmp_path / "authority"), stream_dir=tmp_path / "records",
+        gateway_available=False,
+    )
+    leg, = result.legs
+    assert leg.status == "UNAVAILABLE"
+    assert leg.detail == (known_code or "gemini_heartbeat_capability_unavailable")
+    raw = next((tmp_path / "records").glob("leg-*.verdict.json")).read_text()
+    assert private not in raw
+    assert json.loads(raw).get("agy_admission_reason") == (
+        reason if reason != private else None
+    )
+    assert not fixture_cli.attempts.exists()
+
+
+def test_heartbeat_launch_refuses_replacement_after_gate(fixture_cli, tmp_path, monkeypatch):
+    gh = fixture_cli.module
+    real_admit = panel._admit_heartbeat_gemini
+
+    def replace_after_gate(*args):
+        path, admission = real_admit(*args)
+        replacement = b"#!/bin/sh\nexit 91\n"
+        path.write_bytes(replacement)
+        monkeypatch.setattr(gh, "QUALIFIED_IMAGES", {sha256(replacement).hexdigest(): "e" * 64})
+        return path, admission
+
+    monkeypatch.setattr(panel, "_admit_heartbeat_gemini", replace_after_gate)
+    result = panel.invoke_board(
+        gemini_board(), "synthetic review input", mode="review", monitoring_policy="heartbeat_only",
+        repo_dir=_fixture_repo(tmp_path / "authority"), stream_dir=tmp_path / "records",
+        gateway_available=False,
+    )
+    leg, = result.legs
+    assert leg.status == "DEGRADED"
+    assert leg.detail == "gemini_heartbeat_capability_unavailable"
+    assert not fixture_cli.attempts.exists()
+
+
+@pytest.mark.parametrize("dependency_error", [False, True])
+def test_heartbeat_missing_subject_refuses_before_launch(monkeypatch, dependency_error):
+    def resolve(*args):
+        if dependency_error:
+            raise panel.ExecutableDependencyError("subject_mismatch", "PRIVATE_FIXTURE_SENTINEL")
+        return SimpleNamespace(subject_path=None, binary_sha256=None)
+
+    monkeypatch.setattr(panel, "integrated_seat_subject", resolve)
+    monkeypatch.setattr(panel, "revalidate_review_isolation_authorization",
+                        lambda *a, **k: pytest.fail("reached launch preparation"))
+    if dependency_error:
+        with pytest.raises(panel.ExecutableDependencyError, match="subject_mismatch"):
+            panel._default_spawn("gemini", "fixture", review_monitor=SimpleNamespace())
+    else:
+        outcome = panel._default_spawn("gemini", "fixture", review_monitor=SimpleNamespace())
+        assert outcome == ("UNAVAILABLE", "", "gemini_heartbeat_capability_unavailable")
+
+
+def test_heartbeat_board_retains_typed_dependency_route_refusal(fixture_cli, tmp_path, monkeypatch):
+    from phase_loop_runtime import executable_dependency_startup
+
+    def refuse(route):
+        if route == "Gemini heartbeat":
+            raise panel.ExecutableDependencyError("dependency_route_unwired", route)
+
+    monkeypatch.setattr(executable_dependency_startup, "refuse_unwired_dependency_route", refuse)
+    result = panel.invoke_board(
+        gemini_board(), "synthetic review input", mode="review", monitoring_policy="heartbeat_only",
+        repo_dir=_fixture_repo(tmp_path / "authority"), stream_dir=tmp_path / "records",
+        gateway_available=False,
+    )
+    leg, = result.legs
+    assert leg.status == "ERROR"
+    assert leg.detail is None
+    assert leg._leg_exec_metadata["recorded_refusal"] == (
+        "ExecutableDependencyError:dependency_route_unwired"
+    )
+    assert not fixture_cli.attempts.exists()
+
+
 def test_bwrap_gate_eof_really_releases_a_synthetic_command(tmp_path):
     marker = tmp_path / "executed"
     read_fd, write_fd = os.pipe2(os.O_CLOEXEC)

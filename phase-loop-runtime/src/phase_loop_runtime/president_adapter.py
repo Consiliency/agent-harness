@@ -638,9 +638,11 @@ class PresidentInvoke:
             # agent-harness#1782: a declared dependency cannot compose with this route.
             from .executable_dependency_startup import refuse_unwired_dependency_route
             refuse_unwired_dependency_route("Gemini heartbeat")
-            gemini_heartbeat.require_capability(subscription_env)
-            with gemini_heartbeat.owned_profile(
-                subscription_env, settings_bytes=panel_invoker._broker_agy_settings_bytes(),
+            _, admission = panel_invoker._admit_heartbeat_gemini(
+                subscription_env, getattr(monitor, "agy_subject", None),
+            )
+            with contextlib.closing(admission), gemini_heartbeat.owned_profile(
+                subscription_env, admission=admission, settings_bytes=panel_invoker._broker_agy_settings_bytes(),
                 credential_path=Path(subscription_env.get("HOME", str(Path.home())))
                 / ".gemini/antigravity-cli/antigravity-oauth-token",
             ) as profile:

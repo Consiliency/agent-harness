@@ -1592,7 +1592,8 @@ def test_each_gemini_president_route_has_its_own_live_seat_key(monkeypatch, tmp_
     monkeypatch.setattr(panel_invoker, "_broker_leg_env", lambda *_args: {})
     monkeypatch.setattr(panel_invoker, "_run_leg_with_liveness", run_leg)
     monkeypatch.setattr(president_adapter, "_president_agy_environment", agy_environment)
-    monkeypatch.setattr(gemini_heartbeat, "require_capability", lambda _env: None)
+    monkeypatch.setattr(panel_invoker, "_admit_heartbeat_gemini",
+                        lambda *_args: (None, SimpleNamespace(close=lambda: None)))
     monkeypatch.setattr(gemini_heartbeat, "owned_profile", owned_profile)
     monkeypatch.setattr(
         executable_dependency_startup, "refuse_unwired_dependency_route", lambda _route: None,

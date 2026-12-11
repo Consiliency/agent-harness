@@ -293,6 +293,8 @@ def test_invoke_board_requalifies_once_before_composition(tmp_path, monkeypatch)
     )
 
     class Admission:
+        image = SimpleNamespace(sha256=agy_qualification.file_hash(executable))
+
         def close(self):
             events.append("close")
 
