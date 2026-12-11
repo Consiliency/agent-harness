@@ -2286,6 +2286,7 @@ def test_first_use_refusal_is_local_to_the_gemini_leg(fixture_cli, tmp_path, mon
 
     monkeypatch.setattr(q, "requalify_once", refuse)
     monkeypatch.setattr(panel, "_default_spawn_via_provider", spawn)
+    monkeypatch.setattr(panel, "_PRODUCTION_DEFAULT_SPAWN_VIA_PROVIDER", spawn)
     result = panel.invoke_board(
         board, "synthetic review input", mode="review", monitoring_policy="heartbeat_only",
         repo_dir=_fixture_repo(tmp_path / "authority"), stream_dir=tmp_path / "records",
