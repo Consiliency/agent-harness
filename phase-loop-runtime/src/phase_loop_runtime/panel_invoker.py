@@ -6096,7 +6096,7 @@ class _HarnessCode(str):
 
 
 def _is_harness_code(value: str) -> bool:
-    return value in _HARNESS_DETAIL_CODES or any(
+    return value in _HARNESS_DETAIL_CODES or value in _EXEC_DEPENDENCY_CODES or any(
         p.fullmatch(value) for p in _HARNESS_DETAIL_CODE_TEMPLATES
     )
 
@@ -8568,7 +8568,7 @@ def seat_profile(*, harness, executable, env, cwd, readonly_paths=(), readonly_f
                  role=SeatLaunchRole.PROVIDER_REVIEW, writable_trees=(), private_dirs=(),
                  needs_login=True, dependency=None, grok_sessions=None,
                  standalone_runtime=None, research_runtime=None, has_research_seat=False,
-                 egress_proxy=None, agy_deadline=None):
+                 egress_proxy=None):
     """Copy declared subscription state into a per-launch private home.
 
     ``needs_login`` is False only for a launch that makes no provider request
@@ -8654,7 +8654,7 @@ def seat_profile(*, harness, executable, env, cwd, readonly_paths=(), readonly_f
             bound = _BOARD_AGY_PREFLIGHT.get()
             image = agy_integrity.admit_for_seat(
                 bound[0] if bound is not None else executable, env, evidence=evidence,
-                first_use=bound is None, deadline=agy_deadline,
+                first_use=bound is None,
                 expected_sha256=bound[1] if bound is not None else None,
             )
             stack.callback(image.close)
@@ -9480,8 +9480,7 @@ def _preflight_gemini_login_wait(
 def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None,
                           gemini_profile=None, role=SeatLaunchRole.PROVIDER_REVIEW,
                           readonly_paths=(), replaceable_outputs=(), grok_egress_proxy=None,
-                          standalone_runtime=None, dependency=None, research_seat=None,
-                          agy_deadline=None):
+                          standalone_runtime=None, dependency=None, research_seat=None):
     """The owned seat's command and profile for one launch.
 
     ``grok_egress_proxy`` is the ``grok-review`` proxy a board leg holds for a grok leg on a
@@ -9639,7 +9638,6 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
             standalone_runtime=standalone_runtime,
             research_runtime=research_runtime,
             has_research_seat=(research_seat is not None),
-            **({"agy_deadline": agy_deadline} if agy_deadline is not None else {}),
             **({"egress_proxy": grok_egress_proxy} if grok_egress_proxy is not None else {})))
         profile = replace(profile, output_dirs=tuple(
             (source, directory) for directory, source in private.items()))
@@ -10561,8 +10559,6 @@ def run_provider(argv, *, child_scratch=_sandbox_policy.CHILD_SCRATCH_RELOCATE,
                 argv, env=env, cwd=cwd, role=SeatLaunchRole.PROVIDER_ADMIN,
                 standalone_runtime=standalone_runtime,
                 dependency=dependency,
-                **({"agy_deadline": time.monotonic() + timeout}
-                   if timeout is not None and Path(argv[0]).name in {"agy", "gemini"} else {}),
             ))
             process = stack.enter_context(launch_owned(
                 command, role=SeatLaunchRole.PROVIDER_ADMIN, profile=profile, **kwargs,
@@ -12309,6 +12305,21 @@ def _broker_leg_env(
 class _AgyBoardRefusal:
     error: Exception
 
+    @property
+    def detail(self) -> str:
+        if isinstance(self.error, ExecutableDependencyError) and self.error.code in _EXEC_DEPENDENCY_CODES:
+            return self.error.code
+        if isinstance(self.error, _seat_egress_proxy.EgressLayerUnavailable):
+            if self.error.code in _HARNESS_DETAIL_CODES:
+                return self.error.code
+            return "seat_filtered_egress_unavailable"
+        detail = _exception_failure(self.error)
+        if isinstance(detail, str):
+            return detail
+        if isinstance(self.error, _sandbox_egress.EgressUnavailable):
+            return "seat_filtered_egress_unavailable"
+        return "agy_image_unqualified"
+
 
 def board_preflight_requalify(
     board, env=None, cancel_event=None, stream_dir=None, *, heartbeat=False
@@ -12331,7 +12342,11 @@ def board_preflight_requalify(
         if not heartbeat:
             return _AgyBoardRefusal(exc)
         raise ValueError(exc.code) from exc
-    except (OSError, _sandbox_egress.EgressUnavailable) as exc:
+    except (_sandbox_egress.EgressUnavailable, _seat_egress_proxy.EgressLayerUnavailable) as exc:
+        if not heartbeat:
+            return _AgyBoardRefusal(exc)
+        raise ValueError(gemini_heartbeat._CAPABILITY) from exc
+    except OSError as exc:
         if not heartbeat:
             return _AgyBoardRefusal(ValueError(gemini_heartbeat._CAPABILITY))
         raise ValueError(gemini_heartbeat._CAPABILITY) from exc
@@ -12353,7 +12368,8 @@ def board_preflight_requalify(
             subject_path=subject.subject_path,
             deadline=time.monotonic() + _MAX_LEG_TIMEOUT_S,
         )
-    except (ValueError, ExecutableDependencyError) as exc:
+    except (ValueError, ExecutableDependencyError, _sandbox_egress.EgressUnavailable,
+            _seat_egress_proxy.EgressLayerUnavailable) as exc:
         if heartbeat:
             raise
         return _AgyBoardRefusal(exc)
@@ -14721,9 +14737,6 @@ def _run_leg_with_liveness(
         # The request's own refusals (an unavailable profile) come before the host's.
         owned_command, profile = profile_stack.enter_context(_seat_command_profile(
             cmd, env=env, cwd=cwd, gemini_profile=gemini_profile,
-            **({"agy_deadline": qualification_deadline_at}
-               if qualification_deadline_at is not None and Path(cmd[0]).name in {"agy", "gemini"}
-               else {}),
             **({"grok_egress_proxy": grok_egress[0]} if grok_egress is not None else {}),
             **({"research_seat": research_seat} if research_seat is not None else {}),
         ))
@@ -19704,6 +19717,18 @@ class _JailedGeminiSeat(_JailedSeat):
     pass
 
 
+_AGY_JAIL_DEADLINE: ContextVar[float | None] = ContextVar("_AGY_JAIL_DEADLINE", default=None)
+
+
+@contextmanager
+def _agy_jail_budget(timeout_s):
+    token = _AGY_JAIL_DEADLINE.set(time.monotonic() + timeout_s)
+    try:
+        yield
+    finally:
+        _AGY_JAIL_DEADLINE.reset(token)
+
+
 def _prepare_jailed_gemini(
     review_dir: Path, seat_dir: Path, review_authorization: "ReviewIsolationAuthorization",
     seat_id: int, holder_pid: int, prompt_parts: tuple[str, str],
@@ -19711,7 +19736,6 @@ def _prepare_jailed_gemini(
     review_monitor: "_ReviewMonitor | None" = None,
     quiescence_latch: _ProviderQuiescenceLatch | None = None,
     credential: str = "live",
-    agy_deadline: float | None = None,
 ) -> _JailedGeminiSeat:
     """The jailed Gemini seat before launch (agent-harness#1170), in order: the tree
     re-hash, image admission, the login the copy is made from (the
@@ -19765,7 +19789,7 @@ def _prepare_jailed_gemini(
         else:
             admission = gemini_heartbeat.admit_owned_subject(
                 subscription_env, subject_path, cancel_event=getattr(review_monitor, "cancel", None),
-                deadline=agy_deadline,
+                deadline=_AGY_JAIL_DEADLINE.get(),
             )
         try:
             if dependency is not None:
@@ -19805,7 +19829,9 @@ def _prepare_jailed_gemini(
                 copy, expires_at = _window_expired_gemini_copy(copy)
         _note_exec_stage("jail_build")
         if dependency is None and _provider_file_hash(executable) != image_sha256:
-            raise ValueError(gemini_heartbeat._CAPABILITY)
+            from .agy_integrity import AgyImageUnqualified
+
+            raise AgyImageUnqualified("agy_image_unqualified", reason="image_changed")
         try:
             _write_gemini_config(seat_dir / _seat_jail.HOST_GEMINI_CONFIG_DIRNAME, copy)
             ca = _write_egress_ca(seat_dir, egress.ca_cert)
@@ -21331,12 +21357,12 @@ def _open_window_launch(spec: WindowLaunchSpec):
         )
         latch = _ProviderQuiescenceLatch()
         if supplier is None:
-            seat = _prepare_jailed_gemini(
-                review_dir, base / "seat", authorization, seat_id,
-                _seat_uid.holder_pid_from_prefix(prefix), (artifact, ""), proxy,
-                quiescence_latch=latch, credential=credential,
-                agy_deadline=time.monotonic() + spec.timeout_s,
-            )
+            with _agy_jail_budget(spec.timeout_s):
+                seat = _prepare_jailed_gemini(
+                    review_dir, base / "seat", authorization, seat_id,
+                    _seat_uid.holder_pid_from_prefix(prefix), (artifact, ""), proxy,
+                    quiescence_latch=latch, credential=credential,
+                )
         else:
             seat = _window_prepare_leg(
                 spec.leg, review_dir, base / "seat", authorization, seat_id,
@@ -22987,7 +23013,9 @@ def _exec_jailed_gemini_leg(
         secrets = _jailed_gemini_secrets(seat)
         jail = seat.jail
         if isinstance(jail, _seat_jail.SeatJail) and _window_bound_image_sha256(seat) != seat.image_sha256:
-            raise ValueError(gemini_heartbeat._CAPABILITY)
+            from .agy_integrity import AgyImageUnqualified
+
+            raise AgyImageUnqualified("agy_image_unqualified", reason="image_changed")
         command = _jailed_gemini_command(model)
         protocol = _broker_gemini_stream_protocol(
             prompt, tooled=True, qualification_board=window_board is not None,
@@ -26989,13 +27017,13 @@ def _default_spawn(
                         if window_board is not None:
                             window_board.proxy = gemini_egress
                         try:
-                            seat = _prepare_jailed_gemini(
-                                review_dir, base / "seat", review_authorization, seat_id,
-                                _seat_uid.holder_pid_from_prefix(_EGRESS_LAUNCH_PREFIX.get()),
-                                (staged_bundle, staged_instructions), gemini_egress, env=env,
-                                review_monitor=review_monitor, quiescence_latch=broker_latch,
-                                agy_deadline=time.monotonic() + leg_deadline,
-                            )
+                            with _agy_jail_budget(leg_deadline):
+                                seat = _prepare_jailed_gemini(
+                                    review_dir, base / "seat", review_authorization, seat_id,
+                                    _seat_uid.holder_pid_from_prefix(_EGRESS_LAUNCH_PREFIX.get()),
+                                    (staged_bundle, staged_instructions), gemini_egress, env=env,
+                                    review_monitor=review_monitor, quiescence_latch=broker_latch,
+                                )
                             seat = _bind_route_qualification(seat, seat_route)
                         except _seat_jail.SeatSandboxRefused as exc:
                             _note_exec_refusal(exc, exc.code)
@@ -28561,7 +28589,7 @@ def invoke_board(
             } or getattr(exc, "_verdict_reason", None) == "self_qualification_disabled"
             if not qualification_refusal or all((seat.harness or "").lower() == "gemini" for seat in board.seats):
                 raise
-            agy_preflight_refusal = exc
+            agy_preflight_refusal = _AgyBoardRefusal(exc)
     except BrokerTransportControlCharacterError as exc:
         refused = PanelResult(tuple(PanelLegResult(
             leg=seat.harness or seat.vendor_family, status="UNAVAILABLE",
@@ -29167,7 +29195,7 @@ def invoke_board(
             except ValueError as exc:
                 return _policy_refusal(exc)
             if isinstance(agy_preflight, _AgyBoardRefusal):
-                agy_preflight_refusal = agy_preflight.error
+                agy_preflight_refusal = agy_preflight
             else:
                 agy_subject = agy_preflight
         leg_timeouts = dict(timeouts_by_leg or {})
@@ -29419,11 +29447,11 @@ def invoke_board(
                     leg,
                     _HarnessCode(f"skip: no homebrew adapter for lane {leg!r} — Omnigent-or-skip (ABDOMNI)"),
                 )
-            if leg == "gemini" and agy_preflight_refusal is not None and spawn is None:
-                detail = _exception_failure(agy_preflight_refusal)
+            if (leg == "gemini" and seat.auth == AUTH_SUBSCRIPTION
+                    and agy_preflight_refusal is not None and spawn is None):
                 return PanelLegResult(
                     leg=leg, seat_key=seat.seat_key, status="UNAVAILABLE",
-                    detail=_HarnessCode(detail if isinstance(detail, str) else "agy_image_unqualified"),
+                    detail=_HarnessCode(agy_preflight_refusal.detail),
                 )
             # Render effort (proves the mapping is frozen for this lane) + resolve the
             # actively-scrubbed env BEFORE spawning. A breadth lane raises
@@ -29627,14 +29655,16 @@ def invoke_board(
             # agent-harness#1132 (r12): the board's cancellation reaches every seat, bounded
             # included (set here, in the worker thread that runs the seat).
             token = _BOARD_CANCEL.set(operation_cancel)
-            agy_token = _BOARD_AGY_PREFLIGHT.set(agy_subject)
+            seat = item[1] if isinstance(item, tuple) else item
+            agy_token = _BOARD_AGY_PREFLIGHT.set(
+                agy_subject if seat.auth == AUTH_SUBSCRIPTION else None,
+            )
             stream_token = _SEAT_MODES_STREAM.set(Path(stream_dir) if stream_dir is not None else None)
             log_token = _GEMINI_PRIVATE_LOG_RUN.set(
                 private_log_run.directory_fd if private_log_run is not None else None,
             )
             try:
                 # K-1 §9.1: the window's ledger reaches this worker by explicit handoff.
-                seat = item[1] if isinstance(item, tuple) else item
                 return _retain_panel_leg(_window_seat_run(
                     review_authorization, seat, lambda: _run_seat_policy(item)))
             finally:
@@ -29652,7 +29682,7 @@ def invoke_board(
             )
             monitor = _ReviewMonitor(monitor_root / invocation_id / f"seat-{index}.json",
                                      invocation_id, index, operation_cancel)
-            if (seat.harness or "").lower() == "gemini":
+            if (seat.harness or "").lower() == "gemini" and seat.auth == AUTH_SUBSCRIPTION:
                 monitor.agy_subject = agy_subject
             broker_evidence = None
             codex_run = None

@@ -88,6 +88,8 @@ def _admitted_for_seat(path, env, evidence=None, *, first_use=False, cancel_even
         if expected_sha256 is not None and admission.image.sha256 != expected_sha256:
             admission.close()
             raise AgyImageUnqualified("agy_image_unqualified", reason="image_changed")
+    except agy_qualification.QualificationDeadline as exc:
+        raise AgyImageUnqualified("agy_image_unqualified", reason=exc.reason) from exc
     except (AgyImageUnqualified, EgressUnavailable, gemini_heartbeat.GeminiQuiescenceError,
             ProviderProcessGroupQuiescenceError, SeatSandboxRefused):
         raise
@@ -115,18 +117,33 @@ class _QualificationCancellation:
         self.events = events
         self.deadline = deadline
 
+    def reason(self):
+        if any(event is not None and event.is_set() for event in self.events):
+            return "qualification_cancelled"
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            return "qualification_deadline_exceeded"
+        return None
+
     def is_set(self):
-        return (any(event is not None and event.is_set() for event in self.events)
-                or (self.deadline is not None and time.monotonic() >= self.deadline))
+        return self.reason() is not None
 
     def connection(self, host, port, *, timeout, **kwargs):
         # Preserve the provenance and attestation trust policy. Limit each socket
         # operation to the remaining launch budget and check cancellation on reconnect.
-        if self.is_set():
-            raise AgyImageUnqualified("agy_image_unqualified", reason="qualification_cancelled")
+        if (reason := self.reason()) is not None:
+            raise AgyImageUnqualified("agy_image_unqualified", reason=reason)
         if self.deadline is not None:
             timeout = min(timeout, max(0.001, self.deadline - time.monotonic()))
         return http.client.HTTPSConnection(host, port, timeout=timeout, **kwargs)
+
+
+def _reserve_qualification_starts(stack, item, units):
+    from . import seat_window_supply
+
+    ledger = seat_window_supply.active_ledger()
+    if ledger is not None:
+        ledger.reserve(item, units)
+        stack.enter_context(seat_window_supply.item_scope(item, prepaid=units))
 
 
 def _admit_exact_subject(image, source: Path, *, evidence, context, cancel_event,
@@ -144,8 +161,8 @@ def _admit_exact_subject(image, source: Path, *, evidence, context, cancel_event
     cancel = _QualificationCancellation((cancel_event, _BOARD_CANCEL.get()), deadline)
     with ExitStack() as stack:
         def require_probe_allowed():
-            if cancel.is_set():
-                raise AgyImageUnqualified("agy_image_unqualified", reason="qualification_cancelled")
+            if (reason := cancel.reason()) is not None:
+                raise AgyImageUnqualified("agy_image_unqualified", reason=reason)
             refuse_unwired_dependency_route("Gemini executor/canary image admission")
 
         def require_start_allowed():
@@ -153,19 +170,13 @@ def _admit_exact_subject(image, source: Path, *, evidence, context, cancel_event
             if lookup_only:
                 raise AgyImageUnqualified("agy_image_unqualified", reason="qualification_requires_preflight")
 
-        def reserve(item, units):
-            ledger = seat_window_supply.active_ledger()
-            if ledger is not None:
-                ledger.reserve(item, units)
-                stack.enter_context(seat_window_supply.item_scope(item, prepaid=units))
-
         def before_help():
             require_probe_allowed()
-            reserve("agy_cold_help", 1)
+            _reserve_qualification_starts(stack, "agy_cold_help", 1)
 
         def before_qualify():
             require_start_allowed()
-            reserve("agy_first_use", 3)
+            _reserve_qualification_starts(stack, "agy_first_use", 3)
 
         def help_measure(subject, env, profile):
             return agy_qualification.measure_help(
@@ -173,8 +184,8 @@ def _admit_exact_subject(image, source: Path, *, evidence, context, cancel_event
             )
 
         try:
-            if cancel.is_set():
-                raise AgyImageUnqualified("agy_image_unqualified", reason="qualification_cancelled")
+            if (reason := cancel.reason()) is not None:
+                raise AgyImageUnqualified("agy_image_unqualified", reason=reason)
             env = _broker_subscription_env()
             if context == "canary":
                 from .agy_canary_evidence import _account_home
@@ -197,7 +208,7 @@ def _admit_exact_subject(image, source: Path, *, evidence, context, cancel_event
         except (OSError, ValueError, RuntimeError) as exc:
             reason = getattr(exc, "_verdict_reason", None)
             if cancel.is_set():
-                reason = "qualification_cancelled"
+                reason = cancel.reason()
             elif getattr(exc, "reason", None) in agy_qualification.RETRYABLE_PROVENANCE_REASONS:
                 reason = exc.reason
             elif reason not in agy_qualification.VERDICT_REFUSAL_REASONS:
@@ -211,9 +222,9 @@ def _admit_exact_subject(image, source: Path, *, evidence, context, cancel_event
                 }.get(str(exc), "admission_error")
             raise AgyImageUnqualified("agy_image_unqualified", reason=reason) from exc
 
-    if cancel.is_set():
+    if (reason := cancel.reason()) is not None:
         admission.close()
-        raise AgyImageUnqualified("agy_image_unqualified", reason="qualification_cancelled")
+        raise AgyImageUnqualified("agy_image_unqualified", reason=reason)
     if admission.source != "subject" or admission.image.sha256 != expected_sha256:
         admission.image.close()
         raise AgyImageUnqualified("agy_image_unqualified", reason="no_qualification_record")

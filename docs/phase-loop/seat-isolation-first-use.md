@@ -28,7 +28,6 @@ to retry under the boundary lock. Legacy v2 receipts remain available to
 historical readers. Without retained proof of the full exercised boundary and
 probe contract, first use measures the boundary.
 
-
 ## Owned Gemini images
 
 An owned Gemini review can automatically qualify its selected agy image on

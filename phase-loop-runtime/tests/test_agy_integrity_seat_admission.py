@@ -826,9 +826,11 @@ def test_executor_boundary_refuses_before_qualification(world, monkeypatch, bloc
             [str(world.agy)], lookup_only=blocked == "lease", cancel_event=cancel, deadline=deadline,
         ):
             pytest.fail("executor admitted")
-    assert refusal.value.reason == (
-        "qualification_requires_preflight" if blocked == "lease" else "qualification_cancelled"
-    )
+    assert refusal.value.reason == {
+        "lease": "qualification_requires_preflight",
+        "cancel": "qualification_cancelled",
+        "deadline": "qualification_deadline_exceeded",
+    }[blocked]
     assert not world.marker.exists()
 
 
@@ -1010,7 +1012,7 @@ def test_owned_first_use_shares_a_pass_and_bounds_store_waiters(world, cold_imag
         try:
             assert entered.wait(5)
             expiry = time.monotonic() + 0.1
-            with pytest.raises(ValueError, match=q.CANCELLED):
+            with pytest.raises(q.QualificationDeadline, match=q.SELF_QUALIFICATION_UNAVAILABLE):
                 admit(deadline=expiry)
             cancel = threading.Event()
             cancel.set()
@@ -1050,4 +1052,182 @@ def test_bound_profile_refuses_a_replacement_without_first_use(world, monkeypatc
     finally:
         pi._BOARD_AGY_PREFLIGHT.reset(token)
     assert exc.value.reason == "image_changed"
+    assert cold_image == [world.digest]
+
+
+@pytest.fixture
+def jailed_image(world, monkeypatch, cold_image):
+    (world.home / ".gemini/antigravity-cli/antigravity-oauth-token").chmod(0o600)
+    proxy = SimpleNamespace(private_proxy_token=b"fixture", ca_cert=b"",
+                            proxy_url=pi._seat_egress_proxy.GEMINI_PROXY_URL)
+    monkeypatch.setattr(pi, "_resolved_jail_subject", lambda *a: (
+        SimpleNamespace(subject_path=world.agy), None,
+    ))
+    monkeypatch.setattr(pi, "_approved_stage_or_refuse", lambda *_: world.tmp)
+    monkeypatch.setattr(pi, "_write_gemini_config", lambda *a: None)
+    monkeypatch.setattr(pi, "_write_egress_ca", lambda *a: world.tmp / "ca")
+    monkeypatch.setattr(pi._seat_uid, "subordinate_range", lambda *_: (1, 2))
+    monkeypatch.setattr(pi._seat_uid, "seat_id_count", lambda *_: 1)
+    monkeypatch.setattr(pi._seat_uid, "lease_seat_id", lambda *_: pi.contextlib.nullcontext(1))
+    monkeypatch.setattr(pi._seat_uid, "holder_pid_from_prefix", lambda *_: 1)
+    monkeypatch.setattr(pi._seat_egress_proxy, "start_private_gemini_proxy",
+                        lambda **_: pi.contextlib.nullcontext(proxy))
+    monkeypatch.setattr(pi._sandbox_egress, "isolated_network",
+                        lambda **_: pi.contextlib.nullcontext(("fixture-net",)))
+    monkeypatch.setattr(pi._sandbox_policy, "staging_root", lambda: world.tmp)
+    return proxy
+
+
+def test_window_cold_image_charges_qualification_to_the_ledger(world, monkeypatch, cold_image, jailed_image):
+    from phase_loop_runtime import seat_window, seat_window_supply as supply
+
+    commit = "b" * 40
+    monkeypatch.setattr(pi._review_stage, "host_git", lambda *a, **k: SimpleNamespace(stdout=commit))
+    monkeypatch.setattr(pi, "prepare_review_isolation_authorization", lambda *a, **k: object())
+    monkeypatch.setattr(pi, "activate_review_isolation_authorization", lambda *a, **k: None)
+    monkeypatch.setattr(pi, "close_review_isolation_authorization", lambda *a: None)
+    monkeypatch.setattr(pi._review_stage, "staged_source_commit", lambda *_: commit)
+    monkeypatch.setattr(seat_window, "_window_isolation_unavailable", lambda *_: None)
+
+    def stage(_source, *, parent):
+        tree = parent / "stage"
+        tree.mkdir()
+        return tree
+
+    monkeypatch.setattr(pi._review_stage, "stage_review_tree", stage)
+    monkeypatch.setattr(pi, "_build_jail_with_owned_inputs",
+                        lambda *a, **k: (_ for _ in ()).throw(_LaunchReached()))
+    calls = []
+    ledger = SimpleNamespace(
+        reserve=lambda item, units: calls.append(("reserve", item, units)),
+        start=lambda item, **_: calls.append(("start", item)),
+    )
+    qualify = q.qualify_image
+
+    def help_probe(*_args, **_kwargs):
+        with supply.provider_start(["agy"]):
+            return HELP
+
+    def qualify_probe(*args, **kwargs):
+        for _ in range(3):
+            with supply.provider_start(["agy"]):
+                pass
+        return qualify(*args, **kwargs)
+
+    monkeypatch.setattr(q, "_run_help", help_probe)
+    monkeypatch.setattr(q, "qualify_image", qualify_probe)
+    spec = pi.WindowLaunchSpec(kind="help", model="fixture", timeout_s=10,
+                               qualification_input=SimpleNamespace(repo=world.tmp, commit=commit))
+    with supply.ledger_scope(ledger):
+        for _ in range(2):
+            with pytest.raises(_LaunchReached):
+                with pi._open_window_launch(spec):
+                    pytest.fail("fixture reached launch")
+    assert calls == [
+        ("reserve", "agy_cold_help", 1), ("start", "agy_cold_help"),
+        ("reserve", "agy_first_use", 3), *[("start", "agy_first_use")] * 3,
+    ]
+    assert cold_image == [world.digest]
+
+
+@pytest.mark.parametrize("stage", ["build", "exec"])
+def test_concrete_jail_refuses_a_replacement_with_the_exact_image_code(
+    world, monkeypatch, jailed_image, stage,
+):
+    def swap():
+        world.agy.write_bytes(b"fixture replacement")
+
+    if stage == "build":
+        _token(world.home, datetime.now(timezone.utc) - timedelta(minutes=1))
+        monkeypatch.setattr(pi, "_await_gemini_login", lambda *a, **k: None)
+
+        def refresh(home, image):
+            assert image.sha256 == world.digest
+            _token(home, datetime.now(timezone.utc) + timedelta(minutes=30))
+            swap()
+
+        monkeypatch.setattr(pi, "_refresh_gemini_credential", refresh)
+        monkeypatch.setattr(pi, "_build_jail_with_owned_inputs",
+                            lambda *a, **k: pytest.fail("replaced subject reached jail build"))
+
+        def run():
+            pi._prepare_jailed_gemini(world.tmp, world.tmp / "seat", None, 1, 1, ("", ""),
+                                     jailed_image, env=world.env)
+    else:
+        jail = pi._seat_jail.SeatJail(
+            leg="gemini", process_owner=(), path_map={}, env={}, pass_fds=(), seccomp_fd=-1,
+            profile_id="", profile_digest="", filter_digest="", provider_path=str(world.agy),
+        )
+        seat = SimpleNamespace(jail=jail, image_sha256=world.digest, token=b"", private_proxy_token=b"fixture")
+        monkeypatch.setattr(pi, "_cleanup_jailed_seat", lambda *a, **k: None)
+        monkeypatch.setattr(pi, "_run_leg_with_liveness",
+                            lambda *a, **k: pytest.fail("replaced subject reached launch"))
+        swap()
+
+        def run():
+            pi._exec_jailed_gemini_leg(seat, deadline_s=10, model="fixture", prompt="fixture",
+                                      broker_evidence={})
+
+    with pytest.raises(agy_integrity.AgyImageUnqualified, match="agy_image_unqualified") as exc:
+        run()
+    assert exc.value.reason == "image_changed"
+
+
+def test_local_dispatch_admits_the_cold_jailed_image(world, monkeypatch, cold_image, jailed_image):
+    from phase_loop_runtime import sandbox_policy
+
+    class Broker:
+        def __init__(self, *_args, **_kwargs):
+            self.evidence = {}
+
+        def run_credentialless_client(self, adapter, **_kwargs):
+            status, text = adapter.invoke()
+            return {"status": status, "text": text}, self.evidence
+
+        def close(self):
+            pass
+
+    def stage(_repo, review_dir, **_kwargs):
+        tree = review_dir / pi._review_stage.REVIEW_STAGE_TREE_DIRNAME
+        (tree / ".git").mkdir(parents=True)
+        (tree / ".git/phase-loop-source-commit").write_text("b" * 40)
+        return SimpleNamespace(local_tree=tree, snapshot_sha256="a" * 64)
+
+    backend = SimpleNamespace(commit=lambda *_: None, release=lambda *_: None)
+    monkeypatch.setattr(pi._sandbox_policy, "effective_floor_bytes", lambda *_: 1)
+    monkeypatch.setattr(pi._sandbox_retention, "reap_until_free", lambda *a, **k: None)
+    monkeypatch.setattr(pi._sandbox_policy, "select_sandbox_root",
+                        lambda **_: sandbox_policy.SandboxRootChoice(None, world.tmp, False))
+    monkeypatch.setattr(pi._sandbox_placement, "resolve_backend", lambda *_: backend)
+    monkeypatch.setattr(pi, "_placement_gate", lambda *_: None)
+    monkeypatch.setattr(pi._sandbox_placement, "prepare_local_stage", stage)
+    monkeypatch.setattr(pi._sandbox_placement, "LegPlacement", lambda *a, **k: SimpleNamespace(
+        backend=backend, prepared=a[1], record_backend_receipt=lambda *_: None,
+    ))
+    monkeypatch.setattr(pi, "_record_sandbox_facts", lambda *a, **k: None)
+    monkeypatch.setattr(pi, "revalidate_review_isolation_authorization", lambda *a, **k: None)
+    monkeypatch.setattr(pi._advisor_board_backing, "_revalidate_staged_tree", lambda *a, **k: None)
+    monkeypatch.setattr(pi, "_canonical_review_repo_authority", lambda *_: world.tmp)
+    monkeypatch.setattr(pi, "derive_review_leg_authorization", lambda *a, **k: None)
+    monkeypatch.setattr(pi, "_seat_route_for_spawn", lambda *a, **k: (SimpleNamespace(jailed=True), [], None))
+    monkeypatch.setattr(pi, "_await_gemini_login", lambda *a, **k: None)
+    monkeypatch.setattr(pi, "ParentUnixBroker", Broker)
+    monkeypatch.setattr(pi, "_render_broker_pointer_prompt", lambda *a, **k: "fixture prompt")
+    monkeypatch.setattr(pi._seat_egress_proxy, "egress_evidence", lambda *_: {})
+    monkeypatch.setattr(pi, "_build_jail_with_owned_inputs", lambda *a, **k: SimpleNamespace())
+    monkeypatch.setattr(pi, "_bind_route_qualification", lambda seat, _route: seat)
+    seen = []
+
+    def launch(seat, **_kwargs):
+        seen.append(seat.image_sha256)
+        return "OK", "Fixture review.\nAGREE"
+
+    monkeypatch.setattr(pi, "_exec_jailed_gemini_leg", launch)
+    for _ in range(2):
+        result = pi._default_spawn(
+            "gemini", "fixture review", mode="review", repo_dir=world.tmp, env=world.env,
+            review_authorization=SimpleNamespace(staged_tree_sha256="c" * 64),
+        )
+        assert result[0] == "OK", result
+    assert seen == [world.digest, world.digest]
     assert cold_image == [world.digest]

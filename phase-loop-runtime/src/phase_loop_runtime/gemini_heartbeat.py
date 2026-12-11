@@ -393,7 +393,7 @@ def admit_owned_subject(env, subject_path, *, cancel_event=None, deadline=None, 
         deadline = time.monotonic() + _MAX_LEG_TIMEOUT_S
     return agy_qualification.ensure_admitted(
         _broker_subscription_env(env), cancel_event, heartbeat,
-        subject_path=subject_path, deadline=deadline,
+        subject_path=subject_path, deadline=deadline, reserve_window=True,
     )
 
 

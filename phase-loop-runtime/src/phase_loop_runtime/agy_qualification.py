@@ -168,7 +168,18 @@ class QualificationUnavailable(ValueError):
         self.error_class = error_class
 
 
+class QualificationDeadline(ValueError):
+    """The owned admission budget expired before qualification completed."""
+
+    reason = "qualification_deadline_exceeded"
+
+    def __init__(self):
+        super().__init__(SELF_QUALIFICATION_UNAVAILABLE)
+
+
 def qualification_notice(exc: BaseException) -> dict | None:
+    if type(exc) is QualificationDeadline:
+        return {"code": SELF_QUALIFICATION_UNAVAILABLE, "detail": {"reason": exc.reason}}
     if type(exc) is QualificationUnavailable:
         return {"code": SELF_QUALIFICATION_UNAVAILABLE,
                 "detail": {"provider_error_class": exc.error_class.value}}
@@ -2123,7 +2134,10 @@ def requalify_once(env, *, cancel_event=None, heartbeat=None, subject_path=None,
     from .executable_dependency_startup import refuse_unwired_dependency_route
     refuse_unwired_dependency_route("Gemini heartbeat image admission")
     if deadline is not None:
-        # Owned starts share the store lock and persisted retry cooldown across invocations.
+        # Board callers use the store lock and persisted cooldown across invocations.
+        # The CLI's process-local key suppresses repeats and releases on retryable
+        # provenance refusals. Board callers can retry the forward walk on the next
+        # invocation under the same persisted download limits.
         return ensure_admitted(env, cancel_event, heartbeat, subject_path=subject_path, deadline=deadline)
     store = Store()
     path = (os.fspath(subject_path) if subject_path is not None
@@ -2332,33 +2346,60 @@ def admit_exact_subject(env, image, path, *, require_start_allowed, before_start
 
 
 def ensure_admitted(env, cancel_event=None, heartbeat=None, *, store=None, transport=None,
-                    qualify=None, subject_path=None, on_retryable=None, deadline=None):
+                    qualify=None, subject_path=None, on_retryable=None, deadline=None,
+                    reserve_window=False):
     """The seat admission boundary with first use (AGYFRESH §2.2): ``admit_seat(first_use=True)``.
 
     Used by owned launch preflight and by ``agy-qualification run``. The
     qualification worker's candidate token is admitted through ``gh.admit``, as before.
     ``on_retryable`` is passed to ``admit_seat``.
     """
+    from .agy_integrity import _QualificationCancellation, _reserve_qualification_starts
+
+    cancellation = None
     if deadline is not None:
-        from .agy_integrity import _QualificationCancellation
         from .panel_invoker import _BOARD_CANCEL
 
-        cancel_event = _QualificationCancellation((cancel_event, _BOARD_CANCEL.get()), deadline)
+        cancellation = _QualificationCancellation((cancel_event, _BOARD_CANCEL.get()), deadline)
+        cancel_event = cancellation
         if transport is None:
-            transport = agy_provenance._Transport(connection=cancel_event.connection)
+            transport = agy_provenance._Transport(connection=cancellation.connection)
+
+    def stopped():
+        if cancellation is not None and cancellation.reason() == QualificationDeadline.reason:
+            return QualificationDeadline()
+        return ValueError(CANCELLED)
+
     if _cancelled(cancel_event):
-        raise ValueError(CANCELLED)
+        raise stopped()
     if gh._CANDIDATE is not None:
         return gh.admit(env, subject_path=subject_path)
-    admission = admit_seat(
-        env, subject_path, first_use=True, cancel_event=cancel_event,
-        heartbeat=heartbeat, store=store, transport=transport, qualify=qualify,
-        on_retryable=on_retryable, retry_cooldown_s=30 if deadline is not None else 0,
-    )
-    if _cancelled(cancel_event):
-        admission.close()
-        raise ValueError(CANCELLED)
-    return admission
+    with contextlib.ExitStack() as stack:
+        def measure(subject, help_env, profile_digest):
+            return measure_help(
+                subject, help_env, profile_digest, cancel_event=cancel_event,
+                before_start=lambda: _reserve_qualification_starts(stack, "agy_cold_help", 1),
+            )
+
+        def before_qualify():
+            _reserve_qualification_starts(stack, "agy_first_use", 3)
+
+        try:
+            admission = admit_seat(
+                env, subject_path, first_use=True, cancel_event=cancel_event,
+                heartbeat=heartbeat, store=store, transport=transport, qualify=qualify,
+                on_retryable=on_retryable, retry_cooldown_s=30 if deadline is not None else 0,
+                help_measure=measure if reserve_window else None,
+                before_qualify=before_qualify if reserve_window else None,
+            )
+        except ValueError as exc:
+            if str(exc) == CANCELLED and isinstance(refusal := stopped(), QualificationDeadline):
+                raise refusal from exc
+            raise
+        if _cancelled(cancel_event):
+            admission.close()
+            raise stopped()
+        return admission
 
 
 # ------------------------------------------------- the seat admission boundary (AGYFRESH §2.2)
@@ -2456,7 +2497,8 @@ def _read_subject(path, resolved):
 
 
 def admit_seat(env, subject_path, *, first_use=False, cancel_event=None, heartbeat=None,
-               store=None, transport=None, qualify=None, on_retryable=None, retry_cooldown_s=0) -> gh.Admission:
+               store=None, transport=None, qualify=None, on_retryable=None, retry_cooldown_s=0,
+               help_measure=None, before_qualify=None) -> gh.Admission:
     """The only place a seat image is admitted (AGYFRESH §2.2).
 
     Stages, in order: the never-eligible conditions at their own sites (local
@@ -2492,7 +2534,8 @@ def admit_seat(env, subject_path, *, first_use=False, cancel_event=None, heartbe
     try:
         admission = _admit_subject(env, path, resolved, first_use=first_use, cancel_event=cancel_event,
                                    heartbeat=heartbeat, store=store, transport=transport, qualify=qualify,
-                                   on_retryable=on_retryable, retry_cooldown_s=retry_cooldown_s)
+                                   on_retryable=on_retryable, retry_cooldown_s=retry_cooldown_s,
+                                   help_measure=help_measure, before_qualify=before_qualify)
     except _SubjectNotAdmitted as refused:
         not_admitted = refused
     else:
@@ -2534,7 +2577,7 @@ def _retain_admitted(env, admission, path, resolved, store):
 
 
 def _admit_subject(env, path, resolved, *, first_use, cancel_event, heartbeat, store, transport,
-                   qualify, on_retryable=None, retry_cooldown_s=0):
+                   qualify, on_retryable=None, retry_cooldown_s=0, help_measure=None, before_qualify=None):
     """Stages 2 to 6 of ``admit_seat`` for the subject only. Every subject image is closed or
     handed on exactly once (H1)."""
     image = _read_subject(path, resolved)
@@ -2561,10 +2604,11 @@ def _admit_subject(env, path, resolved, *, first_use, cancel_event, heartbeat, s
     miss_reason: str | None = None
     try:
         # lookup takes ownership of the image: it is closed there unless it is handed on.
-        if first_use and cancel_event is not None:
+        if help_measure is None and first_use and cancel_event is not None:
             def help_measure(subject, help_env, profile_digest):
                 return measure_help(subject, help_env, profile_digest, cancel_event=cancel_event)
 
+        if help_measure is not None:
             return lookup(env, image, path, help_measure=help_measure)
         return lookup(env, image, path)
     except gh.AdmissionMiss as miss:
@@ -2602,7 +2646,8 @@ def _admit_subject(env, path, resolved, *, first_use, cancel_event, heartbeat, s
     try:
         return _first_use_subject(env, missed, path, cancel_event=cancel_event, heartbeat=heartbeat,
                                   store=store, transport=transport, qualify=qualify,
-                                  retry_cooldown_s=retry_cooldown_s)
+                                  retry_cooldown_s=retry_cooldown_s, help_measure=help_measure,
+                                  before_qualify=before_qualify)
     except ValueError as exc:
         reason = _FIRST_USE_REASONS.get(str(exc))
         if reason is None:
@@ -2921,6 +2966,7 @@ def _first_use_subject(env, image, path, *, cancel_event=None, heartbeat=None, s
             if store.get_failed(image.sha256, host, profile_digest) is not None:
                 raise ValueError(SELF_QUALIFICATION_FAILED)
             last = store.last_transient_at(image.sha256, host, profile_digest)
+            # The ledger persists wall-clock timestamps across processes and reboots.
             if last is not None and (last >= wait_started or time.time() - last < retry_cooldown_s):
                 # Waiters and callers in the cooldown share the transient refusal.
                 raise ValueError(SELF_QUALIFICATION_UNAVAILABLE)
