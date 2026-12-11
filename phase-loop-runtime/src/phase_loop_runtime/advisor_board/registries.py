@@ -269,6 +269,7 @@ _MODEL_DEFS: tuple[tuple[str, str, str], ...] = (
     ("claude-fable-5-1", "claude", "max"),
     ("claude-fable-5", "claude", "max"),
     ("Gemini 3.1 Pro", "gemini", "max"),
+    ("gemini-4-carbon", "gemini", "high"),  # model-id-source: registered Carbon review seat
     ("gemini-4-neon", "gemini", "high"),  # panel default seat (Gemini 4 NEON, GA 2026-11-18)
     ("gemini-4-argon", "gemini", "high"),  # explicit seat (the prior panel default, 2026-10-14)
     ("Gemini 4 Argon", "gemini", "high"),  # display alias; renders to the gemini-4-argon ids

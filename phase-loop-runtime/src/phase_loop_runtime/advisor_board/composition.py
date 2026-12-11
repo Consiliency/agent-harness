@@ -467,7 +467,7 @@ def compose_review_board_report(
     from .harness_mapping import gemini_default_model, validate_gemini_base_model
 
     if gemini_model is None:
-        gemini_model = gemini_default_model(_VENDOR_SEAT["gemini"]["model"])
+        gemini_model = gemini_default_model(_VENDOR_SEAT["gemini"]["model"], review=True)
     else:
         gemini_model = validate_gemini_base_model(gemini_model, source="gemini_model")
     # A bare production composition executes availability and subscription-auth

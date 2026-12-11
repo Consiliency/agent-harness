@@ -629,7 +629,7 @@ def load_boards(
     default_board = DEFAULT_BOARD_NAME
     from .harness_mapping import gemini_default_model
 
-    preferred_gemini = gemini_default_model(composition._VENDOR_SEAT["gemini"]["model"], env)
+    preferred_gemini = gemini_default_model(composition._VENDOR_SEAT["gemini"]["model"], env, review=True)
     for name, board in boards.items():
         seats = tuple(replace(seat, model=preferred_gemini) if seat.harness == "gemini" else seat
                       for seat in board.seats)

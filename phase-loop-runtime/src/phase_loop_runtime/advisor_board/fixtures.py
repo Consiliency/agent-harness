@@ -91,6 +91,7 @@ CANONICAL_VALID_PAIRS: tuple[tuple[str, str], ...] = (
     ("claude-fable-5-1", "claude"),
     ("Gemini 3.1 Pro", "gemini"),
     ("gemini-4-neon", "gemini"),
+    ("gemini-4-carbon", "gemini"),  # model-id-source: registered Carbon review seat
     ("gemini-4-argon", "gemini"),  # the prior default stays an explicit seat
     ("gemini-3.8-flash", "gemini"),  # an earlier default stays an explicit seat
     ("gemini-3.7-flash", "gemini"),

@@ -3388,6 +3388,8 @@ def run_loop(
                 profile=model_profile,
                 model=model,
                 effort=effort,
+                plan_policy=plan_execution_policy,
+                roadmap_policy=roadmap_execution_policy,
             )
             try:
                 execution_policy = resolve_execution_policy(

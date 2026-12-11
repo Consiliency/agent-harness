@@ -1965,6 +1965,7 @@ DEFAULT_REVIEW_SEAT_ALIASES: Mapping[str, str] = {
     "gpt-5.6-sol": "sol",  # model-id-source: explicit legacy review seat
     "gpt-6-sol": "sol",  # model-id-source: explicit review seat
     "gpt-6.1-sol": "sol",  # model-id-source: explicit review seat (board-config selected)
+    "gemini-4-carbon": "gemini",  # model-id-source: Carbon review seat
     "gemini-4-neon": "gemini",  # model-id-source: frozen review policy default seat
     "gemini-4-argon": "gemini",  # model-id-source: explicit review seat (the prior default)
     "gemini-3.8-flash": "gemini",  # model-id-source: explicit review seat (an earlier default)

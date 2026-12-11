@@ -13,7 +13,6 @@ with the standard library alone (``scripts/verify_qualified_agy_image.py`` impor
 import argparse
 import contextlib
 import ctypes
-from dataclasses import replace
 from enum import StrEnum
 from hashlib import sha256
 import hmac
@@ -3310,13 +3309,21 @@ def worker(root, image_fd=None, parent_pid=None, authority=None, launch_class=No
     if launch_class not in _WORKER_LAUNCH_CLASSES:
         raise QualificationFailure("qualification worker requires a valid launch class")
     gh._CANDIDATE = image
-    from .advisor_board.fixtures import DEFAULT_BOARD
+    from .advisor_board.schema import Board, Seat
     panel = _panel()
     cancel = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: cancel.set())
     signal.signal(signal.SIGINT, lambda *_: cancel.set())
-    board = replace(DEFAULT_BOARD, name="gemini-heartbeat-qualification",
-                    seats=tuple(s for s in DEFAULT_BOARD.seats if s.harness == "gemini"))
+    board = Board(
+        name="gemini-heartbeat-qualification",
+        purpose="premerge-review",
+        seats=(Seat(
+            model="gemini-4-neon",  # model-id-source: independent qualification model
+            effort="high",
+            harness="gemini",
+            lens="alternative-approach",
+        ),),
+    )
     root = Path(root).absolute()
     # The board reviews the coordinator's authority, never the inherited cwd; the chdir
     # gives any remaining cwd reader the same directory. Not ``canonical_repo_authority``:

@@ -9,7 +9,7 @@ from phase_loop_runtime.advisor_board.composition import (
     compose_review_board_report,
 )
 from phase_loop_runtime.advisor_board.config import load_boards
-from phase_loop_runtime.advisor_board.harness_mapping import render_agy_model
+from phase_loop_runtime.advisor_board.harness_mapping import GeminiReviewOnlyModelError, render_agy_model
 from phase_loop_runtime.advisor_board.registries import DEFAULT_MODEL_REGISTRY
 from phase_loop_runtime.launcher import build_gemini_command
 from phase_loop_runtime.models import ExecutionPolicyRule
@@ -22,11 +22,13 @@ from phase_loop_runtime.profiles import (
 )
 
 
-def _launch(action, *, model=None, plan=None):
-    selection = resolve_profile_for_executor(action=action, executor="gemini", model=model)
+def _launch(action, *, model=None, plan=None, roadmap=None):
+    selection = resolve_profile_for_executor(
+        action=action, executor="gemini", model=model, plan_policy=plan, roadmap_policy=roadmap,
+    )
     policy = resolve_execution_policy(
         action=action, executor="gemini", model_selection=selection,
-        operator_model=model, plan_policy=plan,
+        operator_model=model, plan_policy=plan, roadmap_policy=roadmap,
         model_policy_rule=shipped_model_policy_rule(action),
     )
     selection = resolve_model_selection_from_policy(profile=selection.profile, resolved_policy=policy)
@@ -217,3 +219,45 @@ def test_valid_explicit_gemini_model_normalizes_and_ignores_invalid_env(monkeypa
     )
     excluded = next(s for s in report.excluded if s.vendor == "gemini")
     assert excluded.seat_key.startswith("gemini:gemini-3.8-flash:")
+
+
+CARBON = "gemini-4-carbon"  # model-id-source: review-only preference under test
+
+
+@pytest.mark.parametrize("role", ["planner", "implementer", "worker"])
+def test_carbon_environment_preference_refuses_non_review_model_classes(monkeypatch, role):
+    monkeypatch.setenv("PHASE_LOOP_GEMINI_MODEL", CARBON)
+    with pytest.raises(GeminiReviewOnlyModelError, match="gemini_preference_review_only"):
+        resolve_model_class("gemini", role)
+
+
+@pytest.mark.parametrize("action", ["roadmap", "plan", "execute", "repair"])
+def test_carbon_environment_preference_refuses_non_review_executor_defaults(monkeypatch, action):
+    monkeypatch.setenv("PHASE_LOOP_GEMINI_MODEL", CARBON)
+    with pytest.raises(GeminiReviewOnlyModelError, match="gemini_preference_review_only"):
+        _launch(action)
+
+
+def test_carbon_environment_preference_remains_valid_for_reviews(monkeypatch):
+    monkeypatch.setenv("PHASE_LOOP_GEMINI_MODEL", CARBON)
+    assert resolve_model_class("gemini", "reviewer") == CARBON
+    assert resolve_profile_for_executor(action="review", executor="gemini").model == CARBON
+    boards = load_boards(is_available=lambda _: True, auth_ok=lambda _: True)
+    seats = [seat for seat in boards.get("code-review").seats if seat.harness == "gemini"]
+    assert seats and all(seat.model == CARBON for seat in seats)
+
+@pytest.mark.parametrize("scope", ["plan", "roadmap"])
+def test_policy_pin_ignores_carbon_preference_for_execute(monkeypatch, scope):
+    monkeypatch.setenv("PHASE_LOOP_GEMINI_MODEL", CARBON)
+    pin = ExecutionPolicyRule(model="gemini-4-neon")  # model-id-source: explicit policy pin under test
+    command = _launch("execute", **{scope: pin})
+    assert command[command.index("--model") + 1] == render_agy_model(pin.model, "high")
+
+
+@pytest.mark.parametrize("action", ["execute", "plan", "repair"])
+@pytest.mark.parametrize("pin_source", ["operator", "plan"])
+def test_explicit_carbon_pin_remains_valid_outside_reviews(monkeypatch, action, pin_source):
+    monkeypatch.setenv("PHASE_LOOP_GEMINI_MODEL", CARBON)
+    kwargs = {"model": CARBON} if pin_source == "operator" else {"plan": ExecutionPolicyRule(model=CARBON)}
+    command = _launch(action, **kwargs)
+    assert command[command.index("--model") + 1] == render_agy_model(CARBON, "high")

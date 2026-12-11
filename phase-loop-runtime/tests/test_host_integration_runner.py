@@ -544,3 +544,25 @@ def test_request_sites_without_an_integration_build_exactly_once(tmp_path, monke
     built, launched = _observe_builder_and_launcher(monkeypatch)
     _enter(entrypoint, repo, roadmap, plan)
     assert len(built) == 1 and len(launched) == 1
+
+
+@pytest.mark.parametrize("policy_scope", ["plan", "roadmap"])
+def test_run_loop_forwards_model_pins_before_gemini_preference(tmp_path, monkeypatch, policy_scope):
+    repo, roadmap, plan = _phase(tmp_path, monkeypatch)
+    policy = plan if policy_scope == "plan" else roadmap
+    with policy.open("a", encoding="utf-8") as handle:
+        handle.write("\n## Execution Policy\n\n- execute: model=`gemini-4-neon`\n")  # model-id-source: explicit pin
+    if policy_scope == "roadmap":
+        plan = write_phase_plan(repo, "RUNNER", roadmap, owned_files=("notes.md",))
+    commit_fixture_paths(repo, "pin execute model", roadmap, plan)
+    monkeypatch.setenv("PHASE_LOOP_GEMINI_MODEL", "gemini-4-carbon")  # model-id-source: refused implicit default
+
+    class SelectionObserver(Observer):
+        def prepare(self, *, mode, dry_run, **kwargs):
+            self.prepared.append(kwargs["model_selection"].model)
+            return kwargs
+
+    observer = SelectionObserver()
+    runner.run_loop(repo, roadmap, phase="RUNNER", executor="gemini", dry_run=True,
+                    jevdrill_adapter=observer, closeout_mode="commit")
+    assert observer.prepared == ["gemini-4-neon"]  # model-id-source: expected plan or roadmap pin
