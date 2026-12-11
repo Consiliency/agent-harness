@@ -26,6 +26,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Owned Gemini heartbeat, review profile and concrete jail launches qualify a
+  cold agy image automatically. Credential refresh and launch use the admitted
+  image identity, and a failed image qualification can leave other board seats
+  running (Consiliency/agent-harness#2622).
+
 - Gemini executor and canary launches automatically qualify a newly installed agy
   image on first use and refuse an image that fails qualification
   (agent-harness#2622 PR-1a).

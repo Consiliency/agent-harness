@@ -137,7 +137,13 @@ def test_administrative_profile_does_not_request_a_refresh(tmp_path, monkeypatch
         def close(self):
             pass
 
-    monkeypatch.setattr(agy_integrity, 'check', lambda executable, env=None, **kwargs: Image())
+    def admit(executable, env, *, evidence, first_use, expected_sha256):
+        assert executable == '/usr/bin/true'
+        assert first_use is False and expected_sha256 is None
+        evidence["provider_image_sha256"] = "a" * 64
+        return Image()
+
+    monkeypatch.setattr(agy_integrity, 'admit_for_seat', admit)
     monkeypatch.setattr(panel_invoker, '_refresh_gemini_credential',
                         lambda *a, **k: pytest.fail('administrative probe requested a refresh'))
     with panel_invoker.seat_profile(
@@ -145,6 +151,8 @@ def test_administrative_profile_does_not_request_a_refresh(tmp_path, monkeypatch
         cwd=tmp_path, role=panel_invoker.SeatLaunchRole.PROVIDER_ADMIN,
     ) as (_command, profile):
         assert profile.env['HOME'] != str(tmp_path)
+        assert profile.evidence["provider_image_sha256"] == "a" * 64
+        assert "--ro-bind-data" in profile.mount_args
 
 
 def test_refresh_timeout_is_typed_and_reclaims_the_operation(tmp_path, monkeypatch):
@@ -223,7 +231,7 @@ def test_sibling_profiles_share_one_operator_refresh_and_private_copies(tmp_path
         except BaseException as exc:
             errors.append(exc)
 
-    monkeypatch.setattr(agy_integrity, 'check', lambda _path, env=None, **kwargs: Image())
+    monkeypatch.setattr(agy_integrity, 'admit_for_seat', lambda _path, env, **kwargs: Image())
     monkeypatch.setattr(panel_invoker, 'launch_provider', launch)
     token = panel_invoker._EGRESS_LAUNCH_PREFIX.set(('synthetic sibling context',))
     try:
@@ -247,7 +255,8 @@ def test_sibling_profiles_share_one_operator_refresh_and_private_copies(tmp_path
 def test_missing_review_credential_refuses_before_refresh_or_image_lookup(tmp_path, monkeypatch):
     from phase_loop_runtime import agy_integrity
 
-    monkeypatch.setattr(agy_integrity, 'check', lambda *_: pytest.fail('missing credential reached image lookup'))
+    monkeypatch.setattr(agy_integrity, 'admit_for_seat',
+                        lambda *a, **k: pytest.fail('missing credential reached image lookup'))
     monkeypatch.setattr(panel_invoker, 'launch_provider', lambda *_a, **_k: pytest.fail('missing credential launched'))
     with pytest.raises(sandbox_egress.SeatIdentityUnverified, match='seat_profile'):
         with panel_invoker.seat_profile(

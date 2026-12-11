@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import stat
+from types import SimpleNamespace
 
 import pytest
 
@@ -127,6 +128,15 @@ def test_reason_is_the_existing_typed_vocabulary_only():
     # A reason is still dropped when it holds one of the leg's own secrets.
     assert pi.leg_exec_record("codex", 1, [], reason=code,
                               scan_secrets=(code.encode(),))["reason"] is None
+
+
+def test_jailed_claude_tail_with_dependency_code_stays_unknown():
+    failure = pi._classify_jailed_claude_failure(
+        "DEGRADED", 1, "", "task_live", "task_live",
+        model_turn=True, seat=SimpleNamespace(source=None), stall_diagnostic=(),
+    )
+    assert failure is not None and failure.unknown
+    assert pi._exec_returned_reason(("DEGRADED", "", failure)) is None
 
 
 def test_returned_reason_reads_typed_details_never_free_text():

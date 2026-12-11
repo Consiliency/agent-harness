@@ -173,7 +173,7 @@ def world(tmp_path, monkeypatch):
     transport.add("1.2.99", image)
     counter = Counter()
 
-    def fake_help(verified, env):
+    def fake_help(verified, env, *, cancel_event=None):
         counter.help += 1
         fd = verified.reopen()
         try:
@@ -1710,7 +1710,8 @@ def test_provider_error_class_is_rendered_by_qualification_and_advisor_board(
 
     monkeypatch.setattr(q, "requalify_once", refuse)
     monkeypatch.setattr(seat_subject, "resolve_seat_subject", lambda *args: SimpleNamespace(subject_path=None))
-    monkeypatch.setattr(q.panel, "integrated_seat_subject", lambda *args: SimpleNamespace(subject_path=None))
+    monkeypatch.setattr(q.panel, "integrated_seat_subject",
+                        lambda *args: SimpleNamespace(subject_path=world.agy))
     assert q.cli_main(SimpleNamespace(action="run")) == 1
     stderr = capsys.readouterr().err.splitlines()
     assert stderr[0] == f"phase-loop agy-qualification run: {q.SELF_QUALIFICATION_UNAVAILABLE}"
@@ -2674,16 +2675,18 @@ def test_production_worker_binds_its_parent_death_signal_first(world, monkeypatc
     assert order == ["pdeathsig", "fd"]
 
 
-def test_the_real_president_entry_never_qualifies(world, monkeypatch, tmp_path):
-    """claude r1: drive president_adapter's real Gemini launch (heartbeat route) with a
-    non-release image and no record: it refuses by lookup and qualifies nothing."""
+def test_the_bound_president_entry_uses_lookup_only(world, monkeypatch, tmp_path):
+    """A heartbeat president with a binding refuses a cold image by lookup."""
     from phase_loop_runtime import president_adapter
     from phase_loop_runtime import panel_invoker as panel
     monkeypatch.setattr(panel, "_broker_subscription_env", lambda env=None: dict(world.env))
+    monkeypatch.setattr(prov, "find_provenance", lambda *a, **k: pytest.fail("bound lookup started first use"))
     fake_self = SimpleNamespace(base_env=world.env)
     with pytest.raises(ValueError, match=gh._CAPABILITY):
         president_adapter.PresidentInvoke._launch_gemini(fake_self, "gemini-3.8-flash-high", "prompt", tmp_path,
-                                                         monitor=object())
+                                                         monitor=SimpleNamespace(
+                                                             agy_subject=(world.agy, world.digest),
+                                                         ))
     assert (world.counter.help, world.counter.qualify) == (0, 0) and world.transport.calls == []
     assert q.Store().status() == "absent"
 
@@ -3070,3 +3073,11 @@ def test_agy_store_hardening_strict_json_bounded_read_and_write_cleanup(tmp_path
         store.put("qualified", ctx, ctx, {"ok": "fail"})
     monkeypatch.undo()
     assert not [p for p in store.host_dir.iterdir() if p.name.endswith(".tmp")]
+
+
+@pytest.mark.parametrize("execute", [False, True])
+def test_doctor_does_not_qualify_a_cold_image(world, monkeypatch, execute):
+    monkeypatch.setattr(prov, "find_provenance", lambda *a, **k: pytest.fail("doctor started first use"))
+    verdict = q.admission_verdict(world.env, world.agy, execute=execute)
+    assert verdict.status == "refuses"
+    assert world.counter.help == world.counter.qualify == 0

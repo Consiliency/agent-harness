@@ -428,8 +428,12 @@ def _bound_provider(profile):
     return int(args[index + 1])
 
 
-def test_ec_hold_1_a_seat_profile_launch_executes_and_records_the_held_image(world, member):
-    """Route 1: the owned seat binds the held memfd; its evidence carries the three keys."""
+def test_ec_hold_1_a_seat_profile_launch_executes_and_records_the_held_image(world, member, monkeypatch):
+    """Route 1: the owned seat binds the held memfd after first-use provenance refuses."""
+    def refuse_provenance(*_args, **_kwargs):
+        raise prov.ProvenanceError(prov.UNVERIFIED)
+
+    monkeypatch.setattr(prov, "find_provenance", refuse_provenance)
     cwd = world.tmp / "out"
     cwd.mkdir()
     with pi.seat_profile(harness="gemini", executable=str(world.agy), env=world.env, cwd=cwd) as (
@@ -438,7 +442,7 @@ def test_ec_hold_1_a_seat_profile_launch_executes_and_records_the_held_image(wor
         assert os.pread(_bound_provider(profile), 1 << 20, 0) == member.data
         assert profile.evidence == {
             "provider_admission_class": "release_qualified", "provider_image_sha256": member.digest,
-            "provider_admission_source": "lkg", "provider_hold_reason": "subject_unqualified",
+            "provider_admission_source": "lkg", "provider_hold_reason": "provenance_unverified",
             "provider_subject_image_sha256": _sha(world.subject)}
 
 

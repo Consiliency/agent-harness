@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass, replace
 import json
+from hashlib import sha256
 from importlib.resources import files
 import os
 from pathlib import Path
@@ -305,7 +306,7 @@ def _configure_agreement_state(row, tmp_path, monkeypatch):
                 sha256=(
                     dependency_fixture.requirement.selected_executable.sha256
                     if dependency_fixture is not None
-                    else "a" * 64
+                    else sha256(executable.read_bytes()).hexdigest()
                 )
             ),
             admission_class="release_qualified" if source == "managed_release" else "locally_qualified",

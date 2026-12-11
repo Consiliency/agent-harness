@@ -27,3 +27,19 @@ After fixing the cause, use `phase-loop seat-sandbox qualify --leg LEG --force`
 to retry under the boundary lock. Legacy v2 receipts remain available to
 historical readers. Without retained proof of the full exercised boundary and
 probe contract, first use measures the boundary.
+
+## Owned Gemini images
+
+An owned Gemini review can automatically qualify its selected agy image on
+first use. This includes board and standalone heartbeat reviews, heartbeat
+presidents, review profiles and concrete jails used for review and window
+controls. The runtime checks release membership and existing local evidence
+before starting qualification. Concurrent callers share the qualification
+store lock, and a transient qualification outcome suppresses a new owned-seat
+attempt for 30 seconds. A locally qualified replacement reuses an equivalent
+seat isolation boundary.
+
+The credential refresh uses the admitted image. A later stage with a recorded
+image binding verifies that binding through lookup. The executing doctor uses
+lookup for its verdict, while inventory, offline doctor and watch remain
+observational. Qualification measurements use their candidate image directly.
