@@ -544,7 +544,7 @@
     "command": [
       "agy",
       "--model",
-      "gemini-3.8-flash-high",
+      "gemini-4-neon-high",
       "--dangerously-skip-permissions",
       "--add-dir",
       "/repo",
@@ -578,7 +578,7 @@
     "requested_effort": "high",
     "selected_agent": null,
     "selected_effort": "high",
-    "selected_model": "gemini-3.8-flash",
+    "selected_model": "gemini-4-neon",
     "selected_variant": null,
     "terminal_summary_artifact": "terminal-summary.json",
     "timeout_posture": "runner_managed",

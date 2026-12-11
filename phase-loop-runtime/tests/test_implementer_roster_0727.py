@@ -1,7 +1,7 @@
 """The 0.7.27 implementer roster (maintainer ruling 2026-10-14).
 
 Implementation (execute / repair, the ``implementer`` class) runs on
-``gemini-3.8-flash`` at high, ``gpt-6.2-sol`` at medium (Sol 6.1 until 2026-11-19), ``claude-sonnet-5-5`` at
+``gemini-4-neon`` at high, ``gpt-6.2-sol`` at medium (Sol 6.1 until 2026-11-19), ``claude-sonnet-5-5`` at
 medium and ``grok-4.7`` at high. The Gemini worker runs ``gemini-3.8-flash-high``.
 The roster must hold on BOTH resolution paths -- the executor defaults
 (``resolve_profile_for_executor``) and the runner's shipped model policy -- and must be
@@ -23,13 +23,13 @@ from phase_loop_runtime.launcher import build_launch_request, build_launch_spec
 from phase_loop_runtime.prompts import build_prompt
 
 ROSTER = {  # model-id-source: test pins the 0.7.27 implementer roster under test
-    "gemini": ("gemini-3.8-flash", "high"),
+    "gemini": ("gemini-4-neon", "high"),
     "codex": ("gpt-6.2-sol", "medium"),
     "claude": ("claude-sonnet-5-5", "medium"),
     "grok": ("grok-4.7", "high"),
 }
 ARGV = {  # model-id-source: test pins the rendered provider argv
-    "gemini": ["--model", "gemini-3.8-flash-high"],
+    "gemini": ["--model", "gemini-4-neon-high"],
     "codex": ["--model", "gpt-6.2-sol", "-c", 'model_reasoning_effort="medium"'],
     "claude": ["--model", "claude-sonnet-5-5", "--effort", "medium"],
     "grok": ["-m", "grok-4.7", "--reasoning-effort", "high"],
@@ -155,7 +155,7 @@ def test_explicit_operator_settings_still_win(executor, model, effort, run, monk
 
 
 @pytest.mark.parametrize(("executor", "effort", "run"), [
-    ("gemini", "medium", ["--model", "gemini-3.8-flash-medium"]),
+    ("gemini", "medium", ["--model", "gemini-4-neon-medium"]),
     ("codex", "high", ["--model", "gpt-6.2-sol", "-c", 'model_reasoning_effort="high"']),
     ("claude", "high", ["--model", "claude-sonnet-5-5", "--effort", "high"]),
     ("grok", "medium", ["-m", "grok-4.7", "--reasoning-effort", "medium"]),

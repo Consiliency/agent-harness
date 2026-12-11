@@ -54,6 +54,19 @@ def test_final_response_schema_excludes_interim_without_changing_lifecycle(tmp_p
 
 def test_golden_delta_is_only_final_schema_exclusion():
     golden = json.loads((Path(__file__).parent / "data/launchspec_golden/launchspec_golden.json").read_text())
+    # The nineteenth permitted delta (Consiliency/agent-harness#2619): the Gemini
+    # executor default moves from Flash to Neon, changing only the gemini case's
+    # model argv entry and selected_model. Bind the current values, then restore
+    # the prior ones; every older snapshot stays unchanged.
+    pre_2619 = json.loads((Path(__file__).parent / "data/launchspec_golden/pre_2619_gemini_neon_executor.json").read_text())
+    for change in pre_2619["changes"]:
+        case = golden[change["case"]]
+        if change["field"] == "command":
+            assert case["command"][change["index"]] == change["current"]
+            case["command"][change["index"]] = change["pre_2619"]
+        else:
+            assert case[change["field"]] == change["current"]
+            case[change["field"]] = change["pre_2619"]
     # The eighteenth permitted delta (Consiliency/agent-harness#1692 Part 2):
     # migrate codex/gemini/opencode skills-src path guidance to `phase-loop skill-paths`
     # (embedded `codex-execute-phase` text in `claude_agent_view_solo` and `claude_print_solo`).

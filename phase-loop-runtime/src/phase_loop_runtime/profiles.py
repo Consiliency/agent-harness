@@ -52,18 +52,8 @@ GEMINI_AUTO_ROUTED_MODEL = "auto"
 # dated snapshot, so the matrix marks the heavy cell volatile. Hoisted here so
 # EXECUTOR_MODEL_OVERRIDES can reference it.
 GEMINI_HEAVY_MODEL = "gemini-4-neon"
-# Gemini implementer (regular tier) — the CANONICAL agy model id from `agy models`
-# (authoritative list), NOT a display label. CR round-5 finding B: the operator asked us
-# to adopt the newest gemini light/medium models; `agy models` exposes the Flash family
-# (GA), so the regular tier tracks the newest GA Flash.
-# (agy's ids are `gemini-<ver>-<family>-<effort>`; the old "Gemini 3.5 Flash (High)" display
-# label is NOT in `agy models` — hoisted here so EXECUTOR_MODEL_OVERRIDES can reference it.)
-# 2026-09-02: retargeted 3.7 -> 3.8 Flash on operator instruction. `agy models` (agy
-# 1.1.24) lists gemini-3.8-flash-{high,medium,low}, and `gemini-3.8-flash-high` was
-# verified live 2026-09-02 (agy 1.1.24) with a one-word `agy -p` round trip. The effort
-# must ride in the id (as it did for 3.7-high): agy rejects `--effort` alongside an
-# effort-suffixed model id.
-GEMINI_IMPLEMENTER_MODEL = "gemini-3.8-flash"
+# Gemini execute/repair and the implementer class use the canonical agy base id.
+GEMINI_IMPLEMENTER_MODEL = "gemini-4-neon"
 PI_AUTO_ROUTED_MODEL = "auto"
 # xAI-family grok executor default (GROKEXEC). Single source for the grok live
 # adapter model alias; the grok CLI takes it verbatim via `-m`.
@@ -123,11 +113,8 @@ EXECUTOR_MODEL_OVERRIDES = {
         "repair": OPENCODE_OPENAI_IMPLEMENTER_MODEL,
         "review": OPENCODE_OPENAI_HEAVY_MODEL,
     },
-    # gemini is launch-live. CR round-4: implementation must NOT use the broad `auto`
-    # alias — _gemini_cli_model('auto') collapses to the Pro (HEAVY) argv, so the
-    # delegated-child / harness-lane seams were launching implementation on Pro while
-    # the main seam launched Flash. execute/repair → the validated Flash implementer
-    # name (== the class map), planning/review → the heavy NEON id (agrees with the class map).
+    # Gemini execute/repair use the canonical Neon implementer id from the class
+    # map. Planning/review use the heavy tier id.
     "gemini": {
         "roadmap": GEMINI_HEAVY_MODEL,
         "plan": GEMINI_HEAVY_MODEL,
@@ -190,7 +177,7 @@ OPENAI_WORKER_MODEL = "gpt-5.6-luna"
 # OPENCODE_OPENAI_IMPLEMENTER_MODEL is hoisted near OPENCODE_OPENAI_HEAVY_MODEL (top).
 OPENCODE_OPENAI_WORKER_MODEL = "openai/gpt-5.6-luna"
 # Gemini authoring/review uses the base heavy `gemini-4-neon` id. Implementation uses the
-# base `gemini-3.8-flash` id on both class and executor paths; the adapter appends
+# same base id on both class and executor paths; the adapter appends
 # the policy-normalized effort. Worker (lite) uses the canonical agy 3.8 Flash id at
 # high (maintainer, 2026-10-14; it was 3.5 Flash high): `agy models` exposes NO
 # flash-lite, so the matrix's gemini-3.5-flash-lite lite cell is ASPIRATIONAL (target,
@@ -407,10 +394,9 @@ def supervise_selection(vendor: str = "claude") -> TierResolution:
 # (enforced by tests/test_model_tier_taxonomy.py::TierLiveWiringTest).
 # DEFERRED vendor×path pairs — LIVE routing NOT sourced from the matrix (accurate
 # enumeration; each is intentional, with the reason it can't be a one-line derive):
-#   • gemini — the MODEL-PATH split is FIXED (CR round-4) and the REGULAR VERSION is now
-#     ALIGNED (CR round-5 finding B): implementation on BOTH the class and executor paths
-#     stores the base `gemini-3.8-flash` id; the adapter appends the normalized
-#     effort to emit agy's canonical id. The planning/review path (planner/reviewer class
+#   • gemini — the implementer class and execute/repair profiles select
+#     GEMINI_IMPLEMENTER_MODEL independently of the regular tier. The adapter appends
+#     the normalized effort to emit agy's canonical id. The planning/review path (planner/reviewer class
 #     and roadmap/plan/review actions) stores GEMINI_HEAVY_MODEL, the heavy tier cell, so it
 #     agrees with resolve("heavy"). One thing remains: LITE is ASPIRATIONAL — `agy models` exposes NO flash-lite, so
 #     the matrix's gemini-3.5-flash-lite lite cell is a TARGET, not live; the live worker

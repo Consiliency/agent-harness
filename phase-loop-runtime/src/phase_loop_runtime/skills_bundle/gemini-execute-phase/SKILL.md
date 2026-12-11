@@ -7,6 +7,10 @@ description: "Harness-optimized executor for a `<harness>-plan-phase` lane plan.
 
 Executes a phase plan produced by `<harness>-plan-phase`. The default executor is the main Harness thread; under the runner, verified disjoint lanes run concurrently by default. In a direct session, worker subagents are optional and only used when the user explicitly asks for subagents, delegation, or parallel execution.
 
+Runner-managed Harness execute and repair launches default to Harness 4 Neon
+(`gemini-4-neon` at high effort). Explicit model selections and
+`PHASE_LOOP_GEMINI_MODEL` can override the default.
+
 ## Core Rules
 
 Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for harness skill roots, handoff roots, helper roots, and reflection roots.

@@ -1,0 +1,18 @@
+{
+  "changes": [
+    {
+      "case": "gemini",
+      "current": "gemini-4-neon-high",
+      "field": "command",
+      "index": 2,
+      "pre_2619": "gemini-3.8-flash-high"
+    },
+    {
+      "case": "gemini",
+      "current": "gemini-4-neon",
+      "field": "selected_model",
+      "pre_2619": "gemini-3.8-flash"
+    }
+  ],
+  "issue": "Consiliency/agent-harness#2619"
+}

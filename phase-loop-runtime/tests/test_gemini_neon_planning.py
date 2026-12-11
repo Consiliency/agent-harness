@@ -1,10 +1,11 @@
-"""Gemini planning, roadmap and review routes and the heavy tier launch Gemini 4 NEON.
+"""Gemini planning, roadmap, implementation and review currently launch Gemini 4 NEON.
 
 Before Gemini 4 Argon they used the `pro` alias, which renders "Gemini 3.1 Pro (High)"; agy no
 longer accepts that label (measured 2026-10-14 on agy 1.3.1). The effort stays what the route
 asked for: the shipped policy requests max, gemini clamps it to high, so the argv is
-`gemini-4-neon-high` (never agy's `gemini-4-neon-xhigh`). Implementers and workers follow the
-roster, not NEON. Argon stays selectable by explicit model and by PHASE_LOOP_GEMINI_MODEL.
+`gemini-4-neon-high` (never agy's `gemini-4-neon-xhigh`). Implementation defaults to
+NEON, and the review default is planned to move to Carbon separately. Workers retain Flash.
+Argon stays selectable by explicit model and by PHASE_LOOP_GEMINI_MODEL.
 """
 
 from __future__ import annotations
@@ -99,16 +100,18 @@ def test_explicit_task_model_still_wins_on_a_planning_route():
 
 
 @pytest.mark.parametrize("action", ("execute", "repair"))
-def test_implementation_routes_are_not_neon_or_argon(action):
-    for family in ("neon", "argon"):
-        assert family not in _argv_model(action)
-        assert family not in EXECUTOR_MODEL_OVERRIDES["gemini"][action]
+def test_implementation_routes_are_not_argon(action):
+    assert "argon" not in _argv_model(action)
+    assert "argon" not in EXECUTOR_MODEL_OVERRIDES["gemini"][action]
 
 
 @pytest.mark.parametrize("model_class", ("implementer", "worker"))
-def test_implementer_and_worker_classes_are_not_neon_or_argon(model_class):
-    for family in ("neon", "argon"):
-        assert family not in resolve_model_class("gemini", model_class)
+def test_implementer_and_worker_classes_are_not_argon(model_class):
+    assert "argon" not in resolve_model_class("gemini", model_class)
+
+
+def test_worker_class_is_not_neon():
+    assert "neon" not in resolve_model_class("gemini", "worker")
 
 
 @pytest.mark.parametrize("action", PLANNING_ACTIONS)

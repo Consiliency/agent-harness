@@ -245,13 +245,10 @@ class TierLiveWiringTest(unittest.TestCase):
                 CLASS_MODEL_OVERRIDES["gemini"][model_class],
                 action,
             )
-        # Anti-collapse guard (the sneaky adapter defect): implementation's argv must NOT
-        # resolve to the heavy agy model (compared at the same effort).
-        heavy = resolve("heavy", "gemini").model_id
         for action in ("execute", "repair"):
             selection = resolve_profile_for_executor(action=action, executor="gemini")
             argv = _gemini_cli_model(selection.model, selection.effort)
-            self.assertNotEqual(argv, _gemini_cli_model(heavy, selection.effort), action)
+            self.assertEqual(argv, "gemini-4-neon-high", action)
 
     def test_gemini_adapter_maps_tier_ids_without_collapsing_flash_to_pro(self):
         # The gemini CLI adapter must map each tier id to the RIGHT agy model — heavy

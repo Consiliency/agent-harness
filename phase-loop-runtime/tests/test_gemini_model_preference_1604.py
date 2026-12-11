@@ -121,7 +121,7 @@ def test_invalid_local_preference_fails_before_board_probes(monkeypatch, value):
 def test_unset_preference_keeps_authored_gemini_tiers(monkeypatch):
     monkeypatch.delenv("PHASE_LOOP_GEMINI_MODEL", raising=False)
     assert resolve_model_class("gemini", "worker") == "gemini-3.8-flash-high"
-    assert resolve_model_class("gemini", "implementer") == "gemini-3.8-flash"
+    assert resolve_model_class("gemini", "implementer") == "gemini-4-neon"
 
 
 @pytest.mark.parametrize("effort", ["low", "medium", "high"])
@@ -148,30 +148,22 @@ def test_argon_embedded_effort_conflict_is_rejected():
 
 
 # Port of agent-harness#1615 onto main: the preference must respect the shipped roster.
-# Unset, planning/review run on NEON and implementation on the roster's Flash id; set,
-# only the UNPINNED Gemini routes move.
-_PLANNING = ("roadmap", "plan", "review")
+# The preference applies to all unpinned Gemini action defaults.
+_ACTIONS = ("roadmap", "plan", "execute", "repair", "review")
 
 
 def test_unset_preference_keeps_the_shipped_roster(monkeypatch):
-    from phase_loop_runtime.profiles import EXECUTOR_MODEL_OVERRIDES
-
     monkeypatch.delenv("PHASE_LOOP_GEMINI_MODEL", raising=False)
-    for action in _PLANNING:
+    for action in _ACTIONS:
         command = _launch(action)
         assert command[command.index("--model") + 1] == "gemini-4-neon-high", action
-    for action in ("execute", "repair"):
-        command = _launch(action)
-        expected = render_agy_model(EXECUTOR_MODEL_OVERRIDES["gemini"][action], "high")
-        assert command[command.index("--model") + 1] == expected, action
-        assert "argon" not in expected and "neon" not in expected
 
 
 def test_set_preference_moves_only_unpinned_gemini_routes(monkeypatch):
     monkeypatch.delenv("PHASE_LOOP_GEMINI_MODEL", raising=False)
     codex_plan = resolve_profile_for_executor(action="plan", executor="codex")
     monkeypatch.setenv("PHASE_LOOP_GEMINI_MODEL", "gemini-3.8-flash")
-    for action in _PLANNING:
+    for action in _ACTIONS:
         command = _launch(action)
         assert command[command.index("--model") + 1] == "gemini-3.8-flash-high", action
         pinned = _launch(action, model="gemini-4-argon")
