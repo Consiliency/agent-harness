@@ -18,6 +18,7 @@ EC-CLAUDE-7).
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import hashlib
 import json
 import os
@@ -455,30 +456,29 @@ def _keyed_claude_seat(tmp_path, key):
     return seat, jail
 
 
-def test_the_auth_jails_carry_the_route_key_and_pass_its_v2_record(monkeypatch, tmp_path):
-    """Regression: the jailed login proof's auth jails are built fresh, so they must carry
-    the review jail's route key. With only the v2 key record on the host, the launch gate
-    admits both auth jails and the probe runs; without the key it read the bare profile
-    digest, found no usable record and the login stayed unproven."""
-    from phase_loop_runtime import seat_jail_qualification
+def test_the_auth_jails_share_the_review_boundary_pass(monkeypatch, tmp_path):
+    from phase_loop_runtime import seat_isolation_pass, seat_isolation_probe
 
     key = _route_key()
-    seat_jail_qualification._record_pass({
-        "result": "pass", "profile_digest": key.profile_digest,
-        "host_identity": key.host_identity, "falsifier_layout": key.falsifier_layout,
-    }, key)
-    assert seat_jail.pass_record_verdict(key.profile_digest)[0] is False
     seat, jail = _keyed_claude_seat(tmp_path, key)
+    seat.jail = dataclasses.replace(seat.jail, isolation_variant="print")
+    live = pi._jail_boundary(seat.jail)
+    seat_isolation_pass.ensure_boundary_pass(
+        lambda: live, qualify=lambda boundary: (boundary, {"result": "pass"}),
+    )
+    monkeypatch.setattr(
+        seat_isolation_probe, "qualify_boundary",
+        lambda *_a, **_k: pytest.fail("auth jail launched a second qualification probe"),
+    )
     monkeypatch.setattr(pi, "_build_jail_with_owned_inputs", lambda *_a, **_k: jail(None))
     monkeypatch.setattr(pi._seat_uid, "teardown_in_h", lambda _pid, _root: [])
     monkeypatch.setattr(pi, "_require_canonical_jail", lambda _jail: None)
-    monkeypatch.setattr(pi._seat_jail, "actual_profile_digest", lambda _jail: key.profile_digest)
     monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda _j: None)
     launched: list[object] = []
 
     def run(_cmd, *, seat_jail, probe_jail, **_k):
         for gate in (seat_jail, probe_jail):
-            assert gate.qualification_key == key
+            assert pi._jail_boundary(gate) == live
             pi._require_qualified_jail(gate)
         launched.append((seat_jail, probe_jail))
         return pi._LegRun(0, "", "")
@@ -489,17 +489,15 @@ def test_the_auth_jails_carry_the_route_key_and_pass_its_v2_record(monkeypatch, 
     assert result.returncode == 0
 
 
-@pytest.mark.parametrize("auth_key", ["missing", "other"])
-def test_an_auth_jail_without_the_review_jails_key_is_refused(monkeypatch, tmp_path, auth_key):
-    """Falsifier: an auth jail whose key is missing or differs from the review jail's is a
-    failed probe and launches nothing."""
+@pytest.mark.parametrize("variant", [None, "sdk"])
+def test_an_auth_jail_with_a_different_boundary_is_refused(monkeypatch, tmp_path, variant):
     key = _route_key()
     seat, jail = _keyed_claude_seat(tmp_path, key)
-    wrong = None if auth_key == "missing" else _route_key(allowlist_digest="d" * 64)
+    seat.jail = dataclasses.replace(seat.jail, isolation_variant="print")
     built: list[object] = []
 
     def build(_seat, _directory, _token):
-        built.append(jail(wrong if not built else key))
+        built.append(dataclasses.replace(jail(key), isolation_variant=variant if not built else "print"))
         return built[-1]
 
     monkeypatch.setattr(pi, "_build_claude_auth_jail", build)
@@ -511,10 +509,11 @@ def test_an_auth_jail_without_the_review_jails_key_is_refused(monkeypatch, tmp_p
     assert result.returncode != 0 and result.stdout == b""
 
 
-def test_a_review_jail_without_a_route_key_fails_the_auth_probe(monkeypatch, tmp_path):
-    seat, jail = _keyed_claude_seat(tmp_path, _route_key())
-    seat.jail = jail(None)
-    monkeypatch.setattr(pi, "_build_jail_with_owned_inputs", lambda *_a, **_k: jail(None))
+def test_a_review_jail_without_an_exact_projection_fails_the_auth_probe(monkeypatch, tmp_path):
+    key = _route_key()
+    seat, jail = _keyed_claude_seat(tmp_path, key)
+    seat.jail = dataclasses.replace(seat.jail, dependency_projection_digest="a" * 64)
+    monkeypatch.setattr(pi, "_build_jail_with_owned_inputs", lambda *_a, **_k: jail(key))
     monkeypatch.setattr(pi._seat_uid, "teardown_in_h", lambda _pid, _root: [])
     monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda _j: None)
     monkeypatch.setattr(pi, "_run_leg_with_liveness",
@@ -686,6 +685,7 @@ def test_an_auth_probe_past_its_cap_is_still_scanned(monkeypatch, tmp_path, plan
     seat = types.SimpleNamespace(jail=review, seat_dir=tmp_path, holder_pid=1, notices=[])
     monkeypatch.setattr(pi, "_build_claude_auth_jail", lambda _s, _d, _t: types.SimpleNamespace(
         **{**vars(review), "provider_argv0": "/seat/bin/claude", "env": {}}))
+    monkeypatch.setattr(pi, "_jail_boundary", lambda jail: jail.qualification_key)
     monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda _j: None)
     token = ACCESS.encode()
 
@@ -703,8 +703,16 @@ def test_an_auth_probe_past_its_cap_is_still_scanned(monkeypatch, tmp_path, plan
         assert result.stdout == b""
 
 
-def test_the_leg_runner_stops_the_group_when_the_stderr_guard_says_so(tmp_path):
-    from phase_loop_runtime.seat_resource_caps import _seat_scope
+def test_the_leg_runner_stops_the_group_when_the_stderr_guard_says_so(tmp_path, monkeypatch):
+    from phase_loop_runtime import seat_resource_caps
+
+    def launch(argv, *, role, profile, retain_caps, seat_caps, child_scratch, **kwargs):
+        assert argv[0] == "/run/phase-loop-seat/provider"
+        return seat_resource_caps.capped_popen([sys.executable, *argv[1:]], seat_key=seat_caps, **kwargs)
+
+    monkeypatch.setattr(pi._sandbox_egress, "isolated_network",
+                        lambda **kwargs: contextlib.nullcontext(()))
+    monkeypatch.setattr(pi, "launch_owned", launch)
     seen: list[bytes] = []
 
     def guard(chunk: bytes) -> bool:
@@ -712,7 +720,7 @@ def test_the_leg_runner_stops_the_group_when_the_stderr_guard_says_so(tmp_path):
         return True
 
     started = time.monotonic()
-    with _seat_scope("test:claude-stderr-guard"):
+    with seat_resource_caps._seat_scope("test:claude-stderr-guard"):
         run = pi._run_leg_with_liveness(
             [sys.executable, "-c", "import sys, time; sys.stderr.write('e' * 64); sys.stderr.flush();"
                                    " time.sleep(60)"],
@@ -1437,7 +1445,7 @@ def _duplex_leg(monkeypatch, tmp_path, sealed_install, *, mode="ok", cli=None, d
     workers: list[object] = []
 
     def fake_launch(argv, *, process_owner, probe_owner, env, stdin, stdout, stderr,
-                    start_new_session, trace_output=None, seat_caps):
+                    start_new_session, trace_output=None, seat_caps, qualification_deadline_at=None):
         assert trace_output is None  # the duplex leg is never traced
         assert seat_caps == "test:claude-sdk-duplex"
         launched.append(list(argv))
@@ -1842,8 +1850,7 @@ def _modes(monkeypatch, events):
     from test_seat_login_wait_a3_1166 import _route_claude_jailed
 
     _route_claude_jailed(monkeypatch)
-    monkeypatch.setattr(aq, "ensure_qualified", lambda *a, **k: aq.Outcome(aq.QUALIFIED))
-    monkeypatch.setattr(aq, "recent_outcome", lambda digest: None)
+    monkeypatch.setattr(aq, "recent_outcome", lambda digest, *, store=None: None)
     monkeypatch.setattr(pi, "_under_claude_code", lambda *a: False)
     monkeypatch.setattr(pi, "_claude_code_support_status", lambda *a, **k: (True, "supported"))
     monkeypatch.setattr(sc, "override_decision",

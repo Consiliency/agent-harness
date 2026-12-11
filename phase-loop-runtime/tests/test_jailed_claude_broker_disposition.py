@@ -407,6 +407,7 @@ def test_auth_probe_cancellation_still_surfaces_captured_token(monkeypatch, tmp_
         context_digest=seat_credentials.login_context_digest(caller_env),
     )
     monkeypatch.setattr(pi, "_build_claude_auth_jail", lambda s, d, t: s.jail)
+    monkeypatch.setattr(pi, "_jail_boundary", lambda jail: jail.qualification_key)
     monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda j: None)
     monkeypatch.setattr(pi._seat_uid, "teardown_in_h", lambda *a, **k: [])
 
@@ -2164,6 +2165,7 @@ def test_jailed_claude_auth_probe_with_latch_and_cgroup_never_signals_recycled_p
 
     seat = _FakeSeat(tmp_path)
     monkeypatch.setattr(pi, "_build_claude_auth_jail", lambda s, d, t: s.jail)
+    monkeypatch.setattr(pi, "_jail_boundary", lambda jail: jail.qualification_key)
     monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda j: None)
     monkeypatch.setattr(pi._seat_uid, "teardown_in_h", lambda *a, **k: [])
 
@@ -2944,6 +2946,7 @@ def test_latched_auth_probe_cancellation_drains_queued_stdout_token(monkeypatch,
         context_digest=seat_credentials.login_context_digest(caller_env),
     )
     monkeypatch.setattr(pi, "_build_claude_auth_jail", lambda s, d, t: s.jail)
+    monkeypatch.setattr(pi, "_jail_boundary", lambda jail: jail.qualification_key)
     monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda j: None)
     monkeypatch.setattr(pi._seat_uid, "teardown_in_h", lambda *a, **k: [])
 
@@ -3004,6 +3007,7 @@ def test_latched_auth_probe_drain_detects_queued_token_past_64kib_cap(monkeypatc
         context_digest=seat_credentials.login_context_digest(caller_env),
     )
     monkeypatch.setattr(pi, "_build_claude_auth_jail", lambda s, d, t: s.jail)
+    monkeypatch.setattr(pi, "_jail_boundary", lambda jail: jail.qualification_key)
     monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda j: None)
     monkeypatch.setattr(pi._seat_uid, "teardown_in_h", lambda *a, **k: [])
 
@@ -3107,6 +3111,7 @@ def test_latched_auth_probe_idle_descendant_holding_pipe_preserves_exit_zero(mon
 
     seat = _FakeSeat(tmp_path)
     monkeypatch.setattr(pi, "_build_claude_auth_jail", lambda s, d, t: s.jail)
+    monkeypatch.setattr(pi, "_jail_boundary", lambda jail: jail.qualification_key)
     monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda j: None)
     monkeypatch.setattr(pi._seat_uid, "teardown_in_h", lambda *a, **k: [])
     monkeypatch.setattr(pi, "_LEG_POST_EXIT_GRACE_S", 0.05)
@@ -3230,6 +3235,7 @@ def test_latched_auth_probe_drain_detects_hex_encoded_token_split_across_reads(m
         context_digest=seat_credentials.login_context_digest(caller_env),
     )
     monkeypatch.setattr(pi, "_build_claude_auth_jail", lambda s, d, t: s.jail)
+    monkeypatch.setattr(pi, "_jail_boundary", lambda jail: jail.qualification_key)
     monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda j: None)
     monkeypatch.setattr(pi._seat_uid, "teardown_in_h", lambda *a, **k: [])
 
@@ -3299,6 +3305,7 @@ def test_latched_auth_probe_idle_descendant_preserves_exit_zero_when_deadline_pr
 
     seat = _FakeSeat(tmp_path)
     monkeypatch.setattr(pi, "_build_claude_auth_jail", lambda s, d, t: s.jail)
+    monkeypatch.setattr(pi, "_jail_boundary", lambda jail: jail.qualification_key)
     monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda j: None)
     monkeypatch.setattr(pi._seat_uid, "teardown_in_h", lambda *a, **k: [])
     # Keep the real 15s post-exit grace while giving a short 0.3s probe deadline.
@@ -3497,6 +3504,7 @@ def test_capped_auth_probe_preserves_exit_zero_when_reaper_publishes_after_deadl
 
     seat = _FakeSeat(tmp_path)
     monkeypatch.setattr(pi, "_build_claude_auth_jail", lambda s, d, t: s.jail)
+    monkeypatch.setattr(pi, "_jail_boundary", lambda jail: jail.qualification_key)
     monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda j: None)
     monkeypatch.setattr(pi._seat_uid, "teardown_in_h", lambda *a, **k: [])
 
@@ -3590,6 +3598,7 @@ def test_capped_auth_probe_rejects_post_deadline_exit_zero_during_teardown(
 
     seat = _FakeSeat(tmp_path)
     monkeypatch.setattr(pi, "_build_claude_auth_jail", lambda s, d, t: s.jail)
+    monkeypatch.setattr(pi, "_jail_boundary", lambda jail: jail.qualification_key)
     monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda j: None)
     monkeypatch.setattr(pi._seat_uid, "teardown_in_h", lambda *a, **k: [])
 
@@ -3690,6 +3699,7 @@ def test_capped_auth_probe_preserves_exit_zero_with_populated_descendant_and_lat
 
     seat = _FakeSeat(tmp_path)
     monkeypatch.setattr(pi, "_build_claude_auth_jail", lambda s, d, t: s.jail)
+    monkeypatch.setattr(pi, "_jail_boundary", lambda jail: jail.qualification_key)
     monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda j: None)
     monkeypatch.setattr(pi._seat_uid, "teardown_in_h", lambda *a, **k: [])
 
@@ -3844,6 +3854,7 @@ def test_capped_auth_probe_cutoff_check_is_nonblocking_under_proof_lock_contenti
 
     seat = _FakeSeat(tmp_path)
     monkeypatch.setattr(pi, "_build_claude_auth_jail", lambda s, d, t: s.jail)
+    monkeypatch.setattr(pi, "_jail_boundary", lambda jail: jail.qualification_key)
     monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda j: None)
     monkeypatch.setattr(pi._seat_uid, "teardown_in_h", lambda *a, **k: [])
     monkeypatch.setattr(
@@ -4007,6 +4018,7 @@ def test_capped_auth_probe_rejects_exit_observed_after_wait_spans_deadline(
 
     seat = _FakeSeat(tmp_path)
     monkeypatch.setattr(pi, "_build_claude_auth_jail", lambda s, d, t: s.jail)
+    monkeypatch.setattr(pi, "_jail_boundary", lambda jail: jail.qualification_key)
     monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda j: None)
     monkeypatch.setattr(pi._seat_uid, "teardown_in_h", lambda *a, **k: [])
     monkeypatch.setattr(pi.time, "monotonic", controlled_monotonic)
@@ -4118,6 +4130,7 @@ def test_capped_auth_probe_rejects_exit_crossing_deadline_during_observation(
 
     seat = _FakeSeat(tmp_path)
     monkeypatch.setattr(pi, "_build_claude_auth_jail", lambda s, d, t: s.jail)
+    monkeypatch.setattr(pi, "_jail_boundary", lambda jail: jail.qualification_key)
     monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda j: None)
     monkeypatch.setattr(pi._seat_uid, "teardown_in_h", lambda *a, **k: [])
     monkeypatch.setattr(pi.time, "monotonic", controlled_monotonic)
@@ -4214,6 +4227,7 @@ def test_capped_auth_probe_preserves_exit_zero_when_leader_exits_during_launch_h
 
     seat = _FakeSeat(tmp_path)
     monkeypatch.setattr(pi, "_build_claude_auth_jail", lambda s, d, t: s.jail)
+    monkeypatch.setattr(pi, "_jail_boundary", lambda jail: jail.qualification_key)
     monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda j: None)
     monkeypatch.setattr(pi._seat_uid, "teardown_in_h", lambda *a, **k: [])
 

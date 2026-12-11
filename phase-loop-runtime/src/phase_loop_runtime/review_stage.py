@@ -1190,9 +1190,6 @@ def host_git(repo: Path, *args: str, **kwargs):
     offline = bool(kwargs.pop("offline", False))
     timeout = kwargs.pop("timeout", None)
     deadline = None if timeout is None else time.monotonic() + float(timeout)
-    stage_deadline = _HOST_GIT_DEADLINE_AT.get()
-    if stage_deadline is not None:
-        deadline = stage_deadline if deadline is None else min(stage_deadline, deadline)
 
     def _remaining_timeout() -> float | None:
         if deadline is None:
@@ -1297,8 +1294,16 @@ def host_git(repo: Path, *args: str, **kwargs):
     return subprocess.run([executable, *options, "-C", str(repo), *command], **kwargs)
 
 
+def _stage_host_git(repo: Path, *args: str, timeout: float | None = None, **kwargs):
+    deadline = _HOST_GIT_DEADLINE_AT.get()
+    if deadline is not None:
+        remaining = max(0, deadline - time.monotonic())
+        timeout = remaining if timeout is None else min(timeout, remaining)
+    return host_git(repo, *args, timeout=timeout, **kwargs)
+
+
 def _git(repo: Path, *args: str, check: bool = True, timeout: float | None = 30.0) -> str:
-    return host_git(
+    return _stage_host_git(
         repo, *args, capture_output=True, text=True, check=check, timeout=timeout, offline=True,
     ).stdout
 
@@ -1387,8 +1392,10 @@ def stage_review_tree(repo: Path, parent: Path | None = None) -> Path:
 
     try:
         _refuse_escaping_symlinks(root, root)
-        resolved_head = host_git(root, "rev-parse", "--verify", "HEAD",
-                                 capture_output=True, text=True, check=False, offline=True)
+        resolved_head = _stage_host_git(
+            root, "rev-parse", "--verify", "HEAD",
+            capture_output=True, text=True, check=False, offline=True,
+        )
         head = resolved_head.stdout.strip() if resolved_head.returncode == 0 else ""
         if not head:
             # Not a git checkout (or no commits yet): fall back to a contained copy so a
@@ -1396,13 +1403,17 @@ def stage_review_tree(repo: Path, parent: Path | None = None) -> Path:
             _copy_selected(root, staged)
             return staged
 
-        promisor = host_git(root, "config", "--get-regexp", r"^(remote\..*\.promisor|extensions\.partialclone)$",
-                            capture_output=True, text=True, check=False, offline=True)
+        promisor = _stage_host_git(
+            root, "config", "--get-regexp", r"^(remote\..*\.promisor|extensions\.partialclone)$",
+            capture_output=True, text=True, check=False, offline=True,
+        )
         depth = 1 if promisor.stdout.strip() else CLONE_DEPTH
         try:
-            host_git(root, "clone", "--quiet", "--no-checkout", "--depth", str(depth),
-                     "--single-branch", f"file://{root}", str(staged),
-                     capture_output=True, text=True, check=True, offline=True)
+            _stage_host_git(
+                root, "clone", "--quiet", "--no-checkout", "--depth", str(depth),
+                "--single-branch", f"file://{root}", str(staged),
+                capture_output=True, text=True, check=True, offline=True,
+            )
         except subprocess.CalledProcessError:
             if promisor.stdout.strip():
                 raise RuntimeError("sandbox_source_partial_clone") from None

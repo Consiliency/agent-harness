@@ -205,7 +205,8 @@ def _route_claude_jailed(monkeypatch, *, fake_capacity=True):
     """Configure the real JAILCORE resolver for a provider-free jailed Claude seat."""
     import dataclasses
 
-    from phase_loop_runtime import seat_jail_autoqualify, seat_profiles, seat_route
+    from phase_loop_runtime import seat_profiles
+    from test_seat_route import _admitted_projection
 
     profile = dataclasses.replace(
         seat_profiles.profile_for("claude"), credential_present=lambda: True,
@@ -213,11 +214,7 @@ def _route_claude_jailed(monkeypatch, *, fake_capacity=True):
     )
     monkeypatch.setitem(seat_profiles._REGISTRY, "claude", profile)
     monkeypatch.setattr(seat_jail, "seat_sandbox_capable", lambda: None)
-    monkeypatch.setattr(seat_route, "_projection_for_launch", lambda *_a, **_k: None)
-    monkeypatch.setattr(
-        seat_jail_autoqualify, "ensure_qualified",
-        lambda *a, **k: seat_jail_autoqualify.Outcome(seat_jail_autoqualify.QUALIFIED),
-    )
+    _admitted_projection(monkeypatch)
 
     class Lease:
         seat_id = 7
@@ -282,7 +279,7 @@ def _spawn(monkeypatch, tmp_path, outcome, *, review_monitor=None, waited=30.0, 
     (tmp_path / "staging").mkdir(exist_ok=True)
     monkeypatch.setattr(pi._review_stage, "stage_review_tree", _stage)
     monkeypatch.setattr(pi._sandbox_retention, "mark_as_sandbox", lambda *a, **k: None)
-    monkeypatch.setattr(pi._seat_uid, "subordinate_range", lambda _f: (100000, 65536))
+    monkeypatch.setattr(pi._seat_uid, "subordinate_range", lambda _f, uid=None: (100000, 65536))
     monkeypatch.setattr(pi._seat_uid, "seat_id_count", lambda *a: 1)
     monkeypatch.setattr(pi._seat_uid, "lease_seat_id", lambda _n: contextlib.nullcontext(7))
     monkeypatch.setattr(pi._sandbox_egress, "isolated_network",

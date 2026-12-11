@@ -95,10 +95,13 @@ def _admitted_projection(monkeypatch, *, resolve_subject=True):
     from phase_loop_runtime.seat_isolation_boundary import boundary_for_launch
 
     if resolve_subject:
-        def project(profile, env, *, boundary_variant, consume):
-            return consume(lambda: boundary_for_launch(
-                profile, variant=boundary_variant, projection=None,
-            ), None)
+        def project(profile, env, *, boundary_variant, consume=None):
+            def verify():
+                try:
+                    return boundary_for_launch(profile, variant=boundary_variant, projection=None)
+                except Exception as exc:
+                    pytest.fail(f"could not construct the fixture boundary: {exc!r}")
+            return verify() if consume is None else consume(verify, None)
         monkeypatch.setattr(seat_route, "_projection_for_launch", project)
     monkeypatch.setattr(seat_isolation_pass, "preflight", lambda verify, projection, **_: ({}, verify()))
 
@@ -575,6 +578,21 @@ def test_capacity_gate_then_released_lease_is_held_until_route_teardown(
             replacement.release()
         first.release()
         second.release()
+
+
+def test_boundary_admission_preserves_a_typed_sandbox_refusal(monkeypatch, ready_gemini):
+    code = seat_jail.refused("identity")
+
+    def refuse(*_args, **_kwargs):
+        raise seat_jail.SeatSandboxRefused(code)
+
+    monkeypatch.setattr(seat_route, "_projection_for_launch", refuse)
+    capacity = Capacity()
+    result = seat_route.resolve(
+        request(), policy=policy(), remote=Remote(), native=Native(), capacity=capacity,
+    )
+    assert (result.mode, result.code) == ("degraded", code)
+    assert capacity.calls == 0
 
 
 def test_registered_profile_readiness_mismatch_is_terminal(

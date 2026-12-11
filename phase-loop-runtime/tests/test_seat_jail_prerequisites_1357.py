@@ -925,7 +925,7 @@ def test_an_inventory_that_cannot_run_is_unknown_not_missing(monkeypatch):
 def test_the_snapshot_and_the_layout_identity_match_current_staging():
     """Current-tree staging has its own layout identity and requires qualification."""
     assert seat_jail.falsifier_layout_identity() == (
-        "execfind-falsifier-layout.v1:7935a297c2fd29c547f1a1aa2306558a3c8c289b9ce0f87ab2d4c720057a87e4")
+        "execfind-falsifier-layout.v1:03583eec4cde4e31da4d4c1001e55987ae521b19f5feec9b7cb8ca5afed3bcb0")
 
 
 # --- the wrapper's imports are runtime dependencies -----------------------------------------

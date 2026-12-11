@@ -241,7 +241,7 @@ def _configure_agreement_state(row, tmp_path, monkeypatch):
         "tiocsti_unsafe": "seat_sandbox_unavailable_tiocsti",
         "seat_uid_unavailable": "seat_sandbox_unavailable_seat_uid",
     }.get(row.state)
-    monkeypatch.setattr(seat_jail, "seat_sandbox_capable", lambda: host_code)
+    monkeypatch.setattr(seat_jail, "seat_sandbox_capable", lambda **_: host_code)
     monkeypatch.setattr(
         seat_jail,
         "_claude_credential_present",
@@ -267,6 +267,13 @@ def _configure_agreement_state(row, tmp_path, monkeypatch):
         "stale_jail_pass": (False, "layout_mismatch"),
     }.get(row.state, (True, "passed"))
     monkeypatch.setattr(seat_jail, "pass_record_verdict", lambda *_args, **_kwargs: pass_result)
+    if row.state == "release_agy":
+        from phase_loop_runtime import seat_isolation_pass
+
+        monkeypatch.setattr(seat_isolation_pass, "read_pass", lambda live: (
+            {} if live.boundary.leg == row.leg and live.projection_digest else None
+        ))
+
     monkeypatch.setattr(
         seat_jail_autoqualify,
         "_default_qualify",
@@ -510,7 +517,7 @@ def test_admission_subject_refusal_is_the_integrated_launch_refusal(monkeypatch)
             recorded_stop=None,
         ),
     )
-    monkeypatch.setattr(seat_jail, "seat_sandbox_capable", lambda: None)
+    monkeypatch.setattr(seat_jail, "seat_sandbox_capable", lambda **_: None)
     monkeypatch.setattr(
         seat_subject,
         "resolve_seat_subject",
@@ -535,7 +542,7 @@ def test_admission_reports_each_real_host_capability_code(tmp_path, monkeypatch,
     monkeypatch.setattr(
         seat_subject, "resolve_seat_subject", lambda leg, _env: _standalone(tmp_path, leg)
     )
-    monkeypatch.setattr(seat_jail, "seat_sandbox_capable", lambda: host_code)
+    monkeypatch.setattr(seat_jail, "seat_sandbox_capable", lambda **_: host_code)
     outcome = seat_admission.verdict("claude", {"PATH": str(tmp_path)})
     assert (outcome.status, outcome.code) == ("refuses", host_code)
 
@@ -545,7 +552,7 @@ def test_admission_uses_the_real_claude_transport_gate(tmp_path, monkeypatch):
         seat_subject, "resolve_seat_subject", lambda leg, _env: _standalone(tmp_path, leg)
     )
     monkeypatch.setattr(seat_admission, "_profile_for", lambda _leg: None)
-    monkeypatch.setattr(seat_jail, "seat_sandbox_capable", lambda: None)
+    monkeypatch.setattr(seat_jail, "seat_sandbox_capable", lambda **_: None)
     monkeypatch.setattr(seat_jail, "_claude_credential_present", lambda: True)
     monkeypatch.setattr(seat_jail, "jail_profile_digest", lambda _leg: "d")
     monkeypatch.setattr(
@@ -583,7 +590,7 @@ def test_admission_inventory_predicate_failures_are_guarded(
         "resolve_jailed_claude_transport",
         lambda _env=None: ("tui", None),
     )
-    monkeypatch.setattr(seat_jail, "seat_sandbox_capable", lambda: None)
+    monkeypatch.setattr(seat_jail, "seat_sandbox_capable", lambda **_: None)
 
     def explode():
         raise OSError("fixture inventory failure")
@@ -757,10 +764,13 @@ def test_admin_json_prints_only_reported_missing_items(tmp_path, capsys):
 
 @pytest.fixture
 def ready_managed_grok_doctor(monkeypatch):
+    from phase_loop_runtime import sandbox_egress
+
     profile = replace(seat_profiles.profile_for("grok"),
                       credential_present=lambda: True, preconditions=())
-    monkeypatch.setattr(seat_admission, "_profile_for", lambda _leg: profile)
-    monkeypatch.setattr(seat_jail, "seat_sandbox_capable", lambda: None)
+    monkeypatch.setitem(seat_profiles._REGISTRY, "grok", profile)
+    monkeypatch.setattr(sandbox_egress, "egress_required", lambda: True)
+    monkeypatch.setattr(seat_jail, "seat_sandbox_capable", lambda **_: None)
     allowlist = seat_egress_proxy.allowlist_ref(profile.allowlist_id).content_digest
     monkeypatch.setattr(seat_admission, "_profile_egress", lambda *_args: (None, allowlist))
     monkeypatch.setattr(panel_invoker, "require_grok_admission", lambda *_args: None)
@@ -770,18 +780,26 @@ def ready_managed_grok_doctor(monkeypatch):
 def test_doctor_gate_admits_managed_grok_with_the_null_projection_key(
     managed_grok, ready_managed_grok_doctor, monkeypatch,
 ):
-    from phase_loop_runtime.seat_qualification_key import key_for_launch
+    from phase_loop_runtime import seat_isolation_pass
 
     env, _native, _digest, _pin_path = managed_grok
     profile, allowlist = ready_managed_grok_doctor
     monkeypatch.setattr(seat_subject, "open_managed_authority",
                         lambda *_: pytest.fail("opened a dependency authority"))
     keys = []
-    monkeypatch.setattr(seat_admission, "_pass_record", lambda _leg, key: keys.append(key))
 
+    def read_pass(live):
+        keys.append(live)
+        return {}
+
+    monkeypatch.setattr(seat_isolation_pass, "read_pass", read_pass)
     result = seat_admission.verdict("grok", env, execute=True)
     assert (result.status, result.code) == ("admits", None)
-    assert keys == [key_for_launch(profile, variant=None, allowlist_digest=allowlist, projection=None)]
+    [live] = keys
+    assert live.projection_digest is None
+    assert live.boundary.projection_layout is None
+    assert live.boundary.leg == profile.leg
+    assert live.boundary.allowlist_digest == allowlist
 
 
 @pytest.mark.parametrize("managed_grok", ["image-pin-only"], indirect=True)

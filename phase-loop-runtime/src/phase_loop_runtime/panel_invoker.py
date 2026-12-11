@@ -18507,7 +18507,10 @@ def _window_route_qualification_key(leg, seat, *, proxy=None):
     live = _jail_boundary(seat.jail)
     if (
         live.boundary.leg != leg
-        or (proxy is not None and _isolation_proxy_digest(proxy) != live.boundary.allowlist_digest)
+        or (proxy is not None and (
+            getattr(proxy, "allowlist_id", None) != live.boundary.allowlist_id
+            or _isolation_proxy_digest(proxy) != live.boundary.allowlist_digest
+        ))
     ):
         raise _seat_jail.SeatSandboxRefused(_seat_jail.refused("identity"))
     return live
@@ -18798,8 +18801,8 @@ _JAILED_CLAUDE_AUTH_TIMEOUT_S = 30
 def _build_claude_auth_jail(seat: _JailedSeat, directory: Path, token: bytes) -> "_seat_jail.SeatJail":
     """A jail of the review seat's exact shape (image, projection, seat ids) over its own
     empty directories, with fresh single-use descriptors: the review jail's are not spent.
-    It carries the review jail's route qualification key, as :func:`_bind_route_qualification`
-    binds it onto the review jails, so the launch gate reads the same pass record."""
+    It carries the review jail's transport variant and deadline so the launch gate
+    validates the same isolation boundary."""
     (directory / _seat_jail.HOST_TREE_DIRNAME).mkdir(mode=0o700, parents=True)
     jail = _build_jail_with_owned_inputs(
         "claude", directory, Path(seat.jail.provider_path), artifact=b"", instructions=b"",
@@ -21195,6 +21198,8 @@ def _open_window_launch(spec: WindowLaunchSpec):
             raise ValueError("stage_refused")
         from .seat_window import _window_isolation_unavailable
 
+        # Cold qualification needs its own seat ID. Complete it before acquiring the
+        # window's lease, then bind each launch to the admission the window actually holds.
         isolation_code = _window_isolation_unavailable(_seat_profiles.profile_for(spec.leg))
         if isolation_code is not None:
             code = isolation_code if isolation_code in _seat_jail.NOTICES else _seat_jail.refused(
@@ -22096,7 +22101,8 @@ class _WindowBoardLegRuntime:
             self.watch_handle = supplier.arm_watch(
                 self.qualification_input.layout, paths, kind="board"
             )
-            run = _WindowJailedRun(seat, latch)
+            boundary = _window_route_qualification_key(self.leg, seat, proxy=proxy)
+            run = _WindowJailedRun(seat, latch, qualification_key=boundary)
             if not self.watch_handle.prove_sentinel(run):
                 return False
             start = _seat_egress_proxy.fence(proxy, "start", "leg")

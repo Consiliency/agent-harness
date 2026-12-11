@@ -945,6 +945,8 @@ def test_codex_admission_probes_do_not_increment_spawn_counter_and_sdk_proof_hol
 
 
 def test_seat_admission_runs_shared_checks_before_vendor_gates_and_threads_env(tmp_path, monkeypatch):
+    from phase_loop_runtime import seat_isolation_pass, seat_route
+
     gate_calls = []
 
     def spy_gate(leg, env, execute):
@@ -981,14 +983,21 @@ def test_seat_admission_runs_shared_checks_before_vendor_gates_and_threads_env(t
     monkeypatch.setattr(seat_egress_proxy, "unavailable_code", lambda: None)
     subject = seat_subject.SeatSubject("codex", "standalone", tmp_path / "codex", None, None)
     monkeypatch.setattr(seat_subject, "resolve_seat_subject", lambda *a: subject)
-    monkeypatch.setattr(seat_jail, "pass_record_verdict", lambda *a, **k: (False, "no_record"))
+    binding = object()
+    monkeypatch.setattr(seat_route, "_projection_for_launch", lambda *a, **k: binding)
+
+    def no_pass(live):
+        assert live is binding
+        return None
+
+    monkeypatch.setattr(seat_isolation_pass, "read_pass", no_pass)
 
     v3 = seat_admission.verdict("codex", {"HOME": str(host_home)}, execute=True)
     assert v3.status == "unknown" and v3.reason == "launch_measurement"
     assert gate_calls == []
 
     # 4. Once shared checks and pass record succeed, vendor gate runs last.
-    monkeypatch.setattr(seat_jail, "pass_record_verdict", lambda *a, **k: (True, "ok"))
+    monkeypatch.setattr(seat_isolation_pass, "read_pass", lambda live: {} if live is binding else None)
     v4 = seat_admission.verdict("codex", {"HOME": str(host_home)}, execute=True)
     assert v4.status == "refuses" and v4.code == "codex_seat_cli_shape"
     assert len(gate_calls) == 1
@@ -1013,6 +1022,12 @@ def test_run_probe_in_jail_closes_owned_dependency_on_setup_failure_and_keeps_bo
     tmp_path, monkeypatch,
 ):
     from phase_loop_runtime import panel_invoker as panel
+
+    monkeypatch.setattr(sandbox_egress, "isolated_network",
+                        lambda **kwargs: contextlib.nullcontext(("nsenter", "-t", "1")))
+    monkeypatch.setattr(panel._seat_uid, "subordinate_range",
+                        lambda path: panel._seat_uid.SubordinateRange(100000, 2))
+    monkeypatch.setattr(panel._seat_uid, "lease_seat_id", lambda count: contextlib.nullcontext(1))
 
     closed_owned: list[bool] = []
     closed_borrowed: list[bool] = []

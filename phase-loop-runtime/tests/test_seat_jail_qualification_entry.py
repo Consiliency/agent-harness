@@ -1300,7 +1300,7 @@ def _stub_boundary_preflight(monkeypatch, projection_digest=None):
     from phase_loop_runtime import seat_route
     from phase_loop_runtime.seat_isolation_boundary import boundary_for_launch
 
-    def project(profile, env, *, boundary_variant, consume=None):
+    def project(profile, env, *, boundary_variant, consume=None, subject=None):
         # This fixture isolates the public entry points from executable admission; real
         # managed release and standalone admission are covered by the boundary tests.
         def verify():
@@ -1377,8 +1377,12 @@ def test_explicit_qualification_passes_the_production_route(
 def test_explicit_gemini_pass_satisfies_window_readiness_and_r8(tmp_path, monkeypatch, capsys):
     import json
 
-    from phase_loop_runtime import cli, seat_profiles, seat_window as window
+    from phase_loop_runtime import cli, panel_invoker, seat_profiles, seat_subject, seat_window as window
 
+    monkeypatch.setattr(
+        panel_invoker, "integrated_seat_subject",
+        lambda leg, env: seat_subject.SeatSubject(leg, "standalone", None, None, None),
+    )
     _patched_sentinel_run(tmp_path, monkeypatch)
     _stub_boundary_preflight(monkeypatch, "b" * 64)
     monkeypatch.setattr(qualification.sandbox_egress, "egress_required", lambda: True)

@@ -695,14 +695,33 @@ def test_consecutive_crashes_get_a_longer_backoff(monkeypatch):
 
 
 def test_warm_jail_launches_after_qualification_deadline(monkeypatch):
+    import datetime as dt
     import time
-    from phase_loop_runtime import panel_invoker
 
-    live = boundary_for_launch(profile_for("claude"), variant="tui", projection=None)
+    from phase_loop_runtime import panel_invoker, seat_profiles
+    from test_seat_route import Capacity, NamedException, Native, Remote, policy, request
+
+    profile = replace(
+        profile_for("claude"), credential_present=lambda: True,
+        variant=lambda env: ("tui", None),
+    )
+    monkeypatch.setitem(seat_profiles._REGISTRY, "claude", profile)
+    monkeypatch.setattr(seat_jail, "seat_sandbox_capable", lambda: None)
+    monkeypatch.setattr(
+        seat_subject, "resolve_seat_subject",
+        lambda leg, env: seat_subject.SeatSubject(leg, "standalone", None, None, None),
+    )
+    live = boundary_for_launch(profile, variant="tui", projection=None)
     ensure_boundary_pass(lambda: live, qualify=lambda binding: (binding, {"result": "pass"}))
     monkeypatch.setattr(seat_isolation_probe, "qualify_boundary",
                         lambda *_a, **_k: pytest.fail("warm launch started a probe"))
-    monkeypatch.setattr(panel_invoker, "_jail_boundary", lambda _: live)
+    expiry = dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=1)
+    decision = seat_route.resolve(
+        request("claude", qualification_deadline_at=time.monotonic() - 1),
+        policy=policy(exceptions={"claude": NamedException("claude", "open egress", expiry, "fixture")}),
+        capacity=Capacity(), native=Native(), remote=Remote(),
+    )
+    assert decision.mode == "jailed" and decision.boundary_digest == live.boundary.digest
     monkeypatch.setattr(panel_invoker, "_require_canonical_jail", lambda _: None)
     monkeypatch.setattr(panel_invoker, "_compose_launch_prefix", lambda *_: ["fixture-owner"])
     monkeypatch.setattr(panel_invoker, "_compose_seat_jail_prefix", lambda *_: ["fixture-probe"])
@@ -713,7 +732,7 @@ def test_warm_jail_launches_after_qualification_deadline(monkeypatch):
     jail = seat_jail.SeatJail(
         leg="claude", process_owner=(), path_map={}, env={}, pass_fds=(),
         seccomp_fd=-1, profile_id="fixture", profile_digest="fixture", filter_digest="",
-        isolation_deadline_at=time.monotonic() - 1,
+        isolation_variant="tui", isolation_deadline_at=time.monotonic() - 1,
     )
     assert panel_invoker.launch_provider(
         ["/seat/bin/claude"], process_owner=jail, probe_owner=replace(jail),

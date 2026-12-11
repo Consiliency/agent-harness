@@ -647,6 +647,9 @@ def resolve(
         return _local_failure(request, vendor, exc.code, "L8", variant=variant, also=also)
     except seat_egress_proxy.EgressLayerUnavailable as exc:
         return _local_failure(request, vendor, exc.code, "L7", variant=variant, also=also)
+    except seat_jail.SeatSandboxRefused as exc:
+        code = exc.code if exc.code in OD10_CLASSES else "seat_sandbox_refused:identity"
+        return _local_failure(request, vendor, code, "L6", variant=variant, also=also)
     except FileNotFoundError:
         return _local_failure(
             request, vendor, "seat_provider_unavailable", "L6",

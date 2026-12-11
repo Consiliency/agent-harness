@@ -7,12 +7,6 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 ## [Unreleased]
 ### Added
 
-- Seat isolation qualification can store host-local passes by verified boundary
-  layout while retaining exact executable checks for each launch. Existing v2
-  passes remain available to historical readers and require first use in the new store.
-
-### Added
-
 - Admit explicit Gemini 4 Carbon review seats at low, medium and high effort
   while keeping validator v1 and the existing image qualification identity.
   The qualification worker uses Neon High independently of review defaults
@@ -23,6 +17,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   Editing `panel_invoker.py` moves `seat_window.runtime_digest()` and
   `seat_window.release_identity()`.
 
+- Seat isolation qualification can store host-local passes by verified boundary
+  layout while retaining exact executable checks for each launch. Existing v2
+  passes remain available to historical readers and require first use in the new store.
+
 ### Fixed
 
 - Gemini executor and canary launches automatically qualify a newly installed agy
@@ -32,6 +30,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 - `advisor-board --landing-tier tests_only` and `docs_only` compose one eligible
   reviewer in president-ladder order and require one usable source-grounded review
   (agent-harness#2617).
+
+- Seat-window board sentinels use the active jail's verified boundary. Seat
+  isolation refusals retain their typed reason in leg records.
 
 ### Changed
 

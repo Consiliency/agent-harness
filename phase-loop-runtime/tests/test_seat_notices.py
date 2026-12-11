@@ -363,15 +363,14 @@ def test_a_jail_whose_first_use_qualification_fails_does_not_run(monkeypatch, tm
 
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "empty-state"))
     _install_path_entered_claude_route(monkeypatch)
-    monkeypatch.setattr(pi._seat_jail_autoqualify, "ensure_qualified",
-                        lambda leg, **_kwargs: aq.Outcome(aq.FAILED, "falsifiers_failed"))
+    _stub_boundary_outcome(monkeypatch, aq.Outcome(aq.FAILED, "falsifiers_failed"))
     spawned = _brokered(monkeypatch, tmp_path, "claude", "a" * 64)
     assert _FakeBroker.invoked == 0                        # nothing launched, sealed or jailed
     assert tuple(spawned)[0] == "DEGRADED" and tuple(spawned)[1] == ""
-    assert spawned.seat_notices == ("seat_jail_qualification_failed",)
-    assert "seat_jail_qualification_failed" not in seat_jail.SEALED_FALLBACK_CODES
-    notice = seat_jail.render_notice("seat_jail_qualification_failed", "claude:a")
-    assert notice.what == "leg refused" and "phase-loop seat-sandbox qualify" in notice.fix
+    assert spawned.seat_notices == ("seat_jail_qualification_falsifiers_failed",)
+    assert "seat_jail_qualification_falsifiers_failed" not in seat_jail.SEALED_FALLBACK_CODES
+    notice = seat_jail.render_notice("seat_jail_qualification_falsifiers_failed", "claude:a")
+    assert notice.what == "leg refused" and "inspect the jail qualification" in notice.fix
 
 
 def test_a_jail_qualified_on_first_use_stays_jailed():
@@ -1327,7 +1326,8 @@ class _ResolverCapacity:
 
 def _install_path_entered_claude_route(monkeypatch, *, credential_present=True):
     """Admit the test's Claude profile through the real L0-L9 resolver."""
-    from phase_loop_runtime import seat_profiles, seat_route
+    from phase_loop_runtime import seat_profiles
+    from test_seat_route import _admitted_projection
 
     monkeypatch.setitem(
         seat_profiles._REGISTRY,
@@ -1348,12 +1348,21 @@ def _install_path_entered_claude_route(monkeypatch, *, credential_present=True):
         ),
     )
     monkeypatch.setattr(pi._seat_jail, "seat_sandbox_capable", lambda: None)
-    monkeypatch.setattr(
-        seat_route,
-        "_projection_for_launch",
-        lambda _profile, _env: types.SimpleNamespace(projection_digest="test-projection"),
-    )
+    _admitted_projection(monkeypatch)
     monkeypatch.setattr(pi._seat_uid, "SeatIdCapacity", _ResolverCapacity)
+
+
+def _stub_boundary_outcome(monkeypatch, outcome):
+    from phase_loop_runtime import seat_isolation_pass, seat_jail_autoqualify as aq
+
+    def preflight(verify, projection, **_kwargs):
+        live = verify()
+        aq._remember(str(seat_isolation_pass._store() / live.boundary.digest), outcome)
+        if not outcome.qualified:
+            raise seat_isolation_pass.BoundaryUnavailable(outcome.reason)
+        return {}, live
+
+    monkeypatch.setattr(seat_isolation_pass, "preflight", preflight)
 
 
 def _modes(monkeypatch, *, qualified=True, credential=None, profile_credential=True, env=None,
@@ -1371,17 +1380,7 @@ def _modes(monkeypatch, *, qualified=True, credential=None, profile_credential=T
     outcome = {True: aq.Outcome(aq.QUALIFIED), "now": aq.Outcome(aq.QUALIFIED_NOW),
                False: aq.Outcome(aq.FAILED, "prerequisite_missing")}[qualified]
 
-    def _ensure(leg, *, qualification_key=None, **_kwargs):
-        from phase_loop_runtime.seat_route_contract import key_digest
-
-        digest = (
-            key_digest(qualification_key)
-            if qualification_key is not None
-            else seat_jail.jail_profile_digest(leg)
-        )
-        return aq._remember(digest, outcome)
-
-    monkeypatch.setattr(pi._seat_jail_autoqualify, "ensure_qualified", _ensure)
+    _stub_boundary_outcome(monkeypatch, outcome)
 
     # `credential`: None (a login; `seconds_left` set = short of the margin), a code (an
     # override the launch would refuse), or a SeatCredential (an override).
@@ -1457,19 +1456,11 @@ def test_a_short_login_with_no_wait_allowed_is_degraded_and_will_not_run(monkeyp
 
 
 def test_a_failed_first_use_qualification_is_degraded_and_will_not_run(monkeypatch):
-    # Plan amendments A2 + A3b: degraded and not run (never sealed), naming the reason and fix.
-    from phase_loop_runtime import seat_jail_autoqualify as aq
-    from phase_loop_runtime import seat_jail_prerequisites
-
-    # A cached failure can outlive the missing prerequisite. Pin the current scan
-    # so this test exercises the generic fix independently of the test host.
-    monkeypatch.setattr(seat_jail_prerequisites, "check", lambda: [])
-
     claude = next(m for m in _modes(monkeypatch, qualified=False) if m.leg == "claude")
-    assert (claude.mode, claude.code) == ("degraded", "seat_jail_qualification_failed")
-    assert claude.render().startswith("seat claude:a (claude): degraded \u2014 will not run")
-    assert claude.why.endswith("reason: prerequisite_missing")
-    assert claude.fix == aq.REASON_FIXES["prerequisite_missing"]
+    code = "seat_jail_qualification_prerequisite_missing"
+    assert (claude.mode, claude.code) == ("degraded", code)
+    assert claude.render().startswith("seat claude:a (claude): degraded — will not run")
+    assert (claude.why, claude.fix) == seat_jail.NOTICES[code][1:]
 
 
 def test_a_jail_qualified_now_says_so_on_every_seat_of_the_board(monkeypatch):
@@ -1483,13 +1474,8 @@ def test_a_jail_qualified_now_says_so_on_every_seat_of_the_board(monkeypatch):
     assert "jailed (qualified now)" in modes[0].render()
 
 
-def test_jailcore_qualification_key_outcome_surfaces_private_dir_refusal_on_mode_line(
-        monkeypatch):
-    # agent-harness#1287: JAILCORE ensure_qualified remembers outcomes under
-    # key_digest(qualification_key), not jail_profile_digest(leg). The mode line must look up
-    # the route's qualification key and display SeatSandboxRefused details + chmod 700 fix.
+def test_boundary_qualification_surfaces_private_dir_refusal_on_mode_line(monkeypatch):
     from phase_loop_runtime import seat_jail_autoqualify as aq
-    from phase_loop_runtime.seat_route_contract import key_digest
 
     _modes(monkeypatch, qualified=True)
     aq._RECENT.clear()
@@ -1497,20 +1483,7 @@ def test_jailcore_qualification_key_outcome_surfaces_private_dir_refusal_on_mode
         pi._release_seat_route(cached)
     pi._JAILCORE_ROUTE_CACHE.clear()
 
-    def _ensure(leg, *, qualification_key=None, **_kwargs):
-        assert qualification_key is not None
-        digest = key_digest(qualification_key)
-        assert digest != seat_jail.jail_profile_digest(leg)
-        outcome = aq.Outcome(
-            aq.FAILED,
-            "private_dir_unsafe",
-            exception_class="SeatSandboxRefused",
-            refusal_code="seat_sandbox_refused:identity",
-            refusal_message="private directory owner or mode",
-        )
-        return aq._remember(digest, outcome)
-
-    monkeypatch.setattr(pi._seat_jail_autoqualify, "ensure_qualified", _ensure)
+    _stub_boundary_outcome(monkeypatch, aq.Outcome(aq.FAILED, "private_dir_unsafe"))
     board = types.SimpleNamespace(seats=[
         types.SimpleNamespace(harness="claude", seat_key="claude:a", model="m"),
     ])
@@ -1518,15 +1491,12 @@ def test_jailcore_qualification_key_outcome_surfaces_private_dir_refusal_on_mode
         board, mode="review",
         review_authorization=types.SimpleNamespace(staged_tree_sha256="a" * 64), base_env={})
     claude = next(m for m in modes if m.leg == "claude")
-    assert (claude.mode, claude.code) == ("degraded", "seat_jail_qualification_failed")
-    assert "reason: private_dir_unsafe (SeatSandboxRefused: private directory owner or mode)" in claude.why
-    assert claude.fix == aq.REASON_FIXES["private_dir_unsafe"]
-    assert "chmod 700 /tmp/phase-loop-<uid>" in claude.fix
+    assert (claude.mode, claude.code) == ("degraded", "seat_jail_qualification_private_dir_unsafe")
+    assert "ownership and permissions" in claude.fix
 
 
-def test_jailcore_qualification_key_qualified_now_surfaces_on_mode_line(monkeypatch):
+def test_boundary_qualification_now_surfaces_on_mode_line(monkeypatch):
     from phase_loop_runtime import seat_jail_autoqualify as aq
-    from phase_loop_runtime.seat_route_contract import key_digest
 
     _modes(monkeypatch, qualified=True)
     aq._RECENT.clear()
@@ -1534,11 +1504,7 @@ def test_jailcore_qualification_key_qualified_now_surfaces_on_mode_line(monkeypa
         pi._release_seat_route(cached)
     pi._JAILCORE_ROUTE_CACHE.clear()
 
-    def _ensure(leg, *, qualification_key=None, **_kwargs):
-        assert qualification_key is not None
-        return aq._remember(key_digest(qualification_key), aq.Outcome(aq.QUALIFIED_NOW))
-
-    monkeypatch.setattr(pi._seat_jail_autoqualify, "ensure_qualified", _ensure)
+    _stub_boundary_outcome(monkeypatch, aq.Outcome(aq.QUALIFIED_NOW))
     board = types.SimpleNamespace(seats=[
         types.SimpleNamespace(harness="claude", seat_key="claude:a", model="m"),
     ])

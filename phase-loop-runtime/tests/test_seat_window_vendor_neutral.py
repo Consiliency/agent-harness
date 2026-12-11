@@ -461,10 +461,12 @@ FIXTURE_LAUNCH_KEY = {
 
 
 def _fixture_boundary(leg="codex", key=FIXTURE_LAUNCH_KEY):
+    from phase_loop_runtime.seat_profiles import profile_for
+
     return SimpleNamespace(
         boundary=SimpleNamespace(
             leg=leg, digest=key["boundary_digest"], profile_digest=key["profile_digest"],
-            allowlist_digest=key["allowlist_digest"],
+            allowlist_id=profile_for(leg).allowlist_id, allowlist_digest=key["allowlist_digest"],
         ),
         projection_digest=key["projection_digest"],
     )
@@ -1807,7 +1809,7 @@ def _codex_open_stubs(monkeypatch, tmp_path, *, proxy_error=None):
         seen["proxies"].append((allowlist_id, refuse_all))
         seen.setdefault("named", []).append(tuple(named))
         yield SimpleNamespace(socket="sock", allowlist_sha256="6" * 64,
-                              allowlist_digest="6" * 64, ca_cert=b"ca",
+                              allowlist_id=allowlist_id, allowlist_digest="6" * 64, ca_cert=b"ca",
                               proxy_url="http://127.0.0.1:3128", private_proxy_token=b"fixture")
     monkeypatch.setattr(panel._seat_egress_proxy, "start_private_proxy", start_proxy)
     monkeypatch.setattr(panel._sandbox_egress, "isolated_network",
@@ -2057,7 +2059,9 @@ def test_k1_t8_the_runtime_binding_digests_the_spawned_argv(tmp_path, monkeypatc
     monkeypatch.setattr(panel._sandbox_egress, "wait_bridge_exit", lambda prefix: True)
     runtime = panel._WindowBoardLegRuntime(SimpleNamespace(layout=SimpleNamespace()),
                                            leg="codex")
-    runtime.proxy = SimpleNamespace(allowlist_sha256="6" * 64)
+    runtime.proxy = SimpleNamespace(allowlist_sha256="6" * 64,
+                                        allowlist_id=_fixture_boundary().boundary.allowlist_id,
+                                        allowlist_digest="6" * 64)
     panel._exec_jailed_codex_leg(
         seat, deadline_s=3, model="m", prompt="frame", broker_evidence=None,
         quiescence_latch=panel._ProviderQuiescenceLatch(), window_board=runtime,
@@ -2297,7 +2301,9 @@ def test_k1_g3_degraded_grok_co_seat(tmp_path, monkeypatch, fixture_vendor):
                                jail=SimpleNamespace(profile_digest="7" * 64,
                                                     qualification_key=key),
                                probe_jail=None)
-        runtime.proxy = SimpleNamespace(allowlist_sha256="6" * 64)
+        runtime.proxy = SimpleNamespace(allowlist_sha256="6" * 64,
+                                        allowlist_id=_fixture_boundary().boundary.allowlist_id,
+                                        allowlist_digest="6" * 64)
         command = ["/seat/bin/codex", "exec", "--json"]
         latch = panel._ProviderQuiescenceLatch()
         # The leg is handed the launcher's own authorization (``window_board_launch``
@@ -2618,7 +2624,9 @@ def test_k1_check4_the_runtime_attests_the_key_its_route_admitted(tmp_path, monk
     monkeypatch.setattr(panel._sandbox_egress, "wait_bridge_exit", lambda prefix: True)
     runtime = panel._WindowBoardLegRuntime(SimpleNamespace(layout=SimpleNamespace()),
                                            leg="codex")
-    runtime.proxy = SimpleNamespace(allowlist_sha256="6" * 64)
+    runtime.proxy = SimpleNamespace(allowlist_sha256="6" * 64,
+                                        allowlist_id=_fixture_boundary().boundary.allowlist_id,
+                                        allowlist_digest="6" * 64)
     panel._exec_jailed_codex_leg(
         seat, deadline_s=3, model="m", prompt="frame", broker_evidence=None,
         quiescence_latch=panel._ProviderQuiescenceLatch(), window_board=runtime,

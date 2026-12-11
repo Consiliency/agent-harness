@@ -1856,6 +1856,7 @@ def _snapshot_document(vendor: str, context_id: str, board) -> dict:
 # --- R8: the qualification key, at launch and at verification. ---
 
 def _route_qualification_key(profile, *, consume=None):
+    from .panel_invoker import integrated_seat_subject
     from .seat_route import _projection_for_launch
 
     env = dict(os.environ)
@@ -1864,7 +1865,10 @@ def _route_qualification_key(profile, *, consume=None):
         variant, code = profile.variant(env)
         if code is not None:
             raise ValueError("window_key_stale")
-    return _projection_for_launch(profile, env, boundary_variant=variant, consume=consume)
+    subject = integrated_seat_subject(profile.leg, env)
+    return _projection_for_launch(
+        profile, env, boundary_variant=variant, consume=consume, subject=subject,
+    )
 
 
 def _route_pass_current(profile) -> bool:
