@@ -26,10 +26,12 @@ EXPECTED_NODE = (
     "::test_repository_manifest_exactly_covers_execution_scope"
 )
 NODE_PATTERN = re.compile(r'"(tests/test_legible_roadmap_contract\.py::[^"]+)"')
-# Measured ~24s per canonical step run on an idle 24-core host; allow ample
-# headroom under loaded multi-worker hosted CI so CPU contention never trips a
-# false timeout (follow-up to agent-harness#1730 / agent-harness#2269).
-_STEP_TIMEOUT_S = 180
+# Measured ~24s per canonical step run on an idle 24-core host and ~90s on a
+# normal hosted runner; a slow hosted runner hit 187s (agent-harness#2654).
+# Allow ample headroom under loaded multi-worker hosted CI so CPU contention
+# never trips a false timeout (follow-up to agent-harness#1730 /
+# agent-harness#2269 / agent-harness#2654).
+_STEP_TIMEOUT_S = 420
 _CLONE_TIMEOUT_S = 120
 _PREFLIGHT_TIMEOUT_S = 90
 _VALIDATOR_TIMEOUT_S = 60
