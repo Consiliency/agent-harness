@@ -64,8 +64,9 @@ def _validate_receipt_for_image(receipt: object, image_sha256: str) -> tuple[boo
     return True, "ok"
 
 
-def _admitted_for_seat(path, env, evidence=None):
-    """``agy_qualification.admit_seat(first_use=False)`` for a seat, else refuse.
+def _admitted_for_seat(path, env, evidence=None, *, first_use=False, cancel_event=None,
+                       deadline=None, expected_sha256=None):
+    """Admit a seat image and map failures to the seat refusal vocabulary.
 
     What runs is the admitted image's sealed memfd, never the path. A refusal is the typed
     ``agy_image_unqualified``; the help measurement's own typed outcomes keep their type, so
@@ -78,8 +79,16 @@ def _admitted_for_seat(path, env, evidence=None):
     from .sandbox_egress import EgressUnavailable
     from .seat_jail import SeatSandboxRefused
     try:
-        admission = agy_qualification.admit_seat(dict(env), path, first_use=False)
-    except (EgressUnavailable, gemini_heartbeat.GeminiQuiescenceError,
+        if first_use:
+            admission = gemini_heartbeat.admit_owned_subject(
+                dict(env), path, cancel_event=cancel_event, deadline=deadline,
+            )
+        else:
+            admission = agy_qualification.admit_seat(dict(env), path, first_use=False)
+        if expected_sha256 is not None and admission.image.sha256 != expected_sha256:
+            admission.close()
+            raise AgyImageUnqualified("agy_image_unqualified", reason="image_changed")
+    except (AgyImageUnqualified, EgressUnavailable, gemini_heartbeat.GeminiQuiescenceError,
             ProviderProcessGroupQuiescenceError, SeatSandboxRefused):
         raise
     except (OSError, ValueError, RuntimeError) as exc:
@@ -87,7 +96,14 @@ def _admitted_for_seat(path, env, evidence=None):
         # with no held image: the subject's refusal.
         reason = getattr(exc, "_verdict_reason", None)
         if reason not in agy_qualification.VERDICT_REFUSAL_REASONS:
-            reason = "admission_error"
+            reason = {
+                agy_qualification.CANCELLED: "qualification_cancelled",
+                agy_qualification.SELF_QUALIFICATION_FAILED: "qualification_failed",
+                agy_qualification.SELF_QUALIFICATION_UNAVAILABLE: "first_use_unavailable",
+                agy_qualification.STORE_UNSAFE: "store_unsafe",
+                agy_provenance.UNVERIFIED: "provenance_unverified",
+                agy_provenance.UNAVAILABLE: "provenance_unavailable",
+            }.get(str(exc), "admission_error")
         raise AgyImageUnqualified("agy_image_unqualified", reason=reason) from exc
     if evidence is not None:
         evidence.update(admission.evidence())
@@ -298,15 +314,16 @@ def check(path, env=None, *, evidence=None, context=None, qualification_receipt=
             os.close(descriptor)
 
 
-def admit_for_seat(path, env, *, evidence=None, qualification_receipt=None):
+def admit_for_seat(path, env, *, evidence=None, qualification_receipt=None, first_use=False,
+                   cancel_event=None, deadline=None, expected_sha256=None):
     """Admission for owned review-seat sites (``context="seat"``)."""
-    return check(
-        path,
-        env,
-        evidence=evidence,
-        context="seat",
-        qualification_receipt=qualification_receipt,
-    )
+    if qualification_receipt is None:
+        return _admitted_for_seat(
+            path, env, evidence, first_use=first_use, cancel_event=cancel_event,
+            deadline=deadline, expected_sha256=expected_sha256,
+        )
+    return check(path, env, evidence=evidence, context="seat",
+                 qualification_receipt=qualification_receipt)
 
 
 def admit_for_canary(path, env=None, *, evidence=None, qualification_receipt=None,

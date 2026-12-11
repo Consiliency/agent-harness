@@ -384,6 +384,19 @@ def admit(env, *, subject_path=None, cancel_event=None):
         raise ValueError(_CAPABILITY) from exc
 
 
+def admit_owned_subject(env, subject_path, *, cancel_event=None, deadline=None, heartbeat=None):
+    """Qualify the selected owned seat image within the launch preflight budget."""
+    from . import agy_qualification
+    from .panel_invoker import _MAX_LEG_TIMEOUT_S, _broker_subscription_env
+
+    if deadline is None:
+        deadline = time.monotonic() + _MAX_LEG_TIMEOUT_S
+    return agy_qualification.ensure_admitted(
+        _broker_subscription_env(env), cancel_event, heartbeat,
+        subject_path=subject_path, deadline=deadline,
+    )
+
+
 def admit_bound_subject(env, subject_path, expected_sha256):
     """Look up the preflight subject and refuse a different admitted image."""
     admission = admit(env, subject_path=subject_path)

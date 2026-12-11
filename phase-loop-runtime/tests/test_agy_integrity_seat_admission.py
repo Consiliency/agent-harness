@@ -17,13 +17,15 @@ seeded directly, and machine-id and platform are injected.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import sys
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -81,6 +83,7 @@ def world(tmp_path, monkeypatch):
         return HELP
 
     monkeypatch.setattr(q, "_run_help", fake_help)
+    monkeypatch.setattr(prov, "find_provenance", lambda *a, **k: pytest.fail("unconfigured provenance"))
     return SimpleNamespace(tmp=tmp_path, agy=agy, image=image, digest=sha256(image).hexdigest(),
                            marker=marker, home=home, helps=helps,
                            env={"PATH": str(bindir), "HOME": str(home)})
@@ -392,10 +395,11 @@ def test_the_credential_refresh_admits_a_locally_qualified_image(world, monkeypa
     with pi.seat_profile(harness="gemini", executable=str(world.agy), env=world.env, cwd=cwd):
         pass
     assert refreshed == [(world.home, world.digest, world.image)]
-    assert [path for path, _env in calls] == [str(world.agy), str(world.agy)]
+    assert [path for path, _env in calls] == [str(world.agy)]
 
 
-def test_an_unqualified_image_refuses_the_seat_with_its_typed_code(world, monkeypatch):
+def test_an_opted_out_image_refuses_the_seat_with_its_typed_code(world, monkeypatch):
+    monkeypatch.setattr(q, "self_qualification_enabled", lambda: False)
     calls = _spy_admit(monkeypatch)
     cwd = world.tmp / "out"
     cwd.mkdir()
@@ -651,10 +655,12 @@ def test_a_help_refusal_keeps_its_outcome_through_the_brokered_gemini_seat(
         raised = sandbox_egress.EgressUnavailable(kind)
     elif kind != "agy_image_unqualified":
         raised = _quiescence_or_sandbox_refusal(kind)
-    if kind != "agy_image_unqualified":  # a miss needs no record; the rest fault the help probe
+    if kind == "agy_image_unqualified":
+        monkeypatch.setattr(q, "self_qualification_enabled", lambda: False)
+    else:
         _seed(world)
 
-        def refuse_help(image, env):
+        def refuse_help(image, env, **kwargs):
             raise raised
 
         monkeypatch.setattr(q, "_run_help", refuse_help)
@@ -890,3 +896,158 @@ def test_lookup_only_admits_qualified_image_with_cold_help(world, monkeypatch):
 def test_canary_admission_refusal_is_a_public_harness_code():
     detail = pi._finalize_leg_detail(pi._HarnessCode("agy_image_unqualified"))
     assert detail == "agy_image_unqualified"
+
+
+@pytest.fixture
+def cold_image(world, monkeypatch):
+    starts = []
+
+    def provenance(digest, **_kwargs):
+        asset = SimpleNamespace(name=HOST.asset, version="9.9.9", digest="sha256:" + "0" * 64)
+        return SimpleNamespace(image_sha256=digest, platform=HOST.name, asset=asset)
+
+    def qualify(image, help_bytes, **_kwargs):
+        assert image.sha256 == world.digest and help_bytes == HELP
+        starts.append(image.sha256)
+        return {"status": "passed"}
+
+    monkeypatch.setattr(prov, "find_provenance", provenance)
+    monkeypatch.setattr(q, "qualify_image", qualify)
+    monkeypatch.setattr(pi, "integrated_seat_subject", lambda *_: SimpleNamespace(
+        subject_path=world.agy, binary_sha256=world.digest,
+    ))
+    return starts
+
+
+def test_owned_profile_qualifies_once_and_reuses_the_refresh_image(world, monkeypatch, cold_image):
+    _token(world.home, datetime.now(timezone.utc) - timedelta(minutes=1))
+    refreshed = []
+
+    def refresh(_home, image):
+        refreshed.append(os.pread(image.fd, 1 << 20, 0))
+
+    monkeypatch.setattr(pi, "_refresh_gemini_credential", refresh)
+    for _ in range(2):
+        with pi.seat_profile(harness="gemini", executable=world.agy, env=world.env, cwd=world.tmp) as (_, profile):
+            assert os.pread(_bound_provider(profile), 1 << 20, 0) == world.image
+    assert refreshed == [world.image, world.image]
+    assert cold_image == [world.digest]
+
+
+@pytest.mark.parametrize("route", ["direct", "president", "jail"])
+def test_owned_routes_qualify_a_cold_subject_and_reuse_the_pass(world, monkeypatch, cold_image, route):
+    from phase_loop_runtime.advisor_board.fixtures import DEFAULT_BOARD
+    from phase_loop_runtime.president_adapter import PresidentInvoke
+
+    seen = []
+    cancel = threading.Event()
+
+    def reached(image_sha256):
+        seen.append(image_sha256)
+        raise _LaunchReached
+
+    if route == "direct":
+        def run(index):
+            monitor = pi._ReviewMonitor(world.tmp / f"monitor-{index}.json", "fixture", index, cancel)
+            monkeypatch.setattr(pi, "revalidate_review_isolation_authorization",
+                                lambda *a, **k: reached(monitor.agy_subject[1]))
+            pi._default_spawn("gemini", "fixture review", env=world.env, review_monitor=monitor)
+    elif route == "president":
+        def launch(_argv, *, gemini_profile, **_kwargs):
+            assert os.pread(gemini_profile.image_fd, 1 << 20, 0) == world.image
+            reached(gemini_profile.evidence["provider_image_sha256"])
+
+        monkeypatch.setattr(pi, "_run_leg_with_liveness", launch)
+        president = PresidentInvoke(DEFAULT_BOARD, base_env=world.env)
+
+        def run(index):
+            monitor = pi._ReviewMonitor(world.tmp / f"monitor-{index}.json", "fixture", index, cancel)
+            president._launch_gemini("gemini-3.8-flash", "fixture review", world.tmp, monitor=monitor)
+    else:
+        monkeypatch.setattr(pi, "_resolved_jail_subject", lambda *a: (
+            SimpleNamespace(subject_path=world.agy), None,
+        ))
+        monkeypatch.setattr(pi, "_approved_stage_or_refuse", lambda *_: world.tmp)
+        monkeypatch.setattr(pi, "_write_gemini_config", lambda *a: None)
+        monkeypatch.setattr(pi, "_write_egress_ca", lambda *a: world.tmp / "ca")
+        monkeypatch.setattr(pi, "_build_jail_with_owned_inputs",
+                            lambda _leg, _dir, source, **_kw: reached(sha256(source.read_bytes()).hexdigest()))
+        proxy = SimpleNamespace(private_proxy_token=b"fixture", ca_cert=b"",
+                                proxy_url=pi._seat_egress_proxy.GEMINI_PROXY_URL)
+
+        def run(index):
+            pi._prepare_jailed_gemini(world.tmp, world.tmp / f"seat-{index}", None,
+                                     1, 1, ("", ""), proxy, env=world.env, credential="none")
+
+    for index in range(2):
+        with pytest.raises(_LaunchReached):
+            run(index)
+    assert seen == [world.digest, world.digest]
+    assert cold_image == [world.digest]
+
+
+def test_owned_first_use_shares_a_pass_and_bounds_store_waiters(world, cold_image, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    qualify = q.qualify_image
+    entered = threading.Event()
+    release = threading.Event()
+    lock_wait = threading.Event()
+
+    def paused_qualify(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return qualify(*args, **kwargs)
+
+    monkeypatch.setattr(q, "qualify_image", paused_qualify)
+
+    def admit(**kwargs):
+        with closing(gh.admit_owned_subject(world.env, world.agy, **kwargs)) as admission:
+            return admission.image.sha256
+
+    with ThreadPoolExecutor(max_workers=2) as threads:
+        first = threads.submit(admit)
+        try:
+            assert entered.wait(5)
+            expiry = time.monotonic() + 0.1
+            with pytest.raises(ValueError, match=q.CANCELLED):
+                admit(deadline=expiry)
+            cancel = threading.Event()
+            cancel.set()
+            with pytest.raises(ValueError, match=q.CANCELLED):
+                admit(cancel_event=cancel)
+            waiting = threads.submit(admit, heartbeat=lambda reason: lock_wait.set())
+            assert lock_wait.wait(5)
+        finally:
+            release.set()
+        assert first.result(timeout=5) == waiting.result(timeout=5) == world.digest
+    assert cold_image == [world.digest]
+
+
+def test_owned_first_use_cools_down_after_a_transient(world, cold_image, monkeypatch):
+    def transient(image, *_args, **_kwargs):
+        cold_image.append(image.sha256)
+        return {"status": "transient"}
+
+    monkeypatch.setattr(q, "qualify_image", transient)
+    for _ in range(2):
+        with pytest.raises(ValueError, match=q.SELF_QUALIFICATION_UNAVAILABLE):
+            gh.admit_owned_subject(world.env, world.agy)
+    assert cold_image == [world.digest]
+
+
+def test_bound_profile_refuses_a_replacement_without_first_use(world, monkeypatch, cold_image):
+    with closing(gh.admit_owned_subject(world.env, world.agy)) as admission:
+        bound = (world.agy, admission.image.sha256)
+    replacement = b"#!/bin/sh\necho replacement\n"
+    world.agy.write_bytes(replacement)
+    monkeypatch.setitem(gh.QUALIFIED_IMAGES, sha256(replacement).hexdigest(), "a" * 64)
+    token = pi._BOARD_AGY_PREFLIGHT.set(bound)
+    try:
+        with pytest.raises(agy_integrity.AgyImageUnqualified, match="agy_image_unqualified") as exc:
+            with pi.seat_profile(harness="gemini", executable=world.agy, env=world.env, cwd=world.tmp):
+                pytest.fail("replacement reached profile")
+    finally:
+        pi._BOARD_AGY_PREFLIGHT.reset(token)
+    assert exc.value.reason == "image_changed"
+    assert cold_image == [world.digest]

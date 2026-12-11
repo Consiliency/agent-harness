@@ -1997,7 +1997,7 @@ def admission_verdict(env, subject_path: Path | None, *, execute: bool) -> AgyVe
         from . import agy_integrity
 
         try:
-            image = agy_integrity.admit_for_seat(Path(path), env)
+            image = agy_integrity.admit_for_seat(Path(path), env, first_use=False)
         except agy_integrity.AgyImageUnqualified as exc:
             reason = exc.reason if exc.reason in VERDICT_REFUSAL_REASONS else "admission_error"
             return AgyVerdict("refuses", "agy_image_unqualified", reason)
@@ -2118,10 +2118,13 @@ def _last_known_good_recorded(store, host, profile_digest):
     return _last_known_good_status(store, host, profile_digest) == "recorded"
 
 
-def requalify_once(env, *, cancel_event=None, heartbeat=None, subject_path=None):
+def requalify_once(env, *, cancel_event=None, heartbeat=None, subject_path=None, deadline=None):
     """Run the first-use qualifier once before board composition is fixed."""
     from .executable_dependency_startup import refuse_unwired_dependency_route
     refuse_unwired_dependency_route("Gemini heartbeat image admission")
+    if deadline is not None:
+        # Owned starts share the store lock and persisted retry cooldown across invocations.
+        return ensure_admitted(env, cancel_event, heartbeat, subject_path=subject_path, deadline=deadline)
     store = Store()
     path = (os.fspath(subject_path) if subject_path is not None
             else shutil.which("agy", path=env.get("PATH", os.defpath)))
@@ -2206,13 +2209,23 @@ def measure_help(image, env, profile_digest, *, cancel_event=None, before_start=
     """The memoized help of ``image``; a cancelled run is not memoized. ``cancel_event`` (the
     hold's) reaches the run's liveness path."""
     key = (image.sha256, profile_digest)
-    with _HELP_LOCK:
+    if cancel_event is None:
+        _HELP_LOCK.acquire()
+    else:
+        while not _HELP_LOCK.acquire(timeout=0.05):
+            if _cancelled(cancel_event):
+                raise ValueError(CANCELLED)
+    try:
+        if _cancelled(cancel_event):
+            raise ValueError(CANCELLED)
         if key not in _HELP_MEMO:
             if before_start is not None:
                 before_start()
             _HELP_MEMO[key] = (_run_help(image, env) if cancel_event is None
                                else _run_help(image, env, cancel_event=cancel_event))
         return _HELP_MEMO[key]
+    finally:
+        _HELP_LOCK.release()
 
 
 def _host():
@@ -2319,18 +2332,33 @@ def admit_exact_subject(env, image, path, *, require_start_allowed, before_start
 
 
 def ensure_admitted(env, cancel_event=None, heartbeat=None, *, store=None, transport=None,
-                    qualify=None, subject_path=None, on_retryable=None):
+                    qualify=None, subject_path=None, on_retryable=None, deadline=None):
     """The seat admission boundary with first use (AGYFRESH §2.2): ``admit_seat(first_use=True)``.
 
-    Called only by the whole-board preflight and by ``agy-qualification run``. The
+    Used by owned launch preflight and by ``agy-qualification run``. The
     qualification worker's candidate token is admitted through ``gh.admit``, as before.
     ``on_retryable`` is passed to ``admit_seat``.
     """
+    if deadline is not None:
+        from .agy_integrity import _QualificationCancellation
+        from .panel_invoker import _BOARD_CANCEL
+
+        cancel_event = _QualificationCancellation((cancel_event, _BOARD_CANCEL.get()), deadline)
+        if transport is None:
+            transport = agy_provenance._Transport(connection=cancel_event.connection)
+    if _cancelled(cancel_event):
+        raise ValueError(CANCELLED)
     if gh._CANDIDATE is not None:
         return gh.admit(env, subject_path=subject_path)
-    return admit_seat(env, subject_path, first_use=True, cancel_event=cancel_event,
-                      heartbeat=heartbeat, store=store, transport=transport, qualify=qualify,
-                      on_retryable=on_retryable)
+    admission = admit_seat(
+        env, subject_path, first_use=True, cancel_event=cancel_event,
+        heartbeat=heartbeat, store=store, transport=transport, qualify=qualify,
+        on_retryable=on_retryable, retry_cooldown_s=30 if deadline is not None else 0,
+    )
+    if _cancelled(cancel_event):
+        admission.close()
+        raise ValueError(CANCELLED)
+    return admission
 
 
 # ------------------------------------------------- the seat admission boundary (AGYFRESH §2.2)
@@ -2428,7 +2456,7 @@ def _read_subject(path, resolved):
 
 
 def admit_seat(env, subject_path, *, first_use=False, cancel_event=None, heartbeat=None,
-               store=None, transport=None, qualify=None, on_retryable=None) -> gh.Admission:
+               store=None, transport=None, qualify=None, on_retryable=None, retry_cooldown_s=0) -> gh.Admission:
     """The only place a seat image is admitted (AGYFRESH §2.2).
 
     Stages, in order: the never-eligible conditions at their own sites (local
@@ -2464,7 +2492,7 @@ def admit_seat(env, subject_path, *, first_use=False, cancel_event=None, heartbe
     try:
         admission = _admit_subject(env, path, resolved, first_use=first_use, cancel_event=cancel_event,
                                    heartbeat=heartbeat, store=store, transport=transport, qualify=qualify,
-                                   on_retryable=on_retryable)
+                                   on_retryable=on_retryable, retry_cooldown_s=retry_cooldown_s)
     except _SubjectNotAdmitted as refused:
         not_admitted = refused
     else:
@@ -2506,7 +2534,7 @@ def _retain_admitted(env, admission, path, resolved, store):
 
 
 def _admit_subject(env, path, resolved, *, first_use, cancel_event, heartbeat, store, transport,
-                   qualify, on_retryable=None):
+                   qualify, on_retryable=None, retry_cooldown_s=0):
     """Stages 2 to 6 of ``admit_seat`` for the subject only. Every subject image is closed or
     handed on exactly once (H1)."""
     image = _read_subject(path, resolved)
@@ -2533,6 +2561,11 @@ def _admit_subject(env, path, resolved, *, first_use, cancel_event, heartbeat, s
     miss_reason: str | None = None
     try:
         # lookup takes ownership of the image: it is closed there unless it is handed on.
+        if first_use and cancel_event is not None:
+            def help_measure(subject, help_env, profile_digest):
+                return measure_help(subject, help_env, profile_digest, cancel_event=cancel_event)
+
+            return lookup(env, image, path, help_measure=help_measure)
         return lookup(env, image, path)
     except gh.AdmissionMiss as miss:
         missed = miss.image
@@ -2568,7 +2601,8 @@ def _admit_subject(env, path, resolved, *, first_use, cancel_event, heartbeat, s
         )
     try:
         return _first_use_subject(env, missed, path, cancel_event=cancel_event, heartbeat=heartbeat,
-                                  store=store, transport=transport, qualify=qualify)
+                                  store=store, transport=transport, qualify=qualify,
+                                  retry_cooldown_s=retry_cooldown_s)
     except ValueError as exc:
         reason = _FIRST_USE_REASONS.get(str(exc))
         if reason is None:
@@ -2858,7 +2892,7 @@ def hold_status(env, subject_path) -> dict:
 
 
 def _first_use_subject(env, image, path, *, cancel_event=None, heartbeat=None, store=None,
-                       transport=None, qualify=None, help_measure=None, before_qualify=None):
+                       transport=None, qualify=None, help_measure=None, before_qualify=None, retry_cooldown_s=0):
     """Stage 6, first use for the subject's image after a lookup miss (agent-harness#1076).
 
     Phase 1 (provenance, nothing executes) writes a provenance entry; phase 2 measures help
@@ -2887,8 +2921,8 @@ def _first_use_subject(env, image, path, *, cancel_event=None, heartbeat=None, s
             if store.get_failed(image.sha256, host, profile_digest) is not None:
                 raise ValueError(SELF_QUALIFICATION_FAILED)
             last = store.last_transient_at(image.sha256, host, profile_digest)
-            if last is not None and last >= wait_started:
-                # Another holder hit a transient while we waited: refuse, run nothing, count nothing.
+            if last is not None and (last >= wait_started or time.time() - last < retry_cooldown_s):
+                # Waiters and callers in the cooldown share the transient refusal.
                 raise ValueError(SELF_QUALIFICATION_UNAVAILABLE)
             if store.get_provenance(image.sha256, host, profile_digest) is None:
                 if heartbeat is not None:
@@ -2910,7 +2944,13 @@ def _first_use_subject(env, image, path, *, cancel_event=None, heartbeat=None, s
                         now=lambda: _ledger_clock(),
                     )
                 except agy_provenance.ProvenanceError as exc:
+                    if _cancelled(cancel_event):
+                        raise ValueError(CANCELLED) from exc
                     raise provenance_refusal(exc) from exc
+                except RuntimeError as exc:
+                    if _cancelled(cancel_event):
+                        raise ValueError(CANCELLED) from exc
+                    raise
                 store.put_provenance(prov, profile_digest)
             provenance = store.get_provenance(image.sha256, host, profile_digest)
             if provenance is None:
@@ -2920,7 +2960,10 @@ def _first_use_subject(env, image, path, *, cancel_event=None, heartbeat=None, s
                 heartbeat("agy_qualification_help")
             if _cancelled(cancel_event):
                 raise ValueError(CANCELLED)
-            help_bytes = (help_measure or measure_help)(image, env, profile_digest)
+            if help_measure is None and cancel_event is not None:
+                help_bytes = measure_help(image, env, profile_digest, cancel_event=cancel_event)
+            else:
+                help_bytes = (help_measure or measure_help)(image, env, profile_digest)
             help_sha256 = sha256(help_bytes).hexdigest()
             if store.get_qualified(image.sha256, help_sha256, host, profile_digest) is None:
                 if cancel_event is not None and cancel_event.is_set():
@@ -2931,6 +2974,8 @@ def _first_use_subject(env, image, path, *, cancel_event=None, heartbeat=None, s
                 held_lock = {"_store_locked": True} if driver is qualify_image else {}
                 outcome = driver(image, help_bytes, cancel_event=cancel_event,
                                  heartbeat=heartbeat, store=store, **held_lock)
+                if _cancelled(cancel_event):
+                    raise ValueError(CANCELLED)
                 if outcome["status"] == "passed":
                     store.put_qualified(image.sha256, help_sha256, host, profile_digest,
                                         provenance["release_version"])

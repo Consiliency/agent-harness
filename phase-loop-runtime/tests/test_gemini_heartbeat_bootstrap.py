@@ -502,7 +502,7 @@ emit('' if mode in ('empty','denied-empty','empty-timeout') else '<truncated 123
 @pytest.mark.parametrize("missing", ["image", "memfd", "pidfd", "pidfd_enosys"])
 def test_missing_capability_refuses_whole_board_before_effects(fixture_cli, monkeypatch, missing, tmp_path, capsys):
     gh = fixture_cli.module
-    if missing == "image": monkeypatch.setattr(gh, "QUALIFIED_IMAGES", {"0" * 64: "d" * 64})
+    if missing == "image": fixture_cli.path.unlink()
     if missing == "memfd": monkeypatch.delattr(gh.os, "memfd_create", raising=False)
     if missing == "pidfd": monkeypatch.delattr(gh.os, "pidfd_open", raising=False)
     if missing == "pidfd_enosys":
@@ -2264,3 +2264,34 @@ def test_the_gemini_seat_probe_leaves_the_profile_descriptors_to_the_launch(fixt
     # The provider received the sealed image and settings through the descriptors.
     observed = json.loads(fixture_cli.observation.read_text())
     assert observed["argv"][0] == "/dev/phase-loop-agy/agy" and observed["settings_readonly"] is True
+
+
+def test_first_use_refusal_is_local_to_the_gemini_leg(fixture_cli, tmp_path, monkeypatch):
+    from phase_loop_runtime import agy_qualification as q
+
+    seats = tuple(seat for seat in DEFAULT_BOARD.seats if seat.harness in {"codex", "gemini"})
+    board = replace(DEFAULT_BOARD, seats=seats)
+    digest = sha256(fixture_cli.path.read_bytes()).hexdigest()
+    monkeypatch.setattr(panel, "integrated_seat_subject", lambda *_: SimpleNamespace(
+        subject_path=fixture_cli.path, binary_sha256=digest,
+    ))
+
+    def refuse(*_args, **_kwargs):
+        raise q.QualificationUnavailable(q.ProviderErrorClass.EMPTY_RESPONSE)
+
+    def spawn(leg, *_args, **_kwargs):
+        assert leg == "codex"
+        return "OK", "No blocking findings.\nAGREE"
+
+    monkeypatch.setattr(q, "requalify_once", refuse)
+    monkeypatch.setattr(panel, "_default_spawn_via_provider", spawn)
+    result = panel.invoke_board(
+        board, "synthetic review input", mode="review", monitoring_policy="heartbeat_only",
+        repo_dir=_fixture_repo(tmp_path / "authority"), stream_dir=tmp_path / "records",
+        gateway_available=False,
+    )
+    by_leg = {leg.leg: leg for leg in result.legs}
+    assert by_leg["gemini"].status == "UNAVAILABLE"
+    assert by_leg["gemini"].detail == q.SELF_QUALIFICATION_UNAVAILABLE
+    assert by_leg["codex"].status == "OK", by_leg["codex"].detail
+    assert not fixture_cli.attempts.exists()
