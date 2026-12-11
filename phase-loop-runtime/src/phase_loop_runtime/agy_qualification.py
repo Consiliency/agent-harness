@@ -2608,9 +2608,10 @@ def _admit_subject(env, path, resolved, *, first_use, cancel_event, heartbeat, s
             def help_measure(subject, help_env, profile_digest):
                 return measure_help(subject, help_env, profile_digest, cancel_event=cancel_event)
 
-        if help_measure is not None:
-            return lookup(env, image, path, help_measure=help_measure)
-        return lookup(env, image, path)
+        return lookup(
+            env, image, path,
+            **({"help_measure": help_measure} if help_measure is not None else {}),
+        )
     except gh.AdmissionMiss as miss:
         missed = miss.image
         miss_reason = getattr(miss, "_verdict_reason", None)
