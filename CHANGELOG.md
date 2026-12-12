@@ -6,6 +6,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+- Phase planners for Claude, Codex, Gemini and OpenCode now default to the
+  runner-selected roadmap. Explicit advisory drafts stay available for review
+  with execution blocked.
+
 - Thin OpenShell Pi OAuth lanes report upstream usage limits as a typed quota
   refusal, with a bounded retry delay when supplied by the provider. Pi handles
   ordinary rate limits unless the provider requests a wait longer than 60

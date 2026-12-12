@@ -51,7 +51,7 @@ Defense-in-depth checks (the repo-key scheme prevents the common cross-project c
 
 On any failure, flag via `AskUserQuestion` with `[use anyway, ignore, abort]`.
 
-Fold the handoff's "Open items" and "Repo-specific gotchas" into the brief given to Step 2's Explore teammates so they know what to watch for.
+Only use "Open items" and "Repo-specific gotchas" from a handoff for the roadmap selected in Step 1. Include them in the Step 2 briefs.
 
 ## Step 2 — Explore teammate brief
 
@@ -116,6 +116,7 @@ it does not replace the gating plan-landing review.
 
 ## Manual hand-off (when `claude-execute-phase` is unavailable)
 
+Use this fallback only for execution-ready plans. For review-only drafts, stop with the blocked handoff.
 Run `python3 "$PLAN_VALIDATOR" <plan-doc-path>` first. Then execute each lane in one of two ways:
 
 - (a) **Standalone** — `Agent(isolation: "worktree", name: "<SL-ID>", subagent_type: "general-purpose")` without `team_name`. The `isolation` kwarg is honored in this form; loses team coordination.

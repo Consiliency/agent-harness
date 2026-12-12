@@ -134,7 +134,7 @@ required artifacts or ownership checks.
 
 | Arg | Required | Meaning |
 |---|---|---|
-| `<spec-path>` | no | Path to the spec file (relative to repo root). Default: auto-detected `specs/phase-plans-v*.md` at the highest version. |
+| `<spec-path>` | no | Repo-relative roadmap path. Defaults to the active roadmap (Step 1). |
 | `<phase-name-or-id>` | yes | A phase heading, short alias (`P1`–`P7`), or any fuzzy match. Ambiguous → stop and ask via `AskUserQuestion`. |
 | `--output <path>` | no | Override the default output path. Default: `plans/phase-plan-<VERSION>-<PHASE_ALIAS>.md`. `<PHASE_ALIAS>` MUST be uppercase exactly as declared in the roadmap (e.g., `FOUND`, `DESIGNFOUND`); lowercase or alternate filename variants force an extra plan-iteration roundtrip because the runner uses the uppercase alias to locate the plan artifact. |
 | `--consensus` | no | Enable multi-agent architectural consensus (2–3 Plan teammates with different framings). |
@@ -146,7 +146,7 @@ Repos may supply a phase alias table (JSON file) via `$PLAN_PHASE_ALIASES` or fa
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `PLAN_SPEC` | Auto-detected highest `specs/phase-plans-v*.md` | Path to the spec file. |
+| `PLAN_SPEC` | Runner selection (Step 1) | Interactive roadmap override. |
 | `PLAN_VERSION` | Extracted `v\d+` from spec filename | Version string embedded in output filename. |
 | `PLAN_PHASE_ALIASES` | Built-in alias table | Path to a JSON file mapping alias → phase heading. |
 
@@ -187,16 +187,31 @@ The main thread is an orchestrator only: brief specialists, synthesize output, e
 
 ### Step 0 — Read predecessor handoff (if present)
 
-The predecessor is `<harness>-phase-roadmap-builder` (first phase planned against a new roadmap) or `<harness>-execute-phase` (the next phase after one finished executing). Resolve both repo-keyed `latest.md` handoff paths via `phase-loop skill-paths handoff-root --repo .` (backed by `phase_loop_runtime.skill_paths`), use the one with the newer `timestamp:`, or proceed standalone if neither exists. Before trusting it, check that `from:` matches the predecessor, the timestamp is under 7 days old and every `artifact:` path resolves under `$(git rev-parse --show-toplevel)`; on any failure ask via `AskUserQuestion` with `[use anyway, ignore, abort]`. Fold its "Open items" and "Repo-specific gotchas" into the Step 2 briefs. The path-resolution script is in [references/interactive-workflow.md](references/interactive-workflow.md).
+The predecessor is `<harness>-phase-roadmap-builder` (first phase planned against a new roadmap) or `<harness>-execute-phase` (the next phase after one finished executing). Resolve both repo-keyed `latest.md` handoff paths via `phase-loop skill-paths handoff-root --repo .` (backed by `phase_loop_runtime.skill_paths`), use the one with the newer `timestamp:`, or proceed standalone if neither exists. Before trusting it, check that `from:` matches the predecessor, the timestamp is under 7 days old and every `artifact:` path resolves under `$(git rev-parse --show-toplevel)`; on any failure ask via `AskUserQuestion` with `[use anyway, ignore, abort]`. Treat the handoff as context only. Include its open items and gotchas in Step 2 only for the roadmap resolved in Step 1. The path-resolution script is in [references/interactive-workflow.md](references/interactive-workflow.md).
 
 ### Step 1 — Resolve spec path, phase, and PHASE_ID
 
-**Spec path resolution (in order):**
-1. `$PLAN_SPEC` env var → use verbatim.
-2. `<spec-path>` arg → use verbatim.
-3. Glob `specs/phase-plans-v*.md`; pick the highest version.
-4. Else any `specs/*.md` if exactly one exists → use it and note the assumption.
-5. Else stop and ask via `AskUserQuestion`.
+Interactive precedence is `$PLAN_SPEC`, then `<spec-path>`, then the active roadmap.
+
+Keep the runner-supplied roadmap and phase and skip interactive selection
+in adapter mode. For interactive selection, start at the repo root. Use
+the runtime's Python (POSIX virtual environment shown).
+
+```sh
+entry=$(command -v phase-loop) && entry=$(realpath "$entry") &&
+  "${entry%/*}/python" -IB -c 'import sys; from pathlib import Path; from phase_loop_runtime.discovery import select_roadmap; print(select_roadmap(Path.cwd(), *sys.argv[1:]))'
+```
+
+Write the selected roadmap as a repo-relative path in plan frontmatter.
+With no path, use the selector result or stop and report the error. If the
+runtime is unavailable, ask for an explicit drafting path. Never guess by version.
+
+For explicit manual authoring, append the quoted path to the command above
+to check execution eligibility. If refused or unverified, keep the requested
+draft for review only (including advisory roadmaps). Report the reason and
+`Next command: none`. Set `automation.status=blocked`, `next_skill: none` and
+`next_command: none` in the handoff. Skip lane task creation and execution for
+these drafts, even after plan approval.
 
 **Version string** (for output filename): `$PLAN_VERSION` → pattern `v\d+` in filename → `v1` default.
 
@@ -256,7 +271,7 @@ Tasks are identified `<SL-ID>.<N>`.
 
 Plan-mode note: `TaskCreate` writes outside the scratch file and is blocked in plan mode. Author the task bodies in-thread during Step 5 so they are ready, but defer the actual `TaskCreate` invocations until AFTER `ExitPlanMode` approval (Step 8).
 
-For each lane, emit one `TaskCreate`:
+For execution-ready plans only, emit one `TaskCreate` per lane:
 
 - **Title**: `<SL-ID> — <lane name>`
 - **Body**: `Depends on: <upstream SL-IDs>`, `Blocks: <downstream SL-IDs>`, `Parallel-safe: <flag>`, and the ordered child task list (`test / impl / verify`).
@@ -301,7 +316,7 @@ This is non-gating pre-implementation advice. Do not combine it with
 
 ### Step 8 — ExitPlanMode
 
-Call `ExitPlanMode`. The plan doc is the approval surface. After approval, execute the deferred actions in this order: Close-out "Stage artifact" (writes the project-path `plans/phase-plan-<VERSION>-<PHASE_ALIAS>.md` and stages it unless forbidden), then Step 6 `TaskCreate` invocations, then Close-out "Reflection + Handoff".
+Call `ExitPlanMode`. The plan doc is the approval surface. After approval, execute the deferred actions in this order: Close-out "Stage artifact" (writes the project-path `plans/phase-plan-<VERSION>-<PHASE_ALIAS>.md` and stages it unless forbidden), then Step 6 `TaskCreate` invocations for execution-ready plans only, then Close-out "Reflection + Handoff".
 
 ## Plan document template
 Copy the template in [references/plan-document-template.md](references/plan-document-template.md): its frontmatter, headings, lane task tables, ID conventions and task-type rules. The phase-loop runner trusts the frontmatter before the body, so it is exactly:
@@ -337,12 +352,12 @@ The reference adds inline concrete `Owned files`, a `test` before every `impl`, 
 - **Parallel-by-default.** Step 2 (Explore) and Step 3a (consensus Plan) MUST be issued as a single message with multiple `Agent` tool calls.
 - **Name every teammate.** Set `name:` on every `Agent` call so you can re-address via `SendMessage` without losing context or paying to restart.
 - **Task list as source of truth for the lane DAG.** Step 6's per-lane `TaskCreate` is how the plan becomes actionable; each lane task is addressable by ID for `<harness>-execute-phase`.
-- **Hand-off to `<harness>-execute-phase`.** After `ExitPlanMode` approval, invoke `/<harness>-execute-phase <plan-doc-path>`. See that skill for the full execution contract (team creation, worktree isolation, merge policy). Do NOT pass `isolation: "worktree"` alongside `team_name` — the harness drops `isolation` in that combination.
-- **Manual hand-off (when `<harness>-execute-phase` is unavailable).** Validate the plan with `python3 "$PLAN_VALIDATOR" <plan-doc-path>`, then run each lane standalone or teamed as described in [references/interactive-workflow.md](references/interactive-workflow.md).
+- **Hand-off to `<harness>-execute-phase`.** For an execution-ready plan after `ExitPlanMode` approval, invoke `/<harness>-execute-phase <plan-doc-path>`. See that skill for the full execution contract (team creation, worktree isolation, merge policy). Do NOT pass `isolation: "worktree"` alongside `team_name` — the harness drops `isolation` in that combination.
+- **Manual hand-off (when `<harness>-execute-phase` is unavailable).** For execution-ready plans only, validate the plan with `python3 "$PLAN_VALIDATOR" <plan-doc-path>`, then run each lane standalone or teamed as described in [references/interactive-workflow.md](references/interactive-workflow.md).
 
 ## Output contract
 
-After `ExitPlanMode` approval, three artifacts exist:
+After `ExitPlanMode` approval, an execution-ready plan has three artifacts:
 
 1. `plans/phase-plan-<VERSION>-<PHASE_ALIAS>.md` — committable, valid markdown, all headings present.
 2. The plan-mode scratch file — identical contents.
