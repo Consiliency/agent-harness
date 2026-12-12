@@ -28,6 +28,10 @@ WINDOWS_SIM_PRELUDE = textwrap.dedent(
     import asyncio, concurrent.futures, ctypes, errno, getpass, hashlib, http.client
     import json, logging, multiprocessing, pathlib, platform, re, shlex, shutil, socket
     import ssl, subprocess, tempfile, threading, time, typing, urllib.request, uuid, weakref
+    # On Python 3.13+, a lazy zoneinfo import after the switch would make
+    # sysconfig look for _winapi on the POSIX host while resolving TZPATH.
+    import sysconfig
+    sysconfig.get_config_vars()
     for optional in ("pydantic", "yaml", "jsonschema", "rfc8785", "consiliency_contract"):
         try:
             __import__(optional)
