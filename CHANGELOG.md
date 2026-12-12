@@ -15,6 +15,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   refusal, with a bounded retry delay when supplied by the provider. Pi handles
   ordinary rate limits unless the provider requests a wait longer than 60
   seconds (Consiliency/agent-harness#2666).
+- The `skills-parity` workflow runs all four test files in one serial pytest
+  session and still fails if any file collects no tests.
 
 - Default OpenAI heavy, planner, reviewer and board seats to `gpt-6.3-astra`.
   Codex implementation continues to use `gpt-6.2-sol`, and explicit
