@@ -27,6 +27,9 @@ def test_shipped_plan_phase_default_and_manual_drafts(harness):
     planner = BUNDLE.joinpath(f"{harness}-plan-phase")
     text = planner.joinpath("SKILL.md").read_text(encoding="utf-8")
     assert SELECTOR in text
+    assert text.index("Keep the runner-supplied roadmap and phase") < text.index(SELECTOR)
+    assert "skip interactive selection" in text
+    assert "repo-relative" in text.split(SELECTOR, 1)[1].split("For explicit manual authoring", 1)[0]
     assert "default highest" not in text.lower()
     assert "pick the highest version" not in text.lower()
     assert "first check the current repo and branch handoff" not in text
@@ -61,6 +64,9 @@ def test_active_registry_beats_newer_handoff(tmp_path, monkeypatch):
 @pytest.mark.skipif(os.name != "posix", reason="POSIX console-script layout")
 def test_installed_selector_round_trip(tmp_path, monkeypatch):
     """Model an isolated installation with only the phase-loop symlink on PATH."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
     repo, advisory, registry = paired_repo(tmp_path)
     active = repo / "specs/phase-plans-v1.md"
     runtime = tmp_path / "tools with spaces"

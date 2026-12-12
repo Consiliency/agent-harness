@@ -192,20 +192,19 @@ The predecessor is `<harness>-phase-roadmap-builder` (first phase planned agains
 ### Step 1 — Resolve spec path, phase, and PHASE_ID
 
 Interactive precedence is `$PLAN_SPEC`, then `<spec-path>`, then the active roadmap.
-Adapter mode uses the runner's command above.
 
-Use the runner's Python from the repo root. For a POSIX virtual environment,
-resolve the installed `phase-loop` entry point as follows.
+Keep the runner-supplied roadmap and phase and skip interactive selection
+in adapter mode. For interactive selection, start at the repo root. Use
+the runtime's Python (POSIX virtual environment shown).
 
 ```sh
 entry=$(command -v phase-loop) && entry=$(realpath "$entry") &&
   "${entry%/*}/python" -IB -c 'import sys; from pathlib import Path; from phase_loop_runtime.discovery import select_roadmap; print(select_roadmap(Path.cwd(), *sys.argv[1:]))'
 ```
 
-For other layouts, run the same Python code in the runtime environment.
-With no path, use the result or stop and report the selector error. The
-selector checks authority, state and `specs/roadmap-status.json` (including
-`selected_roadmap`) before legacy discovery. Never guess by version.
+Write the selected roadmap as a repo-relative path in plan frontmatter.
+With no path, use the selector result or stop and report the error. If the
+runtime is unavailable, ask for an explicit drafting path. Never guess by version.
 
 For explicit manual authoring, append the quoted path to the command above
 to check execution eligibility. If refused or unverified, keep the requested

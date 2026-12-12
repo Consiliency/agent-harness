@@ -5,13 +5,15 @@ skill pack and the **one-command regenerate** that produces the committed bundle
 from it. It satisfies interface-freeze gate **IF-0-CANON-1** of the v50 skills
 cutover (decision **A — agent-harness owns the skill sources**).
 
-## Canonical source location
+## Planner and execution behavior
 
-When a phase planner receives no roadmap path, it uses the runtime's
+In adapter mode the runner supplies the roadmap and phase. Interactive
+planning without a path uses the runtime's
 `phase_loop_runtime.discovery.select_roadmap` at the repository root. This
 respects active authority, state and registry checks before legacy discovery.
 A higher version or a conflicting builder handoff cannot replace that choice.
-A caller can name an advisory roadmap for manual drafting. The planner reports
+If several legacy roadmaps remain ambiguous, supply a path. A caller can
+name an advisory roadmap for manual drafting. The planner reports
 blocked execution in both the summary and automation handoff until the runner
 can select that roadmap.
 
@@ -28,6 +30,8 @@ Execute-phase guidance routes verified concurrent lanes through the runner
 (see [lane scheduling](lane-scheduler.md)) and keeps its serial controls. Direct
 sessions execute serially or hand the phase to the runner; no skill names a
 direct-session lane-wave command. This wording changes no runtime behavior.
+
+## Canonical source location
 
 The authored skill *sources* live in this repository at:
 
