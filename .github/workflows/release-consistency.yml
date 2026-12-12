@@ -21,6 +21,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -76,3 +78,13 @@ jobs:
           print(f"release-consistency OK: pyproject == __init__ == {pyproject_v}"
                 + (f" == tag {os.environ.get('TAG_NAME')}" if os.environ.get('IS_TAG') == 'true' else ""))
           PY
+
+      - name: Changelog fragment consistency
+        env:
+          IS_PR: ${{ github.event_name == 'pull_request' }}
+        run: |
+          if [ "$IS_PR" = "true" ]; then
+            python scripts/assemble_changelog.py --check-pr
+          else
+            python scripts/assemble_changelog.py --check --require-empty
+          fi

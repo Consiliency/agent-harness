@@ -68,7 +68,7 @@ Leave whole-suite checks to hosted CI (see `AGENTS.md`).
   | `chronology retention guard` | `test.yml` |
   | `docs-freshness audit` | `docs-audit.yml` |
   | `gitleaks` | `scrub.yml` |
-  | `check` | `release-consistency.yml` (package version consistency) |
+  | `check` | `release-consistency.yml` (package version and changelog consistency) |
 
   These also run on pull requests and are worth keeping green, but are not required:
   `entry-point docs verification` (`entry-doc-check.yml`), `skills-parity.yml`,
@@ -89,7 +89,9 @@ Leave whole-suite checks to hosted CI (see `AGENTS.md`).
 - Changing skill text in `skills-src/` can change the recorded launch-spec golden
   (`phase-loop-runtime/tests/data/launchspec_golden/`). Regenerate the bundles and update
   the golden in the same pull request.
-- Add a CHANGELOG entry under `[Unreleased]` for user-visible behaviour.
+- Add a [changelog fragment](changelog.d/README.md) for user-visible behaviour.
+  Ordinary pull requests can revise or remove pending fragments. Release
+  preparation owns edits to `CHANGELOG.md`.
 - Reference issues and pull requests as `agent-harness#123`, never as a bare `#123`
   (see [`AGENTS.md`](AGENTS.md)).
 - Larger changes are reviewed by a cross-vendor advisor board
