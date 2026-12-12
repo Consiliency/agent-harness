@@ -212,6 +212,13 @@ def _render(request: AdvisoryRequest) -> tuple[str, str]:
     return message, sha256(snapshot.encode("utf-8")).hexdigest()
 
 
+def _read_mode_limit(transport: Transport) -> str:
+    try:
+        return transport.mode_limit
+    except Exception:
+        raise _refuse("invalid_peer_response") from None
+
+
 def _authorize(request, config, control, clock, transport) -> tuple[_Authorization, str]:
     if (type(request) is not AdvisoryRequest or not _linux()
             or request.opt_in is not True or request.dry_run is not False or request.mode != "review"
@@ -229,7 +236,7 @@ def _authorize(request, config, control, clock, transport) -> tuple[_Authorizati
             or not all(map(_nonempty, (config.target, config.project_id, config.instance_id, config.model,
                                       config.lane_project_id, config.lane_instance_id)))):
         raise _refuse("ineligible_config")
-    if getattr(transport, "mode_limit", None) != _REVIEW_MODE:
+    if _read_mode_limit(transport) != _REVIEW_MODE:
         raise _refuse("transport_mode")
     if type(control) is not AdvisoryControl:
         raise _refuse("invalid_authorization")
@@ -261,10 +268,35 @@ def _release_project(key: tuple[str, str], attempt_id: str) -> bool:
         return True
 
 
+def _pending_problem(record: dict) -> str | None:
+    """Optional indicators can contradict quiet evidence but never replace it."""
+    requests = record.get("pendingRequests", [])
+    count = record.get("pendingRequestCount", 0)
+    questions = record.get("pendingQuestionRequestIds")
+    waiting = record.get("waitingForInput", False)
+    if not isinstance(requests, list) or type(count) is not int or count < 0 or type(waiting) is not bool:
+        return "invalid_peer_response"
+    if questions is not None:
+        if not isinstance(questions, list) or not all(map(_nonempty, questions)):
+            return "invalid_peer_response"
+        if len(set(questions)) != len(questions):
+            return "invalid_peer_response"
+    if requests or count or questions or waiting:
+        return "pending_request"
+    return None
+
+
+def _thread_id(record: dict) -> str:
+    identity = record.get("threadId", record.get("id"))
+    if not _nonempty(identity) or record.get("id", identity) != identity:
+        raise _refuse("thread_identity")
+    return identity
+
+
 def _quiet(detail: dict) -> bool:
     return ("activeRunId" in detail and detail["activeRunId"] is None
             and detail.get("queuedRuns") == [] and detail.get("pendingBackgroundTasks") == []
-            and detail.get("pendingRequests") == [])
+            and detail.get("pendingRequests") == [] and _pending_problem(detail) is None)
 
 
 def _require_policy(detail: dict) -> None:
@@ -303,7 +335,7 @@ class _Attempt:
         return result
 
     def _require_limit(self) -> None:
-        if getattr(self.transport, "mode_limit", None) != _REVIEW_MODE:
+        if _read_mode_limit(self.transport) != _REVIEW_MODE:
             raise _refuse("transport_mode")
 
     def _reject_pending(self, result: dict) -> None:
@@ -311,22 +343,23 @@ class _Attempt:
         if not isinstance(thread, dict):
             raise _refuse("invalid_peer_response")
         for record in (result, thread):
-            requests = record.get("pendingRequests", [])
-            if not isinstance(requests, list):
-                raise _refuse("invalid_peer_response")
-            if requests:
+            problem = _pending_problem(record)
+            if problem:
                 self.pending_request = True
-                raise _refuse("pending_request")
+                raise _refuse(problem)
+
+    def _check_response(self, method: str, result: dict) -> None:
+        self._reject_pending(result)
+        if method == "t3_thread_wait" and (result.get("pendingRequests") != []
+                                          or type(result.get("timedOut")) is not bool):
+            raise _refuse("invalid_peer_response")
 
     def call(self, method: str, params: dict, timeout: float) -> dict:
         """Apply lifecycle checks to both direct calls and the shared reply reader."""
         self._require_limit()
         result = self._rpc(method, params, self.budget(timeout))
-        self._reject_pending(result)
+        self._check_response(method, result)
         self.budget(1)
-        if method == "t3_thread_wait" and (result.get("pendingRequests") != []
-                                          or type(result.get("timedOut")) is not bool):
-            raise _refuse("invalid_peer_response")
         if method == "t3_thread_read" and "maxCharsPerItem" in params:
             detail = result["thread"]
             self._identity(detail)
@@ -375,13 +408,22 @@ class _Attempt:
             for thread in page["threads"]:
                 if not isinstance(thread["title"], str):
                     raise _refuse("invalid_peer_response")
-                if self.auth.thread_id is not None and thread.get("id") == self.auth.thread_id:
+                if thread.get("projectId", params["projectId"]) != params["projectId"]:
+                    raise _refuse("thread_identity")
+                if thread["title"] == self.title and "id" not in thread and "threadId" not in thread:
+                    raise _refuse("duplicate_launch")
+                own = _thread_id(thread) == self.auth.thread_id
+                problem = _pending_problem(thread)
+                if problem:
+                    self.pending_request = True
+                    raise _refuse("project_busy" if problem == "pending_request" else problem)
+                if own:
+                    if thread["title"] != self.title:
+                        raise _refuse("thread_identity")
                     continue
                 if thread["title"] == self.title:
                     raise _refuse("duplicate_launch")
-                has_pending_work = any(thread.get(key) for key in (
-                    "queuedRuns", "pendingBackgroundTasks", "pendingRequests",
-                ))
+                has_pending_work = thread.get("queuedRuns") or thread.get("pendingBackgroundTasks")
                 if thread["status"] not in _QUIESCENT or thread.get("activeRunId") is not None or has_pending_work:
                     raise _refuse("project_busy")
             cursor = page["nextCursor"]
@@ -395,11 +437,12 @@ class _Attempt:
     def _identity(self, detail: dict) -> None:
         config = self.auth.config
         expected = {
-            "id": self.auth.thread_id, "targetId": config.target, "projectId": config.project_id,
+            "targetId": config.target, "projectId": config.project_id,
             "title": self.title, "providerInstanceId": config.instance_id, "model": config.model,
             "workspaceRoot": self.root, "worktreePath": None, "branch": None,
         }
-        if any(key not in detail or detail[key] != value for key, value in expected.items()):
+        if (_thread_id(detail) != self.auth.thread_id
+                or any(key not in detail or detail[key] != value for key, value in expected.items())):
             raise _refuse("thread_identity")
 
     def _detail(self, call) -> dict:
@@ -511,15 +554,21 @@ class _Attempt:
 
         def call(method, params, timeout):
             result = self._rpc(method, params, budget(timeout))
+            self._check_response(method, result)
             budget(1)
             return result
 
         try:
-            detail = self._detail(call)
+            # On the first stop read, verify ownership before interrupting.
+            # Pending or malformed input here must trigger a stop, not skip it.
+            initial = self._rpc("t3_thread_read", {"threadId": self.auth.thread_id, "limit": 1}, budget(5))
+            detail = initial["thread"]
+            self._identity(detail)
             if self.auth.run_id is not None and detail.get("latestRunId") != self.auth.run_id:
                 raise _refuse("thread_identity")
-            unexpected_work = self.reply_read and not _quiet(detail)
-            if self.pending_request or not _quiet(detail) or (self.send_attempted and not self.reply_read):
+            quiet = _pending_problem(initial) is None and _quiet(detail)
+            unexpected_work = self.reply_read and not quiet
+            if self.pending_request or not quiet or (self.send_attempted and not self.reply_read):
                 call("t3_thread_interrupt", {"threadId": self.auth.thread_id, "stop": True}, 5)
                 _wait(SimpleNamespace(call=call), self.auth.thread_id, None, budget, lambda: False)
             self._project(call)
