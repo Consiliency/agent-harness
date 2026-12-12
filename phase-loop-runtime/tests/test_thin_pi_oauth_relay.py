@@ -460,13 +460,20 @@ Path(result).write_text(str(status))
 
 
 @pytest.mark.parametrize(("status", "body", "retry", "category"), [
-    (429, "fixture body", "17", "quota:17"),
-    (429, "fixture body", None, "quota"),
+    (429, '{"error":{"code":"rate_limit_exceeded"}}', "2", "exit"),
+    (429, "fixture body", "60", "exit"),
+    (429, "fixture body", None, "exit"),
+    (429, "fixture body", "invalid", "exit"),
+    (429, "fixture body", "61", "quota:61"),
     (429, "fixture body", "999999", "quota:86400"),
-    (429, "fixture body", "invalid", "quota"),
-    (429, "fixture body", "Sun, 06 Nov 1994 08:49:37 GMT", "quota:0"),
-    (403, "The ChatGPT user has reached their Subscription Sharing usage limit.", None, "quota"),
+    (429, '{"error":{"type":"usage_limit_reached"}}', "2", "quota:2"),
+    (429, '{"error":{"type":"usage_limit_reached"}}', "Sun, 06 Nov 1994 08:49:37 GMT", "quota:0"),
+    (429, '{"error":{"code":"subscription_sharing_usage_limit_exceeded"}}', None, "quota"),
+    (403, '{"error":{"message":"The ChatGPT user has reached their Subscription Sharing usage limit."}}', None, "quota"),
     (400, '{"error":{"code":"insufficient_quota"}}', None, "quota"),
+    (400, '{"error":{"code":"invalid_request_error"},"input":"usage limit insufficient_quota"}', None, "exit"),
+    (400, '{"error":{"message":"Invalid request: insufficient_quota"}}', None, "exit"),
+    (400, "The ChatGPT user has reached their Subscription Sharing usage limit.", None, "exit"),
     (403, "Forbidden", None, "auth"),
     (400, "ordinary client error", None, "exit"),
     (503, "ordinary upstream failure", "17", "exit"),
@@ -501,7 +508,7 @@ port, received = sys.argv[1:3]
 try:
     urlopen(Request(f"http://127.0.0.1:{port}/openai/v1/responses", data=b"{}"), timeout=4)
 except HTTPError as error:
-    Path(received).write_text(f"{error.code} {error.read().decode()}")
+    Path(received).write_text(f"{error.code} {error.headers.get('retry-after')} {error.read().decode()}")
 sys.exit(1)
 """, str(loopback.config["proxyPort"]), str(received)]
     with _listen(loopback) as port:
@@ -509,7 +516,7 @@ sys.exit(1)
     assert result.returncode == 1
     assert result.stderr.strip() == f"PI_OAUTH_ERROR:{category}"
     if category == "exit":
-        assert received.read_text() == f"{status} {body}"
+        assert received.read_text() == f"{status} {retry} {body}"
     elif category.startswith("quota") and received.exists():
         # The proxy may send its own error before caller teardown closes the link.
         assert body not in received.read_text()

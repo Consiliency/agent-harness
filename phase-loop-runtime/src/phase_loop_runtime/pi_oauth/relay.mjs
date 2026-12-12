@@ -21,8 +21,17 @@ const KEY_BYTES = 32;
 const GUEST_HANDSHAKE_MS = 1000;
 const FAILURE_CATEGORIES = new Set(["auth", "route", "link", "exit", "refused", "quota"]);
 const QUOTA_PREFIX_BYTES = 8192;
+const PI_BACKOFF_LIMIT_SECONDS = 60;
 const MAX_RETRY_AFTER_SECONDS = 86400;
-const QUOTA_SIGNAL = /\b(?:usage_limit_reached|insufficient_quota|quota_exceeded|rate_limit_exceeded|subscription sharing usage limit)\b/i;
+const QUOTA_CODES = new Set([
+    "usage_limit_reached",
+    "subscription_sharing_usage_limit_exceeded",
+    "insufficient_quota",
+    "quota_exceeded",
+    "organization_usage_limit_exceeded",
+    "api_key_spend_limit_exceeded",
+]);
+const SUBSCRIPTION_LIMIT_MESSAGE = "The ChatGPT user has reached their Subscription Sharing usage limit.";
 
 class RelayFailure extends Error {
     constructor(category, retryAfterSeconds) {
@@ -40,13 +49,28 @@ function retryAfterSeconds(value) {
     return Number.isNaN(seconds) ? undefined : Math.max(0, Math.min(seconds, MAX_RETRY_AFTER_SECONDS));
 }
 
+function isQuotaError(prefix) {
+    if (!prefix?.length || prefix.length === QUOTA_PREFIX_BYTES) return false;
+    let error;
+    try {
+        error = JSON.parse(prefix.toString("utf8"))?.error;
+    } catch {
+        return false;
+    }
+    return QUOTA_CODES.has(error?.code) || QUOTA_CODES.has(error?.type)
+        || error?.message === SUBSCRIPTION_LIMIT_MESSAGE;
+}
+
 function forwardResponse(upstream, response, callback, refuse) {
     const status = response.statusCode;
     const auth = (status >= 300 && status < 400) || status === 401 || status === 403;
+    const clientError = status >= 400 && status < 500;
+    const retry = clientError ? retryAfterSeconds(response.headers["retry-after"]) : undefined;
+    const longBackoff = status === 429 && retry > PI_BACKOFF_LIMIT_SECONDS;
     const finish = (prefix) => {
         let error;
-        if (status === 429 || (prefix && QUOTA_SIGNAL.test(prefix.toString("utf8")))) {
-            error = new RelayFailure("quota", retryAfterSeconds(response.headers["retry-after"]));
+        if (longBackoff || isQuotaError(prefix)) {
+            error = new RelayFailure("quota", retry);
         } else if (auth) {
             error = new RelayFailure("auth");
         }
@@ -59,11 +83,11 @@ function forwardResponse(upstream, response, callback, refuse) {
             callback(response);
         }
     };
-    if (!(status >= 400 && status < 500) || status === 429) {
+    if (!clientError || longBackoff) {
         finish();
         return;
     }
-    // Inspect a bounded prefix of client errors, then replay it for ordinary responses.
+    // Only parse JSON within the bounded prefix, then replay it for ordinary responses.
     const onError = (error) => upstream.destroy(error);
     const onEnd = () => {
         response.removeListener("readable", onReadable);
