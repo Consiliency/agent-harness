@@ -174,6 +174,7 @@ from .discovery import (
     verification_commands_from_plan,
 )
 from .dispatch_lock import DispatchLock, DispatchLockContention
+from .pi_plan_publication import require_settled
 from .events import append_event, append_payload, event_path, read_events
 from .fleet_metrics import record_phase_fleet_metrics
 from .evidence_audit import run_tier3_runner_audit
@@ -1915,6 +1916,9 @@ def run_loop(
             ),
         )
     with dispatch_lock_context, loop_context:
+        # Admission above predates the lock. Another writer may have exited in between.
+        require_settled(repo, roadmap)
+
         def _run_deferred_phase_closeout(
             phase_alias: str,
             closeout_snapshot: StateSnapshot,
@@ -4574,7 +4578,11 @@ def run_loop(
                 if phase:
                     return _DispatchOutcome("break", None)
                 return _DispatchOutcome("break", None)
-            post_snapshot = reconcile(repo, roadmap)
+            if pi_plan is not None and pi_plan.publication is not None:
+                # The first write-capable manifest import must follow the bound closeout.
+                post_snapshot = reconcile(repo, roadmap, read_only=True, _publication=pi_plan.publication)
+            else:
+                post_snapshot = reconcile(repo, roadmap)
             post_launch = post_snapshot.phases.get(alias)
             status_after_launch = (
                 post_launch
@@ -5455,7 +5463,7 @@ def run_loop(
                 if accepted:
                     if executor_closeout_event is None or executor_closeout_event.status != "planned":
                         raise ValueError("offline Pi planning requires a planned executor closeout")
-                    pi_plan.evidence.update(verdict="passed", attempt_id=uuid.uuid4().hex)
+                    pi_plan.evidence["verdict"] = "passed"
                 launch_metadata["terminal_summary"] = _persist_pi_plan_acceptance(
                     artifacts, launch_metadata["terminal_summary"], pi_plan.evidence,
                 )
@@ -12979,6 +12987,9 @@ def _launch_failure_metadata(result: LaunchResult, artifacts: dict[str, Path], *
 
 def _commit_pi_plan_closeout(repo: Path, pi_plan: PiPlanRun, event: LoopEvent) -> None:
     """Commit before phase bookkeeping. An append can fail after writing the event."""
+    if pi_plan.publication is None:
+        raise ValueError("Missing offline Pi publication before closeout")
+    require_settled(repo, pi_plan.roadmap, owner=pi_plan.publication)
     binding = {key: pi_plan.evidence[key] for key in ("attempt_id", "plan_sha256")}
     event = replace(event, metadata={**(event.metadata or {}), "pi_plan_closeout": binding})
     try:
@@ -12998,6 +13009,11 @@ def _commit_pi_plan_closeout(repo: Path, pi_plan: PiPlanRun, event: LoopEvent) -
         except BaseException:
             pi_plan.evidence["verdict"] = "indeterminate"
         raise
+    finally:
+        if pi_plan.committed:
+            # If retirement fails, readers can still verify the committed binding.
+            with contextlib.suppress(OSError):
+                pi_plan.retire_publication()
 
 
 def _recover_pi_plan_acceptance(

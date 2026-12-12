@@ -33,6 +33,7 @@ from .discovery import (
 )
 from .governed_review import active_run_mode
 from .observability import stop_requested
+from .pi_plan_publication import MAX_PLAN_BYTES as _MAX_PLAN_BYTES, Publication, intent_path
 from .review_stage import host_git, host_git_env, trusted_host_executable
 from .run_scratch import active_run_tmp_dir, apply_run_tmp_env
 from .sandbox_policy import CHILD_SCRATCH_RELOCATE, candidate_roots, child_scratch_env
@@ -60,7 +61,6 @@ _PLAN_LABEL = "phase-loop-plan-run"
 _PLAN_CLEANUP_SECONDS = 8
 _PLAN_UPLOAD_BYTES = 16 * 1024 * 1024
 _PLAN_UPLOAD_BYTES_PER_SECOND = 512 * 1024
-_MAX_PLAN_BYTES = 512 * 1024
 _PLAN_PATH = re.compile(r"plans/phase-plan-v[\w.-]+-[A-Z0-9-]+\.md", re.ASCII)
 _PI_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?")
 _PI_PACKAGE = "@earendil-works/pi-coding-agent"
@@ -832,7 +832,10 @@ class PiPlanRun:
         self.path = _expected_plan_artifact_path(self.roadmap, alias)
         self.destination = repo / self.path
         self.committed = False
-        self.evidence: dict[str, object] = {"route": "offline_pi_plan", "verdict": "refused"}
+        self.publication: Publication | None = None
+        self.evidence: dict[str, object] = {
+            "route": "offline_pi_plan", "verdict": "refused", "attempt_id": uuid.uuid4().hex,
+        }
         self.staged: Path | None = None
         self.published: os.stat_result | None = None
         self.repo_identity = repo.stat()
@@ -860,6 +863,9 @@ class PiPlanRun:
         return command.stdout
 
     def check_destination(self):
+        marker = intent_path(self.repo, self.roadmap)
+        if os.path.lexists(marker):
+            raise _Refused(f"Existing offline Pi publication at {marker}. Inspect the plan and ledger first.")
         manifest_plan, conflict = manifest_plan_artifact(self.repo, self.alias, self.roadmap)
         if manifest_plan is not None or conflict is not None:
             raise _Refused("offline Pi planning found a manifest plan or conflict")
@@ -1246,9 +1252,16 @@ class PiPlanRun:
             parent.mkdir(exist_ok=True)
             dirfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
-                self._publish_file(dirfd, content)
-            finally:
-                os.close(dirfd)
+                try:
+                    self._publish_file(dirfd, content)
+                finally:
+                    os.close(dirfd)
+            except BaseException as primary:
+                try:
+                    self.rollback_publication()
+                except BaseException as cleanup:
+                    primary.add_note(f"Pi publication cleanup failed ({type(cleanup).__name__})")
+                raise
             return result
         except (_Cancelled, KeyboardInterrupt, ValueError, OSError, subprocess.SubprocessError) as error:
             return self.failure(result, error)
@@ -1264,32 +1277,37 @@ class PiPlanRun:
                 os.fsync(stream.fileno())
                 identity = os.fstat(stream.fileno())
                 self.check()
-                os.link(temporary, destination, src_dir_fd=dirfd, dst_dir_fd=dirfd, follow_symlinks=False)
-                try:
-                    self.check()
-                    if (find_plan_artifact(self.repo, self.alias, roadmap=self.roadmap) != self.destination
-                            or not os.path.samestat(identity, self.destination.lstat())
-                            or _sha256(_read_return(self.destination, _MAX_PLAN_BYTES)) != self.evidence["plan_sha256"]):
-                        raise _Refused("offline Pi planning published artifact was not rediscovered")
-                    os.fsync(dirfd)
-                    # This last check ends the cancellable publication window.
-                    self.check()
-                except BaseException:
-                    current = os.stat(destination, dir_fd=dirfd, follow_symlinks=False)
-                    if os.path.samestat(identity, current):
-                        os.unlink(destination, dir_fd=dirfd)
-                    raise
+                self.publication = Publication.begin(
+                    self.repo, self.roadmap, self.alias, self.path, identity, self.evidence,
+                )
+                # Track the staged inode before link so rollback can also
+                # settle an interrupted link without deleting a competing file.
                 self.published = identity
+                self.check()
+                os.link(temporary, destination, src_dir_fd=dirfd, dst_dir_fd=dirfd, follow_symlinks=False)
+                self.check()
+                if (find_plan_artifact(self.repo, self.alias, roadmap=self.roadmap) != self.destination
+                        or not os.path.samestat(identity, self.destination.lstat())
+                        or _sha256(_read_return(self.destination, _MAX_PLAN_BYTES)) != self.evidence["plan_sha256"]):
+                    raise _Refused("offline Pi planning published artifact was not rediscovered")
+                os.fsync(dirfd)
+                # This last check ends the cancellable publication window.
+                self.check()
         finally:
             os.unlink(temporary, dir_fd=dirfd)
 
     def rollback_publication(self) -> None:
-        if self.published is None:
-            return
-        try:
-            current = self.destination.lstat()
-        except FileNotFoundError:
-            return
-        if os.path.samestat(self.published, current):
-            self.destination.unlink()
-        self.published = None
+        if self.published is not None:
+            try:
+                current = self.destination.lstat()
+            except FileNotFoundError:
+                current = None
+            if current is not None and os.path.samestat(self.published, current):
+                self.destination.unlink()
+            self.published = None
+        self.retire_publication()
+
+    def retire_publication(self) -> None:
+        if self.publication is not None:
+            self.publication.retire()
+            self.publication = None
