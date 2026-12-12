@@ -273,7 +273,7 @@ def setup(root, scenario="ok"):
     policy.write_text("version: 1\nfilesystem_policy:\n  read_write: [/work, /tmp]\nnetwork_policies: {}\n")
     package = root / "pi-package"
     package.mkdir()
-    (package / "package.json").write_text(json.dumps({"name": "@mariozechner/pi-coding-agent", "version": VERSION}))
+    (package / "package.json").write_text(json.dumps({"name": "@earendil-works/pi-coding-agent", "version": VERSION}))
     commit(repo)
     cancel = threading.Event()
     peer = ScriptedPeer(root, repo, roadmap, cancel, scenario)
@@ -369,6 +369,15 @@ def test_real_runner_persists_planned_acceptance(tmp_path):
 
     with patch.object(subprocess, "Popen", audited_popen):
         assert_accepted(peer, target)
+
+
+def test_wrong_caller_package_refuses_before_transport(tmp_path):
+    peer, policy, package = setup(tmp_path)
+    (package / "package.json").write_text(json.dumps({"name": "@mariozechner/pi-coding-agent", "version": VERSION}))
+    _, results = run_fixture(peer, target_for(peer, policy, package))
+    assert results[0].failed and "caller Pi package version is unknown" in results[0].output
+    assert not peer.calls and not peer.spawn
+    assert not (peer.repo / PLAN).exists()
 
 
 def test_configuration_does_not_select_offline_planning(tmp_path, monkeypatch):

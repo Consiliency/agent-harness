@@ -63,7 +63,7 @@ _PLAN_UPLOAD_BYTES_PER_SECOND = 512 * 1024
 _MAX_PLAN_BYTES = 512 * 1024
 _PLAN_PATH = re.compile(r"plans/phase-plan-v[\w.-]+-[A-Z0-9-]+\.md", re.ASCII)
 _PI_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?")
-_PI_PACKAGE = "@mariozechner/pi-coding-agent"
+_PI_PACKAGE = "@earendil-works/pi-coding-agent"
 # OpenShell v0.1.12 caps sandbox names at 19 characters: "pl-pi-" plus 13 hex digits (52 random bits).
 _SANDBOX_NAME_HEX = 13
 _SANDBOX_NAME = re.compile(r"pl-pi-[0-9a-f]{%d}" % _SANDBOX_NAME_HEX)

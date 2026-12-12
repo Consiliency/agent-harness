@@ -317,7 +317,9 @@ INVENTORY: dict[tuple[str, str], tuple[str, str]] = {
         NOT_AGENT, "offline bwrap PID-namespace test fixture launching supplied argv"),
     ("launch_supervisor.py", "detached"): (
         NOT_AGENT, "trusted-package supervisor in its own session"),
-    ("thin_openshell_runner.py", "_cli"): (
+    # _cli passes _cli_env for OpenShell. The other caller only runs
+    # trusted Python plan validators in isolated mode, never an agent CLI.
+    ("thin_openshell_runner.py", "_run_child"): (
         RELOCATED, "thin_openshell_runner.py:_cli_env:child_scratch_env"),
     # OpenShell exec and forward inherit _cli_env(). The local relay runs Node
     # with a minimal environment and starts no host agent CLI.
