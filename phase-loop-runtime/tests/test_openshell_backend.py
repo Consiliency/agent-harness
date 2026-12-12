@@ -424,11 +424,15 @@ def test_untrusted_or_lost_result_refused_no_replay(pipeline, failure, wrapped, 
 
 
 @pytest.mark.parametrize('pending', [True, False])
-def test_pending_or_listed_release_retains_journal(pipeline, pending):
+def test_pending_or_listed_release_retains_journal(pipeline, pending, monkeypatch):
     backend, endpoint, _, _, place, leases, *_ = pipeline
+    # Leave enough time for the synthetic worker on a loaded runner so release
+    # verification is reached (Consiliency/agent-harness#2638).
+    monkeypatch.setattr(sp, 'ANSWER_BOUND_S', 30.0)
     endpoint.pending = pending
     endpoint.list_present = not pending
-    decision = place()
+    decision = place(deadline=60)
+    assert decision.outcome == 'placed', _placement_diag(decision, endpoint)
     result = run(decision.placement)
     assert result.exit_status == 0
     assert 'sandbox_placement_release_unconfirmed' in decision.placement.notices
