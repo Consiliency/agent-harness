@@ -7666,6 +7666,34 @@
     "role": "host-io"
   },
   {
+    "count": 2,
+    "function": "Publication.begin",
+    "module": "pi_plan_publication",
+    "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "Publication.retire",
+    "module": "pi_plan_publication",
+    "primitive": "io.lstat",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_read",
+    "module": "pi_plan_publication",
+    "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "require_settled",
+    "module": "pi_plan_publication",
+    "primitive": "io.lstat",
+    "role": "host-io"
+  },
+  {
     "count": 1,
     "function": "_git",
     "module": "pipeline_adapter/branch_ops",
@@ -12802,13 +12830,6 @@
     "function": "PiPlanRun._publish_file",
     "module": "thin_openshell_runner",
     "primitive": "io.open",
-    "role": "host-io"
-  },
-  {
-    "count": 1,
-    "function": "PiPlanRun._publish_file",
-    "module": "thin_openshell_runner",
-    "primitive": "io.stat",
     "role": "host-io"
   },
   {
