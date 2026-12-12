@@ -479,11 +479,14 @@ def test_pending_reader_stops_on_later_monitor_poll(tmp_path, capsys):
     peer, _, _ = setup(tmp_path)
     first = {"monitor_status": {"event_kind": "terminal_exit"}}
     receipt = {"returncode": 0}
+    original_sleep = time.sleep
     with (
         patch.object(cli, "inspect_state", side_effect=[first, PendingPublication("private")]) as read,
         patch.object(cli, "run_notification_command", return_value=receipt) as notify,
-        patch.object(cli.time, "sleep") as sleep,
+        patch.object(cli, "time", wraps=time) as clock,
+        patch.object(clock, "sleep") as sleep,
     ):
+        assert time.sleep is original_sleep
         assert cli.main([
             "--repo", str(peer.repo), "monitor", "--json", "--notify-command", "unused",
             "--notify-on", "terminal_exit", "--notify-on", "blocked",
