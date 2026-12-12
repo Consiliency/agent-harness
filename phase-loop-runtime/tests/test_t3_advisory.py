@@ -275,7 +275,13 @@ def test_room_pagination_refuses_other_inflight_review(scenario):
 def test_idle_evidence_refusal_precedes_send(scenario, field, value):
     scenario.peer.at("detail", lambda r: r["thread"].update({field: value}))
     result = run(scenario)
-    assert result.disposition == "refused" and result.payload is None
+    if field in {"runtimeMode", "reviewQualification"}:
+        expected = "thread_policy"
+    elif field in {"latestRunId", "queuedRuns", "pendingBackgroundTasks"}:
+        expected = "thread_not_idle"
+    else:
+        expected = "thread_identity"
+    withheld(result, "refused", expected)
     assert not scenario.peer.arguments("t3_thread_send")
 
 
@@ -376,12 +382,13 @@ def test_unresolved_launch_holds_slot_without_late_reacquisition(scenario, reaso
     assert not another.calls
 
 
-def test_send_lost_before_application_keeps_slot(scenario, monkeypatch):
+@pytest.mark.parametrize("error", [OSError, RuntimeError])
+def test_send_lost_before_application_keeps_slot(scenario, monkeypatch, error):
     dispatch = scenario.peer._dispatch
 
     def delay(method, params):
         if method == "t3_thread_send":
-            lose_response(None)
+            raise error("synthetic private detail")
         return dispatch(method, params)
 
     monkeypatch.setattr(scenario.peer, "_dispatch", delay)
@@ -393,6 +400,25 @@ def test_send_lost_before_application_keeps_slot(scenario, monkeypatch):
     control = advisory.AdvisoryControl(deadline=scenario.clock() + 60)
     withheld(run(scenario, transport=another, control=control), "refused", "project_busy")
     assert not another.calls
+
+
+def test_unexpected_peer_error_is_private(scenario):
+    def fail(_):
+        raise RuntimeError("synthetic private detail")
+
+    scenario.peer.at("provider", fail)
+    result = run(scenario)
+    withheld(result, "refused", "invalid_peer_response")
+    assert "synthetic private detail" not in repr(result)
+    assert not advisory._PROJECT_SLOTS
+
+
+def test_room_allows_current_thread_by_id(scenario):
+    def include_own_thread(_):
+        scenario.peer.room[None]["threads"] = [scenario.peer.thread]
+
+    scenario.peer.at("launch", include_own_thread)
+    assert run(scenario).disposition == "completed"
 
 
 def test_cleanup_transport_exception_withholds_reply(scenario):

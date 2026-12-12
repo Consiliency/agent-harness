@@ -564,7 +564,7 @@ def run_advisory(
         outcome = error.outcome()
     except KeyboardInterrupt:
         outcome = _Abort("cancelled").outcome()
-    except _PEER_ERRORS:
+    except Exception:  # Never expose exception text from the injected peer.
         outcome = _refuse("invalid_peer_response").outcome()
     finally:
         cleanup = attempt.cleanup()
