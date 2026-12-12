@@ -142,7 +142,9 @@ def _check_install_paths(source: Path, destination: Path, harness: str) -> None:
             sources.add(root.resolve())
             for child in root.iterdir():
                 if _is_reflections(child.name):
-                    raise ValueError(f"move runtime reflections out of the source bundle before installing: {child}")
+                    raise ValueError(
+                        f"move runtime reflections at {child} outside both the source and destination before installing"
+                    )
 
     # Replacing a whole-skill link unlinks the entry without editing its target.
     parent = destination.resolve()
@@ -160,13 +162,11 @@ def _remove_payload(path: Path, *, skill_root: bool = False) -> None:
         return
     if stat.S_ISLNK(info.st_mode):
         path.unlink()
-    elif getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-        # A Windows junction is removed as a directory entry, never recursively.
-        if info.st_file_attributes & stat.FILE_ATTRIBUTE_DIRECTORY:
-            path.rmdir()
-        else:
-            path.unlink()
     elif stat.S_ISDIR(info.st_mode):
+        # Synced directories can also have the Windows reparse attribute.
+        if path.is_junction():
+            path.rmdir()
+            return
         if skill_root:
             # Leave runtime notes in place even if pruning or copying fails.
             for child in list(path.iterdir()):

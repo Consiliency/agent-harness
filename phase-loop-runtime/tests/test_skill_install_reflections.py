@@ -33,7 +33,7 @@ def test_refresh_keeps_notes_in_place_and_prunes_old_payload(bundle, tmp_path, m
     for name in ("execute-phase", "advisor-panel"):
         skill = dest / f"{harness}-{name}"
         (skill / "obsolete.md").touch()
-        note = skill / "reflections/repo/branch/run.md"
+        note = skill / "reflections/assets/references/run.md"
         note.parent.mkdir(parents=True)
         note.write_bytes(b"--harness=<harness>\r\n")
         notes[note] = note.stat().st_ino
@@ -89,13 +89,20 @@ def test_failed_refresh_and_repair(bundle, tmp_path, monkeypatch, operation):
     note.parent.mkdir(parents=True)
     note.write_text("kept")
     (skill / "obsolete").mkdir()
+
     def fail(*args, **kwargs):
+        if operation == "copytree":
+            # Fail after writing one new payload file, before copying the rest.
+            shutil.copyfile(args[0] / "SKILL.md", args[1] / "partial.md")
         raise OSError("fixture failure")
+
     with monkeypatch.context() as patch:
         patch.setattr(shutil, operation, fail)
         with pytest.raises(OSError, match="fixture failure"):
             install(bundle, dest)
     assert note.read_text() == "kept"
+    if operation == "copytree":
+        assert (skill / "partial.md").is_file()
     install(bundle, dest)
     assert note.read_text() == "kept"
     assert snapshot(dest) == snapshot(fresh) | {note.relative_to(dest): b"kept"}
@@ -119,6 +126,9 @@ def test_overlap_preflight_keeps_source(bundle):
     with pytest.raises(ValueError, match="overlap"):
         install(bundle, nested, apply=False)
     assert not nested.exists()
+    with pytest.raises(ValueError, match="overlap"):
+        install(bundle, bundle, apply=False)
+    assert not (bundle / "codex-advisor-board").exists()
 
 
 def test_cli_refuses_dangling_overlay_entry_in_preview_and_apply(bundle, tmp_path, capsys):
@@ -162,6 +172,26 @@ def test_windows_junction_removal_does_not_walk_target():
     info = junction.lstat.return_value
     info.st_mode = stat.S_IFDIR
     info.st_file_attributes = stat.FILE_ATTRIBUTE_REPARSE_POINT | stat.FILE_ATTRIBUTE_DIRECTORY
+    junction.is_junction.return_value = True
     _remove_payload(junction, skill_root=True)
     junction.rmdir.assert_called_once_with()
     junction.iterdir.assert_not_called()
+
+
+def test_windows_non_junction_reparse_directory_refreshes_in_place():
+    import stat
+    from unittest.mock import Mock
+    from phase_loop_runtime.skill_install import _remove_payload
+
+    directory = Mock()
+    info = directory.lstat.return_value
+    info.st_mode = stat.S_IFDIR
+    info.st_file_attributes = stat.FILE_ATTRIBUTE_REPARSE_POINT | stat.FILE_ATTRIBUTE_DIRECTORY
+    directory.is_junction.return_value = False
+    notes = Mock()
+    notes.name = "reflections"
+    directory.iterdir.return_value = [notes]
+    _remove_payload(directory, skill_root=True)
+    directory.rmdir.assert_not_called()
+    directory.iterdir.assert_called_once_with()
+    notes.lstat.assert_not_called()
