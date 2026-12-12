@@ -362,6 +362,88 @@ def assert_accepted(peer, target):
     return evidence
 
 
+@pytest.mark.parametrize("args", [
+    ["status"], ["--json", "status"], ["status", "--json"],
+    ["status", "--json", "--tier-3-history"], ["status", "--json", "--runtime-projection"],
+    ["status", "--json", "--ledger-debug"],
+])
+def test_pending_status_is_read_only(tmp_path, args, capsys):
+    from phase_loop_runtime import cli
+
+    peer, _, _ = setup(tmp_path)
+    repo = peer.repo
+    alias = tmp_path / "linked-checkout"
+    alias.symlink_to(repo, target_is_directory=True)
+    marker = thin.intent_path(repo, peer.roadmap)
+    marker.parent.mkdir(exist_ok=True)
+    marker.write_text("malformed-private-marker")
+    listing = repo / "plans/manifest.json"
+    listing.write_text('{"schema_version":1,"plans":[]}')
+    index = repo / ".git/index"
+    lock = repo / ".git/index.lock"
+    lock.write_bytes(b"held")
+    watched = [index, lock, listing, marker]
+    before = [(p.read_bytes(), p.stat().st_mtime_ns) for p in watched]
+    with patch.multiple(cli, write_state=trapped, write_tui_handoff=trapped):
+        assert cli.main(["--repo", str(alias), "--roadmap", ROADMAP, *args]) == 2
+    out, err = capsys.readouterr()
+    assert "Traceback" not in out + err and "malformed-private-marker" not in out + err
+    assert str(marker) not in out + err and "Unconfirmed offline Pi publication at" not in out + err
+    assert f".phase-loop/{marker.name}" in out and "exclusive dispatch ownership" in out
+    assert [(p.read_bytes(), p.stat().st_mtime_ns) for p in watched] == before
+    assert list(marker.parent.iterdir()) == [marker]
+    if "--json" in args:
+        payload = json.loads(out)
+        assert payload["roadmap"] == ROADMAP
+        assert payload["phases"] == {} and "current_phase" not in payload
+        assert payload["human_required"] is False and payload["runnable"] is False
+        assert payload["blocker_class"] == "concurrent_dispatch"
+        assert payload["error_code"] == "pi_plan_publication_pending"
+        assert "rejected_events" not in payload and "execution_policy" not in payload
+    else:
+        assert ROADMAP in out and "phase-loop handoff" not in out
+
+
+def test_pending_status_only_handles_publication_error(tmp_path):
+    from phase_loop_runtime import cli
+
+    peer, _, _ = setup(tmp_path)
+    with patch.object(cli, "status_snapshot", side_effect=ValueError("different error")):
+        with pytest.raises(ValueError, match="different error"):
+            cli.main(["--repo", str(peer.repo), "status"])
+
+
+def test_pending_status_follows_bound_closeout(tmp_path):
+    from phase_loop_runtime import cli
+
+    peer, policy, package = setup(tmp_path)
+    marker = thin.intent_path(peer.repo, peer.roadmap)
+    append = events._append_jsonl
+    observations = []
+
+    def observe():
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = cli.main(["--repo", str(peer.repo), "status", "--json"])
+        payload = json.loads(out.getvalue())
+        observations.append((code, payload["phases"].get(ALIAS), marker.exists()))
+
+    def write(path, payload):
+        if payload["action"] == "executor.closeout" and payload["status"] == "planned":
+            before = path.read_bytes() if path.exists() else None
+            observe()
+            assert (path.read_bytes() if path.exists() else None) == before
+            append(path, payload)
+            observe()
+        else:
+            append(path, payload)
+
+    with patch.object(events, "_append_jsonl", write):
+        assert_accepted(peer, target_for(peer, policy, package))
+    observe()
+    assert observations == [(2, None, True), (0, "planned", True), (0, "planned", False)]
+
+
 @pytest.mark.parametrize("manifest", [False, True])
 def test_pending_plan_visibility(tmp_path, manifest):
     peer, policy, package = setup(tmp_path)

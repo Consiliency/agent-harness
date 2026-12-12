@@ -2185,7 +2185,12 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
         print(result["rendered"])
         return int(result["returncode"])
     if command == "status":
-        snapshot = status_snapshot(repo, roadmap, pipeline_mode=args.pipeline_mode or "standalone", read_only=True)
+        from .pi_plan_publication import PendingPublication
+
+        try:
+            snapshot = status_snapshot(repo, roadmap, pipeline_mode=args.pipeline_mode or "standalone", read_only=True)
+        except PendingPublication:
+            return _emit_pending_pi_status(repo, roadmap, as_json=as_json)
         write_state(repo, snapshot)
         write_tui_handoff(repo, roadmap, snapshot, action="status")
         if bool(getattr(args, "tier_3_history", False)):
@@ -7012,6 +7017,41 @@ def _roadmap_status_refusal_diagnostic(
     if candidates_display is not None:
         diag["candidates"] = candidates_display
     return diag
+
+
+def _emit_pending_pi_status(repo: Path, roadmap: Path, *, as_json: bool) -> int:
+    """Report a transient publication without persisting a provisional snapshot."""
+    from .discovery import roadmap_repo_relative_path
+    from .pi_plan_publication import intent_path
+    from .runtime_paths import PHASE_LOOP_DIRNAME
+
+    display = roadmap_repo_relative_path(repo, roadmap)
+    marker = Path(PHASE_LOOP_DIRNAME) / intent_path(repo, roadmap).name
+    summary = (
+        f"Offline Pi plan publication is pending ({marker}). Wait for the writer to finish. "
+        "If this persists, inspect the plan, ledger and run receipts under exclusive dispatch ownership."
+    )
+    if not as_json:
+        # Normal text rendering suggests handoff and repair, which are premature here.
+        print(f"Roadmap: {display}\n{summary}")
+        return 2
+
+    snapshot = StateSnapshot(
+        timestamp=utc_now(),
+        repo=str(repo),
+        roadmap="",  # Avoid policy resolution against the caller's working directory.
+        phases={},
+        current_phase=None,
+        last_action="status",
+        human_required=False,
+        blocker_class="concurrent_dispatch",
+        blocker_summary=summary,
+        git_topology=collect_git_topology(repo, no_optional_locks=True),
+    )
+    payload = _loads_strict_json(render_status(snapshot, as_json=True, no_optional_locks=True))
+    payload.update(roadmap=display, runnable=False, error_code="pi_plan_publication_pending")
+    print(json.dumps(payload, indent=2, sort_keys=True))
+    return 2
 
 
 def _emit_readonly_roadmap_refusal(
