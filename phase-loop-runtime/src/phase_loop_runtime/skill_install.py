@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import shutil
+import stat
+import unicodedata
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -77,6 +79,7 @@ def install_skills(
     source_root = Path(source).expanduser().resolve()
     destination_root = Path(destination).expanduser() if destination else resolve_skill_bundle_root(normalized)
     _validate_bundle(source_root)
+    _check_install_paths(source_root, destination_root, normalized)
 
     actions: list[InstallAction] = []
 
@@ -123,6 +126,58 @@ def _validate_bundle(source_root: Path) -> None:
         raise FileNotFoundError(f"missing required phase-loop skills: {', '.join(missing)}")
 
 
+def _is_reflections(name: str) -> bool:
+    # A bundle prepared on Linux can be installed on a case-insensitive volume.
+    return unicodedata.normalize("NFKC", name).casefold().rstrip(" .") == "reflections"
+
+
+def _check_install_paths(source: Path, destination: Path, harness: str) -> None:
+    """Validate the entire selection before replacing even the first skill."""
+    sources = {source}
+    for name in REQUIRED_SKILLS:
+        skill = source / name
+        for root in (skill, skill / "_overrides" / harness):
+            if not root.is_dir():
+                continue
+            sources.add(root.resolve())
+            for child in root.iterdir():
+                if _is_reflections(child.name):
+                    raise ValueError(
+                        f"move runtime reflections at {child} outside both the source and destination before installing"
+                    )
+
+    # Replacing a whole-skill link unlinks the entry without editing its target.
+    parent = destination.resolve()
+    for name in (*REQUIRED_SKILLS, *SKILL_ALIASES):
+        target = parent / f"{harness}-{name}"
+        for root in sources:
+            if target.is_relative_to(root) or root.is_relative_to(target):
+                raise ValueError(f"skill source and destination overlap: {root} and {target}")
+
+
+def _remove_payload(path: Path, *, skill_root: bool = False) -> None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(info.st_mode):
+        path.unlink()
+    elif stat.S_ISDIR(info.st_mode):
+        # Synced directories can also have the Windows reparse attribute.
+        if path.is_junction():
+            path.rmdir()
+            return
+        if skill_root:
+            # Leave runtime notes in place even if pruning or copying fails.
+            for child in list(path.iterdir()):
+                if not _is_reflections(child.name):
+                    _remove_payload(child)
+        else:
+            shutil.rmtree(path)
+    else:
+        path.unlink()
+
+
 def _planned_action(source_dir: Path, destination_dir: Path, mode: str, overlay_dir: Path | None) -> str:
     if destination_dir.is_symlink() and destination_dir.resolve() == source_dir and mode == "symlink" and overlay_dir is None:
         return "unchanged"
@@ -133,13 +188,12 @@ def _planned_action(source_dir: Path, destination_dir: Path, mode: str, overlay_
 
 def _apply_action(source_dir: Path, destination_dir: Path, mode: str, installed_name: str, harness: str, overlay_dir: Path | None, *, expand_body: bool = True) -> None:
     destination_dir.parent.mkdir(parents=True, exist_ok=True)
-    if destination_dir.is_symlink() or destination_dir.exists():
-        if destination_dir.is_dir() and not destination_dir.is_symlink():
-            shutil.rmtree(destination_dir)
-        else:
-            destination_dir.unlink()
+    _remove_payload(destination_dir, skill_root=True)
 
-    shutil.copytree(source_dir, destination_dir, ignore=shutil.ignore_patterns("_overrides"))
+    def ignore(directory: str, names: list[str]) -> list[str]:
+        return [n for n in names if n == "_overrides" or (Path(directory) == source_dir and _is_reflections(n))]
+
+    shutil.copytree(source_dir, destination_dir, ignore=ignore, dirs_exist_ok=True)
     if overlay_dir is not None:
         _copy_overlay(overlay_dir, destination_dir)
     _rewrite_skill_name(destination_dir / "SKILL.md", installed_name, harness, expand_body=expand_body)
@@ -168,6 +222,8 @@ def _expand_aux_markdown_harness(destination_dir: Path, harness: str) -> None:
 def _copy_overlay(overlay_dir: Path, destination_dir: Path) -> None:
     for path in overlay_dir.rglob("*"):
         relative = path.relative_to(overlay_dir)
+        if _is_reflections(relative.parts[0]):
+            continue
         target = destination_dir / relative
         if path.is_dir():
             target.mkdir(parents=True, exist_ok=True)

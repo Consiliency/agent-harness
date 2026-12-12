@@ -11959,6 +11959,13 @@
   },
   {
     "count": 1,
+    "function": "_remove_payload",
+    "module": "skill_install",
+    "primitive": "io.lstat",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
     "function": "_rewrite_skill_name",
     "module": "skill_install",
     "primitive": "io.read_text",

@@ -6,6 +6,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+- Refreshing installed skills preserves each skill's top-level `reflections/`
+  and rejects source bundles containing runtime notes in that location
+  (Consiliency/agent-harness#2685).
+
 - Thin OpenShell Pi OAuth lanes report upstream usage limits as a typed quota
   refusal, with a bounded retry delay when supplied by the provider. Pi handles
   ordinary rate limits unless the provider requests a wait longer than 60
