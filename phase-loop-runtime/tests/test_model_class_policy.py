@@ -4,7 +4,9 @@ Two axes, kept separate: the *empty-policy* path (no model_policy) is byte-for-b
 unchanged (back-compat for downstream repos); the *shipped* model_policy is THIS
 repo's default (planning at max, implementation at the implementer model).
 """
+import os
 import unittest
+from unittest.mock import patch
 
 from phase_loop_runtime.models import ExecutionPolicyRule
 from phase_loop_runtime.governed_premerge import next_escalation
@@ -42,11 +44,11 @@ class ModelClassResolutionTest(unittest.TestCase):
         # (was the undated claude-haiku-4-5, a floating-alias shape).
         self.assertEqual(resolve_model_class("claude", "worker"), "claude-haiku-4-5-20251001")
         self.assertEqual(resolve_model_class("codex", "implementer"), "gpt-6.2-sol")
-        # Gemini planning, review and implementation use Neon. The worker uses Flash high.
+        # The Gemini worker default carries its effort in the agy model id.
         self.assertEqual(resolve_model_class("gemini", "planner"), "gemini-4-neon")
         self.assertEqual(resolve_model_class("gemini", "reviewer"), "gemini-4-neon")
         self.assertEqual(resolve_model_class("gemini", "implementer"), "gemini-4-neon")
-        self.assertEqual(resolve_model_class("gemini", "worker"), "gemini-3.8-flash-high")
+        self.assertEqual(resolve_model_class("gemini", "worker"), "gemini-4-neon-high")
         self.assertIsNone(resolve_model_class("claude", "bogus"))
 
     def test_model_class_field_validates(self):
@@ -58,7 +60,7 @@ class ModelClassResolutionTest(unittest.TestCase):
 
 class EmptyPolicyBackCompatTest(unittest.TestCase):
     def test_plan_codex_unchanged(self):
-        self.assertEqual(_resolve("plan", "codex", model_policy=False), ("gpt-6.2-astra", "high"))
+        self.assertEqual(_resolve("plan", "codex", model_policy=False), ("gpt-6.3-astra", "high"))
 
     def test_execute_claude_unchanged(self):
         # design-model-tier-taxonomy.md (operator-ratified): claude execute uses the
@@ -69,7 +71,7 @@ class EmptyPolicyBackCompatTest(unittest.TestCase):
 
 class ShippedPolicyTest(unittest.TestCase):
     def test_plan_codex_becomes_max(self):
-        self.assertEqual(_resolve("plan", "codex", model_policy=True), ("gpt-6.2-astra", "max"))
+        self.assertEqual(_resolve("plan", "codex", model_policy=True), ("gpt-6.3-astra", "max"))
 
     def test_roadmap_is_max(self):
         self.assertEqual(_resolve("roadmap", "codex", model_policy=True)[1], "max")
@@ -111,6 +113,25 @@ class EffortClampTest(unittest.TestCase):
 
 
 class PrecedenceTest(unittest.TestCase):
+    def test_gemini_worker_preserves_explicit_model_precedence(self):
+        worker = ExecutionPolicyRule(action="execute", model_class="worker")
+        roadmap_pin = ExecutionPolicyRule(action="execute", model="gemini-4-argon")
+        plan_pin = ExecutionPolicyRule(action="execute", model="gemini-3.8-flash")
+        with patch.dict(os.environ, {"PHASE_LOOP_GEMINI_MODEL": "gemini-3.6-flash"}):
+            selection = resolve_profile_for_executor(action="execute", executor="gemini")
+            for overrides, expected in (
+                ({}, "gemini-3.6-flash"),
+                ({"roadmap_policy": roadmap_pin}, "gemini-4-argon"),
+                ({"roadmap_policy": roadmap_pin, "plan_policy": plan_pin}, "gemini-3.8-flash"),
+                ({"plan_policy": plan_pin, "operator_model": "gemini-4-neon"}, "gemini-4-neon"),
+            ):
+                with self.subTest(overrides=overrides):
+                    resolved = resolve_execution_policy(
+                        action="execute", executor="gemini", model_selection=selection,
+                        model_policy_rule=worker, **overrides,
+                    )
+                    self.assertEqual(resolved.model, expected)
+
     def test_operator_effort_beats_model_policy(self):
         # CLI > model_policy: operator --effort low overrides shipped max.
         self.assertEqual(_resolve("plan", "codex", model_policy=True, operator_effort="low")[1], "low")
@@ -182,7 +203,7 @@ class AppliedModelClassEscalationTest(unittest.TestCase):
         self.assertEqual(result.policy.fallback_applied, policy.fallback_applied)
 
     def test_codex_and_manual_map_provider_resolve_their_planner_models(self):
-        self.assertEqual(self._apply("codex")[1].effective_model, "gpt-6.2-astra")
+        self.assertEqual(self._apply("codex")[1].effective_model, "gpt-6.3-astra")
         self.assertEqual(self._apply("gemini")[1].effective_model, "gemini-4-neon")
 
     def test_explicit_operator_model_is_not_overridden(self):

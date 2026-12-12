@@ -1960,7 +1960,8 @@ DEFAULT_REVIEW_SEAT_ALIASES: Mapping[str, str] = {
     "claude-sonnet-5-5": "fable",  # model-id-source: explicit review seat (board-config selected)
     # The codex seat alias stays "sol": alias names are review-policy seat identities
     # (`required_seats`, PRESIDENT_LADDER, the interim-ratification note), not model ids.
-    "gpt-6.2-astra": "sol",  # model-id-source: frozen review policy default seat
+    "gpt-6.3-astra": "sol",  # model-id-source: frozen review policy default seat
+    "gpt-6.2-astra": "sol",  # model-id-source: explicit review seat (the prior default)
     "gpt-6.2-sol": "sol",  # model-id-source: explicit review seat (board-config selected)
     "gpt-6-astra": "sol",  # model-id-source: explicit review seat (the prior default)
     "gpt-5.6-sol": "sol",  # model-id-source: explicit legacy review seat
@@ -4496,7 +4497,7 @@ _LEG_CLI: dict[str, str] = {
 # review-path model is decoupled from the implementer model and can never silently
 # drift back to Sonnet.
 DEFAULT_LEG_MODELS: dict[str, str] = {
-    "codex": "gpt-6.2-astra",  # model-id-source: panel per-leg default (single source of truth)
+    "codex": "gpt-6.3-astra",  # model-id-source: panel per-leg default (single source of truth)
     "gemini": "gemini-4-neon-high",  # model-id-source: panel per-leg default
     "claude": "claude-opus-5-5",  # model-id-source: panel per-leg default (single source of truth)
     "grok": "grok-4.7",  # model-id-source: panel per-leg default (single source of truth)

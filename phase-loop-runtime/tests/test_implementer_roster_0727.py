@@ -2,7 +2,7 @@
 
 Implementation (execute / repair, the ``implementer`` class) runs on
 ``gemini-4-neon`` at high, ``gpt-6.2-sol`` at medium (Sol 6.1 until 2026-11-19), ``claude-sonnet-5-5`` at
-medium and ``grok-4.7`` at high. The Gemini worker runs ``gemini-3.8-flash-high``.
+medium and ``grok-4.7`` at high. The Gemini worker runs ``gemini-4-neon-high``.
 The roster must hold on BOTH resolution paths -- the executor defaults
 (``resolve_profile_for_executor``) and the runner's shipped model policy -- and must be
 LAUNCHED (the rendered argv), not only spelled (agent-harness#777). Planning, review,
@@ -86,11 +86,11 @@ def test_planner_and_reviewer_classes_are_unchanged_by_the_roster():
     assert profiles.resolve_model_class("gemini", "planner") == "gemini-4-neon"
     assert profiles.resolve_model_class("gemini", "reviewer") == "gemini-4-neon"
     assert profiles.resolve_model_class("claude", "planner") == "claude-opus-5"
-    assert profiles.resolve_model_class("codex", "planner") == "gpt-6.2-astra"
+    assert profiles.resolve_model_class("codex", "planner") == "gpt-6.3-astra"
 
 
 def test_workers():
-    assert profiles.resolve_model_class("gemini", "worker") == "gemini-3.8-flash-high"
+    assert profiles.resolve_model_class("gemini", "worker") == "gemini-4-neon-high"
     assert profiles.resolve_model_class("codex", "worker") == "gpt-5.6-luna"
     assert profiles.resolve_model_class("claude", "worker") == "claude-haiku-4-5-20251001"
     assert profiles.resolve_model_class("grok", "worker") == "grok-4.7"
@@ -107,8 +107,8 @@ def test_execute_launch_argv_carries_the_roster(executor, monkeypatch):
 @pytest.mark.parametrize(("executor", "action", "expected"), [
     ("gemini", "plan", ("gemini-4-neon", "high")),
     ("gemini", "review", ("gemini-4-neon", "high")),
-    ("codex", "plan", ("gpt-6.2-astra", "high")),
-    ("codex", "review", ("gpt-6.2-astra", "high")),
+    ("codex", "plan", ("gpt-6.3-astra", "high")),
+    ("codex", "review", ("gpt-6.3-astra", "high")),
     ("claude", "roadmap", ("claude-opus-5", "max")),
     ("claude", "plan", ("claude-opus-5", "max")),
     ("claude", "review", ("claude-opus-5-5", "max")),
@@ -287,7 +287,7 @@ def test_executor_defaults_and_shipped_policy_agree(executor, action):
 
 @pytest.mark.parametrize(("executor", "expected"), [
     ("claude", ("claude-opus-5", "high")),
-    ("codex", ("gpt-6.2-astra", "high")),
+    ("codex", ("gpt-6.3-astra", "high")),
 ])
 def test_governed_repair_escalation_keeps_the_shipped_high_effort(executor, expected, tmp_path):
     # A governed repair that escalates to the planner class keeps main's shipped `high`
@@ -345,7 +345,7 @@ def test_governed_repair_escalation_keeps_the_shipped_high_effort(executor, expe
 
 @pytest.mark.parametrize(("executor", "expected_argv"), [
     ("claude", ["--model", "claude-opus-5", "--effort", "high"]),
-    ("codex", ["--model", "gpt-6.2-astra", "-c", 'model_reasoning_effort="high"']),
+    ("codex", ["--model", "gpt-6.3-astra", "-c", 'model_reasoning_effort="high"']),
 ])
 def test_governed_repair_escalation_launch_argv_carries_escalated_high_effort_1713(
     executor, expected_argv, tmp_path, monkeypatch

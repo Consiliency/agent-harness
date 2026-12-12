@@ -122,7 +122,7 @@ def test_invalid_local_preference_fails_before_board_probes(monkeypatch, value):
 
 def test_unset_preference_keeps_authored_gemini_tiers(monkeypatch):
     monkeypatch.delenv("PHASE_LOOP_GEMINI_MODEL", raising=False)
-    assert resolve_model_class("gemini", "worker") == "gemini-3.8-flash-high"
+    assert resolve_model_class("gemini", "worker") == "gemini-4-neon-high"
     assert resolve_model_class("gemini", "implementer") == "gemini-4-neon"
 
 

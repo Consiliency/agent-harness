@@ -1307,19 +1307,32 @@ def test_e2e_openshell_c6_confirmed_renewal_fencing_lifetime_exceeded_and_e8_2_s
     # 1) Confirmed renewals genuinely outlive initial TTL (T=60: 3000 -> 3075 > 3060),
     #    keep stored Reservation byte-identical, and advance renewals >= 2!
     clk = FakeClock(3000.0)
+    renewal_confirmed = threading.Event()
+    renew_once = lo.RemoteRenewalController.renew_once_for_current_window
+
+    def _observe_renewal(controller):
+        confirmed = renew_once(controller)
+        if confirmed:
+            renewal_confirmed.set()
+        return confirmed
 
     def _run_past_ttl(**_kw):
-        # Advance across multiple T/3 (20s) intervals well past initial expiry 3060.
-        for target_t in (3021.0, 3042.0, 3063.0, 3075.0):
+        # Give the real renewal loop one T/3 window at a time. Keep fake time
+        # fixed until the controller accepts and records the renewal.
+        for target_t in (3021.0, 3042.0):
             clk.set(target_t)
-            time.sleep(0.06)
+            assert renewal_confirmed.wait(timeout=10.0), f"renewal not confirmed at {target_t}"
+            renewal_confirmed.clear()
+        clk.set(3075.0)  # Past initial expiry (3060), before the renewed cutoff (3082).
         return lo.ExecOutcome(exit_code=0, termination_reason="completed", result_bytes=b'{"ok":1}')
 
     coord = lo.FakeOpenShellCoordinator(coord_clock=clk, exec_runner=_run_past_ttl)
     _, svc, req, coord, _, _ = _openshell_case(tmp_path / "renew_ok", monkeypatch=monkeypatch, ttl_s=60, remote_effects=coord, clock=clk)
     res_path = svc.lifecycle._dir("reservations") / f"{req.reservation.reservation_id}.json"
     before_bytes = res_path.read_bytes()
-    out = svc.launch(req, cancelled=threading.Event())
+    with monkeypatch.context() as patch:
+        patch.setattr(lo.RemoteRenewalController, "renew_once_for_current_window", _observe_renewal)
+        out = svc.launch(req, cancelled=threading.Event())
     assert out.state == "finished" and out.evidence is not None and out.evidence.renewals >= 2
     assert clk() == pytest.approx(3075.0)
     assert res_path.read_bytes() == before_bytes  # stored Reservation byte-identical!

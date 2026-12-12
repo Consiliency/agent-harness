@@ -28,8 +28,8 @@ class TierMatrixTest(unittest.TestCase):
             ("heavy", "claude"): ("claude-opus-5", "xhigh", False),
             ("regular", "claude"): ("claude-sonnet-5-5", "medium", False),
             ("lite", "claude"): ("claude-haiku-4-5-20251001", "low", False),
-            ("ultra", "codex"): ("gpt-6.2-astra", "max", False),
-            ("heavy", "codex"): ("gpt-6.2-astra", "xhigh", False),
+            ("ultra", "codex"): ("gpt-6.3-astra", "max", False),
+            ("heavy", "codex"): ("gpt-6.3-astra", "xhigh", False),
             ("regular", "codex"): ("gpt-6.2-sol", "medium", False),
             ("lite", "codex"): ("gpt-5.6-luna", "low", False),
             ("ultra", "gemini"): ("gemini-4-neon", "max", True),
@@ -304,7 +304,7 @@ class SupervisorProvenanceTest(unittest.TestCase):
         self.assertEqual(sel.tier, "heavy")
         self.assertEqual(sel.model_id, "claude-opus-5")
         # Non-claude supervise = that vendor's heavy model.
-        self.assertEqual(supervise_selection("codex").model_id, "gpt-6.2-astra")
+        self.assertEqual(supervise_selection("codex").model_id, "gpt-6.3-astra")
 
     def test_coordinator_review_bundle_records_supervise_provenance(self):
         # ADVISORY PROVENANCE (not a launch binding): the train coordinator's authored
@@ -446,23 +446,20 @@ class ChannelRouteModelBindingTest(unittest.TestCase):
 
 
 class GeminiWorkerLiteNoteTest(unittest.TestCase):
-    """agent-harness#1718: document the Gemini worker (3.8 Flash) vs lite (3.5 Flash) split."""
-
-    def test_gemini_capability_note_explains_worker_and_lite_generation_difference(self):
+    def test_gemini_capability_note_documents_worker_default_and_lite_target(self):
         from phase_loop_runtime.advisor_board.harness_mapping import _GEMINI_MODEL_ID_ALIASES
         from phase_loop_runtime.capability_registry import provider_policy_capabilities
         from phase_loop_runtime.profiles import resolve_model_class
 
-        self.assertEqual(resolve_model_class("gemini", "worker"), "gemini-3.8-flash-high")
+        self.assertEqual(resolve_model_class("gemini", "worker"), "gemini-4-neon-high")
         self.assertEqual(resolve("lite", "gemini").model_id, "gemini-3.5-flash-lite")
         self.assertEqual(
             _GEMINI_MODEL_ID_ALIASES["gemini-3.5-flash-lite"],
             "gemini-3.5-flash-high",
         )
         notes = " ".join(provider_policy_capabilities()["gemini"].notes)
-        self.assertIn("worker class (3.8 Flash)", notes)
-        self.assertIn("lite tier / `gemini-3.5-flash-lite` alias (3.5 Flash)", notes)
-        self.assertIn("different Flash generations", notes)
+        self.assertIn("worker classes default to `gemini-4-neon-high`", notes)
+        self.assertIn("lite tier retains the aspirational `gemini-3.5-flash-lite` id", notes)
 
 
 if __name__ == "__main__":

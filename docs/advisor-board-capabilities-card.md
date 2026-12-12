@@ -90,6 +90,7 @@ actionable message, before any subprocess is spawned. Source of truth:
 
 | Model            | Vendor family | Default lane | Runnable by       | Effort ceiling |
 | ---------------- | ------------- | ------------ | ----------------- | -------------- |
+| `gpt-6.3-astra`  | codex         | `codex`      | codex, opencode   | max            |
 | `gpt-6.2-astra`  | codex         | `codex`      | codex, opencode   | max            |
 | `gpt-6.2-sol`    | codex         | `codex`      | codex, opencode   | max            |
 | `gpt-6-astra`    | codex         | `codex`      | codex, opencode   | max            |
@@ -114,7 +115,7 @@ actionable message, before any subprocess is spawned. Source of truth:
 | `grok-4.6`       | grok          | `grok`       | grok              | max            |
 | `grok-4.5`       | grok          | `grok`       | grok              | max            |
 
-`gpt-6.2-astra` (GPT-6.2 Astra) is the OpenAI default seat on every shipped board and the codex heavy model. `gpt-6-astra`, the prior default, stays registered and answers to the `sol` alias, so explicit boards and user configs that name it keep working. `gpt-6.2-sol` (GPT-6.2 Sol) is an explicit seat, not a board default: it answers to the `sol` alias and is the codex regular tier, and therefore the codex implementer model (execute/repair at medium). The `opencode` pairs for both 6.2 ids are registered by vendor family; opencode's catalog does not list them, so they are not launch-verified there.
+`gpt-6.3-astra` (GPT-6.3 Astra) is the OpenAI default seat on every shipped board and the Codex heavy model. Both prior defaults, `gpt-6.2-astra` and `gpt-6-astra`, stay registered and answer to the `sol` alias. `gpt-6.2-sol` (GPT-6.2 Sol) also answers to `sol` as an explicit seat and is the Codex implementer default for execute and repair at medium effort. The OpenCode pairs are registered by vendor family. Launch availability depends on the installed provider catalog.
 
 `gpt-6-sol` is an explicit seat (launch-tested on `codex` only). It answers to the `sol` alias, so it cannot fill a governed review's `grok` seat.
 
@@ -199,7 +200,7 @@ on any host other than Claude Code through the subscription TUI adapter (amended
 direct HTTP call, gateway backing or alternate endpoint; a native fill counts only once its
 verdict is bound.
 
-| host ↓ / seat vendor → | Anthropic (`claude-opus-5-5` / Fable) | OpenAI (`gpt-6.2-astra`) | Google (`gemini-4-neon`) | xAI (`grok-4.7`) |
+| host ↓ / seat vendor → | Anthropic (`claude-opus-5-5` / Fable) | OpenAI (`gpt-6.3-astra`) | Google (`gemini-4-neon`) | xAI (`grok-4.7`) |
 |---|---|---|---|---|
 | Claude Code | native sub-agent (emit → fill → invoke) | `codex` CLI | `agy` CLI | `grok` CLI |
 | `codex` | TUI adapter (self-PTY) | native `codex` subagent | `agy` CLI | `grok` CLI |
@@ -221,14 +222,14 @@ the matrix at load time).
 
 | Preset                  | Purpose               | Seats (model · effort · harness · lens) |
 | ----------------------- | --------------------- | ---------------------------------------- |
-| `default`               | premerge-review       | gpt-6.2-astra · high · codex · red-team ; gemini-4-neon · high · gemini · alternative-approach ; claude-opus-5-5 · high · claude · correctness ; grok-4.7 · high · grok · adversarial |
-| `code-review`           | code-review           | grok-4.7 · high · grok · adversarial ; claude-opus-5-5 · high · claude · correctness ; gpt-6.2-astra · high · codex · red-team ; gemini-4-neon · high · gemini · alternative-approach |
-| `brainstorm`            | brainstorm            | claude-sonnet-5 · medium · claude · adversarial ; gpt-6.2-astra · medium · codex · supportive ; gemini-4-neon · high · gemini · lateral |
-| `doc-edit`              | doc-edit              | claude-sonnet-5 · low · claude · copyedit ; gpt-6.2-astra · low · codex · structure |
-| `legal-review`          | legal-review          | gpt-6.2-astra · high · codex · opposing-counsel ; gemini-4-neon · high · gemini · risk-liability ; claude-opus-5-5 · high · claude · authority-verification |
-| `legal-strategy-review` | legal-strategy-review | gpt-6.2-astra · high · codex · red-team ; gemini-4-neon · high · gemini · alternatives ; claude-opus-5-5 · high · claude · downside-ethics |
-| `legal-brainstorm`      | legal-brainstorm      | claude-sonnet-5 · medium · claude · aggressive ; gpt-6.2-astra · medium · codex · conservative ; gemini-4-neon · high · gemini · creative |
-| `general`               | general               | gpt-6.2-astra · high · codex · adversarial ; gemini-4-neon · high · gemini · alternative ; claude-opus-5-5 · high · claude · completeness |
+| `default`               | premerge-review       | gpt-6.3-astra · high · codex · red-team ; gemini-4-neon · high · gemini · alternative-approach ; claude-opus-5-5 · high · claude · correctness ; grok-4.7 · high · grok · adversarial |
+| `code-review`           | code-review           | grok-4.7 · high · grok · adversarial ; claude-opus-5-5 · high · claude · correctness ; gpt-6.3-astra · high · codex · red-team ; gemini-4-neon · high · gemini · alternative-approach |
+| `brainstorm`            | brainstorm            | claude-sonnet-5 · medium · claude · adversarial ; gpt-6.3-astra · medium · codex · supportive ; gemini-4-neon · high · gemini · lateral |
+| `doc-edit`              | doc-edit              | claude-sonnet-5 · low · claude · copyedit ; gpt-6.3-astra · low · codex · structure |
+| `legal-review`          | legal-review          | gpt-6.3-astra · high · codex · opposing-counsel ; gemini-4-neon · high · gemini · risk-liability ; claude-opus-5-5 · high · claude · authority-verification |
+| `legal-strategy-review` | legal-strategy-review | gpt-6.3-astra · high · codex · red-team ; gemini-4-neon · high · gemini · alternatives ; claude-opus-5-5 · high · claude · downside-ethics |
+| `legal-brainstorm`      | legal-brainstorm      | claude-sonnet-5 · medium · claude · aggressive ; gpt-6.3-astra · medium · codex · conservative ; gemini-4-neon · high · gemini · creative |
+| `general`               | general               | gpt-6.3-astra · high · codex · adversarial ; gemini-4-neon · high · gemini · alternative ; claude-opus-5-5 · high · claude · completeness |
 | `solo`                  | general               | claude-opus-5-5 · high · claude · completeness |
 
 **Catch-alls for unmodeled tasks.** `general` (top-tier cross-vendor panel) and
@@ -262,7 +263,7 @@ The explicit `PANEL_LEGS == (codex, gemini, claude)` and `invoke_panel` API stay
 separately frozen for legacy callers (proven in `tests/test_advisor_board_golden.py`).
 
 The president availability ladder is Fable (the Anthropic seat — Opus 5.5 by default) → Sol → Grok 4.7 → Gemini 4 NEON
-(`Sol` is the GPT seat alias, not the Sol product: `gpt-6.2-astra` by default; `gpt-6.2-sol`, `gpt-6-astra`, `gpt-6.1-sol` and `gpt-5.6-sol` are accepted as explicit ids).
+(`Sol` is the GPT seat alias, not the Sol product: `gpt-6.3-astra` by default; `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6-astra`, `gpt-6.1-sol` and `gpt-5.6-sol` are accepted as explicit ids).
 It advances only on typed unavailability, not on disagreement or a blocking ruling.
 `requires_president` landing policies execute it (`invoke_board(president_invoke=)`)
 and fail the landing closed without a ruling. The ladder runs through the president's
@@ -496,7 +497,7 @@ purpose = "code-review"
 research_enabled = true                 # optional; default false, exact PMCP profile
 
   [[boards.seats]]
-  model = "gpt-6.2-astra"                # must be a registered model…
+  model = "gpt-6.3-astra"                # must be a registered model…
   effort = "high"                    # …at/under its effort ceiling…
   harness = "codex"                  # …on a compatible lane (else config-time reject)
 
@@ -547,7 +548,7 @@ a two-same-vendor board is not collapsed.
 
    - **One intentional result-shape enrichment:** `invoke_board` populates
      `PanelLegResult.seat_key` with a richer per-seat label (e.g.
-     `codex:gpt-6.2-astra:high:red-team`) instead of the bare leg (`codex`). `.leg` is preserved, so
+     `codex:gpt-6.3-astra:high:red-team`) instead of the bare leg (`codex`). `.leg` is preserved, so
      any caller keying on `.leg` / `.status` / `.usable` is unaffected; this only
      *adds* the ability to tell two same-vendor seats apart. This is the sole
      contract-sanctioned delta (ABDRESOLVE finding 4), asserted explicitly in the

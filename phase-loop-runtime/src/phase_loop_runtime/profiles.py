@@ -26,9 +26,9 @@ if TYPE_CHECKING:
     from .governed_premerge import EscalationDecision
 
 
-# codex heavy (roadmap/plan/review) model: GPT-6.2 Astra (owner decision D1, 2026-11-19).
-# The prior default gpt-6-astra stays registered as an explicit seat.
-OPENAI_HEAVY_MODEL = "gpt-6.2-astra"
+# codex heavy (roadmap/plan/review) model: GPT-6.3 Astra (owner directive, 2026-12-11).
+# The prior defaults gpt-6.2-astra and gpt-6-astra stay registered as explicit seats.
+OPENAI_HEAVY_MODEL = "gpt-6.3-astra"
 # codex regular (implementer) model — hoisted here so EXECUTOR_MODEL_OVERRIDES below
 # can reference it. Equals CODEX_REGULAR_MODEL in the tier matrix (single source).
 # 0.7.27 implementer roster (maintainer, 2026-10-14): Sol 6.1 at medium.
@@ -89,7 +89,7 @@ EXECUTOR_MODEL_OVERRIDES = {
     },
     # codex is the fleet's DEFAULT execute executor. Give it an explicit executor-
     # default map mirroring claude's (CR round 3): planning/review → heavy (ultra-
-    # else-heavy == gpt-6.2-astra), implementation → the regular model (gpt-6.2-sol).
+    # else-heavy == gpt-6.3-astra), implementation → the regular model (gpt-6.2-sol).
     # These constants ARE the tier matrix's codex source (CODEX_HEAVY/REGULAR), so this
     # AGREES with resolve() — previously codex fell through to DEFAULT_PROFILES (heavy)
     # and the DELEGATED-CHILD / HARNESS-LANE seams launched implementation on sol.
@@ -176,16 +176,8 @@ CLAUDE_IMPLEMENTER_MODEL = CLAUDE_REGULAR_MODEL
 OPENAI_WORKER_MODEL = "gpt-5.6-luna"
 # OPENCODE_OPENAI_IMPLEMENTER_MODEL is hoisted near OPENCODE_OPENAI_HEAVY_MODEL (top).
 OPENCODE_OPENAI_WORKER_MODEL = "openai/gpt-5.6-luna"
-# Gemini authoring/review uses the base heavy `gemini-4-neon` id. Implementation uses the
-# same base id on both class and executor paths; the adapter appends
-# the policy-normalized effort. Worker (lite) uses the canonical agy 3.8 Flash id at
-# high (maintainer, 2026-10-14; it was 3.5 Flash high): `agy models` exposes NO
-# flash-lite, so the matrix's gemini-3.5-flash-lite lite cell is ASPIRATIONAL (target,
-# not live) — the live worker runs real 3.8 Flash, named in the deferral below (a real
-# version/family gap, like grok-4.3, NOT representational). The worker class (3.8 Flash)
-# and the lite tier / `gemini-3.5-flash-lite` alias (`advisor_board/harness_mapping.py`,
-# which still renders 3.5 Flash high) intentionally point at different Flash generations.
-GEMINI_WORKER_MODEL = "gemini-3.8-flash-high"
+# The worker fallback uses the canonical agy id with high effort embedded.
+GEMINI_WORKER_MODEL = "gemini-4-neon-high"
 
 # CLASS_MODEL_OVERRIDES + resolve_model_class are defined BELOW the tier matrix
 # (see "class↔tier bridge"), so the claude/codex class mappings can DERIVE from
@@ -399,17 +391,15 @@ def supervise_selection(vendor: str = "claude") -> TierResolution:
 #     the normalized effort to emit agy's canonical id. The planning/review path (planner/reviewer class
 #     and roadmap/plan/review actions) stores GEMINI_HEAVY_MODEL, the heavy tier cell, so it
 #     agrees with resolve("heavy"). One thing remains: LITE is ASPIRATIONAL — `agy models` exposes NO flash-lite, so
-#     the matrix's gemini-3.5-flash-lite lite cell is a TARGET, not live; the live worker
-#     runs the real agy 3.8 Flash (gemini-3.8-flash-high). This is a genuine
-#     version/family divergence (like grok-4.3), NOT representational — repin the lite cell
-#     when agy ships a flash-lite id.
+#     the matrix retains gemini-3.5-flash-lite as its target and the worker class uses
+#     GEMINI_WORKER_MODEL (Neon High). Repin the lite cell when agy ships a flash-lite id.
 #   • grok class path AND grok executor path — GROK_DEFAULT_MODEL (grok-4.7) for every
 #     class/action by grok's documented SINGLE-MODEL design; the per-tier matrix ids
 #     (grok-4.3/grok-build-0.1, all volatile) are the taxonomy target, not yet live.
 #   • opencode — NO LONGER a bypass: its class AND executor paths now AGREE (both use
 #     the provider-qualified `openai/gpt-5.6-{sol,terra,luna}` at heavy/regular/lite;
 #     execute/repair → terra, planning/review → sol; CR round-4 fix). opencode heavy is
-#     NOT the codex heavy model (gpt-6.2-astra) — see the OPENCODE_OPENAI_HEAVY_MODEL note at the top. It is not DERIVED
+#     NOT the codex heavy model (gpt-6.3-astra) — see the OPENCODE_OPENAI_HEAVY_MODEL note at the top. It is not DERIVED
 #     from TIER_MODELS only because opencode is not a tier-matrix vendor (its ids carry
 #     the `openai/` transport prefix); the mapping is hand-maintained but tier-consistent.
 #   • pi class path AND pi executor path — both the `auto` router alias (pi has no
@@ -425,12 +415,12 @@ def supervise_selection(vendor: str = "claude") -> TierResolution:
 #     production default; stamping it is tracked as agent-harness#307.
 #   • MAINTENANCE seam (CR round-5 finding 1) — `maintain-skills` runs via
 #     maintenance.py:run_maintenance, which calls resolve_profile("skill-maintenance")
-#     → DEFAULT_PROFILES = (gpt-6.2-astra, high) → build_codex_command, bypassing BOTH the
+#     → DEFAULT_PROFILES = (gpt-6.3-astra, high) → build_codex_command, bypassing BOTH the
 #     class path and the executor path (no resolve_profile_for_executor, no policy layer).
 #     It hardwires codex on the HEAVY model. ACCEPTED: maintain-skills is not execute/repair,
 #     ROLE_TIERS defines no tier for it, and it is seam-consistent (fixed codex). Latent
 #     note: resolve_profile_for_executor("maintain-skills", executor≠codex) would return
-#     gpt-6.2-astra via DEFAULT_PROFILES — unreachable today (maintain-skills is codex-fixed)
+#     gpt-6.3-astra via DEFAULT_PROFILES — unreachable today (maintain-skills is codex-fixed)
 #     but live code.
 #   • claude CHANNEL route (CR round-5 finding 3) — the PRODUCTION-DEFAULT interactive route
 #     (`claude-channel send`) binds NO `--model` (the print/agent_view routes DO). A send into
@@ -462,7 +452,7 @@ def supervise_selection(vendor: str = "claude") -> TierResolution:
 # implementation on grok-4.7 (its HEAVY cell) — NAMED above; the taxonomy's grok-4.3 regular
 # target is not yet live. There are TWO named model disagreements (grok single-model; gemini
 # LITE aspirational — agy exposes no flash-lite), not one. Panel/advisor legs
-# (panel_invoker.DEFAULT_LEG_MODELS = claude-opus-5-5 / gpt-6.2-astra / gemini-4-neon-high / grok-4.7) are a SEPARATE
+# (panel_invoker.DEFAULT_LEG_MODELS = claude-opus-5-5 / gpt-6.3-astra / gemini-4-neon-high / grok-4.7) are a SEPARATE
 # model-bearing surface (review-only), NOT a phase-executor resolution seam — their defaults
 # are the ultra-else-heavy reviewer set, tier-correct and not a routing bypass.
 # Effort is bound by shipped action policy and recorded at requested, policy,

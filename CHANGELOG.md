@@ -6,6 +6,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+- Default OpenAI heavy, planner, reviewer and board seats to `gpt-6.3-astra`.
+  Codex implementation continues to use `gpt-6.2-sol`, and explicit
+  `gpt-6.2-astra` seats remain supported (Consiliency/agent-harness#2658).
+  The shared model registry changes the agy validator source-closure test pin.
+  The validator verdict vector, agy profile, and seat QCI retain their existing
+  identities, so current qualification records and receipts remain valid.
+
 - The per-seat resource caps notice names missing delegated cgroup controllers
   and points operators to the user manager's `Delegate=` setting in a
   `user@.service` drop-in (agent-harness#2647).
@@ -15,6 +22,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 - Owned seat launches share typed preflight outcomes while measuring identity on
   each launch. Registered jails retain their boundary passes and can be warmed
   with `phase-loop seat-sandbox qualify` (Consiliency/agent-harness#2622).
+
+### Fixed
+
+- Default Gemini worker execution to Neon High (`gemini-4-neon-high`).
+  Explicit model selections retain their existing precedence
+  (Consiliency/agent-harness#2630).
 
 ## [0.7.62] - 2026-12-11
 
