@@ -32,9 +32,11 @@ parts:
 from __future__ import annotations
 
 import ast
+from collections.abc import Sequence
 import os
 import re
 from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 
@@ -722,7 +724,7 @@ def _getattr_verdict(call: ast.Call, module: str) -> str:
     return "unresolved" if name.value.startswith("__") else "ok"
 
 
-def _needs_a_decision(programs: list[object]) -> bool:
+def _needs_a_decision(programs: Sequence[object]) -> bool:
     return any(_one_needs_a_decision(p) for p in programs)
 
 
@@ -741,13 +743,20 @@ def _function_source(module: str, qualname: str) -> str:
     raise AssertionError(f"{module}:{qualname} not found")
 
 
-def test_no_launch_function_is_imported_by_name():
-    _, hidden = _launch_sites()
+@pytest.fixture(scope="module")
+def package_launch_sites():
+    """Share only the read-only package scan. Mutant trees and controls scan independently."""
+    sites, hidden = _launch_sites()
+    return MappingProxyType({key: tuple(programs) for key, programs in sites.items()}), tuple(hidden)
+
+
+def test_no_launch_function_is_imported_by_name(package_launch_sites):
+    _, hidden = package_launch_sites
     assert not hidden, f"import the module and call it by attribute instead: {hidden}"
 
 
-def test_every_launch_that_may_start_an_agent_cli_has_a_stated_decision():
-    sites, _ = _launch_sites()
+def test_every_launch_that_may_start_an_agent_cli_has_a_stated_decision(package_launch_sites):
+    sites, _ = package_launch_sites
     undecided = sorted(key for key, programs in sites.items()
                        if _needs_a_decision(programs) and key not in INVENTORY)
     assert not undecided, (
@@ -755,16 +764,16 @@ def test_every_launch_that_may_start_an_agent_cli_has_a_stated_decision():
         f"sandbox_policy.child_scratch_env, a named exception, or not an agent CLI: {undecided}")
 
 
-def test_each_listed_function_holds_exactly_its_counted_launches():
-    sites, _ = _launch_sites()
+def test_each_listed_function_holds_exactly_its_counted_launches(package_launch_sites):
+    sites, _ = package_launch_sites
     wrong = {key: n for key in INVENTORY
              if key in sites
              and (n := sum(map(_one_needs_a_decision, sites[key]))) != LAUNCH_COUNTS.get(key, 1)}
     assert not wrong, f"launch count changed in a listed function -- re-review it: {wrong}"
 
 
-def test_the_inventory_has_no_stale_entries():
-    sites, _ = _launch_sites()
+def test_the_inventory_has_no_stale_entries(package_launch_sites):
+    sites, _ = package_launch_sites
     stale = sorted(key for key in INVENTORY if key not in sites)
     assert not stale, f"INVENTORY lists launch sites that no longer exist: {stale}"
 
@@ -1010,8 +1019,8 @@ def test_a_bounded_leg_is_launched_with_a_private_tmp(tmp_path, monkeypatch):
     assert seen["decision"] == sandbox_policy.CHILD_SCRATCH_PRIVATE_TMP
 
 
-def test_seat_memory_observation_adds_no_launch_boundary():
-    sites, _ = _launch_sites()
+def test_seat_memory_observation_adds_no_launch_boundary(package_launch_sites):
+    sites, _ = package_launch_sites
     assert {name for module, name in sites if module == "seat_resource_caps.py"} == {
         "capped_popen", "_systemctl",
     }

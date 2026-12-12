@@ -84,6 +84,42 @@ def test_select_parses_each_candidate_once_for_multiple_changes(lc, pkg, monkeyp
     assert not calls
 
 
+def test_launch_inventories_follow_runtime_sources(lc, pkg):
+    scratch = "tests/test_agent_cli_scratch_inventory_1147.py"
+    references = "tests/test_seat_reference_inventory.py"
+    (pkg / scratch).write_text("")
+    (pkg / references).write_text("from phase_loop_runtime.pkg import a\n")
+    src = "phase-loop-runtime/src/"
+    for path in ("phase_loop_runtime/removed.py", "phase_loop_runtime/pkg/__init__.py"):
+        tests, _ = lc.select(pkg, [src + path])
+        assert {scratch, references} <= set(tests)
+    tests, reasons = lc.select(pkg, [src + "phase_loop_runtime/pkg/a.py"] * 2)
+    assert tests == sorted([scratch, references, "tests/test_uses_a.py", "tests/test_uses_a_leaf.py"])
+    assert "3 test file(s) importing 2 changed module(s)" in reasons
+    assert any("launch inventor" in reason for reason in reasons)
+    assert lc.select(pkg, [src + "phase_loop_runtime_x/a.py", src + "phase_loop_runtime/a.json"])[0] == []
+    (pkg / scratch).unlink()
+    assert lc.select(pkg, [src + "phase_loop_runtime/removed.py"])[0] == [references]
+
+
+@pytest.mark.parametrize(("path", "marker", "audit"), [
+    ("_scratch_audit_hook.py", "_scratch_audit_hook", "test_agent_cli_scratch_inventory_1147.py"),
+    ("launch_audit_hook.py", "launch_audit_hook", "test_seat_reference_inventory.py"),
+    ("data/seat_launch_references.json", "seat_launch_references.json", "test_seat_reference_inventory.py"),
+])
+def test_launch_inventory_inputs_select_consumers_without_import_parses(lc, pkg, monkeypatch, path, marker, audit):
+    monkeypatch.setattr(lc, "imported_modules", lambda _: pytest.fail("unexpected import parse"))
+    tests = pkg / "tests"
+    (tests / audit).write_text("")
+    (tests / "test_consumer.py").write_text(repr(marker))
+    (tests / "test_unrelated.py").write_text(repr("other_" + marker + "_extra"))
+    changed = "phase-loop-runtime/tests/" + path
+    assert lc.select(pkg, [changed, changed])[0] == sorted(["tests/" + audit, "tests/test_consumer.py"])
+    assert lc.select(pkg, [changed + ".bak"])[0] == []
+    (tests / audit).unlink()
+    assert lc.select(pkg, [changed])[0] == ["tests/test_consumer.py"]
+
+
 def test_order_audit_tracks_proof_inputs(lc, pkg):
     from phase_loop_runtime import claude_seat_transport as ct
 
