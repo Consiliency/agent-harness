@@ -2720,15 +2720,18 @@ The PR check reads the merge commit's first parent and verifies that every
 base fragment appears byte for byte exactly once under its mapped heading.
 Review the prepared cut and keep the previous releases intact.
 
-After merge, record and check out the exact commit you intend to tag in a clean
-checkout. Run the check on that commit immediately before creating the tag.
+Explain any failed tag and forward release under `### Release preparation`.
+Tag the merged release-prep commit itself, or its reviewed correction commit.
+Record that SHA and check it out in a clean checkout. Changes merged later
+belong to the next release. Run the check on that SHA immediately before tagging.
 
 ```sh
 python scripts/assemble_changelog.py --check --require-empty
 ```
 
 If a fragment lands before the prep merges, reprepare from current `main` and
-repeat review. If prep has already merged, start a corrective release-prep PR
+repeat review. If the merged prep commit itself still contains fragments,
+reverting prep would violate the history check. Start a corrective release-prep PR
 from current `main` and run `python scripts/assemble_changelog.py --extend "$version"`.
 This inserts all remaining fragments into the existing topmost release. Both
 the assembler and the PR check require the canonical repository as `origin` to

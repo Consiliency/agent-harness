@@ -15,6 +15,11 @@ Each entry belongs in a regular file directly in this directory. Keep entries
 heading-free and give each fragment distinct text. Ordinary PRs can edit or
 remove a pending fragment, including when reverting a change.
 
+Leave the changelog header and published release history unchanged, including
+whitespace and links. Use a pending fragment to correct a published entry.
+Place notes explaining a forward release after a failed tag under
+`### Release preparation`. Text before the first group heading fails the check.
+
 Run `python scripts/assemble_changelog.py --check` to validate the fragments.
 Release preparers follow the
 [release handoff](../docs/releases/outside-agent-release-handoff.md#release-step--assemble-the-changelog-and-verify-the-tag-candidate).

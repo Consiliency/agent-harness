@@ -47,7 +47,7 @@ def _repo(root, fragments=None, *, pending=b"", version="1.0.0"):
 def _run(root, *args):
     return subprocess.run(
         [sys.executable, str(SCRIPT), "--root", str(root), *args],
-        capture_output=True, check=False,
+        capture_output=True, check=False, timeout=15,
     )
 
 
@@ -70,7 +70,7 @@ def _git(root, *args):
             **os.environ, "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
             "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.invalid",
         },
-        text=True,
+        text=True, timeout=15,
     ).strip()
 
 
@@ -221,6 +221,8 @@ def test_atomic_replace_failure_preserves_inputs(tmp_path, monkeypatch, capsys):
         raise OSError("simulated replace failure")
 
     monkeypatch.setattr(os, "replace", fail_replace)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
     assert runpy.run_path(str(SCRIPT))["main"](["--root", str(root), *CUT]) == 1
     assert "simulated replace failure" in capsys.readouterr().err
     assert (root / "CHANGELOG.md").read_bytes() == HEADER + HISTORY
@@ -297,6 +299,55 @@ def test_release_prep_refuses_partial_or_unrelated_edits(tmp_path, change, error
     else:
         _merge(root)
     _fails(root, "--check-pr", error=error)
+
+
+@pytest.mark.parametrize("before_heading", [True, False])
+def test_forward_release_note_placement(tmp_path, before_heading):
+    root = _repo(tmp_path, version="0.9.0")
+    _start_pr(root)
+    _version(root, "1.0.0")
+    note = b"> Note: forward release after a failed tag.\n\n"
+    heading = b"### Release preparation\n\n"
+    body = note + heading if before_heading else heading + note
+    (root / "CHANGELOG.md").write_bytes(HEADER + RELEASE + body + HISTORY)
+    _merge(root)
+    if before_heading:
+        _fails(root, "--check-pr", error="### Release preparation")
+    else:
+        _ok(root, "--check-pr")
+
+
+def test_tag_candidate_rejects_pending_entries_and_wrong_version(tmp_path):
+    root = _repo(tmp_path, pending=b"- Pending.\n")
+    _fails(root, "--check", "--require-empty", error="[Unreleased]")
+    (root / "CHANGELOG.md").write_bytes(HEADER + HISTORY)
+    _fails(root, "--check", "--require-empty", error="package version")
+
+
+def test_version_bump_requires_changelog_update(tmp_path):
+    root = _repo(tmp_path, version="0.9.0")
+    _start_pr(root)
+    _version(root, "1.0.0")
+    _merge(root)
+    _fails(root, "--check-pr", error="package version")
+
+
+def test_fragment_removal_failure_reports_partial_write(tmp_path, monkeypatch, capsys):
+    root = _repo(tmp_path, {"1.added.md": b"- Entry.\n"})
+    unlink = Path.unlink
+
+    def fail_fragment(path, *args, **kwargs):
+        if path.name == "1.added.md":
+            raise OSError("simulated cleanup failure")
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_fragment)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    assert runpy.run_path(str(SCRIPT))["main"](["--root", str(root), *CUT]) == 1
+    assert "Restore the changelog and consumed fragments" in capsys.readouterr().err
+    assert RELEASE in (root / "CHANGELOG.md").read_bytes()
+    assert (root / "changelog.d/1.added.md").exists()
 
 
 def test_release_prep_accepts_legacy_and_editorial_sections(tmp_path):

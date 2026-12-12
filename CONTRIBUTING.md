@@ -91,7 +91,9 @@ Leave whole-suite checks to hosted CI (see `AGENTS.md`).
   the golden in the same pull request.
 - Add a [changelog fragment](changelog.d/README.md) for user-visible behaviour.
   Ordinary pull requests can revise or remove pending fragments. Release
-  preparation owns edits to `CHANGELOG.md`.
+  preparation owns edits to `CHANGELOG.md`. Preserve its header and released
+  history byte for byte. Record corrections in a new fragment. Place any
+  forward-release explanation under `### Release preparation`.
 - Reference issues and pull requests as `agent-harness#123`, never as a bare `#123`
   (see [`AGENTS.md`](AGENTS.md)).
 - Larger changes are reviewed by a cross-vendor advisor board

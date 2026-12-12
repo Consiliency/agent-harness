@@ -229,7 +229,7 @@ def _check_release_content(body: bytes, pending: bytes, fragments) -> None:
                 raise FragmentError(f"{CHANGELOG}: legacy editorial text changed")
             continue
         if heading == b"" and text.strip():
-            raise FragmentError(f"{CHANGELOG}: classify legacy bullets under a release heading")
+            raise FragmentError(f"{CHANGELOG}: classify legacy bullets under a release heading and place forward-release notes under ### Release preparation")
         for start, end in sorted(spans.get(heading, ()), reverse=True):
             text = text[:start] + text[end:]
         migration.update(_legacy_bullets(text))
@@ -283,7 +283,9 @@ def _check_pr(root: Path) -> None:
     if before_header != header:
         raise FragmentError(f"{CHANGELOG}: release preparation must preserve the header")
     if pending.strip():
-        raise FragmentError(f"{CHANGELOG}: [Unreleased] must be empty after release preparation")
+        raise FragmentError(f"{CHANGELOG}: [Unreleased] must be empty. Add a changelog.d fragment instead.")
+    if base_version == version and history != before_history and (not consumed or remaining):
+        raise FragmentError(f"{CHANGELOG}: preserve released history byte for byte. Add a changelog.d fragment instead.")
     if remaining:
         raise FragmentError(f"{CHANGELOG}: release preparation leaves {len(remaining)} fragment(s), possibly late arrivals")
 
