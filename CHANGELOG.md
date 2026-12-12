@@ -6,13 +6,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
-- Phase planners for Claude, Codex, Gemini and OpenCode now default to the
-  runner-selected roadmap. Explicit advisory drafts stay available for review
-  with execution blocked.
-
-- Claude interactive execution now derives an omitted plan version from the
-  selected roadmap and stops if it cannot identify a single version.
-
+- While offline Pi plan publication is pending, `phase-loop status` exits 2
+  with inspection guidance. JSON callers receive `pi_plan_publication_pending`
+  and no provisional phase status (Consiliency/agent-harness#2700).
 - Thin OpenShell Pi OAuth lanes report upstream usage limits as a typed quota
   refusal, with a bounded retry delay when supplied by the provider. Pi handles
   ordinary rate limits unless the provider requests a wait longer than 60
@@ -35,11 +31,21 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Changed
 
+- Phase planners for Claude, Codex, Gemini and OpenCode now default to the
+  runner-selected roadmap. Explicit advisory drafts stay available for review
+  with execution blocked.
+
+- Claude interactive execution now derives an omitted plan version from the
+  selected roadmap and stops if it cannot identify a single version.
+
 - Owned seat launches share typed preflight outcomes while measuring identity on
   each launch. Registered jails retain their boundary passes and can be warmed
   with `phase-loop seat-sandbox qualify` (Consiliency/agent-harness#2622).
 
 ### Fixed
+
+- Hosted CI installs sandbox prerequisites from Ubuntu archives so third-party
+  apt outages no longer interrupt setup (Consiliency/agent-harness#2672).
 
 - Default Gemini worker execution to Neon High (`gemini-4-neon-high`).
   Explicit model selections retain their existing precedence
