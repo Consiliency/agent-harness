@@ -6,6 +6,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+## [0.7.63] - 2026-12-12
+
 - Thin OpenShell Pi OAuth lanes report upstream usage limits as a typed quota
   refusal, with a bounded retry delay when supplied by the provider. Pi handles
   ordinary rate limits unless the provider requests a wait longer than 60
@@ -24,7 +26,7 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 - The per-seat resource caps notice names missing delegated cgroup controllers
   and points operators to the user manager's `Delegate=` setting in a
-  `user@.service` drop-in (agent-harness#2647).
+  `user@.service` drop-in (Consiliency/agent-harness#2647).
 
 ### Changed
 

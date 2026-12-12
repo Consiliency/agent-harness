@@ -18,6 +18,37 @@ publication. The qualification host installs the released
 `phase-loop-runtime[agy-watch]`, since the job signs its App token with the extra's
 `cryptography`.
 
+## 0.7.63 release preparation
+
+Expected unpublished artifacts are `phase_loop_runtime-0.7.63-py3-none-any.whl`
+and `phase_loop_runtime-0.7.63.tar.gz`. The runtime requires Python 3.12 or newer.
+The lockfile change is the package version line.
+
+- Consiliency/agent-harness#2658 defaults OpenAI heavy, planner, reviewer and board seats to `gpt-6.3-astra`.
+- Consiliency/agent-harness#2622 shares typed preflight outcomes across owned seat launches.
+- Consiliency/agent-harness#2630 defaults Gemini worker execution to Neon High.
+- Consiliency/agent-harness#2666 reports Pi OAuth usage limits as typed quota refusals.
+- Consiliency/agent-harness#2656 verifies active frozen-input seals against live files.
+- Consiliency/agent-harness#2647 names missing delegated cgroup controllers in the resource caps notice.
+
+The qualification-input comparison uses the bumped release-prep commit and
+the `v0.7.62` tag. Nine of 11 `JAIL_PROFILE_SOURCES` are byte-identical.
+`seat_jail.py` and `seat_resource_caps.py` changed. All eight production jail
+profile digests (four seats on x86_64 and aarch64) remain identical.
+
+Claude's `sdk_proof_bindings` has 104 of 109 identical bindings. The changed
+whole-file inputs are `seat_resource_caps.py`,
+`tests/test_seats_claude_transport.py` and `phase-loop-runtime/uv.lock`
+(package version line). The changed regions in `panel_invoker.py` are
+`_run_leg_with_liveness` and `launch_provider`. Claude SDK admission requires
+a fresh boundary proof.
+
+The `gpt-6.3-astra` default changes `_MODEL_DEFS` in
+`advisor_board/registries.py`, the sole changed binding in the 150-binding
+`agy_validator_v1` source closure. Its test pin reflects the new closure.
+The computed verdict vector, agy profile and seat QCI retain their identities,
+so existing agy qualification records and receipts remain valid.
+
 ## 0.7.62 release preparation
 
 Expected unpublished artifacts are `phase_loop_runtime-0.7.62-py3-none-any.whl`
