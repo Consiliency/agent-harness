@@ -2085,13 +2085,17 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
             source = repo / source
         destination = Path(args.destination).expanduser() if args.destination else None
         mode = "copy" if bool(args.copy) else "symlink"
-        actions = install_skills(
-            harness=args.harness,
-            source=source,
-            destination=destination,
-            mode=mode,
-            apply=bool(args.apply),
-        )
+        try:
+            actions = install_skills(
+                harness=args.harness,
+                source=source,
+                destination=destination,
+                mode=mode,
+                apply=bool(args.apply),
+            )
+        except ValueError as exc:
+            print(f"phase-loop install: {exc}", file=sys.stderr)
+            return 2
         if as_json:
             print(actions_to_json(actions))
         else:
