@@ -6,6 +6,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+- The public installer now uses the CLI in uv's tool directory for skill
+  updates and warns if your shell would select a different copy
+  (Consiliency/agent-harness#2696).
+
 - Thin OpenShell Pi OAuth lanes report upstream usage limits as a typed quota
   refusal, with a bounded retry delay when supplied by the provider. Pi handles
   ordinary rate limits unless the provider requests a wait longer than 60
