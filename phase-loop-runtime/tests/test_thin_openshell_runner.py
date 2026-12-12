@@ -388,12 +388,28 @@ def test_uncertain_create_fails_closed_and_sweeps_late_sandbox(lane, monkeypatch
     assert json.loads((lane.root / "objects.json").read_text()) == {}
 
 
-def test_exit_failure_after_exec_cannot_fall_back(lane, monkeypatch):
+@pytest.mark.parametrize(("category", "retry"), [("exit", None), ("quota", 17)])
+def test_relay_failure_after_exec_cannot_fall_back(lane, monkeypatch, category, retry):
     monkeypatch.setenv("FAKE_SCENARIO", "exit-124")
+    original_run = thin.thin_pi_oauth.run
+
+    def run(*args, **kwargs):
+        try:
+            original_run(*args, **kwargs)
+        except thin.thin_pi_oauth.RelayFailure as error:
+            assert error.category == "exit"
+            raise thin.thin_pi_oauth.RelayFailure(category, retry) from error
+
+    monkeypatch.setattr(thin.thin_pi_oauth, "run", run)
     result = lane.launch()
     assert result.returncode == 1
     assert not result.timed_out
-    assert result.output == "OpenShell Pi OAuth relay failed (exit)"
+    assert result.failure_category == category
+    assert result.retry_after_seconds == retry
+    expected = f"OpenShell Pi OAuth relay failed ({category})"
+    if retry is not None:
+        expected += f". Upstream retry-after is {retry} seconds"
+    assert result.output == expected
     assert not lane.local_calls
     assert [call["args"][0] for call in lane.calls()] == ["list", "create", "upload", "upload", "exec", "delete"]
 

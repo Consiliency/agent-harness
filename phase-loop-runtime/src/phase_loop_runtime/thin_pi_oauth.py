@@ -26,13 +26,18 @@ _GUEST_AGENT = "/tmp/phase-loop-pi/agent"
 _LINK_PORT = 19581
 _PROXY_PORT = 19582
 _CALLER_REPLY_TIMEOUT_MS = 12_000
-_FAILURE_CATEGORIES = {b"auth", b"route", b"link", b"exit", b"refused"}
+_FAILURE_CATEGORIES = {b"auth", b"route", b"link", b"exit", b"refused", b"quota"}
+_MAX_RETRY_AFTER_SECONDS = 86400
 
 
 class RelayFailure(ValueError):
-    def __init__(self, category: str):
+    def __init__(self, category: str, retry_after_seconds: int | None = None):
         self.category = category
-        super().__init__(f"OpenShell Pi OAuth relay failed ({category})")
+        self.retry_after_seconds = retry_after_seconds
+        message = f"OpenShell Pi OAuth relay failed ({category})"
+        if retry_after_seconds is not None:
+            message += f". Upstream retry-after is {retry_after_seconds} seconds"
+        super().__init__(message)
 
 
 class ToolkitRefused(ValueError):
@@ -130,10 +135,17 @@ def _run_caller(caller, forward, guest, deadline: float, check_cancel) -> None:
             if status is not None and caller.stdout.fileno() not in watch.get_map():
                 if status == 0:
                     return
-                prefix, _, category = bytes(output).rstrip(b"\n").partition(b":")
+                prefix, _, payload = bytes(output).rstrip(b"\n").partition(b":")
+                category, separator, retry = payload.partition(b":")
+                retry_after_seconds = None
                 if prefix != b"PI_OAUTH_ERROR" or category not in _FAILURE_CATEGORIES:
                     category = b"refused"
-                raise RelayFailure(category.decode("ascii"))
+                elif category == b"quota" and re.fullmatch(rb"[0-9]{1,5}", retry):
+                    if int(retry) <= _MAX_RETRY_AFTER_SECONDS:
+                        retry_after_seconds = int(retry)
+                elif separator and category != b"quota":
+                    category = b"refused"
+                raise RelayFailure(category.decode("ascii"), retry_after_seconds)
             if forward.poll() is not None:
                 raise RelayFailure("link")
 
