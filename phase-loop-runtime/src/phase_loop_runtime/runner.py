@@ -19,7 +19,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, NamedTuple, Sequence
 
 if TYPE_CHECKING:
-    from .thin_openshell_runner import OfflinePiPlanTarget
+    from .thin_openshell_runner import OfflinePiPlanTarget, PiPlanRun
 
 _MAX_JSON_DEPTH = 128
 
@@ -174,6 +174,7 @@ from .discovery import (
     verification_commands_from_plan,
 )
 from .dispatch_lock import DispatchLock, DispatchLockContention
+from .pi_plan_publication import require_settled
 from .events import append_event, append_payload, event_path, read_events
 from .fleet_metrics import record_phase_fleet_metrics
 from .evidence_audit import run_tier3_runner_audit
@@ -1915,6 +1916,9 @@ def run_loop(
             ),
         )
     with dispatch_lock_context, loop_context:
+        # Admission above predates the lock. Another writer may have exited in between.
+        require_settled(repo, roadmap)
+
         def _run_deferred_phase_closeout(
             phase_alias: str,
             closeout_snapshot: StateSnapshot,
@@ -4574,7 +4578,11 @@ def run_loop(
                 if phase:
                     return _DispatchOutcome("break", None)
                 return _DispatchOutcome("break", None)
-            post_snapshot = reconcile(repo, roadmap)
+            if pi_plan is not None and pi_plan.publication is not None:
+                # The first write-capable manifest import must follow the bound closeout.
+                post_snapshot = reconcile(repo, roadmap, read_only=True, _publication=pi_plan.publication)
+            else:
+                post_snapshot = reconcile(repo, roadmap)
             post_launch = post_snapshot.phases.get(alias)
             status_after_launch = (
                 post_launch
@@ -5453,18 +5461,18 @@ def run_loop(
             if pi_plan is not None and not dry_run:
                 accepted = status_after_launch == "planned"
                 if accepted:
+                    if executor_closeout_event is None or executor_closeout_event.status != "planned":
+                        raise ValueError("offline Pi planning requires a planned executor closeout")
                     pi_plan.evidence["verdict"] = "passed"
                 launch_metadata["terminal_summary"] = _persist_pi_plan_acceptance(
                     artifacts, launch_metadata["terminal_summary"], pi_plan.evidence,
                 )
                 if accepted:
+                    _commit_pi_plan_closeout(repo, pi_plan, executor_closeout_event)
                     set_phase_status(
                         repo, roadmap, alias, classifications, "planned", reason="launch_result_reduction",
                         trigger=launch_action, selection=selection, action=action,
                     )
-                    append_event(repo, executor_closeout_event)
-                    # A later bookkeeping failure cannot retract this durable closeout.
-                    pi_plan.committed = True
             event = LoopEvent(
                 timestamp=utc_now(),
                 repo=str(repo),
@@ -6253,20 +6261,9 @@ def run_loop(
                         final_outcome = _finalize_phase_launch(
                             prep, result, validated_plan_closeout=validated_plan_closeout,
                         )
-                    except BaseException:
+                    except BaseException as failure:
                         if pi_plan is not None and not pi_plan.committed:
-                            pi_plan.rollback_publication()
-                            pi_plan.evidence["verdict"] = "refused"
-                            with contextlib.suppress(OSError):
-                                _persist_pi_plan_acceptance(
-                                    prep.artifacts,
-                                    build_terminal_summary(
-                                        terminal_status="blocked", terminal_blocker=None,
-                                        verification_status="blocked",
-                                        next_action="Inspect the offline Pi planning acceptance write failure.",
-                                    ),
-                                    pi_plan.evidence,
-                                )
+                            _recover_pi_plan_acceptance(prep.artifacts, pi_plan, failure)
                         raise
                     scratch_finalized = True
                     return final_outcome
@@ -12986,6 +12983,66 @@ def _launch_failure_metadata(result: LaunchResult, artifacts: dict[str, Path], *
     if task_ledger:
         payload["task_ledger"] = task_ledger
     return payload
+
+
+def _commit_pi_plan_closeout(repo: Path, pi_plan: PiPlanRun, event: LoopEvent) -> None:
+    """Commit before phase bookkeeping. An append can fail after writing the event."""
+    if pi_plan.publication is None:
+        raise ValueError("Missing offline Pi publication before closeout")
+    require_settled(repo, pi_plan.roadmap, owner=pi_plan.publication)
+    binding = {key: pi_plan.evidence[key] for key in ("attempt_id", "plan_sha256")}
+    event = replace(event, metadata={**(event.metadata or {}), "pi_plan_closeout": binding})
+    try:
+        append_event(repo, event)
+        pi_plan.committed = True
+    except BaseException:
+        # Only a readable ledger without this attempt permits rollback.
+        try:
+            pi_plan.committed = any(
+                row.get("action") == "executor.closeout"
+                and row.get("status") == "planned"
+                and row.get("phase") == event.phase
+                and row.get("roadmap") == event.roadmap
+                and (row.get("metadata") or {}).get("pi_plan_closeout") == binding
+                for row in read_events(repo)
+            )
+        except BaseException:
+            pi_plan.evidence["verdict"] = "indeterminate"
+        raise
+    finally:
+        if pi_plan.committed:
+            # If retirement fails, readers can still verify the committed binding.
+            with contextlib.suppress(OSError):
+                pi_plan.retire_publication()
+
+
+def _recover_pi_plan_acceptance(
+    artifacts: dict[str, Path], pi_plan: PiPlanRun, failure: BaseException,
+) -> None:
+    """Keep the original error and preserve a plan whose closeout may have been written."""
+    if pi_plan.evidence["verdict"] != "indeterminate":
+        try:
+            pi_plan.rollback_publication()
+            pi_plan.evidence["verdict"] = "refused"
+        except BaseException:
+            pi_plan.evidence["verdict"] = "indeterminate"
+            failure.add_note("Offline Pi plan rollback could not be confirmed.")
+    try:
+        _persist_pi_plan_acceptance(
+            artifacts,
+            build_terminal_summary(
+                terminal_status="blocked", terminal_blocker=None,
+                verification_status="blocked",
+                next_action=(
+                    "Inspect the offline Pi planning ledger and plan before retrying."
+                    if pi_plan.evidence["verdict"] == "indeterminate"
+                    else "Inspect the offline Pi planning acceptance write failure."
+                ),
+            ),
+            pi_plan.evidence,
+        )
+    except BaseException:
+        failure.add_note("Offline Pi planning recovery receipts could not be confirmed.")
 
 
 def _persist_pi_plan_acceptance(

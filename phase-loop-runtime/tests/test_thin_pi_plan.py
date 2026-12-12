@@ -15,6 +15,7 @@ and invokes the real runner with scripted preflight, gateway and relay replies.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import io
 import json
@@ -32,7 +33,7 @@ import pytest
 from dataclasses import replace
 from unittest.mock import patch
 
-from phase_loop_runtime import panel_invoker, runner, thin_openshell_runner as thin
+from phase_loop_runtime import events, panel_invoker, runner, thin_openshell_runner as thin
 from phase_loop_runtime.discovery import select_roadmap
 from phase_loop_runtime.events import read_events
 from phase_loop_runtime.launcher import AuthPreflightResult
@@ -330,7 +331,11 @@ def assert_accepted(peer, target):
     assert snapshot.phases[ALIAS] == "planned"
     assert snapshot.phases["LATER"] == "unplanned"
     assert (peer.repo / PLAN).read_bytes() == plan_bytes(peer.roadmap)
-    closeouts = [e for e in read_events(peer.repo) if e["action"] == "executor.closeout"]
+    ledger = read_events(peer.repo)
+    assert [e["action"] for e in ledger if e["status"] == "planned"][:2] == [
+        "executor.closeout", "state_transition",
+    ]
+    closeouts = [e for e in ledger if e["action"] == "executor.closeout"]
     assert [e["status"] for e in closeouts] == ["planned"]
     launch, terminal = artifacts(peer)
     evidence = launch["pi_plan_acceptance"]
@@ -355,6 +360,352 @@ def assert_accepted(peer, target):
                for path, content in peer.upload.items() if path != "phase-loop-input-manifest.json")
     assert evidence["input_sha256"] == hashlib.sha256(peer.upload["phase-loop-input-manifest.json"]).hexdigest()
     return evidence
+
+
+@pytest.mark.parametrize("args", [
+    ["status"], ["--json", "status"], ["status", "--json"],
+    ["status", "--json", "--tier-3-history"], ["status", "--json", "--runtime-projection"],
+    ["status", "--json", "--ledger-debug"],
+])
+def test_pending_status_is_read_only(tmp_path, args, capsys):
+    from phase_loop_runtime import cli
+
+    peer, _, _ = setup(tmp_path)
+    repo = peer.repo
+    alias = tmp_path / "linked-checkout"
+    alias.symlink_to(repo, target_is_directory=True)
+    marker = thin.intent_path(repo, peer.roadmap)
+    marker.parent.mkdir(exist_ok=True)
+    marker.write_text("malformed-private-marker")
+    listing = repo / "plans/manifest.json"
+    listing.write_text('{"schema_version":1,"plans":[]}')
+    index = repo / ".git/index"
+    lock = repo / ".git/index.lock"
+    lock.write_bytes(b"held")
+    watched = [index, lock, listing, marker]
+    before = [(p.read_bytes(), p.stat().st_mtime_ns) for p in watched]
+    with patch.multiple(cli, write_state=trapped, write_tui_handoff=trapped):
+        assert cli.main(["--repo", str(alias), "--roadmap", ROADMAP, *args]) == 2
+    out, err = capsys.readouterr()
+    assert "Traceback" not in out + err and "malformed-private-marker" not in out + err
+    assert str(marker) not in out + err and "Unconfirmed offline Pi publication at" not in out + err
+    assert f".phase-loop/{marker.name}" in out and "exclusive dispatch ownership" in out
+    assert [(p.read_bytes(), p.stat().st_mtime_ns) for p in watched] == before
+    assert list(marker.parent.iterdir()) == [marker]
+    if "--json" in args:
+        payload = json.loads(out)
+        assert payload["roadmap"] == ROADMAP
+        assert payload["phases"] == {} and "current_phase" not in payload
+        assert payload["human_required"] is False and payload["runnable"] is False
+        assert payload["blocker_class"] == "concurrent_dispatch"
+        assert payload["error_code"] == "pi_plan_publication_pending"
+        assert "rejected_events" not in payload and "execution_policy" not in payload
+    else:
+        assert ROADMAP in out and "phase-loop handoff" not in out
+
+
+def test_pending_status_only_handles_publication_error(tmp_path):
+    from phase_loop_runtime import cli
+
+    peer, _, _ = setup(tmp_path)
+    with patch.object(cli, "status_snapshot", side_effect=ValueError("different error")):
+        with pytest.raises(ValueError, match="different error"):
+            cli.main(["--repo", str(peer.repo), "status"])
+
+
+def test_pending_status_follows_bound_closeout(tmp_path):
+    from phase_loop_runtime import cli
+
+    peer, policy, package = setup(tmp_path)
+    marker = thin.intent_path(peer.repo, peer.roadmap)
+    append = events._append_jsonl
+    observations = []
+
+    def observe():
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = cli.main(["--repo", str(peer.repo), "status", "--json"])
+        payload = json.loads(out.getvalue())
+        observations.append((code, payload["phases"].get(ALIAS), marker.exists()))
+
+    def write(path, payload):
+        if payload["action"] == "executor.closeout" and payload["status"] == "planned":
+            before = path.read_bytes() if path.exists() else None
+            observe()
+            assert (path.read_bytes() if path.exists() else None) == before
+            append(path, payload)
+            observe()
+        else:
+            append(path, payload)
+
+    with patch.object(events, "_append_jsonl", write):
+        assert_accepted(peer, target_for(peer, policy, package))
+    observe()
+    assert observations == [(2, None, True), (0, "planned", True), (0, "planned", False)]
+
+
+@pytest.mark.parametrize("manifest", [False, True])
+def test_pending_plan_visibility(tmp_path, manifest):
+    peer, policy, package = setup(tmp_path)
+    listing = peer.repo / "plans/manifest.json"
+    empty = b'{"schema_version":1,"plans":[]}\n'
+    if manifest:
+        listing.write_bytes(empty)
+        commit(peer.repo)
+    append = events._append_jsonl
+    publish = thin.PiPlanRun._publish
+    observations = []
+
+    def observe(stage):
+        for read_only in (True, False):
+            try:
+                state = runner.reconcile(peer.repo, peer.roadmap, read_only=read_only)
+            except ValueError as exc:
+                assert "Pi publication" in str(exc)
+                phase = "held"
+            else:
+                phase = state.phases[ALIAS]
+            observations.append((stage, phase, not manifest or listing.read_bytes() == empty))
+
+    def published(plan, result):
+        result = publish(plan, result)
+        assert not result.failed
+        observe("published")
+        return result
+
+    def write(path, payload):
+        if payload["action"] == "executor.closeout" and payload["status"] == "planned":
+            observe("before")
+            append(path, payload)
+            assert runner.reconcile(peer.repo, peer.roadmap, read_only=True).phases[ALIAS] == "planned"
+        else:
+            append(path, payload)
+
+    with patch.object(events, "_append_jsonl", write), patch.object(thin.PiPlanRun, "_publish", published):
+        assert_accepted(peer, target_for(peer, policy, package))
+    assert observations == [("published", "held", True)] * 2 + [("before", "held", True)] * 2
+    assert runner.reconcile(peer.repo, peer.roadmap).phases[ALIAS] == "planned"
+    if manifest:
+        assert [row["file"] for row in json.loads(listing.read_bytes())["plans"]] == [PLAN]
+
+
+@pytest.mark.parametrize("failure", ["cancel", "timeout", "compete", "marker_sync", "plan_sync", "rediscovery"])
+def test_publication_refusal_retires_intent(tmp_path, failure):
+    peer, policy, package = setup(tmp_path)
+    destination = peer.repo / PLAN
+    marker = thin.intent_path(peer.repo, peer.roadmap)
+    begin = thin.Publication.begin
+    sync = os.fsync
+    discover = thin.find_plan_artifact
+
+    def create(*args):
+        intent = begin(*args)
+        assert marker.stat().st_mode & 0o777 == 0o600
+        if failure == "cancel":
+            peer.cancel.set()
+        if failure == "compete":
+            destination.write_text("foreign")
+        return intent
+
+    def check(plan):
+        if failure == "timeout" and plan.publication is not None:
+            raise subprocess.TimeoutExpired("fixture", 1)
+        real_check(plan)
+
+    def fsync(fd):
+        if marker.exists() and (failure == "marker_sync" or (failure == "plan_sync" and destination.exists())):
+            raise OSError("synthetic fsync refusal")
+        sync(fd)
+
+    def find(*args, **kwargs):
+        if failure == "rediscovery" and destination.exists():
+            return None
+        return discover(*args, **kwargs)
+
+    real_check = thin.PiPlanRun.check
+    with (
+        patch.object(thin.Publication, "begin", side_effect=create),
+        patch.object(thin.PiPlanRun, "check", check),
+        patch.object(os, "fsync", fsync),
+        patch.object(thin, "find_plan_artifact", find),
+    ):
+        _, results = run_fixture(peer, target_for(peer, policy, package))
+    assert results[0].failed and not marker.exists()
+    assert not any((peer.repo / "plans").glob(".pi-plan-*"))
+    assert peer.spawn.count("node") == 1 and tuple(peer.jobs) == (peer.foreign["name"],)
+    if failure == "compete":
+        assert destination.read_text() == "foreign"
+    else:
+        assert not destination.exists()
+
+
+@pytest.mark.parametrize("when", ["before", "after_lock"])
+def test_orphan_marker_refuses_before_dispatch(tmp_path, when):
+    peer, policy, package = setup(tmp_path)
+    marker = thin.intent_path(peer.repo, peer.roadmap)
+    marker.parent.mkdir(exist_ok=True)
+    acquire = runner.DispatchLock.acquire
+
+    def interleave(lock):
+        result = acquire(lock)
+        marker.write_bytes(b"{")
+        return result
+
+    if when == "before":
+        marker.write_bytes(b"{")
+    with patch.object(runner.DispatchLock, "acquire", interleave), pytest.raises(ValueError, match="Pi publication"):
+        run_fixture(peer, target_for(peer, policy, package))
+    assert marker.read_bytes() == b"{"
+    assert not peer.calls and not peer.spawn
+    with pytest.raises(ValueError, match="Pi publication"):
+        runner.reconcile(peer.repo, peer.roadmap, read_only=True)
+
+
+def test_committed_marker_survives_retirement_error_and_rejects_stale_evidence(tmp_path):
+    from phase_loop_runtime import pi_plan_publication as publication
+
+    peer, policy, package = setup(tmp_path)
+    marker = thin.intent_path(peer.repo, peer.roadmap)
+    with patch.object(thin.Publication, "retire", side_effect=OSError("retirement failed")):
+        assert_accepted(peer, target_for(peer, policy, package))
+    raw = marker.read_bytes()
+    plan = peer.repo / PLAN
+    assert runner.reconcile(peer.repo, peer.roadmap, read_only=True).phases[ALIAS] == "planned"
+    assert marker.read_bytes() == raw
+    alias = tmp_path / "linked-checkout"
+    alias.symlink_to(peer.repo, target_is_directory=True)
+    assert runner.reconcile(alias, alias / ROADMAP, read_only=True).phases[ALIAS] == "planned"
+
+    def refused():
+        with pytest.raises(ValueError, match="Pi publication"):
+            runner.reconcile(peer.repo, peer.roadmap, read_only=True)
+
+    with patch.object(publication, "read_events", side_effect=ValueError("torn ledger")):
+        refused()
+    for field, value in (("attempt_id", "0" * 32), ("phase", "LATER"), ("plan_sha256", "0" * 64)):
+        marker.write_bytes(publication._encode({**json.loads(raw), field: value}))
+        refused()
+    marker.write_bytes(raw)
+    original = plan.read_bytes()
+    plan.write_bytes(original + b"changed")
+    refused()
+    plan.rename(plan.with_suffix(".old"))
+    refused()
+    plan.write_bytes(original)
+    refused()
+    assert marker.read_bytes() == raw
+
+
+@pytest.mark.parametrize("unlink_target", ["marker", "plan"])
+def test_publication_cleanup_error_preserves_original(tmp_path, unlink_target):
+    peer, policy, package = setup(tmp_path)
+    marker = thin.intent_path(peer.repo, peer.roadmap)
+    destination = peer.repo / PLAN
+    blocked = marker if unlink_target == "marker" else destination
+    primary = OSError("publication sync failed")
+    sync = os.fsync
+    unlink = Path.unlink
+    failure = thin.PiPlanRun.failure
+    errors = []
+
+    def fail_sync(fd):
+        if blocked.exists():
+            raise primary
+        sync(fd)
+
+    def fail_unlink(path, *args, **kwargs):
+        if path == blocked:
+            raise OSError("simulated unlink failure")
+        return unlink(path, *args, **kwargs)
+
+    def record(plan, result, error):
+        errors.append(error)
+        return failure(plan, result, error)
+
+    with (
+        patch.object(os, "fsync", fail_sync),
+        patch.object(Path, "unlink", fail_unlink),
+        patch.object(thin.PiPlanRun, "failure", record),
+        pytest.raises(ValueError, match="Pi publication"),
+    ):
+        run_fixture(peer, target_for(peer, policy, package))
+    assert errors == [primary]
+    assert any("cleanup" in note for note in primary.__notes__)
+    assert marker.exists() and destination.exists() == (unlink_target == "plan")
+    assert peer.spawn.count("node") == 1
+    assert not any(e["status"] == "planned" for e in read_events(peer.repo))
+
+
+def test_exclusive_intent_collision_preserves_foreign_marker(tmp_path):
+    peer, policy, package = setup(tmp_path)
+    marker = thin.intent_path(peer.repo, peer.roadmap)
+    begin = thin.Publication.begin
+
+    def collide(*args):
+        marker.write_bytes(b"another attempt")
+        return begin(*args)
+
+    with patch.object(thin.Publication, "begin", side_effect=collide), pytest.raises(ValueError, match="Pi publication"):
+        run_fixture(peer, target_for(peer, policy, package))
+    assert marker.read_bytes() == b"another attempt"
+    assert not (peer.repo / PLAN).exists()
+    assert peer.spawn.count("node") == 1
+
+
+@pytest.mark.parametrize("style", ["plain", "quoted", "indented"])
+def test_other_roadmap_cannot_import_pending_plan(tmp_path, monkeypatch, style):
+    original = plan_bytes
+
+    def styled(roadmap):
+        data = original(roadmap)
+        if style == "quoted":
+            return data.replace(f"roadmap: {ROADMAP}".encode(), f'roadmap: "{ROADMAP}"'.encode())
+        if style == "indented":
+            start, body, rest = data.split(b"---", 2)
+            return b"---".join((start, body.replace(b"\n", b"\n  ").rstrip() + b"\n", rest))
+        return data
+
+    monkeypatch.setattr(sys.modules[__name__], "plan_bytes", styled)
+    peer, policy, package = setup(tmp_path)
+    other = peer.roadmap.with_name("phase-plans-v2.md")
+    other.write_bytes(peer.roadmap.read_bytes())
+    listing = peer.repo / "plans/manifest.json"
+    listing.write_text('{"schema_version":1,"plans":[]}')
+    commit(peer.repo)
+    publish = thin.PiPlanRun._publish
+    observed = []
+
+    def inspect(plan, result):
+        result = publish(plan, result)
+        snapshot = runner.reconcile(peer.repo, other)
+        observed.append((snapshot.phases[ALIAS], json.loads(listing.read_bytes())["plans"]))
+        return result
+
+    with patch.object(thin.PiPlanRun, "_publish", inspect):
+        assert_accepted(peer, target_for(peer, policy, package))
+    assert observed == [("unplanned", [])]
+    entry, = json.loads(listing.read_bytes())["plans"]
+    assert entry["roadmap_ref"]["file"] == ROADMAP
+
+
+def test_publication_replaced_after_receipts_is_not_committed_or_removed(tmp_path):
+    peer, policy, package = setup(tmp_path)
+    marker = thin.intent_path(peer.repo, peer.roadmap)
+    persist = runner._persist_pi_plan_acceptance
+
+    def replace_marker(artifacts, summary, evidence):
+        written = persist(artifacts, summary, evidence)
+        if evidence["verdict"] == "passed":
+            marker.rename(marker.with_suffix(".old"))
+            marker.write_bytes(b"foreign")
+        return written
+
+    with patch.object(runner, "_persist_pi_plan_acceptance", replace_marker), pytest.raises(ValueError, match="Pi publication"):
+        run_fixture(peer, target_for(peer, policy, package))
+    assert marker.read_bytes() == b"foreign"
+    assert not (peer.repo / PLAN).exists()
+    assert not any(e["status"] == "planned" for e in read_events(peer.repo))
+    assert peer.spawn.count("node") == 1
 
 
 def test_real_runner_persists_planned_acceptance(tmp_path):
@@ -606,6 +957,122 @@ def test_disabled_operator_dispatch_lock_refuses(tmp_path, monkeypatch):
     assert not peer.calls
 
 
+@pytest.mark.parametrize(("action", "after", "fault", "expected"), [
+    ("executor.closeout", False, OSError, []),
+    ("executor.closeout", True, OSError, ["executor.closeout"]),
+    ("executor.closeout", True, KeyboardInterrupt, ["executor.closeout"]),
+    ("state_transition", False, OSError, ["executor.closeout"]),
+    ("state_transition", True, OSError, ["executor.closeout", "state_transition"]),
+])
+def test_planned_ledger_write_boundary(tmp_path, action, after, fault, expected):
+    peer, policy, package = setup(tmp_path)
+    append = events._append_jsonl
+    failure = fault("scripted write failure")
+
+    def write(path, payload):
+        if payload["action"] == action and payload["status"] == "planned":
+            if after:
+                append(path, payload)
+            raise failure
+        append(path, payload)
+
+    with patch.object(events, "_append_jsonl", write), pytest.raises(fault) as caught:
+        run_fixture(peer, target_for(peer, policy, package))
+    assert caught.value is failure
+    assert not thin.intent_path(peer.repo, peer.roadmap).exists()
+    planned = [e for e in read_events(peer.repo) if e["status"] == "planned"]
+    assert [e["action"] for e in planned] == expected
+    launch, terminal = artifacts(peer)
+    evidence = launch["pi_plan_acceptance"]
+    assert evidence == terminal["pi_plan_acceptance"]
+    assert evidence["cleanup_confirmed"] and peer.spawn.count("node") == 1
+    if expected:
+        assert evidence["verdict"] == "passed"
+        assert (peer.repo / PLAN).read_bytes() == plan_bytes(peer.roadmap)
+        binding = planned[0]["metadata"]["pi_plan_closeout"]
+        assert binding == {"attempt_id": evidence["attempt_id"], "plan_sha256": evidence["plan_sha256"]}
+    else:
+        assert evidence["verdict"] == "refused"
+        assert not (peer.repo / PLAN).exists()
+
+
+@pytest.mark.parametrize("field", ["attempt_id", "plan_sha256", "roadmap", "phase", "action", "status"])
+def test_planned_ledger_readback_ignores_lookalike(tmp_path, field):
+    peer, policy, package = setup(tmp_path)
+    append = events._append_jsonl
+
+    def write(path, payload):
+        if payload["action"] == "executor.closeout" and payload["status"] == "planned":
+            payload = json.loads(json.dumps(payload))
+            if field in ("attempt_id", "plan_sha256"):
+                payload["metadata"]["pi_plan_closeout"][field] = "other"
+            else:
+                payload[field] = "other"
+            append(path, payload)
+            raise OSError("closeout not written")
+        append(path, payload)
+
+    with patch.object(events, "_append_jsonl", write), pytest.raises(OSError, match="closeout not written"):
+        run_fixture(peer, target_for(peer, policy, package))
+    assert not (peer.repo / PLAN).exists()
+    assert all(a["pi_plan_acceptance"]["verdict"] == "refused" for a in artifacts(peer))
+
+
+@pytest.mark.parametrize("read_error", [OSError, ValueError, KeyboardInterrupt])
+def test_planned_ledger_indeterminate_retains_plan(tmp_path, read_error):
+    peer, policy, package = setup(tmp_path)
+    append = events._append_jsonl
+    failure = OSError("closeout write uncertain")
+    with patch.object(runner, "read_events", wraps=read_events) as read:
+        def write(path, payload):
+            if payload["action"] == "executor.closeout" and payload["status"] == "planned":
+                read.side_effect = read_error("cannot read ledger")
+                raise failure
+            append(path, payload)
+
+        with patch.object(events, "_append_jsonl", write), pytest.raises(OSError) as caught:
+            run_fixture(peer, target_for(peer, policy, package))
+    assert caught.value is failure
+    assert (peer.repo / PLAN).read_bytes() == plan_bytes(peer.roadmap)
+    launch, terminal = artifacts(peer)
+    assert launch["pi_plan_acceptance"] == terminal["pi_plan_acceptance"]
+    assert launch["pi_plan_acceptance"]["verdict"] == "indeterminate"
+    with pytest.raises(ValueError, match="Pi publication"):
+        runner.reconcile(peer.repo, peer.roadmap)
+    assert terminal["terminal_status"] == "blocked"
+    assert "ledger" in terminal["next_action"]
+    assert peer.spawn.count("node") == 1
+
+
+@pytest.mark.parametrize("secondary", ["rollback", "receipts"])
+def test_planned_ledger_recovery_keeps_original_error(tmp_path, secondary):
+    peer, policy, package = setup(tmp_path)
+    persist = runner._persist_pi_plan_acceptance
+    failure = OSError("initial receipt failure")
+
+    def fail_write(artifacts, summary, evidence):
+        if evidence["verdict"] == "passed":
+            raise failure
+        if secondary == "receipts":
+            raise ValueError("receipt write failed")
+        return persist(artifacts, summary, evidence)
+
+    with (
+        patch.object(runner, "_persist_pi_plan_acceptance", fail_write),
+        patch.object(thin.PiPlanRun, "rollback_publication", side_effect=OSError("rollback failed"))
+        if secondary == "rollback" else contextlib.nullcontext(),
+        pytest.raises(OSError) as caught,
+    ):
+        run_fixture(peer, target_for(peer, policy, package))
+    assert caught.value is failure
+    assert any(secondary in note for note in failure.__notes__)
+    if secondary == "rollback":
+        assert (peer.repo / PLAN).read_bytes() == plan_bytes(peer.roadmap)
+        assert all(a["pi_plan_acceptance"]["verdict"] == "indeterminate" for a in artifacts(peer))
+    else:
+        assert not (peer.repo / PLAN).exists()
+
+
 def test_event_failure_after_planned_closeout_preserves_acceptance(tmp_path):
     peer, policy, package = setup(tmp_path)
     append = runner.append_event
@@ -668,6 +1135,7 @@ def test_zero_exit_contract_blocker_rolls_back_plan(tmp_path):
     with patch.object(runner, "_launch_contract_blocker", return_value=blocker):
         snapshot, results = run_fixture(peer, target_for(peer, policy, package))
     assert results[0].returncode == 0 and snapshot.phases[ALIAS] == "blocked"
+    assert not thin.intent_path(peer.repo, peer.roadmap).exists()
     assert not (peer.repo / PLAN).exists()
     assert all(a["pi_plan_acceptance"]["verdict"] == "refused" for a in artifacts(peer))
 

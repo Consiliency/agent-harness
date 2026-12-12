@@ -6,10 +6,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
-- The public installer now uses the CLI in uv's tool directory for skill
-  updates and warns if your shell would select a different copy
-  (Consiliency/agent-harness#2696).
-
+- While offline Pi plan publication is pending, `phase-loop status` exits 2
+  with inspection guidance. JSON callers receive `pi_plan_publication_pending`
+  and no provisional phase status (Consiliency/agent-harness#2700).
 - Thin OpenShell Pi OAuth lanes report upstream usage limits as a typed quota
   refusal, with a bounded retry delay when supplied by the provider. Pi handles
   ordinary rate limits unless the provider requests a wait longer than 60
@@ -40,6 +39,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 - Hosted CI installs sandbox prerequisites from Ubuntu archives so third-party
   apt outages no longer interrupt setup (Consiliency/agent-harness#2672).
+
+- The public installer now uses the CLI in uv's tool directory for skill
+  updates and warns if your shell would select a different copy
+  (Consiliency/agent-harness#2696).
 
 - Default Gemini worker execution to Neon High (`gemini-4-neon-high`).
   Explicit model selections retain their existing precedence
