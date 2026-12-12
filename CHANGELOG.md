@@ -6,6 +6,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+- The per-seat resource caps notice names missing delegated cgroup controllers
+  and points operators to the user manager's `Delegate=` setting in a
+  `user@.service` drop-in (agent-harness#2647).
+
 ### Changed
 
 - Owned seat launches share typed preflight outcomes while measuring identity on

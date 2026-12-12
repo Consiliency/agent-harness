@@ -14825,6 +14825,11 @@
       "acceptance_criteria_count": null,
       "created_at": "2026-11-06T17:02:01Z",
       "file": "plans/phase-plan-v1-seats-TEAMHOST.md",
+      "frozen_inputs": {
+        "plans/seats-teamhost-contract.md": {
+          "sha256": "fe25f04940365feed18eba5b8feb3efd36924fafe2acce12b3013e15efae2b4d"
+        }
+      },
       "handoff_ref": null,
       "if_gates_produced": [
         "IF-0-TEAMHOST-1",

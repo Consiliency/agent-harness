@@ -158,12 +158,13 @@ def test_native_fill_json_uses_private_atomic_writer(tmp_path, monkeypatch):
 
 
 def test_jailed_claude_subject_refusal_launches_nothing(tmp_path, monkeypatch):
-    refusal = ExecutableDependencyError("authority_missing")
-    monkeypatch.setattr(
-        panel,
-        "integrated_seat_subject",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(refusal),
-    )
+    resolved = []
+
+    def refuse(leg, _env):
+        resolved.append(leg)
+        raise ExecutableDependencyError("authority_missing")
+
+    monkeypatch.setattr(seat_subject, "resolve_seat_subject", refuse)
     monkeypatch.setattr(
         panel._seat_credentials,
         "resolve_claude_seat_credential",
@@ -190,7 +191,8 @@ def test_jailed_claude_subject_refusal_launches_nothing(tmp_path, monkeypatch):
             ("artifact", "instructions"),
             transport="tui",
         )
-    assert caught.value.code == panel._seat_jail.refused("jail_build")
+    assert resolved == ["claude"]
+    assert caught.value.code == "seat_dependency_authority_missing"
 
 
 @pytest.mark.parametrize("source", ["standalone", "managed_release"])
@@ -202,8 +204,8 @@ def test_jailed_gemini_admits_each_resolved_subject(tmp_path, monkeypatch, sourc
 
     monkeypatch.setattr(
         panel,
-        "integrated_seat_subject",
-        lambda leg, _env: _subject(leg, source, executable),
+        "_resolved_jail_subject",
+        lambda leg, _env: (_subject(leg, source, executable), None),
     )
     monkeypatch.setattr(panel, "_approved_stage_or_refuse", lambda *_args: tmp_path / "tree")
 
@@ -387,8 +389,8 @@ def test_jailed_gemini_refuses_an_admission_without_a_path(tmp_path, monkeypatch
     executable.chmod(0o700)
     monkeypatch.setattr(
         panel,
-        "integrated_seat_subject",
-        lambda leg, _env: _subject(leg, "standalone", executable),
+        "_resolved_jail_subject",
+        lambda leg, _env: (_subject(leg, "standalone", executable), None),
     )
     monkeypatch.setattr(panel, "_approved_stage_or_refuse", lambda *_args: tmp_path / "tree")
     closed = []

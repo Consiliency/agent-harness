@@ -908,6 +908,23 @@ def notice_text(
     effective = _notice_harness(seat_key, harness)
     if effective and (code, effective) in HARNESS_NOTICE_OVERRIDES:
         return HARNESS_NOTICE_OVERRIDES[(code, effective)]
+    if code == "seat_resource_caps_unavailable":
+        from . import seat_resource_caps
+
+        try:
+            missing = seat_resource_caps.missing_delegated_controllers()
+        except (OSError, ValueError):
+            missing = None
+        if missing:
+            what, why, _ = NOTICES[code]
+            fix = (
+                f"missing delegated controllers: {', '.join(sorted(missing))}. "
+                "Add them to the user manager's Delegate= setting in a user@.service "
+                "drop-in. Run systemctl daemon-reload, then restart the user manager "
+                "(log out of every session, or reboot). "
+                "Check /etc/consiliency/tooling/seat-resource-caps.json"
+            )
+            return what, why, fix
     return NOTICES[code]
 
 
@@ -922,7 +939,7 @@ def render_notice(
     ``code`` is looked up, never interpreted: text that merely LOOKS like a code (a CLI
     printing ``seat_sandbox_refused:identity``) is not a key of a plain-``str`` equality
     lookup unless it is exactly one, and only the harness puts codes into evidence. The
-    rendered fields are always the table's own literals.
+    resource-caps fix can include controller names from the runtime's required set.
     """
     entry = notice_text(code, seat_key, harness=harness)
     if entry is None:

@@ -19,7 +19,7 @@ PRs under principle 2. The file name follows the manifest pattern of the sibling
 2026-11-06.
 
 **Frozen artifact.** `plans/seats-teamhost-contract.md` is normative for every interface below
-(§1–§8) at sha256 `91a7261323a12e2455ef8445b736a6a7749d06e162b4b34be85e525e046b1818`. This plan points at its sections and does not repeat
+(§1–§8) at sha256 `fe25f04940365feed18eba5b8feb3efd36924fafe2acce12b3013e15efae2b4d`. This plan points at its sections and does not repeat
 them. Its input pins include the JAILCORE route contract
 (`235f1faded1d7f15d0ff69668b6a451cee7167e6438d258da57257faf7bdae81`). TEAMHOST consumes it
 only through IF-0-JAILCORE-1, IF-0-JAILCORE-2 and EC-JAILCORE-4.

@@ -93,6 +93,26 @@ def test_ready_host_passes_every_check_and_agrees_with_readiness_code(host):
     assert _by_check(records)["device_plan"]["io_devices"] == ["8:0"]
 
 
+@pytest.mark.parametrize("available, missing", [
+    ("cpu memory pids", ["io"]),
+    ("cpu cpuset io memory pids", []),
+])
+def test_manager_availability_drives_verdict_without_notice_probe(
+    monkeypatch, host, available, missing,
+):
+    manager = host["manager"]
+    (manager / "cgroup.controllers").write_text(available)
+    (manager / "cgroup.subtree_control").write_text("cpu memory pids")
+    monkeypatch.setattr(caps, "missing_delegated_controllers", lambda: None)
+
+    records = _by_check(report_mod.report("t"))
+    assert records["manager_controllers"]["missing"] == missing
+    expected = caps.CODE if missing else None
+    assert caps.readiness_code() == records["verdict"]["verdict"] == expected
+    assert records["verdict"]["first_failing"] == ("manager_controllers" if missing else None)
+    assert records["verdict"]["attribution"] == "consistent"
+
+
 def _break_cgroup_v2(monkeypatch, host):
     (host["root"] / "cgroup.controllers").unlink()
 

@@ -334,6 +334,7 @@ def _no_real_seat_resource_caps(monkeypatch, request):
         return process
 
     monkeypatch.setattr(seat_resource_caps, "readiness_code", lambda: None)
+    monkeypatch.setattr(seat_resource_caps, "missing_delegated_controllers", lambda: None)
     monkeypatch.setattr(seat_resource_caps, "capped_popen", capped)
 
 
@@ -424,6 +425,24 @@ def _isolate_claude_seat_host_state(request, monkeypatch, tmp_path):
         lambda: real_state_home() if os.environ.get("XDG_STATE_HOME") else state,
     )
     yield
+
+
+@pytest.fixture(autouse=True)
+def _isolate_gemini_seat_host_state(monkeypatch, tmp_path):
+    """Use an empty test home when a Gemini login lookup defaults to the host home."""
+    from phase_loop_runtime import panel_invoker
+
+    isolated_home = tmp_path / "gemini-home-isolated"
+    isolated_home.mkdir(mode=0o700)
+    host_home = _REAL_HOME.resolve()
+    read_credential = panel_invoker._seat_credential
+
+    def isolated_credential(home, relative):
+        if relative.startswith(".gemini/antigravity-cli/") and Path(home).resolve() == host_home:
+            home = isolated_home
+        return read_credential(home, relative)
+
+    monkeypatch.setattr(panel_invoker, "_seat_credential", isolated_credential)
 
 
 @pytest.fixture(autouse=True)
