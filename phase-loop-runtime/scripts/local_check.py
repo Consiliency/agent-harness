@@ -9,6 +9,7 @@ Default: lint (ruff, CI's pinned version and config) plus the tests your diff ca
 
 - every changed `phase-loop-runtime/tests/test_*.py`;
 - every test that imports a changed `phase_loop_runtime` module (by dotted name);
+- the Claude order audit when its indirect proof inputs change;
 - tests that name a changed `phase-loop-runtime/scripts/` file (scripts load by path);
 - the CI guard tests when workflows, `ci/`, or the Gate A script changed;
 - the whole suite when a shared fixture/config file changed (conftest, pyproject).
@@ -17,9 +18,8 @@ The diff is against `git merge-base HEAD <base>` (default `origin/main`) plus un
 untracked files. Tests run under `env -i` with a throwaway HOME and only the system PATH, which is how
 CI-only failures (a test leaning on this host's login, config or PATH) reproduce locally.
 
-What this does NOT cover, so CI still matters: tests that consume a changed module
-without importing it by name (golden files, subprocess CLIs, string-keyed lookups), and Gate
-A's install-from-wheel clean room. `--full` closes the first.
+Other indirect dependencies (golden files, subprocess CLIs, string-keyed lookups) can
+still be missed. Hosted CI covers the full suite and Gate A checks the installed wheel.
 """
 from __future__ import annotations
 
@@ -47,6 +47,12 @@ CPU_LIMIT_ENV = "LOCAL_CHECK_CPU_LIMIT"
 MEMORY_LIMIT_GIB_ENV = "LOCAL_CHECK_MEMORY_LIMIT_GIB"
 _FALSY_ENV = frozenset({"", "0", "false", "no", "off"})
 _TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
+# The order audit reads these files through SDK proof bindings or source substitutions.
+CLAUDE_ORDER_INPUTS = frozenset({
+    "phase_loop_runtime.panel_invoker", "phase_loop_runtime.seat_jail",
+    "phase_loop_runtime.seat_uid", "phase_loop_runtime.provider_tree_proof",
+    "phase_loop_runtime.seat_resource_caps", "phase_loop_runtime.seat_resource_caps_enter",
+})
 CI_GUARD_GLOBS = ("tests/test_ci_*.py", "tests/test_*workflow*.py")
 CI_TRIGGERS = (".github/workflows/", "ci/", f"{PKG}/scripts/gate_a_cleanroom.sh")
 FULL_TRIGGERS = (f"{PKG}/tests/conftest.py", f"{PKG}/pyproject.toml", f"{PKG}/tests/phase_loop_test_utils.py")
@@ -119,7 +125,10 @@ def imports_module(text: str, dotted: str) -> bool:
 
     A file this interpreter cannot parse (newer syntax than the host Python, NUL bytes)
     fails OPEN: select it if it names the module at all (#1031 r2)."""
-    names = imported_modules(text)
+    return _matches_import(imported_modules(text), text, dotted)
+
+
+def _matches_import(names: set[str] | None, text: str, dotted: str) -> bool:
     if names is None:
         return dotted in text
     return any(name == dotted or name.startswith(dotted + ".") for name in names)
@@ -141,10 +150,15 @@ def select(pkg_root: Path, files: list[str]) -> tuple[list[str] | None, list[str
         hits = set()
         for test in sorted((pkg_root / "tests").glob("test_*.py")):
             text = test.read_text(encoding="utf-8", errors="replace")
-            if any(imports_module(text, m) for m in modules):
+            names = imported_modules(text)
+            if any(_matches_import(names, text, m) for m in modules):
                 hits.add(f"tests/{test.name}")
         reasons.append(f"{len(hits)} test file(s) importing {len(modules)} changed module(s)")
         tests |= hits
+        audit = "tests/test_seats_claude_order.py"
+        if not CLAUDE_ORDER_INPUTS.isdisjoint(modules) and (pkg_root / audit).is_file() and audit not in tests:
+            tests.add(audit)
+            reasons.append("Claude order audit reads a changed proof input")
     scripts = [Path(f).name for f in files if f.startswith(f"{PKG}/scripts/") and f.endswith((".py", ".sh"))]
     if scripts:
         # Scripts are loaded by PATH (spec_from_file_location, subprocess), not imported.
