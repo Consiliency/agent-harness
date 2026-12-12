@@ -711,30 +711,55 @@ def test_interrupt_without_proc_liveness_escalates_sigkill_when_leader_closes_pi
         "print('armed', flush=True)\n"
         "time.sleep(30)\n"
     )
-    fired = False
+    armed_at = None
+    calls = []
+    cleanup_seconds = []
+    cleanup = launcher._cleanup_descendant_process_group
+
+    def record_cleanup(*args, **kwargs):
+        calls.append(kwargs)
+        before = time.monotonic()
+        try:
+            return cleanup(*args, **kwargs)
+        finally:
+            cleanup_seconds.append(time.monotonic() - before)
 
     class InterruptAfterArmed(queue.Queue):
         def get(self, block=True, timeout=None):
-            nonlocal fired
+            nonlocal armed_at
             val = super().get(block, timeout)
-            if val == "armed\n" and not fired:
-                fired = True
+            if val == "armed\n" and armed_at is None:
+                armed_at = time.monotonic()
                 raise KeyboardInterrupt
             return val
 
+    monkeypatch.setattr(launcher, "_cleanup_descendant_process_group", record_cleanup)
     monkeypatch.setattr(launcher, "Queue", InterruptAfterArmed)
     started = time.monotonic()
     result = launcher.launch(
         _child(script),
         log_path=tmp_path / "run" / "output.log",
-        timeout_seconds=3.0,
+        timeout_seconds=15.0,
     )
-    assert fired is True
-    assert time.monotonic() - started < 3.0
-    assert result.interrupted is True
-    assert result.cleanup_evidence is not None
-    assert result.cleanup_evidence["signals_sent"] == ["SIGTERM", "SIGKILL"]
-    assert result.cleanup_evidence["result"] == "killed"
+    returned = time.monotonic()
+    assert armed_at is not None, f"never armed in {returned - started:.3f}s, {cleanup_seconds=}"
+    timing = f"startup={armed_at - started:.3f}s interrupt={returned - armed_at:.3f}s {cleanup_seconds=}"
+    assert result.interrupted is True, timing
+    assert result.timed_out is False, timing
+    assert result.cleanup_evidence is not None, timing
+    assert result.cleanup_evidence["signals_sent"] == ["SIGTERM", "SIGKILL"], timing
+    assert result.cleanup_evidence["result"] == "killed", timing
+    assert result.cleanup_evidence["process_alive_after_cleanup"] is False, timing
+    assert len(calls) == 1, timing
+    call = calls[0]
+    assert call["reason"] == "interrupt", timing
+    assert call["include_leader"] is True, timing
+    assert call["preserve_grace_on_interrupt"] is False, timing
+    assert call["term_grace_s"] == 2.0, timing
+    assert call["kill_grace_s"] == 2.0, timing
+    # Allow both grace periods, drain and scheduling jitter after the interrupt.
+    # Waiting for the child's 30 s sleep to finish must still fail (agent-harness#2687).
+    assert returned - armed_at < 10.0, timing
 
 
 def test_second_interrupt_during_interrupt_drain_still_reaps_leader(tmp_path, monkeypatch):
