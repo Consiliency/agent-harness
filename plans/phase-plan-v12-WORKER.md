@@ -94,6 +94,10 @@ Existing code inspected:
 
 ## External Inputs
 
+The `plans/artifacts/v12-WORKER-contract.md` seal in each of the completed
+WORKER, withheld-evidence amendment, and JOURNAL sweep amendment rows is historical.
+Each attests to the contract bytes from the revision that recorded the seal.
+
 - Frozen contract: `plans/artifacts/v12-WORKER-contract.md`, sealed by this
   manifest amendment row `v12-WORKER-amend-trusted-launcher`'s `frozen_inputs`
   digest (sha256:

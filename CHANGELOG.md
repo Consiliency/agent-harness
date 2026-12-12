@@ -13,6 +13,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   The validator verdict vector, agy profile, and seat QCI retain their existing
   identities, so current qualification records and receipts remain valid.
 
+- Check active manifest frozen-input seals against live files, preserve
+  explicitly marked historical seals, and align the HOLD seal with its roadmap
+  (Consiliency/agent-harness#2656).
+
 - The per-seat resource caps notice names missing delegated cgroup controllers
   and points operators to the user manager's `Delegate=` setting in a
   `user@.service` drop-in (agent-harness#2647).

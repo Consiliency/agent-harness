@@ -17,6 +17,10 @@ feasibility lane (SL-1) reported STOP. A sealed memfd cannot be bind-mounted, by
 bubblewrap version or by the kernel. The owner asked for a new design rather than
 accepting the gap.
 
+The `plans/artifacts/agyfresh-contract.md` seal in this amendment's manifest
+entry is historical. It attests to the AGYFRESH baseline read by the frozen
+proposal before the docs lane incorporated JAILBIND v2.
+
 **Proposal for review.** Nothing here is in force until it is accepted and its docs lane
 lands. Until then the jailed standalone route refuses a held admission, as today.
 

@@ -129,14 +129,17 @@ def _init_repo_with_manifest(
     return repo
 
 
-@pytest.mark.parametrize("initial_status", ["committed", "imported"])
+@pytest.mark.parametrize(
+    ("initial_status", "base_seal"),
+    [("committed", {"sha256": SHA_A}), ("imported", {"sha256": SHA_A, "historical": True})],
+)
 def test_update_lifecycle_replan_keeps_committed_status_merges_frozen_inputs_and_passes_validators(
-    tmp_path: Path, initial_status: str
+    tmp_path: Path, initial_status: str, base_seal: dict[str, str | bool]
 ) -> None:
     repo = _init_repo_with_manifest(
         tmp_path,
         status=initial_status,
-        existing_frozen={"plans/artifacts/base-input.md": {"sha256": SHA_A}},
+        existing_frozen={"plans/artifacts/base-input.md": base_seal},
     )
     before = json.loads((repo / "plans" / "manifest.json").read_text(encoding="utf-8"))
     sibling_before = before["plans"][1]
@@ -159,7 +162,7 @@ def test_update_lifecycle_replan_keeps_committed_status_merges_frozen_inputs_and
     assert list(row.keys()) == row_keys_before
     assert after["plans"][1] == sibling_before
     assert row["frozen_inputs"] == {
-        "plans/artifacts/base-input.md": {"sha256": SHA_A},
+        "plans/artifacts/base-input.md": base_seal,
         "plans/artifacts/new-binding.md": {"sha256": SHA_C},
     }
     assert len(row["lifecycle"]) == 1
