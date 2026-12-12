@@ -3802,6 +3802,13 @@
   },
   {
     "count": 1,
+    "function": "_changelog_fragments.git_bytes",
+    "module": "docs_audit",
+    "primitive": "subprocess.check_output",
+    "role": "operator-out-of-scope"
+  },
+  {
+    "count": 1,
     "function": "_git",
     "module": "docs_audit",
     "primitive": "subprocess.check_output",

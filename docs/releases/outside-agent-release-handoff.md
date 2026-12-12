@@ -2703,6 +2703,43 @@ The advisory result can catch metadata-only schema, redaction, provenance, and
 digest issues early. It is not acceptance authority and must not be treated as a
 merge verdict.
 
+## Release Step — assemble the changelog and verify the tag candidate
+
+On the release-prep branch, bump the package version and assemble the pending
+[changelog fragments](../../changelog.d/README.md). Supply the intended version
+and calendar date explicitly.
+
+```sh
+python scripts/assemble_changelog.py --version "$version" --date "$release_date" --dry-run
+python scripts/assemble_changelog.py --version "$version" --date "$release_date"
+```
+
+Classify any legacy pending bullets under the release headings. Add hand-written
+text under `### Upgrade notes`, `### Known issues` or `### Release preparation`.
+The PR check reads the merge commit's first parent and verifies that every
+base fragment appears byte for byte exactly once under its mapped heading.
+Review the prepared cut and keep the previous releases intact.
+
+Explain any failed tag and forward release under `### Release preparation`.
+Tag the merged release-prep commit itself, or its reviewed correction commit.
+Record that SHA and check it out in a clean checkout. Changes merged later
+belong to the next release. Run the check on that SHA immediately before tagging.
+
+```sh
+python scripts/assemble_changelog.py --check --require-empty
+```
+
+If a fragment lands before the prep merges, reprepare from current `main` and
+repeat review. If the merged prep commit itself still contains fragments,
+reverting prep would violate the history check. Start a corrective release-prep PR
+from current `main` and run `python scripts/assemble_changelog.py --extend "$version"`.
+This inserts all remaining fragments into the existing topmost release. Both
+the assembler and the PR check require the canonical repository as `origin` to
+verify that the version has neither a prefixed nor an unprefixed tag. An unavailable origin blocks the
+correction. Review and merge the correction, then repeat the pre-tag check on
+the new candidate. The tag-push check is diagnostic. Publishing starts
+independently on the tag push.
+
 ## Release Step — bump `RELEASE_PIN` in lockstep (PUSHFLOW)
 
 - When cutting a release, bump the checked-in `RELEASE_PIN` to the new
