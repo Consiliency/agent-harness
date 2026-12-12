@@ -234,13 +234,13 @@ def test_preflight_policy_is_enforced_by_adapter(scenario, mutate, code):
 
 def test_optional_provider_modes_and_idle_room(scenario):
     del scenario.peer.capabilities["providers"][0]["runtimeModes"]
-    scenario.peer.room[None]["threads"] = [{"title": "Phase Loop lane old", "status": "completed"}]
+    scenario.peer.room[None]["threads"] = [{"id": "old", "title": "Phase Loop lane old", "status": "completed"}]
     assert run(scenario).disposition == "completed"
     assert all("titleContains" not in a for a in scenario.peer.arguments("t3_thread_list"))
 
 
 def test_unrelated_work_in_dedicated_project_blocks_launch(scenario):
-    scenario.peer.room[None]["threads"] = [{"title": "Other work", "status": "running"}]
+    scenario.peer.room[None]["threads"] = [{"id": "other", "title": "Other work", "status": "running"}]
     withheld(run(scenario), "refused", "project_busy")
     assert not scenario.peer.arguments("t3_thread_launch")
 
@@ -653,3 +653,140 @@ def test_existing_entry_guards_remain_local(monkeypatch):
         assert t3_thread_runner.enabled_for(lane, dry_run=False)
         lane.prompt_bundle.product_action = "review"
         assert not t3_thread_runner.enabled_for(lane, dry_run=False)
+
+
+@pytest.mark.parametrize("both", [False, True])
+def test_fields_own_thread_alias_and_quiet_indicators(scenario, both):
+    def expose(_):
+        row = scenario.peer.thread
+        row.update(threadId=row["id"], pendingRequestCount=0, waitingForInput=False,
+                   pendingQuestionRequestIds=None)
+        if not both:
+            del row["id"]
+        scenario.peer.room[None]["threads"] = [row]
+
+    scenario.peer.at("launch", expose)
+    assert run(scenario).disposition == "completed"
+    assert not advisory._PROJECT_SLOTS
+
+
+@pytest.mark.parametrize("fields", [
+    {}, {"id": " "}, {"threadId": False}, {"id": "other", "threadId": "different"},
+    {"id": "other", "projectId": "different"},
+])
+def test_fields_ambiguous_room_identity(scenario, fields):
+    scenario.peer.room[None]["threads"] = [dict(fields, title="Other", status="idle")]
+    withheld(run(scenario), "refused", "thread_identity")
+    assert not scenario.peer.arguments("t3_thread_launch")
+
+
+@pytest.mark.parametrize("patch", [{"threadId": "wrong"}, {"threadId": None}, {"id": ""}])
+def test_fields_ambiguous_detail(scenario, patch):
+    scenario.peer.at("detail", lambda r: r["thread"].update(patch))
+    withheld(run(scenario), "refused", "thread_identity")
+    assert not scenario.peer.arguments("t3_thread_send")
+
+
+def test_fields_no_matching_title_without_identity(scenario):
+    def unrelated(response):
+        response["threads"] = [{"title": scenario.peer.thread["title"], "status": "idle"}]
+
+    scenario.peer.at("room", unrelated, visit=2)
+    withheld(run(scenario), "refused", "duplicate_launch")
+    assert not scenario.peer.arguments("t3_thread_send")
+
+
+@pytest.mark.parametrize("own", [False, True])
+def test_fields_pending_room_row(scenario, own):
+    def busy(response):
+        row = dict(scenario.peer.thread) if own else {"threadId": "other", "title": "Other", "status": "idle"}
+        response["threads"] = [dict(row, waitingForInput=True)]
+
+    scenario.peer.at("room", busy, visit=2 if own else 1)
+    withheld(run(scenario), "refused", "project_busy")
+    assert not scenario.peer.arguments("t3_thread_send")
+    assert len(scenario.peer.arguments("t3_thread_launch")) == int(own)
+    assert scenario.peer.arguments("t3_thread_interrupt") == (
+        [{"threadId": "synthetic-thread", "stop": True}] if own else []
+    )
+
+
+@pytest.mark.parametrize("fields", [
+    {"pendingRequestCount": True}, {"pendingRequestCount": -1}, {"pendingRequestCount": 0.0},
+    {"waitingForInput": 0}, {"pendingQuestionRequestIds": "x"}, {"pendingQuestionRequestIds": [" "]},
+    {"pendingQuestionRequestIds": ["a", "a"]}, {"pendingRequests": None},
+])
+def test_fields_transient_malformed_input_interrupts(scenario, fields):
+    scenario.peer.at("detail", lambda r: r["thread"].update(fields), visit=2)
+    withheld(run(scenario), "refused", "invalid_peer_response")
+    assert not scenario.peer.arguments("t3_thread_send")
+    assert len(scenario.peer.arguments("t3_thread_interrupt")) == 1
+    assert not advisory._PROJECT_SLOTS
+
+
+@pytest.mark.parametrize("event", ["launch", "send", "wait", "timeline", "page"])
+def test_fields_pending_envelope(scenario, event):
+    scenario.peer.page_units = 20  # Force a continuation page.
+    scenario.peer.at(event, lambda r: r.update(pendingQuestionRequestIds=["question"]))
+    withheld(run(scenario), "refused", "pending_request")
+    assert len(scenario.peer.arguments("t3_thread_interrupt")) == 1
+    assert len(scenario.peer.arguments("t3_thread_send")) == int(event != "launch")
+
+
+def test_fields_zero_count_cannot_replace_detail_proof(scenario):
+    def incomplete(r):
+        del r["thread"]["pendingRequests"]
+        r["thread"]["pendingRequestCount"] = 0
+
+    scenario.peer.at("detail", incomplete)
+    withheld(run(scenario), "refused", "thread_not_idle")
+    assert not scenario.peer.arguments("t3_thread_send")
+
+
+def test_fields_persistent_pending_detail_keeps_slot(scenario):
+    scenario.peer.at("launch", lambda _: scenario.peer.thread.update(pendingRequestCount=1))
+    withheld(run(scenario), "cleanup_unconfirmed", "stop_unconfirmed")
+    assert len(scenario.peer.arguments("t3_thread_interrupt")) == 1
+    assert not scenario.peer.arguments("t3_thread_send") and advisory._PROJECT_SLOTS
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("visit", [3, 4])
+def test_fields_cleanup_contradiction_withholds(scenario, nested, visit):
+    def malformed(r):
+        (r["thread"] if nested else r)["pendingRequestCount"] = False
+
+    scenario.peer.at("detail", malformed, visit=visit)
+    withheld(run(scenario), "cleanup_unconfirmed", "stop_unconfirmed")
+    assert len(scenario.peer.arguments("t3_thread_interrupt")) == int(visit == 3)
+    assert advisory._PROJECT_SLOTS
+
+
+def test_fields_stop_wait_pending_holds_slot(scenario):
+    scenario.peer.at("send", lambda r: r.update(pendingRequests=["input"]))
+    scenario.peer.at("wait", lambda r: r.update(waitingForInput=True))
+    withheld(run(scenario), "cleanup_unconfirmed", "stop_unconfirmed")
+    assert advisory._PROJECT_SLOTS
+
+
+@pytest.mark.parametrize("error, expected", [(RuntimeError, "invalid_peer_response"), (KeyboardInterrupt, None)])
+def test_fields_mode_fault_precedes_consumption(scenario, error, expected):
+    class Fault:
+        @property
+        def mode_limit(self):
+            raise error("synthetic private detail")
+
+    result = run(scenario, transport=Fault())
+    withheld(result, "refused" if expected else "cancelled", expected)
+    assert "synthetic private detail" not in repr(result)
+    assert not scenario.control._used and not advisory._PROJECT_SLOTS and not scenario.peer.calls
+
+
+def test_fields_foreign_input_after_launch_only_interrupts_own_thread(scenario):
+    def busy(response):
+        response["threads"] = [{"id": "other", "title": "Other", "status": "idle", "pendingRequestCount": 1}]
+
+    scenario.peer.at("room", busy, visit=2)
+    withheld(run(scenario), "refused", "project_busy")
+    assert not scenario.peer.arguments("t3_thread_send")
+    assert scenario.peer.arguments("t3_thread_interrupt") == [{"threadId": "synthetic-thread", "stop": True}]

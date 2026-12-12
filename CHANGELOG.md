@@ -6,10 +6,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
-- Refreshing installed skills preserves each skill's top-level `reflections/`
-  and rejects source bundles containing runtime notes in that location
-  (Consiliency/agent-harness#2685).
-
+- While offline Pi plan publication is pending, `phase-loop status` exits 2
+  with inspection guidance. JSON callers receive `pi_plan_publication_pending`
+  and no provisional phase status (Consiliency/agent-harness#2700).
 - Thin OpenShell Pi OAuth lanes report upstream usage limits as a typed quota
   refusal, with a bounded retry delay when supplied by the provider. Pi handles
   ordinary rate limits unless the provider requests a wait longer than 60
@@ -37,6 +36,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   with `phase-loop seat-sandbox qualify` (Consiliency/agent-harness#2622).
 
 ### Fixed
+
+- Refreshing installed skills preserves each skill's top-level `reflections/`
+  and rejects source bundles containing runtime notes in that location
+  (Consiliency/agent-harness#2685).
 
 - Hosted CI installs sandbox prerequisites from Ubuntu archives so third-party
   apt outages no longer interrupt setup (Consiliency/agent-harness#2672).
