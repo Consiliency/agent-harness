@@ -448,3 +448,65 @@ def test_live_jail_registered_profiles_pass_provider_free_falsifiers(monkeypatch
     for leg in seat_profiles.registered_legs():
         evidence = seat_jail_qualification.qualify(leg, record=False)
         assert evidence["result"] == "pass", (leg, evidence.get("checks"))
+
+
+def test_live_jailed_claude_help_uses_registered_launch(monkeypatch, tmp_path):
+    """Exercise the real D8 help launch, stopping before the review process."""
+    if os.environ.get("PHASE_LOOP_REQUIRE_LIVE_JAIL") != "1":
+        pytest.skip("set PHASE_LOOP_REQUIRE_LIVE_JAIL=1 on a jail-capable host")
+    from contextlib import ExitStack
+
+    from phase_loop_runtime import sandbox_egress, seat_resource_caps, seat_uid
+
+    assert seat_uid.seat_uid_available(), seat_uid.PREREQUISITE
+    assert sandbox_egress.egress_isolation_available()
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    provider = tmp_path / "help-fixture"
+    provider.write_text(
+        "#!/usr/bin/python3\n"
+        "import sys\n"
+        "assert sys.argv[1:] == ['--help']\n"
+        "print('Usage: claude\\n  --tools <tools>')\n",
+        encoding="utf-8",
+    )
+    provider.chmod(0o755)
+    reached_review = []
+
+    def stop_before_review(command, *, before_spawn, **kwargs):
+        before_spawn()
+        reached_review.append(command[-3:])
+        return object()
+
+    monkeypatch.setattr(seat_resource_caps, "capped_popen", stop_before_review)
+    original_proof = panel_invoker._require_launch_proof
+
+    def check_help_proof(process, **kwargs):
+        if not reached_review:
+            original_proof(process, **kwargs)
+
+    monkeypatch.setattr(panel_invoker, "_require_launch_proof", check_help_proof)
+    count = seat_uid.seat_id_count(seat_uid.subordinate_range(seat_uid.SUBUID_FILE),
+                                   seat_uid.subordinate_range(seat_uid.SUBGID_FILE))
+    with ExitStack() as stack:
+        seat_id = stack.enter_context(seat_uid.lease_seat_id(count))
+        prefix = stack.enter_context(sandbox_egress.isolated_network(required=True, seat_uid_map=True))
+        token = panel_invoker._EGRESS_LAUNCH_PREFIX.set(tuple(prefix))
+        stack.callback(panel_invoker._EGRESS_LAUNCH_PREFIX.reset, token)
+        holder = seat_uid.holder_pid_from_prefix(prefix)
+        jails = []
+        for name in ("launch", "probe"):
+            directory = tmp_path / name
+            tree = directory / seat_jail.HOST_TREE_DIRNAME
+            tree.mkdir(parents=True)
+            stack.callback(seat_uid.teardown_in_h, holder, str(directory))
+            jail = panel_invoker._build_jail_with_owned_inputs(
+                "claude", directory, provider, artifact=b"", instructions=b"",
+                token=b"fixture", seat_ids=(seat_id, seat_id),
+            )
+            stack.callback(seat_jail.close_jail_fds, jail)
+            jails.append(jail)
+        jail, probe = jails
+        argv = [jail.provider_argv0, "--tools", "Read"]
+        panel_invoker.launch_provider(argv, process_owner=jail, probe_owner=probe,
+                                      seat_caps=seat_resource_caps.live_seat_key())
+    assert reached_review == [argv]

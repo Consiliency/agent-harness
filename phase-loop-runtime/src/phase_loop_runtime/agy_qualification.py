@@ -2180,7 +2180,7 @@ _HELP_MEMO = {}
 _HELP_LOCK = threading.Lock()
 
 
-def _run_help(image, env, *, cancel_event=None):
+def _run_help(image, env, *, cancel_event=None, discovery=None):
     """Execute ``--help`` from the sealed memfd inside the owned profile; return the bytes.
 
     ``cancel_event`` is the caller's cancellation (the hold passes its own). The run's monitor
@@ -2192,9 +2192,14 @@ def _run_help(image, env, *, cancel_event=None):
     try:
         with tempfile.TemporaryDirectory(prefix="agy-help-") as scratch:
             monitor = panel._ReviewMonitor(Path(scratch) / "monitor.json", "agy-help", 0, cancel)
-            home = env.get("HOME") or str(Path.home())
+            home = Path(env.get("HOME") or Path.home())
+            credential = home / ".gemini/antigravity-cli/antigravity-oauth-token"
+            if discovery is not None:
+                credential = Path(scratch) / ".gemini/antigravity-cli/antigravity-oauth-token"
+                credential.parent.mkdir(parents=True, mode=0o700)
+                credential.touch(mode=0o600)
             with gh.owned_profile(env, settings_bytes=panel._broker_agy_settings_bytes(),
-                                  credential_path=Path(home) / ".gemini/antigravity-cli/antigravity-oauth-token",
+                                  credential_path=credential,
                                   admission=admission) as profile:
                 with panel._uncapped_nonseat_probe():
                     try:
@@ -2202,11 +2207,16 @@ def _run_help(image, env, *, cancel_event=None):
                             [profile.executable, "--help"], cwd=scratch, env=profile.env,
                             deadline_s=panel._MAX_LEG_TIMEOUT_S, input_text=None,
                             review_monitor=monitor, gemini_profile=profile,
+                            **({"compatibility_discovery": discovery} if discovery is not None else {}),
                         )
                     except panel._ReviewOperationCancelled as exc:
                         if cancel.is_set():
                             raise ValueError(CANCELLED) from exc
                         raise
+        if discovery is not None:
+            from .seat_provider_compatibility import observed_help
+
+            return observed_help(proc.returncode, proc.stdout, proc.stderr).text.encode()
         if cancel.is_set():
             raise ValueError(CANCELLED)
         # agy prints its usage on stderr; the measured help is both streams, in that
@@ -2219,24 +2229,33 @@ def _run_help(image, env, *, cancel_event=None):
         admission.close()
 
 
-def measure_help(image, env, profile_digest, *, cancel_event=None, before_start=None):
+def measure_help(image, env, profile_digest, *, cancel_event=None, before_start=None,
+                 discovery=None, observe=None):
     """The memoized help of ``image``; a cancelled run is not memoized. ``cancel_event`` (the
     hold's) reaches the run's liveness path."""
     key = (image.sha256, profile_digest)
-    if cancel_event is None:
+    if cancel_event is None and discovery is None:
         _HELP_LOCK.acquire()
     else:
         while not _HELP_LOCK.acquire(timeout=0.05):
+            if discovery is not None:
+                discovery.remaining()
             if _cancelled(cancel_event):
                 raise ValueError(CANCELLED)
     try:
+        if discovery is not None:
+            discovery.remaining()
         if _cancelled(cancel_event):
             raise ValueError(CANCELLED)
         if key not in _HELP_MEMO:
             if before_start is not None:
                 before_start()
-            _HELP_MEMO[key] = (_run_help(image, env) if cancel_event is None
-                               else _run_help(image, env, cancel_event=cancel_event))
+            options = {}
+            if cancel_event is not None:
+                options["cancel_event"] = cancel_event
+            if discovery is not None:
+                options.update(discovery=discovery, cancel_event=discovery.cancel)
+            _HELP_MEMO[key] = _run_help(image, env, **options) if observe is None else observe()
         return _HELP_MEMO[key]
     finally:
         _HELP_LOCK.release()

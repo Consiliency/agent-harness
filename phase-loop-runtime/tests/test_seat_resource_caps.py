@@ -1022,6 +1022,10 @@ _PANEL_LAUNCH_CLASSIFICATION = {
         ("Exempt", "post-launch cleanup helper"),
     ("_tree_quiescent", "subprocess.Popen", "host-helper", 1):
         ("Exempt", "post-launch cleanup predicate"),
+    ("_observe_provider_cli.invoke", "run_provider", "owned", 1):
+        ("Exempt", "bounded provider-admin help and feature listing"),
+    ("_capture_compatibility_command", "subprocess.Popen", "owned", 1):
+        ("Exempt", "bounded Claude help probe with a lifecycle witness"),
     ("_claude_code_support_status", "run_provider", "owned", 1):
         ("Exempt", "short capability probe"),
     ("_claude_subscription_auth_ok", "run_provider", "owned", 1):
