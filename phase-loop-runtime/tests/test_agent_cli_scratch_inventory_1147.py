@@ -110,6 +110,10 @@ INVENTORY: dict[tuple[str, str], tuple[str, str]] = {
     # env object).
     ("panel_invoker.py", "_require_jailed_seat_identity"): (
         RELOCATED, "panel_invoker.py:_jail_launch_env:child_scratch_env"),
+    # Consiliency/agent-harness#2622 SL-3: the bounded Claude compatibility probe decides
+    # private scratch itself unless its caller (the jailed helper chain) already did.
+    ("panel_invoker.py", "_capture_compatibility_command"): (
+        RELOCATED, "panel_invoker.py:_capture_compatibility_command:child_scratch_env"),
     ("seat_jail_qualification.py", "_run_probe_in_jail"): (
         RELOCATED, "panel_invoker.py:_jail_launch_env:child_scratch_env"),
     ("claude_bakeoff.py", "launch_capture_twin"): (
