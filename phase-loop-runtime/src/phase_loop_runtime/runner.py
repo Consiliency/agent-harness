@@ -4438,6 +4438,11 @@ def run_loop(
                         run_tmp_cleanup=contract_cleanup,
                     ),
                 )
+                if pi_plan is not None:
+                    pi_plan.rollback_publication()
+                    failure_metadata["terminal_summary"] = _persist_pi_plan_acceptance(
+                        artifacts, failure_metadata["terminal_summary"], pi_plan.evidence,
+                    )
                 append_event(
                     repo,
                     LoopEvent(
@@ -5457,6 +5462,8 @@ def run_loop(
                         trigger=launch_action, selection=selection, action=action,
                     )
                     append_event(repo, executor_closeout_event)
+                    # A later bookkeeping failure cannot retract this durable closeout.
+                    pi_plan.committed = True
             event = LoopEvent(
                 timestamp=utc_now(),
                 repo=str(repo),
@@ -6246,20 +6253,19 @@ def run_loop(
                             prep, result, validated_plan_closeout=validated_plan_closeout,
                         )
                     except BaseException:
-                        if pi_plan is not None:
+                        if pi_plan is not None and not pi_plan.committed:
                             pi_plan.rollback_publication()
-                            if pi_plan.evidence["verdict"] == "passed":
-                                pi_plan.evidence["verdict"] = "refused"
-                                with contextlib.suppress(OSError):
-                                    _persist_pi_plan_acceptance(
-                                        prep.artifacts,
-                                        build_terminal_summary(
-                                            terminal_status="blocked", terminal_blocker=None,
-                                            verification_status="blocked",
-                                            next_action="Inspect the offline Pi planning acceptance write failure.",
-                                        ),
-                                        pi_plan.evidence,
-                                    )
+                            pi_plan.evidence["verdict"] = "refused"
+                            with contextlib.suppress(OSError):
+                                _persist_pi_plan_acceptance(
+                                    prep.artifacts,
+                                    build_terminal_summary(
+                                        terminal_status="blocked", terminal_blocker=None,
+                                        verification_status="blocked",
+                                        next_action="Inspect the offline Pi planning acceptance write failure.",
+                                    ),
+                                    pi_plan.evidence,
+                                )
                         raise
                     scratch_finalized = True
                     return final_outcome

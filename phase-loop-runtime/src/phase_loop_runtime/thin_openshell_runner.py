@@ -831,7 +831,7 @@ class PiPlanRun:
         self.work_deadline = self.deadline - _PLAN_CLEANUP_SECONDS
         self.path = _expected_plan_artifact_path(self.roadmap, alias)
         self.destination = repo / self.path
-        self._publish_lock = threading.Lock()
+        self.committed = False
         self.evidence: dict[str, object] = {"route": "offline_pi_plan", "verdict": "refused"}
         self.staged: Path | None = None
         self.published: os.stat_result | None = None
@@ -1031,7 +1031,8 @@ class PiPlanRun:
         if not job.creating:
             return
         target = self.target
-        end = min(self.deadline, time.monotonic() + _PLAN_CLEANUP_SECONDS)
+        # An overrun must not consume the bounded budget for verified deletion.
+        end = time.monotonic() + _PLAN_CLEANUP_SECONDS
 
         def budget():
             remaining = end - time.monotonic()
@@ -1204,7 +1205,7 @@ class PiPlanRun:
                 "validate_plan_doc": "passed", "validate_plan_hints": "passed", "discovery": "passed",
             })
             return LaunchResult(spec.command, 0, json.dumps(closeout), executor="pi")
-        except (_Cancelled, KeyboardInterrupt, ValueError, OSError, subprocess.SubprocessError, tarfile.TarError) as error:
+        except (Exception, KeyboardInterrupt) as error:
             return self.failure(LaunchResult(spec.command, 0, executor="pi"), error)
 
     def failure(self, result: LaunchResult, error: BaseException) -> LaunchResult:
@@ -1232,24 +1233,23 @@ class PiPlanRun:
 
     def _publish(self, result: LaunchResult) -> LaunchResult:
         try:
-            with self._publish_lock:
-                self.check()
-                if self.staged is None or not self.evidence.get("cleanup_confirmed"):
-                    raise _Refused("offline Pi planning has no validated result with confirmed cleanup")
-                for entry in self.check_inputs():
-                    self._blob(entry)
-                self.check_destination()
-                content = _read_return(self.staged, _MAX_PLAN_BYTES)
-                if _sha256(content) != self.evidence["plan_sha256"]:
-                    raise _Refused("offline Pi planning staged result changed")
-                parent = self.destination.parent
-                parent.mkdir(exist_ok=True)
-                dirfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-                try:
-                    self._publish_file(dirfd, content)
-                finally:
-                    os.close(dirfd)
-                return result
+            self.check()
+            if self.staged is None or not self.evidence.get("cleanup_confirmed"):
+                raise _Refused("offline Pi planning has no validated result with confirmed cleanup")
+            for entry in self.check_inputs():
+                self._blob(entry)
+            self.check_destination()
+            content = _read_return(self.staged, _MAX_PLAN_BYTES)
+            if _sha256(content) != self.evidence["plan_sha256"]:
+                raise _Refused("offline Pi planning staged result changed")
+            parent = self.destination.parent
+            parent.mkdir(exist_ok=True)
+            dirfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                self._publish_file(dirfd, content)
+            finally:
+                os.close(dirfd)
+            return result
         except (_Cancelled, KeyboardInterrupt, ValueError, OSError, subprocess.SubprocessError) as error:
             return self.failure(result, error)
 
@@ -1272,6 +1272,7 @@ class PiPlanRun:
                             or _sha256(_read_return(self.destination, _MAX_PLAN_BYTES)) != self.evidence["plan_sha256"]):
                         raise _Refused("offline Pi planning published artifact was not rediscovered")
                     os.fsync(dirfd)
+                    # This last check ends the cancellable publication window.
                     self.check()
                 except BaseException:
                     current = os.stat(destination, dir_fd=dirfd, follow_symlinks=False)

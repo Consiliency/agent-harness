@@ -594,6 +594,72 @@ def test_disabled_operator_dispatch_lock_refuses(tmp_path, monkeypatch):
     assert not peer.calls
 
 
+def test_event_failure_after_planned_closeout_preserves_acceptance(tmp_path):
+    peer, policy, package = setup(tmp_path)
+    append = runner.append_event
+    closed = False
+
+    def fail_next(repo, event):
+        nonlocal closed
+        if closed:
+            raise OSError("synthetic later event failure")
+        append(repo, event)
+        closed = event.action == "executor.closeout" and event.status == "planned"
+
+    with patch.object(runner, "append_event", fail_next):
+        with pytest.raises(OSError, match="synthetic later event failure"):
+            run_fixture(peer, target_for(peer, policy, package))
+    assert (peer.repo / PLAN).read_bytes() == plan_bytes(peer.roadmap)
+    assert any(e["action"] == "executor.closeout" and e["status"] == "planned" for e in read_events(peer.repo))
+    launch, terminal = artifacts(peer)
+    assert launch["pi_plan_acceptance"] == terminal["pi_plan_acceptance"]
+    assert launch["pi_plan_acceptance"]["verdict"] == "passed"
+
+
+def test_relay_overrun_still_verifies_deletion(tmp_path):
+    peer, policy, package = setup(tmp_path)
+    target = target_for(peer, policy, package)
+    elapsed = 0
+    monotonic = time.monotonic
+
+    def overrun(*args, **kwargs):
+        nonlocal elapsed
+        target.relay(*args, **kwargs)
+        elapsed = target.timeout_seconds + 1
+
+    with patch.object(thin, "time", wraps=time) as clock:
+        clock.monotonic.side_effect = lambda: monotonic() + elapsed
+        _, results = run_fixture(peer, replace(target, relay=overrun))
+    assert results[0].failed and not (peer.repo / PLAN).exists()
+    assert sum(call[0] == "delete" for call in peer.calls) == 1
+    assert tuple(peer.jobs) == (peer.foreign["name"],)
+    record, = peer.repo.glob(".phase-loop/runs/*/pi-plan-recovery.json")
+    assert json.loads(record.read_text())["state"] == "deleted"
+
+
+def test_unexpected_relay_error_records_refusal(tmp_path):
+    peer, policy, package = setup(tmp_path)
+
+    def broken(*args, **kwargs):
+        raise TypeError("synthetic private failure")
+
+    _, results = run_fixture(peer, replace(target_for(peer, policy, package), relay=broken))
+    assert results[0].failed and "synthetic private" not in results[0].output
+    assert not (peer.repo / PLAN).exists()
+    assert all(a["pi_plan_acceptance"]["verdict"] == "refused" for a in artifacts(peer))
+
+
+def test_zero_exit_contract_blocker_rolls_back_plan(tmp_path):
+    peer, policy, package = setup(tmp_path)
+    blocker = dict(human_required=False, blocker_class="contract_bug",
+                   blocker_summary="synthetic contract failure", required_human_inputs=())
+    with patch.object(runner, "_launch_contract_blocker", return_value=blocker):
+        snapshot, results = run_fixture(peer, target_for(peer, policy, package))
+    assert results[0].returncode == 0 and snapshot.phases[ALIAS] == "blocked"
+    assert not (peer.repo / PLAN).exists()
+    assert all(a["pi_plan_acceptance"]["verdict"] == "refused" for a in artifacts(peer))
+
+
 def test_acceptance_write_failure_has_no_planned_event(tmp_path):
     peer, policy, package = setup(tmp_path)
     persist = runner._persist_pi_plan_acceptance
