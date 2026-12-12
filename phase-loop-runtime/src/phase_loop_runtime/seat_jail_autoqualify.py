@@ -105,6 +105,7 @@ class Outcome:
     refusal_code: str | None = field(default=None, compare=False)
     refusal_message: str | None = field(default=None, compare=False)
     transient_failures: int = field(default=0, compare=False)
+    cached: bool = field(default=False, compare=False)
 
     @property
     def qualified(self) -> bool:
@@ -330,6 +331,7 @@ def _read_cached_failure(
         refusal_code=refusal_code,
         refusal_message=refusal_message,
         transient_failures=count,
+        cached=True,
     )
 
 
@@ -403,7 +405,8 @@ def qualification_lock(wait_s: float = LOCK_WAIT_S) -> Iterator[None]:
         os.close(fd)
 
 
-def _acquire_lock(wait_s: float, *, path: Path | None = None) -> int:
+def _acquire_lock(wait_s: float, *, path: Path | None = None,
+                  check_active: Callable[[], None] | None = None) -> int:
     import fcntl
 
     scoped = path is not None
@@ -423,10 +426,15 @@ def _acquire_lock(wait_s: float, *, path: Path | None = None) -> int:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return fd
         except BlockingIOError:
-            if time.monotonic() >= deadline:
+            try:
+                if check_active is not None:
+                    check_active()
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("jail qualification lock") from None
+                time.sleep(min(0.2, max(0, deadline - time.monotonic())))
+            except BaseException:
                 os.close(fd)
-                raise TimeoutError("jail qualification lock") from None
-            time.sleep(min(0.2, max(0, deadline - time.monotonic())))
+                raise
 
 
 def fix_for(reason: str) -> str:
@@ -493,6 +501,8 @@ def ensure_qualified(
     retry_after_s: float | None = None,
     lock_wait_s: float = LOCK_WAIT_S,
     lock_deadline_at: float | None = None,
+    before_lock: Callable[[], None] | None = None,
+    lock_check: Callable[[], None] | None = None,
     boundary_digest: str | None = None,
     store: Path | None = None,
     force: bool = False,
@@ -525,11 +535,14 @@ def ensure_qualified(
     )
     if cached is not None:
         return _remember(recent_key, cached)
+    if before_lock is not None:
+        before_lock()
     if lock_deadline_at is not None:
         lock_wait_s = min(lock_wait_s, max(0, lock_deadline_at - time.monotonic()))
     try:
         fd = (_acquire_lock(lock_wait_s) if store is None else
-              _acquire_lock(lock_wait_s, path=store / f"{digest}.lock"))
+              _acquire_lock(lock_wait_s, path=store / f"{digest}.lock",
+                            **({"check_active": lock_check} if lock_check is not None else {})))
     except TimeoutError:
         return _remember(recent_key, Outcome(FAILED, "timeout"))   # not cached: someone is running
     except (OSError, ImportError) as exc:

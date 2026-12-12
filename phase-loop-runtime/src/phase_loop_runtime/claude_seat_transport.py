@@ -1006,9 +1006,11 @@ SDK_PROOF_FILES: tuple[str, ...] = (
     # JAILCORE and TEAMHOST inputs now used to resolve and bind the jailed provider subject.
     f"{RUNTIME_DIR}/executable_dependency_startup.py",
     f"{RUNTIME_DIR}/seat_profiles.py",
+    f"{RUNTIME_DIR}/seat_isolation_pass.py",
     f"{RUNTIME_DIR}/seat_qualification_key.py",
     f"{RUNTIME_DIR}/seat_route.py",
     f"{RUNTIME_DIR}/seat_route_contract.py",
+    f"{RUNTIME_DIR}/seat_smoke.py",
     f"{RUNTIME_DIR}/seat_subject.py",
     # The worker's launch cgroup witness, its helper gate (executed by path) and the
     # completion proof that cleanup consults.
@@ -1029,7 +1031,7 @@ SDK_PROOF_REGIONS: Mapping[str, tuple[str, ...]] = MappingProxyType({
         # The jailed CLI's command, launch, liveness and teardown.
         "_broker_claude_tui_command", "_claude_panel_settings", "_prepare_jailed_claude",
         "_resolved_jail_subject",
-        "_run_leg_with_liveness", "launch_provider", "_cleanup_jailed_seat",
+        "_run_leg_with_liveness", "launch_provider", "_cleanup_jailed_seat", "_OWNED_REVIEW_ATTEMPT",
         "_JailedSeat", "_BROKER_CLAUDE_DIRECT_REQUEST", "_JAILED_CLAUDE_TOOL_CONTROLS",
         # The host worker's launcher and duplex leg, and what they call.
         "_CLAUDE_SDK_WORKER_DROP_TOOL", "_CLAUDE_SDK_WORKER_SETTLE", "_PRLIMIT",

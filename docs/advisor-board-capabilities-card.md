@@ -331,6 +331,64 @@ heartbeat_only` seats the frozen four-vendor board and composes nothing, so noth
 excluded there: its whole-board preflight qualifies a new agy build on first use, or refuses
 with a typed code.
 
+#### Owned-seat smoke
+
+```sh
+phase-loop seat-sandbox smoke --leg codex --repeat --json --timeout 900
+```
+
+Choose `claude`, `codex`, `gemini`, or `grok`. The command stages a fixed
+synthetic review in a private directory and uses the selected vendor's
+local registered jail and owned subscription. Operator route policy and
+vendor holds apply. Each attempt submits at most one review request to the
+broker. The admitted adapter handles that request using its normal tool
+protocol. With
+`--repeat`, a successful first review and cleanup permit one more attempt
+through the same route and admission checks.
+
+The JSON receipt uses `seat_smoke.v1`. The human summary shows the same
+metadata. `OK` means the review completed with a valid verdict and cleanup
+succeeded. `UNAVAILABLE` means admission refused. `FAILED` means an attempted
+review or its cleanup failed. Exit codes are 0 for success, 1 for a non-OK
+receipt, and 2 for usage errors. Output contains typed reasons and execution
+counters. Unobserved counters are null. Smoke retains no private leg
+transcript. Review text and provider streams stay private.
+
+SIGINT and SIGTERM request cooperative cancellation. The command runs
+cleanup and skips any pending repeat. Repeated signals do not bypass
+cleanup. A cancelled attempt exits with code 1. Gemini smoke refuses an expired or
+near-expiry login before review without attempting a token refresh.
+
+The per-attempt timeout is 1–900 seconds and defaults to 900. Admission,
+qualification (including verified lookup and lock wait), inference, and
+cleanup have separate timings in milliseconds. The receipt names the phase
+when a deadline expires. Cold qualification reserves 600 seconds for the
+probe, plus 120 seconds for inference and 30 seconds for cleanup. For
+`seat_jail_qualification_deadline_insufficient`, the guidance is “Retry with
+--timeout 900 to allow cold jail qualification, inference, and cleanup.”
+At 900 it is “Retry when the full cold qualification budget is available.”
+A cached refusal asks the operator to retry after the qualification backoff.
+`agy_image_unqualified` directs the operator to
+`phase-loop agy-qualification run`. Active route and capacity refusals can
+report `seat_route_row_remote` or `seat_local_capacity_exhausted`.
+
+The isolation outcome describes verified pass evidence.
+
+- `freshly_qualified` records publication by this attempt.
+- `reused` records an initial verified hit.
+- `concurrently_published` records a miss followed by another caller publishing a pass.
+- `unavailable` records a boundary check that ended without a usable pass.
+- `not_checked` records an earlier refusal.
+
+For the cross-release comparison in Consiliency/agent-harness#2622, use the
+same host, account and boundary. Compare the earlier `after` snapshot with
+the later `before` and `after` snapshots. All three must have the same pass
+key, evidence digest and two file mtimes. The later attempt must report
+`reused` and start zero new probes. Apply the same comparison between two
+attempts in one `--repeat` receipt. An initial hit after another process
+replaced a pass can still say `reused`. Different snapshots rule out
+continuity across the two attempts.
+
 **Advisory runs over a standalone document** (agent-harness#802):
 
 ```sh

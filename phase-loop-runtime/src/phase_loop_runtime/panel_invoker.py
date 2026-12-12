@@ -53,6 +53,7 @@ from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Callable, Literal, Mapping, Sequence, TypeVar, cast
 
 if TYPE_CHECKING:
+    from .seat_smoke import Attempt
     from .leg_log_runs import LegLogRun
     from .seat_jail_qualification import (
         BoardLegObservation,
@@ -7657,10 +7658,15 @@ def _require_qualified_jail(jail: "_seat_jail.SeatJail",
         try:
             limits = [limit for limit in (deadline_at, getattr(jail, "isolation_deadline_at", None))
                       if limit is not None]
-            qualified = seat_isolation_pass.preflight(
-                verify, projection, **({"deadline_at": min(limits)} if limits else {}),
-            )
-            seat_isolation_pass.require_launch_binding(qualified, verify)
+            attempt = _OWNED_REVIEW_ATTEMPT.get()
+            if attempt is not None:
+                attempt.check()
+                attempt.bind_boundary(verify)
+            else:
+                qualified = seat_isolation_pass.preflight(
+                    verify, projection, **({"deadline_at": min(limits)} if limits else {}),
+                )
+                seat_isolation_pass.require_launch_binding(qualified, verify)
         except seat_isolation_pass.BoundaryUnavailable as exc:
             raise _seat_jail.SeatSandboxRefused(exc.code, str(exc)) from exc
         except (ExecutableDependencyError, _seat_egress_proxy.EgressLayerUnavailable) as exc:
@@ -7671,8 +7677,11 @@ def _require_qualified_jail(jail: "_seat_jail.SeatJail",
 
     # The driver spends this budget only for cold qualification. A warm pass
     # still permits launch after the qualification deadline has expired.
+    attempt = _OWNED_REVIEW_ATTEMPT.get()
     preflight = _seat_preflight.LaunchPreflight(
-        _seat_preflight.LaunchPreflightRole.REGISTERED_JAIL, cancel=_BOARD_CANCEL.get(),
+        _seat_preflight.LaunchPreflightRole.REGISTERED_JAIL,
+        deadline_at=attempt.deadline if attempt is not None else None,
+        cancel=attempt.cancel if attempt is not None else _BOARD_CANCEL.get(),
     )
     preflight.require(check_boundary, cancelled=_ReviewOperationCancelled)
 
@@ -7742,15 +7751,19 @@ def _require_jailed_seat_identity(prefix: "Sequence[str]", jail: "_seat_jail.Sea
     """
     identity = _seat_jail.refused("identity")
     _require_canonical_jail(jail)
+    attempt = _OWNED_REVIEW_ATTEMPT.get()
     with _seat_probe_marker() as marker:
         try:
             seen = subprocess.run(
                 [*prefix, "/bin/sh", "-c", _seat_jail.JAIL_PROBE, "sh", marker],
-                capture_output=True, text=True, timeout=60,
+                capture_output=True, text=True,
+                timeout=60 if attempt is None else min(60, attempt.admission_time()),
                 env=env if env is not None else _jail_launch_env(), stdin=subprocess.DEVNULL,
                 pass_fds=tuple(pass_fds), close_fds=True,
             ).stdout.splitlines()
         except subprocess.TimeoutExpired:
+            if attempt is not None:
+                attempt.check()
             seen = ["TIMEOUT"]
     if seen != _seat_jail.expected_probe_lines(jail):
         raise _seat_jail.SeatSandboxRefused(identity, "jailed seat identity mismatch")
@@ -10379,6 +10392,7 @@ def launch_provider(argv, *, process_owner=(), retain_caps=(), probe_owner=None,
                     owned_preflight: "_seat_preflight.LaunchPreflight | None" = None,
                     spawn_hook: "Callable[[], None] | None" = None,
                     standalone_runtime_check: "Callable[[], None] | None" = None,
+                    review_start: bool = True,
                     **kwargs) -> "subprocess.Popen[bytes]":
     """THE one place a review provider process is started. Popen form.
 
@@ -10489,11 +10503,21 @@ def launch_provider(argv, *, process_owner=(), retain_caps=(), probe_owner=None,
                 if _prev_hook is not None:
                     _prev_hook()
 
+        attempt = _OWNED_REVIEW_ATTEMPT.get()
+        if attempt is not None:
+            prior_hook = jailed_before_spawn
+
+            def jailed_before_spawn():
+                if prior_hook is not None:
+                    prior_hook()
+                attempt.before_provider(process_owner, review=review_start)
         jailed_process = capped_popen(
             capped_command, seat_key=seat_caps or "",
             **({"before_spawn": jailed_before_spawn} if jailed_before_spawn is not None else {}),
             **kwargs,
         )
+        if attempt is not None and review_start:
+            attempt.launched = True
         _require_launch_proof(jailed_process)
         # A jailed provider is a local provider spawn like any other (agent-harness#896's
         # placement record counts it); counted once the process exists.
@@ -10785,6 +10809,7 @@ _BOARD_AGY_PREFLIGHT: ContextVar[tuple[Path, str] | None] = ContextVar(
 # wait inside the seat (the login wait) honours it even where no monitor carries it (the
 # bounded policy). ``None`` outside a board.
 _BOARD_CANCEL: ContextVar["threading.Event | None"] = ContextVar("_BOARD_CANCEL", default=None)
+_OWNED_REVIEW_ATTEMPT: ContextVar["Attempt | None"] = ContextVar("_OWNED_REVIEW_ATTEMPT", default=None)
 #: The seat key of the board seat whose provider spawn is running on this thread
 #: (``seat_session_label``). ``_default_spawn`` is called with a frozen signature that carries no
 #: seat key outside agy capture (the CS-0.8 same-signature guard and the placement round id are
@@ -12448,12 +12473,14 @@ def board_preflight_requalify(
     return None
 
 
-def _admit_heartbeat_gemini(env, bound=None, *, cancel_event=None):
+def _admit_heartbeat_gemini(env, bound=None, *, cancel_event=None, lookup_only=False):
     """Admit a standalone heartbeat subject or verify a board's binding."""
     if bound is None:
         try:
             subject = integrated_seat_subject("gemini", env)
         except FileNotFoundError as exc:
+            if lookup_only:
+                raise _seat_jail.SeatSandboxRefused("seat_provider_unavailable") from exc
             raise ValueError(gemini_heartbeat._CAPABILITY) from exc
         path, expected_sha256 = subject.subject_path, subject.binary_sha256
     else:
@@ -12462,6 +12489,13 @@ def _admit_heartbeat_gemini(env, bound=None, *, cancel_event=None):
         raise ValueError(gemini_heartbeat._CAPABILITY)
     if bound is not None or _measuring_qualification_candidate():
         return path, gemini_heartbeat.admit_bound_subject(env, path, expected_sha256)
+    if lookup_only:
+        admission = gemini_heartbeat.admit(env, subject_path=path, cancel_event=cancel_event)
+        if (expected_sha256 is not None and admission.source == "subject"
+                and admission.image.sha256 != expected_sha256):
+            admission.close()
+            raise _seat_jail.SeatSandboxRefused("agy_image_unqualified")
+        return path, admission
     admission = gemini_heartbeat.admit_owned_subject(env, path, cancel_event=cancel_event)
     if (expected_sha256 is not None and admission.source == "subject"
             and admission.image.sha256 != expected_sha256):
@@ -14735,8 +14769,11 @@ def _run_leg_with_liveness(
     bytes the bridge writes from its own templates, and the bridge's stop ends the run.
     Worker traffic is not a heartbeat of the CLI.
     """
-    qualification_deadline_at = (time.monotonic() + deadline_s
-                                 if deadline_s is not None and review_monitor is None else None)
+    attempt = _OWNED_REVIEW_ATTEMPT.get()
+    qualification_deadline_at = (
+        attempt.qualification_deadline if attempt is not None else
+        time.monotonic() + deadline_s if deadline_s is not None and review_monitor is None else None
+    )
     if duplex is not None and (input_text is not None or gemini_profile is not None):
         raise ValueError("a duplex leg takes no stdin text and no heartbeat profile")
     if gemini_profile is not None and review_monitor is None:
@@ -14943,7 +14980,12 @@ def _run_leg_with_liveness(
                     review_monitor.observe(terminal="user_cancel")
                     return _LegRun(1, "", "review_operation_cancelled")
             # (1) wall-clock backstop — should rarely fire once stall detection works.
-            if review_monitor is None and time.monotonic() - start >= deadline_s:
+            if (attempt is not None and attempt.inference_deadline is not None
+                    and time.monotonic() >= attempt.inference_deadline
+                    or review_monitor is None and time.monotonic() - start >= deadline_s):
+                if attempt is not None:
+                    attempt.deadline_phase = "inference"
+                    attempt.transition("cleanup")
                 _terminate_process_group(proc)
                 out_s, err_s = _decode()
                 raise subprocess.TimeoutExpired(
@@ -15029,6 +15071,8 @@ def _run_leg_with_liveness(
                 marker = f"\n[leg-liveness] stalled: no output/CPU for {int(stall_threshold_s)}s"
                 return _LegRun(proc.returncode or 1, out_s, err_s + marker)
     finally:
+        if attempt is not None and attempt.launched:
+            attempt.transition("cleanup")
         try:
             _reap()
         finally:
@@ -15923,6 +15967,7 @@ def _run_claude_tui_session(
     else:
         stall_threshold_s = max(0.01, float(stall_threshold_s))
     deadline = start_monotonic + backstop_s
+    attempt = _OWNED_REVIEW_ATTEMPT.get()
     master_fd: int | None = None
     proc: subprocess.Popen[bytes] | None = None
     accepted_output = False
@@ -16216,8 +16261,10 @@ def _run_claude_tui_session(
                         cwd=str(cwd), env=dict(env), stdin=slave_fd, stdout=slave_fd,
                         stderr=slave_fd, text=False, close_fds=True, start_new_session=True,
                         seat_caps=seat_caps,
-                        qualification_deadline_at=(min(deadline, start_monotonic + timeout_s)
-                                                   if review_monitor is None else None),
+                        qualification_deadline_at=(
+                            attempt.qualification_deadline if attempt is not None else
+                            min(deadline, start_monotonic + timeout_s) if review_monitor is None else None
+                        ),
                     )
                 if review_monitor is not None and review_monitor.cancel.is_set():
                     raise _ReviewOperationCancelled("review_operation_cancelled")
@@ -16249,6 +16296,8 @@ def _run_claude_tui_session(
             # first and is not the provider's silence (agent-harness#1282). The wall-clock
             # deadline still runs from the session's start.
             last_heartbeat = last_novel = launched_at = time.monotonic()
+            if attempt is not None and attempt.inference_deadline is not None:
+                deadline = attempt.inference_deadline
             next_transcript_check = last_heartbeat + _CLAUDE_TUI_TRANSCRIPT_INTERVAL_S
         finally:
             os.close(slave_fd)
@@ -16289,7 +16338,7 @@ def _run_claude_tui_session(
     eof_won_latch = False
     pre_wait_rc: int | None = None
     try:
-        while review_monitor is not None or time.monotonic() < deadline:
+        while (review_monitor is not None and attempt is None) or time.monotonic() < deadline:
             if review_monitor is not None:
                 review_monitor.observe(None if last_output_progress is None else time.monotonic() - last_output_progress)
                 if review_monitor.cancel.is_set():
@@ -16680,10 +16729,12 @@ def _run_claude_tui_session(
                 )
         review_text = _current_output()
         transcript_text = transcript_salvage or _transcript_text()
-        return _finish(
-            124, review_text or transcript_text, f"timeout after {backstop_s}s"
-        )
+        if attempt is not None:
+            attempt.deadline_phase = "inference"
+        return _finish(124, review_text or transcript_text, f"timeout after {backstop_s}s")
     finally:
+        if attempt is not None and attempt.launched:
+            attempt.transition("cleanup")
         try:
             if proc is not None:
                 pre_teardown_cgroup = (
@@ -18386,6 +18437,9 @@ def _cleanup_jailed_seat(
     Cleanup must not replace the dependency refusal (or provider failure) that caused it.
     Without an active primary exception, the first cleanup failure remains observable.
     """
+    attempt = _OWNED_REVIEW_ATTEMPT.get()
+    if attempt is not None:
+        attempt.transition("cleanup")
     failures: list[BaseException] = []
     retained: list[Path] = []
     for jail in (seat.jail, seat.probe_jail):
@@ -18426,9 +18480,13 @@ def _cleanup_jailed_seat(
             failures.append(exc)
     if retained:
         seat.notices.append("seat_sandbox_retained_after_teardown")
+        if attempt is not None:
+            attempt.cleanup_failed = True
     if snapshots is not None:
         shutil.rmtree(snapshots, ignore_errors=True)
     if failures:
+        if attempt is not None:
+            attempt.cleanup_failed = True
         if primary is not None:
             for failure in failures:
                 primary.add_note(
@@ -18971,6 +19029,9 @@ def _run_jailed_auth_probe_with_latch(
     """Run ``claude auth status --json`` under ``quiescence_latch`` so both cancellation
     and normal/finalizer teardown route through ``quiescence_latch.terminate_process()``
     (cgroup-only for capped probes, never calling ``_terminate_process_group()`` after reap)."""
+    attempt = _OWNED_REVIEW_ATTEMPT.get()
+    if attempt is not None:
+        deadline_s = min(deadline_s, attempt.admission_time())
     qualification_deadline_at = time.monotonic() + deadline_s
     proc: subprocess.Popen[bytes] | None = None
 
@@ -18987,6 +19048,7 @@ def _run_jailed_auth_probe_with_latch(
             stderr=subprocess.PIPE,
             start_new_session=True,
             seat_caps=seat_caps, qualification_deadline_at=qualification_deadline_at,
+            **({"review_start": False} if attempt is not None else {}),
         )
 
     proc = quiescence_latch.launch(_popen)
@@ -19851,7 +19913,9 @@ def _prepare_jailed_gemini(
             raise _seat_jail.SeatSandboxRefused(_seat_jail.refused("gemini_proxy_url_invalid"))
         home = Path(subscription_env.get("HOME", str(Path.home())))
         _note_exec_stage("admission")
-        bound = getattr(review_monitor, "agy_subject", None) or _BOARD_AGY_PREFLIGHT.get()
+        attempt = _OWNED_REVIEW_ATTEMPT.get()
+        bound = (attempt.agy_binding if attempt is not None else
+                 getattr(review_monitor, "agy_subject", None) or _BOARD_AGY_PREFLIGHT.get())
         if bound is not None and subject_path != bound[0]:
             raise ValueError(gemini_heartbeat._CAPABILITY)
         agy_deadline = _AGY_JAIL_DEADLINE.get()
@@ -19879,6 +19943,8 @@ def _prepare_jailed_gemini(
             image_sha256, admission_class = admission.image.sha256, admission.admission_class
             _note_exec_stage("credential")
             if credential != "none":
+                if attempt is not None and not _gemini_credential_fresh(home):
+                    attempt.refuse("gemini_seat_token_expired")
                 _await_gemini_login(
                     ["agy"],
                     {"HOME": str(home)},
@@ -19886,6 +19952,8 @@ def _prepare_jailed_gemini(
                     quiescence_latch=quiescence_latch,
                 )
                 if not _gemini_credential_fresh(home):
+                    if attempt is not None:
+                        attempt.refuse("gemini_seat_token_expired")
                     _refresh_gemini_credential(home, admission.image)
         finally:
             admission.close()
@@ -20394,6 +20462,9 @@ def _grok_jailed_spawn_check(cmd, seat_jail, cwd) -> "Callable[[], None] | None"
         credential=grok_seat.credential, measurement=measurement)
     if not surface.admits(context, seat_jail, cmd, cwd):
         raise _seat_jail.SeatSandboxRefused(surface.REFUSED)
+    attempt = _OWNED_REVIEW_ATTEMPT.get()
+    if attempt is not None:
+        attempt.check_grok(context.binary_sha256)
     if mode != "measurement":
         return None
     if not (isinstance(measurement, surface.JailedMeasurementLaunch)
@@ -23432,6 +23503,9 @@ def _await_claude_login(
     if left is None:
         return cred.LoginWait(cred.LOGIN_READY, 0.0)
     max_wait = cred.login_refresh_wait_s()
+    attempt = _OWNED_REVIEW_ATTEMPT.get()
+    if attempt is not None:
+        max_wait = min(max_wait, attempt.admission_time())
     if review_monitor is None:
         max_wait = min(max_wait, float(_leg_hard_deadline_s(timeout_s)))
     logging.getLogger(__name__).warning(
@@ -24101,7 +24175,8 @@ def _retained_leg_exec(function):
                 observation["seat_memory"] = seat_memory
                 rc = observation["returncode"]
                 if (type(rc) is int and rc != 0 and observation["model_turn"] is False
-                        and observation["verdict"] is False and not observation["auth_probed"]):
+                        and observation["verdict"] is False and not observation["auth_probed"]
+                        and _OWNED_REVIEW_ATTEMPT.get() is None):
                     # The host probe runs with the caller's host env: the env a leg recorded may
                     # be its jail's, whose paths exist only inside the jail.
                     try:
@@ -24245,28 +24320,35 @@ def _retained_leg_exec(function):
                         **result.harden_isolation_evidence,
                         "egress_observation": final_egress_obs,
                     }
+                attempt = _OWNED_REVIEW_ATTEMPT.get()
+                if attempt is not None:
+                    if record["stage"] is not None or attempt.launched:
+                        attempt.exec_record = record
                 try:
-                    path = write_private_record("leg-" + record["attempt_id"] + ".json", record)
-                    metadata = {"record_digest": sha256(path.read_bytes()).hexdigest(),
-                        "outcome": record["outcome"], "attempt_id": record["attempt_id"],
-                        "recorded_refusal": record.get("refusal"),
-                        **memory_metadata}
-                    if native_log_ref is not None:
-                        metadata["native_stderr_log"] = native_log_ref
-                    if codex_run is not None:
-                        metadata["codex_run"] = codex_run
-                    if gemini_run:
-                        metadata["gemini_run"] = gemini_run
-                    if final_egress_obs is not None:
-                        metadata["egress_observation"] = final_egress_obs
-                    if claude_code_version is not None:
-                        metadata["claude_code_version"] = claude_code_version
-                    if result is None and leg_error is not None:
-                        setattr(leg_error, "_leg_exec_metadata", metadata)
-                    if result is not None and type(result[0]) is str:
-                        if not isinstance(result, _BrokeredSpawnResult):
-                            result = _BrokeredSpawnResult(*result)
-                        result.leg_exec_metadata = metadata
+                    if attempt is not None:
+                        metadata = {}
+                    else:
+                        path = write_private_record("leg-" + record["attempt_id"] + ".json", record)
+                        metadata = {"record_digest": sha256(path.read_bytes()).hexdigest(),
+                            "outcome": record["outcome"], "attempt_id": record["attempt_id"],
+                            "recorded_refusal": record.get("refusal"),
+                            **memory_metadata}
+                        if native_log_ref is not None:
+                            metadata["native_stderr_log"] = native_log_ref
+                        if codex_run is not None:
+                            metadata["codex_run"] = codex_run
+                        if gemini_run:
+                            metadata["gemini_run"] = gemini_run
+                        if final_egress_obs is not None:
+                            metadata["egress_observation"] = final_egress_obs
+                        if claude_code_version is not None:
+                            metadata["claude_code_version"] = claude_code_version
+                        if result is None and leg_error is not None:
+                            setattr(leg_error, "_leg_exec_metadata", metadata)
+                        if result is not None and type(result[0]) is str:
+                            if not isinstance(result, _BrokeredSpawnResult):
+                                result = _BrokeredSpawnResult(*result)
+                            result.leg_exec_metadata = metadata
                 except (OSError, ValueError):
                     if result is not None:
                         if type(result[0]) is int:
@@ -25945,6 +26027,7 @@ def _seat_route_for_spawn(
         host_class = os.environ.get("PHASE_LOOP_SEAT_HOST_CLASS", "standard")
         if host_class not in {"team", "standard"}:
             host_class = "standard"
+        attempt = _OWNED_REVIEW_ATTEMPT.get()
         decision = _seat_route.resolve(
             _seat_route_contract.RouteRequest(
                 leg=leg,
@@ -25962,6 +26045,7 @@ def _seat_route_for_spawn(
             remote=_seat_route.INACTIVE_REMOTE_RUNG,
             native=native or _seat_route.NO_NATIVE_FILL,
             capacity=_seat_uid.SeatIdCapacity(),
+            **({"boundary_preflight": attempt.boundary_preflight} if attempt is not None else {}),
         )
         route = _seat_jail.SeatRoute(
             decision.mode == _seat_preflight.MODE_JAILED,
@@ -25975,6 +26059,12 @@ def _seat_route_for_spawn(
                 _JAILCORE_ROUTE_CACHE[key] = route
             _release_seat_route(previous)
     assert decision is not None
+    attempt = _OWNED_REVIEW_ATTEMPT.get()
+    if attempt is not None:
+        attempt.mode = decision.mode if decision.mode in {"jailed", "degraded", "unconfined", "remote", "native"} else None
+        if not route.jailed or decision.vendor != leg or decision.lease is None:
+            _release_seat_route(route)
+            return None, [], decision.code or "sandbox_launch_route_disabled"
     _window_note_route(decision)
     notices = list(decision.also)
     if decision.mode == _seat_preflight.MODE_JAILED:
@@ -26163,6 +26253,9 @@ def _default_spawn(
     byte (the golden keystone); an explicit value BOUNDS a slow/stalled leg so it
     fails its own leg instead of hanging the whole panel.
     """
+    attempt = _OWNED_REVIEW_ATTEMPT.get()
+    if attempt is not None and review_monitor is not None:
+        attempt.cancel = review_monitor.cancel
     if review_monitor is not None or (
         review_authorization is not None and not _has_injected_review_execution_seam(leg=leg)
     ):
@@ -26170,7 +26263,7 @@ def _default_spawn(
             if review_monitor is not None and (timeout_s is not None or agy_capture is not None or research_seat is not None
                 or leg not in ("claude", "codex", "grok", "gemini")):
                 raise ValueError("review_monitoring_unsupported_route")
-            if review_monitor is not None and leg == "gemini":
+            if review_monitor is not None and leg == "gemini" and attempt is None:
                 from .executable_dependency_startup import refuse_unwired_dependency_route
                 from . import agy_qualification
 
@@ -26240,6 +26333,41 @@ def _default_spawn(
             if review_monitor is not None:
                 return _BrokeredSpawnResult("DEGRADED", "", _exception_failure(exc), evidence=None)
             return "DEGRADED", "", _exception_failure(exc)
+    if attempt is not None:
+        attempt.check_policy()
+        if (not brokered_route or leg != attempt.leg or agy_capture is not None or research_seat is not None
+                or _measuring_qualification_candidate()):
+            attempt.refuse("sandbox_launch_route_disabled")
+        if leg in {"gemini", "grok"}:
+            subscription_env = _broker_subscription_env(env)
+            try:
+                if leg == "gemini":
+                    path, admission = _admit_heartbeat_gemini(
+                        subscription_env, cancel_event=attempt.cancel, lookup_only=True,
+                    )
+                    try:
+                        attempt.agy_binding = path, admission.image.sha256
+                    finally:
+                        admission.close()
+                else:
+                    from .grok_jail_surface import root_owned_digest
+
+                    subject = integrated_seat_subject(leg, subscription_env)
+                    digest = subject.binary_sha256 or root_owned_digest(str(subject.executable))
+                    attempt.check_grok(digest)
+            except _seat_jail.SeatSandboxRefused as exc:
+                attempt.refuse(exc.code)
+            except FileNotFoundError:
+                attempt.refuse("seat_provider_unavailable")
+            except ExecutableDependencyError as exc:
+                attempt.refuse("seat_dependency_authority_missing" if exc.code == "authority_missing"
+                               else _seat_jail.refused("identity"))
+            except ValueError as exc:
+                attempt.check()
+                code = _typed_refusal_code(exc)
+                if code is not None and code != gemini_heartbeat._CAPABILITY:
+                    attempt.refuse(code)
+                attempt.refuse("agy_image_unqualified" if leg == "gemini" else "grok_tool_surface_unverified")
     if agy_capture is not None and (provider_authority is None or capture_stage is None):
         raise AgyCanaryEvidenceError("capture launch requires a pre-frozen provider authority")
     staging_dir: Path | None = None
@@ -26270,10 +26398,15 @@ def _default_spawn(
         ),
         seat_key=seat_key,
         env=env,
-        deadline_s=_codex_seat_deadline_s(timeout_s, review_monitor=review_monitor),
-        qualification_deadline_at=(time.monotonic() + _leg_hard_deadline_s(timeout_s)
-                                   if review_monitor is None else None),
+        deadline_s=(attempt.admission_time() if attempt is not None
+                    else _codex_seat_deadline_s(timeout_s, review_monitor=review_monitor)),
+        qualification_deadline_at=(
+            attempt.qualification_deadline if attempt is not None else
+            time.monotonic() + _leg_hard_deadline_s(timeout_s) if review_monitor is None else None
+        ),
     )
+    if attempt is not None and (seat_refusal is not None or not getattr(seat_route, "jailed", False)):
+        attempt.refuse(seat_refusal or "sandbox_launch_route_disabled")
     if seat_refusal is not None:
         if leg == "claude" and seat_refusal in {
             "panel_claude_route_invalid", "panel_claude_transport_not_admitted",
@@ -26504,15 +26637,23 @@ def _default_spawn(
                 # backend method -- a build commits only what it will execute.
                 # Registration is a protocol check; without the gate, an installed backend
                 # would receive the tree while the seat ran here.
+                def placement_gate(backend):
+                    if attempt is not None and not _sandbox_placement.is_local(backend):
+                        return "sandbox_placement_required_unavailable"
+                    return _placement_gate(backend)
+
                 root_choice = _sandbox_policy.select_sandbox_root(
                     fallback=review_dir,
                     floor_bytes=staging_floor,
-                    probe_timeout_s=_sandbox_policy.probe_timeout_s(),
+                    probe_timeout_s=(
+                        _sandbox_policy.probe_timeout_s() if attempt is None else
+                        min(_sandbox_policy.probe_timeout_s(), attempt.admission_time())
+                    ),
                     roots=_sandbox_policy.configured_roots(),
-                    accept=_placement_gate,
+                    accept=placement_gate if attempt is not None else _placement_gate,
                 )
                 backend = _sandbox_placement.resolve_backend(root_choice)
-                if _placement_gate(backend) is not None:
+                if placement_gate(backend) is not None:
                     # Backstop: `select_sandbox_root` never returns a refused backend.
                     raise _sandbox_placement.PlacementUnavailable(
                         "sandbox_placement_driver_unavailable",
@@ -26523,6 +26664,8 @@ def _default_spawn(
                 # `prepare` is RUNTIME code for every backend: stage locally, measuring the
                 # filesystem that ACTUALLY receives the clone (board round 7, codex,
                 # BLOCKING), and own the partial stage until it returns.
+                if attempt is not None:
+                    attempt.check()
                 prepared = _sandbox_placement.prepare_local_stage(
                     resolved_repo_dir, review_dir, floor_bytes=staging_floor,
                     mark=base if base is not None else review_dir,
@@ -26568,6 +26711,8 @@ def _default_spawn(
         # THE FAIL-CLOSED BACKSTOP, at the launch boundary and before egress, so an egress
         # failure cannot pre-empt its code. Every seat leg reaches it, staged tree or not.
         _refuse_unless_executed_remotely(mode, executed_remotely=False)
+        if attempt is not None:
+            attempt.check()
         # Grok tool-surface contract §4.6: a grok leg whose form rests on a frozen-basis
         # receipt runs in the grok-review proxy-only namespace, held for the whole leg in
         # place of any slirp namespace, with no fallback. Every other leg, and a grok leg on
@@ -26645,6 +26790,7 @@ def _default_spawn(
                 proxy_network["proxy_port"] = _seat_egress_proxy.SEAT_PROXY_PORT
                 proxy_network["private_proxy"] = gemini_egress
             namespace_timeout_s = (
+                attempt.admission_time() if attempt is not None else
                 None if review_monitor is not None
                 else float(max(_LEG_TIMEOUT_MAX_S, _leg_hard_deadline_s(timeout_s))) + 300.0
             )
@@ -26741,7 +26887,10 @@ def _default_spawn(
         # override was explicit, so resolve BOTH the retry reference and the hard deadline
         # here and thread the deadline down (an explicit override is honored as-is; only
         # the input-scaled default is raised to the _MAX backstop).
-        leg_timeout, leg_deadline = _leg_deadline_from(timeout_s, review_dir)
+        if attempt is None:
+            leg_timeout, leg_deadline = _leg_deadline_from(timeout_s, review_dir)
+        else:
+            leg_timeout = leg_deadline = attempt.inference_time()
         if login_wait is not None and login_wait.waited_s and review_monitor is None:
             # Plan amendment A3: a bounded leg's login wait is charged to its deadline.
             leg_timeout = max(1, int(leg_timeout - login_wait.waited_s))
@@ -26770,10 +26919,13 @@ def _default_spawn(
             broker_model = harden_subscription_model(
                 leg, model or DEFAULT_LEG_MODELS[leg], effort,
             )
+            broker_deadline_s = (
+                None if review_monitor is not None else
+                attempt.broker_time() if attempt is not None else float(leg_deadline)
+            )
             leg_authorization = derive_review_leg_authorization(
                 review_authorization, artifact,
-                harness=leg, model=broker_model,
-                deadline_s=None if review_monitor is not None else float(leg_deadline), mode=mode,
+                harness=leg, model=broker_model, deadline_s=broker_deadline_s, mode=mode,
                 canonical_repo_authority=resolved_repo_dir,
             )
             if review_monitor is not None:
@@ -26861,6 +27013,8 @@ def _default_spawn(
 
                 def _parent_infer() -> tuple[str, str]:
                     nonlocal gemini_detail, leg_detail, claude_adapter_status
+                    if attempt is not None:
+                        attempt.check()
                     if leg == "claude" and jailed:
                         claude_sink: list[_LegFailure] = []
                         broker.evidence["claude_transport"] = claude_transport
@@ -26869,8 +27023,8 @@ def _default_spawn(
                                 review_dir, base / "seat", review_authorization, seat_id,
                                 _seat_uid.holder_pid_from_prefix(_EGRESS_LAUNCH_PREFIX.get()),
                                 (staged_bundle, staged_instructions),
-                                timeout_s=timeout_s, transport=claude_transport,
-                                sdk_prepared=sdk_prepared,
+                                    timeout_s=(attempt.inference_time() if attempt is not None else timeout_s),
+                                    transport=claude_transport, sdk_prepared=sdk_prepared,
                             )
                             seat = _bind_route_qualification(seat, seat_route)
                             if claude_transport == "tui":
@@ -26921,7 +27075,8 @@ def _default_spawn(
                             with _window_call_site("claude_seat"):
                                 claude_status, claude_text = _claude_seat_transport.launch_jailed(
                                     claude_transport, seat, prove_login=_prove,
-                                    timeout_s=leg_timeout, backstop_s=int(leg_deadline),
+                                    timeout_s=leg_timeout,
+                                    backstop_s=leg_deadline if attempt is not None else int(leg_deadline),
                                     model=broker_model, effort=effort, prompt=sealed_prompt,
                                     env=env,
                                     broker_evidence=broker.evidence,
@@ -26995,13 +27150,14 @@ def _default_spawn(
                                     _seat_uid.holder_pid_from_prefix(_EGRESS_LAUNCH_PREFIX.get()),
                                     (staged_bundle, staged_instructions), gemini_egress, env=env,
                                     deadline_s=(
-                                        float(leg_deadline)
-                                        if review_monitor is None and timeout_s is not None else None
+                                        attempt.admission_time() if attempt is not None else
+                                        float(leg_deadline) if review_monitor is None and timeout_s is not None else None
                                     ),
                                 )
                             seat = _bind_route_qualification(seat, seat_route)
                             codex_status, codex_text = _exec_jailed_codex_leg(
-                                seat, deadline_s=int(leg_deadline), model=broker_model, effort=effort,
+                                seat, deadline_s=leg_deadline if attempt is not None else int(leg_deadline),
+                                model=broker_model, effort=effort,
                                 prompt=sealed_prompt, broker_evidence=broker.evidence,
                                 egress_evidence=_seat_egress_proxy.egress_evidence(gemini_egress),
                                 failure_detail_sink=codex_sink, quiescence_latch=broker_latch,
@@ -27054,11 +27210,12 @@ def _default_spawn(
                                 review_dir, base / "seat", review_authorization, seat_id,
                                 _seat_uid.holder_pid_from_prefix(_EGRESS_LAUNCH_PREFIX.get()),
                                 (staged_bundle, staged_instructions), gemini_egress, env=env,
-                                deadline_s=leg_deadline,
+                                deadline_s=(attempt.admission_time() if attempt is not None else leg_deadline),
                             )
                             _bind_route_qualification(grok_seat.seat, seat_route)
                             grok_status, grok_text = _exec_jailed_grok_leg(
-                                grok_seat, deadline_s=int(leg_deadline), model=broker_model,
+                                grok_seat, deadline_s=leg_deadline if attempt is not None else int(leg_deadline),
+                                model=broker_model,
                                 effort=effort, prompt=sealed_prompt,
                                 broker_evidence=broker.evidence,
                                 egress_evidence=_seat_egress_proxy.egress_evidence(gemini_egress),
@@ -27095,7 +27252,9 @@ def _default_spawn(
                         if window_board is not None:
                             window_board.proxy = gemini_egress
                         try:
-                            with _agy_jail_budget(leg_deadline):
+                            with _agy_jail_budget(
+                                attempt.admission_time() if attempt is not None else leg_deadline,
+                            ):
                                 seat = _prepare_jailed_gemini(
                                     review_dir, base / "seat", review_authorization, seat_id,
                                     _seat_uid.holder_pid_from_prefix(_EGRESS_LAUNCH_PREFIX.get()),
@@ -27120,7 +27279,8 @@ def _default_spawn(
                             return "DEGRADED", ""
                         try:
                             gemini_status, gemini_text = _exec_jailed_gemini_leg(
-                                seat, deadline_s=int(leg_deadline), model=broker_model,
+                                seat, deadline_s=leg_deadline if attempt is not None else int(leg_deadline),
+                                model=broker_model,
                                 prompt=sealed_prompt, broker_evidence=broker.evidence,
                                 egress_evidence=_seat_egress_proxy.egress_evidence(gemini_egress),
                                 failure_detail_sink=gemini_sink, quiescence_latch=broker_latch,
@@ -27225,13 +27385,13 @@ def _default_spawn(
                     if review_monitor is not None
                     else (
                         _BOARD_CANCEL.get()
-                        if (leg == "codex" and jailed) or claude_tui_disposition
+                        if attempt is not None or (leg == "codex" and jailed) or claude_tui_disposition
                         else None
                     )
                 )
                 try:
                     response, probe = broker.run_credentialless_client(
-                        adapter, deadline_s=None if review_monitor is not None else float(leg_deadline),
+                        adapter, deadline_s=broker_deadline_s,
                         **({"cancel_event": broker_cancel_event} if broker_cancel_event is not None else {}),
                     )
                 except ProviderProcessGroupQuiescenceError:
@@ -27505,6 +27665,8 @@ def _default_spawn(
         # Nested so that NO exit -- not even egress teardown raising -- skips the rest: the
         # stage is released, and this leg's facts and spawn counter are reset, so the next
         # leg on this thread can never carry them.
+        if attempt is not None:
+            attempt.transition("cleanup")
         try:
             try:
                 egress_stack.close()
