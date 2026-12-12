@@ -141,9 +141,9 @@ def test_regex_captures_the_full_astra_id() -> None:
     assert match.group(1) == "gpt-6-astra"
 
 
-@pytest.mark.parametrize("model_id", ["gpt-6.2-astra", "gpt-6.2-sol"])
-def test_regex_captures_the_full_6_2_ids(model_id: str) -> None:
-    """The GPT-6.2 defaults (a dotted minor version plus a family suffix) are captured whole."""
+@pytest.mark.parametrize("model_id", ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra"])
+def test_regex_captures_the_full_dotted_gpt_ids(model_id: str) -> None:
+    """GPT IDs (a dotted minor version plus a family suffix) are captured whole."""
     match = guard.MODEL_ID_REGEX.search(f'FALLBACK = "{model_id}"')
     assert match is not None
     assert match.group(1) == model_id
