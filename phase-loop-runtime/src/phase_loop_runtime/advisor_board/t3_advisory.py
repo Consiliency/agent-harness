@@ -2,6 +2,8 @@
 
 The injected peer supplies synthetic policy and stop evidence. This module has
 no live binding, broker claim, filesystem operations, or board entry point.
+Project slots protect this process only. Live use requires host-wide admission
+and a decision on conversation retention and deletion.
 """
 
 from __future__ import annotations
@@ -133,9 +135,14 @@ class AdvisoryPayload:
     attempt_id: str
     thread_id: str
     run_id: str
+    _seal: object = field(repr=False, compare=False)
     effort: Literal["instance_configured_unverified"] = field(default="instance_configured_unverified", init=False)
     mode: Literal["advisory"] = field(default="advisory", init=False)
     gating: Literal[False] = field(default=False, init=False)
+
+    def __post_init__(self) -> None:
+        if self._seal is not _SEAL:
+            raise ValueError("invalid advisory payload seal")
 
 
 @dataclass(frozen=True, slots=True)
@@ -361,17 +368,17 @@ class _Attempt:
             raise _refuse("provider_unavailable")
 
     def _room(self, call) -> None:
-        params = {"projectId": self.auth.config.project_id, "titleContains": _TITLE_PREFIX.rstrip(), "limit": 100}
+        params = {"projectId": self.auth.config.project_id, "limit": 100}
         seen = set()
         while True:
             page = call("t3_thread_list", params, 5)
             for thread in page["threads"]:
                 if not isinstance(thread["title"], str):
                     raise _refuse("invalid_peer_response")
-                if not thread["title"].startswith(_TITLE_PREFIX):
-                    continue
                 if self.auth.thread_id is not None and thread.get("id") == self.auth.thread_id:
                     continue
+                if thread["title"] == self.title:
+                    raise _refuse("duplicate_launch")
                 has_pending_work = any(thread.get(key) for key in (
                     "queuedRuns", "pendingBackgroundTasks", "pendingRequests",
                 ))
@@ -484,7 +491,7 @@ class _Attempt:
         return AdvisoryPayload(
             reply, judgment, auth.contract_id, auth.contract_sha256, auth.snapshot_sha256, auth.rendered_sha256,
             auth.config.target, auth.config.project_id, auth.config.instance_id, auth.config.model, auth.attempt_id,
-            auth.thread_id, auth.run_id,
+            auth.thread_id, auth.run_id, _SEAL,
         )
 
     def cleanup(self) -> str | None:
@@ -523,11 +530,14 @@ class _Attempt:
             self._require_limit()
             if (unexpected_work or not _quiet(detail) or detail.get("status") not in _QUIESCENT
                     or "latestRunId" not in detail
+                    # An idle snapshot cannot rule out a delayed send. Require
+                    # an observed run before releasing a dispatched project.
+                    or (self.send_attempted and not _nonempty(detail["latestRunId"]))
                     or (not self.send_attempted and detail["latestRunId"] is not None)
                     or (self.auth.run_id is not None and detail["latestRunId"] != self.auth.run_id)
                     or (self.reply_read and detail["status"] != "completed")):
                 raise _refuse("stop_unconfirmed")
-        except (_Abort, KeyboardInterrupt, *_PEER_ERRORS):
+        except (Exception, KeyboardInterrupt):  # Any cleanup fault leaves ownership uncertain.
             return "stop_unconfirmed"
         return None
 

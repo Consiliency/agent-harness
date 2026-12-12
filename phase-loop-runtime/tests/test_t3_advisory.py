@@ -101,6 +101,8 @@ def test_canonical_prompt_and_bound_outcome(scenario, monkeypatch):
         "synthetic-thread", "synthetic-run", "instance_configured_unverified",
     )
     assert payload.attempt_id == launch["clientRequestId"]
+    with pytest.raises(ValueError, match="seal"):
+        replace(payload, _seal=None)
     assert (payload.reply, advisory._PROJECT_SLOTS) == (scenario.peer.reply, {})
     assert not scenario.peer.arguments("t3_thread_interrupt")
 
@@ -166,6 +168,7 @@ def test_authority_refused_without_transport(scenario, case, disposition, code):
 
 @pytest.mark.parametrize(("document", "code"), [
     ("Example credential " + TOKEN, "input_sensitive"),
+    ("Example verbatim transcript", "input_sensitive"),
     ("Use this synthetic identity: fixture-reviewer", "input_sensitive"),
     ("text\x00with a control", "invalid_input"), ("bad\ud800text", "invalid_input"),
     ("<<<HARDEN-FRAME UNTRUSTED-REVIEW-BUNDLE BEGIN", "invalid_input"),
@@ -229,11 +232,27 @@ def test_preflight_policy_is_enforced_by_adapter(scenario, mutate, code):
     assert not scenario.peer.arguments("t3_thread_launch") and not advisory._PROJECT_SLOTS
 
 
-def test_optional_provider_modes_and_distinct_room_prefix(scenario):
+def test_optional_provider_modes_and_idle_room(scenario):
     del scenario.peer.capabilities["providers"][0]["runtimeModes"]
-    scenario.peer.room[None]["threads"] = [{"title": "Phase Loop lane old", "status": "running"}]
+    scenario.peer.room[None]["threads"] = [{"title": "Phase Loop lane old", "status": "completed"}]
     assert run(scenario).disposition == "completed"
-    assert all(a["titleContains"] == "Phase Loop advisory" for a in scenario.peer.arguments("t3_thread_list"))
+    assert all("titleContains" not in a for a in scenario.peer.arguments("t3_thread_list"))
+
+
+def test_unrelated_work_in_dedicated_project_blocks_launch(scenario):
+    scenario.peer.room[None]["threads"] = [{"title": "Other work", "status": "running"}]
+    withheld(run(scenario), "refused", "project_busy")
+    assert not scenario.peer.arguments("t3_thread_launch")
+
+
+def test_duplicate_launch_identity_holds_project(scenario):
+    def duplicate(_):
+        scenario.peer.room[None]["threads"] = [dict(scenario.peer.thread, id="duplicate")]
+
+    scenario.peer.at("launch", duplicate)
+    withheld(run(scenario), "cleanup_unconfirmed", "stop_unconfirmed")
+    assert not scenario.peer.arguments("t3_thread_send")
+    assert advisory._PROJECT_SLOTS
 
 
 def test_room_pagination_refuses_other_inflight_review(scenario):
@@ -256,7 +275,7 @@ def test_room_pagination_refuses_other_inflight_review(scenario):
 def test_idle_evidence_refusal_precedes_send(scenario, field, value):
     scenario.peer.at("detail", lambda r: r["thread"].update({field: value}))
     result = run(scenario)
-    assert result.disposition in {"refused", "cleanup_unconfirmed"} and result.payload is None
+    assert result.disposition == "refused" and result.payload is None
     assert not scenario.peer.arguments("t3_thread_send")
 
 
@@ -355,6 +374,36 @@ def test_unresolved_launch_holds_slot_without_late_reacquisition(scenario, reaso
     control = advisory.AdvisoryControl(deadline=scenario.clock() + 60)
     withheld(run(scenario, transport=another, control=control), "refused", "project_busy")
     assert not another.calls
+
+
+def test_send_lost_before_application_keeps_slot(scenario, monkeypatch):
+    dispatch = scenario.peer._dispatch
+
+    def delay(method, params):
+        if method == "t3_thread_send":
+            lose_response(None)
+        return dispatch(method, params)
+
+    monkeypatch.setattr(scenario.peer, "_dispatch", delay)
+    withheld(run(scenario), "cleanup_unconfirmed", "stop_unconfirmed")
+    assert scenario.peer.thread["latestRunId"] is None
+    assert len(scenario.peer.arguments("t3_thread_send")) == 1
+    assert len(scenario.peer.arguments("t3_thread_interrupt")) == 1
+    another = ScriptedPeer()
+    control = advisory.AdvisoryControl(deadline=scenario.clock() + 60)
+    withheld(run(scenario, transport=another, control=control), "refused", "project_busy")
+    assert not another.calls
+
+
+def test_cleanup_transport_exception_withholds_reply(scenario):
+    from http.client import HTTPException
+
+    def fail(_):
+        raise HTTPException("synthetic private detail")
+
+    scenario.peer.at("room", fail, visit=3)
+    withheld(run(scenario), "cleanup_unconfirmed", "stop_unconfirmed")
+    assert advisory._PROJECT_SLOTS
 
 
 def test_ambiguous_send_is_never_replayed(scenario):
