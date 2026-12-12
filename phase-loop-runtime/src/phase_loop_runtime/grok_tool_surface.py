@@ -53,6 +53,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Iterator, Mapping
 
+from .seat_preflight import LaunchPreflightRole
+
 CATALOG_SCHEMA = "grok_tool_surface_catalog.v1"
 CATALOG_NAME = "grok_tool_surfaces.json"
 CATALOG_MAX_BYTES = 256 * 1024
@@ -3059,6 +3061,7 @@ def _launch(stage: _Stage, *, proxy, prefix, argv, form, argv_digest, cwd: str, 
                 process = panel.launch_owned(
                     [provider, *argv[1:]], role=panel.SeatLaunchRole.PROVIDER_REVIEW,
                     profile=profile, cwd=cwd, env=dict(profile.env),
+                    preflight_role=LaunchPreflightRole.MEASUREMENT,
                     stdin=subprocess.PIPE if stdin_prompt else subprocess.DEVNULL,
                     stdout=log_fd, stderr=log_fd, start_new_session=True,
                     **({"spawn_hook": at_launch} if at_launch is not None else {}))
@@ -3787,6 +3790,7 @@ def isolation_check(*, work_root: Path, timeout_s: float = 120.0) -> dict[str, A
                         process = panel.launch_owned(
                             [provider, canary, address, str(port)],
                             role=panel.SeatLaunchRole.PROVIDER_REVIEW, profile=profile,
+                            preflight_role=LaunchPreflightRole.MEASUREMENT,
                             cwd=str(cwd), env=dict(profile.env), stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, start_new_session=True)
                         try:

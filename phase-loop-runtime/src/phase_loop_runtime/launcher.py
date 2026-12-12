@@ -3310,6 +3310,7 @@ def launch(
                 _supervisor_lease_fd=_supervisor_lease_fd,
                 # JEVHOST L4 [P2]: the deadline is forwarded; no usage observer runs on review.
                 _codex_usage_observer=None, _launch_deadline=_launch_deadline,
+                cancel_event=post_cancel,
             )
     # AUTOSEL (change #5): the CLI executor-child spawn path gets a scrubbed +
     # sentinel-stamped env — Claude Code's self-markers removed and PHASE_LOOP_CHILD=1
@@ -3558,6 +3559,8 @@ def launch(
                 if action == "review":
                     role = panel_invoker.SeatLaunchRole.PROVIDER_REVIEW
                     profile = _review_profile
+                    popen_kwargs.update(qualification_deadline_at=_launch_deadline,
+                                        preflight_cancel=cancel_event)
                 if (role is panel_invoker.SeatLaunchRole.EXECUTOR_TRUSTED and popen_command
                         and Path(popen_command[0]).name in {"agy", "gemini"}):
                     popen_kwargs.update(agy_lookup_only=True, agy_cancel_event=cancel_event,

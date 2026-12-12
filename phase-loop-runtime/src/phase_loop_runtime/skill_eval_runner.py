@@ -8,6 +8,8 @@ import math
 import os
 from pathlib import Path
 
+from .seat_preflight import LaunchPreflightRole
+
 
 _MAX_JSON_DEPTH = 128
 
@@ -187,6 +189,7 @@ def probe_sandbox(resolved, owned_command, profile, root):
     proc = panel_invoker.launch_owned(
         probe, role=panel_invoker.SeatLaunchRole.PROVIDER_REVIEW, profile=profile,
         cwd=str(root), env=dict(profile.env), stdin=subprocess.DEVNULL,
+        preflight_role=LaunchPreflightRole.MEASUREMENT,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
     try:
         panel_invoker._anchor_process_group(proc)

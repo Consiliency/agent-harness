@@ -26,6 +26,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   and points operators to the user manager's `Delegate=` setting in a
   `user@.service` drop-in (agent-harness#2647).
 
+### Changed
+
+- Owned seat launches share typed preflight outcomes while measuring identity on
+  each launch. Registered jails retain their boundary passes and can be warmed
+  with `phase-loop seat-sandbox qualify` (Consiliency/agent-harness#2622).
+
 ### Fixed
 
 - Default Gemini worker execution to Neon High (`gemini-4-neon-high`).

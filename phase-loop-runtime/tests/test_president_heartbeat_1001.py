@@ -218,7 +218,7 @@ def test_seats_firstseat_president_tui_open_turn_resets_clock(tmp_path, monkeypa
     monkeypatch.setattr(panel_invoker, "_seat_command_profile", lambda command, **kw:
         contextlib.nullcontext((command, panel_invoker.SeatProfile(env=kw["env"]))))
     launched = []
-    def launch(command, *, profile, role, **kw):
+    def launch(command, *, profile, role, qualification_deadline_at, preflight_cancel, **kw):
         assert kw.pop("seat_caps").startswith("president:claude:")
         kw.update(stdin=profile.terminal_fd, stdout=profile.terminal_fd, stderr=profile.terminal_fd)
         proc = subprocess.Popen(command, **kw)

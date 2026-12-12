@@ -12,7 +12,7 @@ Lane 2 jail work for Consiliency/agent-harness#2622.
 | `panel_invoker._legacy_seat_route_for_spawn` | Default dispatch uses the production route. The legacy pass seam remains available to explicit injected callers. |
 | Codex and Grok key builders in `seat_jail_qualification.qualify` | Explicit historical receipt paths still construct their legacy keys. The boundary driver in `seat_isolation_probe` supplies the held projection to the D8 launcher and records boundary evidence. |
 | `seat_admission` doctor and seat-window status | Re-derive the boundary to read the corresponding pass. Inventory does not start first use. Offline doctor reports measurements it cannot establish. |
-| `phase-loop seat-sandbox qualify` | Uses the same preflight and prints the boundary, projection and evidence digests. |
+| `phase-loop seat-sandbox qualify` | Optional warmer for registered jails. Uses the same boundary driver and prints the boundary, projection and evidence digests. |
 | Grok tool-surface measurement | Qualifies before leasing a seat ID, then checks the pass for the prepared jail at L8. The final spawn checks the held boundary again. |
 | Qualification probe child | Uses the canonical-jail and projection checks directly inside the reducer. It does not call the production pass gate. |
 | `agy_integrity.trusted_command` | Executor image verification outside the seat jail. The agy image gate, refresh integration and board preflight fold remain in Lane 2 and are coordinated separately from Consiliency/agent-harness#2624. |
@@ -27,6 +27,22 @@ After fixing the cause, use `phase-loop seat-sandbox qualify --leg LEG --force`
 to retry under the boundary lock. Legacy v2 receipts remain available to
 historical readers. Without retained proof of the full exercised boundary and
 probe contract, first use measures the boundary.
+
+## Owned launch profiles
+
+Owned review profiles, including heartbeat, Claude PTY, launcher and local
+convergence reviews, verify identity for each launch against the held profile.
+Provider administration uses its existing admin profile and identity check.
+These routes share typed preflight outcomes. A caller-supplied launch deadline
+can shorten the identity probe's 30-second ceiling. Provider admin commands
+keep that ceiling independently of their command timeout and use cancellation
+only when the caller explicitly supplies it. A reusable boundary pass applies
+to a canonical registered jail. The optional warmer is for those jails.
+
+Skill-eval sandbox probes and the owned Grok tool-surface measurement and its
+isolation canary use the measurement role and keep their launch identity check.
+The Claude bake-off board driver and agy canary capability spawns produce
+evidence through their existing measurement drivers.
 
 ## Owned Gemini images
 

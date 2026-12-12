@@ -339,6 +339,7 @@ def test_probe_same_owned_profile_and_process_cleanup(tmp_path, monkeypatch, mod
         captured.append((argv, kwargs))
         assert kwargs.pop("profile") is profile
         assert kwargs.pop("role") == panel_invoker.SeatLaunchRole.PROVIDER_REVIEW
+        assert kwargs.pop("preflight_role") is runner.LaunchPreflightRole.MEASUREMENT
         source = ("import time;time.sleep(30)" if mode in {"timeout", "interrupt"} else
                   "import sys;print('bwrap: synthetic refusal',file=sys.stderr);sys.exit(1)"
                   if mode == "diagnostic" else "raise SystemExit(7)" if mode == "exit_failure" else "pass")

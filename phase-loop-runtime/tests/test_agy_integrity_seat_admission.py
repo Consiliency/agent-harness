@@ -1250,3 +1250,56 @@ def test_missing_seat_environment_keeps_the_typed_refusal():
     with pytest.raises(agy_integrity.AgyImageUnqualified, match="^agy_image_unqualified$") as refusal:
         agy_integrity.admit_for_seat("/unused/agy", None)
     assert refusal.value.reason == "admission_error"
+
+
+@pytest.mark.parametrize("route", ["launcher", "convergence"])
+def test_native_review_qualifies_cold_image_with_default_budget(world, cold_image, monkeypatch, route):
+    from phase_loop_runtime import launcher
+    from phase_loop_runtime.convergence.adapters.base import run_bounded
+    from test_convergence_adapters import _request
+
+    @contextmanager
+    def network(**_kwargs):
+        yield ("fixture-network",)
+
+    monkeypatch.setattr(pi._sandbox_egress, "isolated_network", network)
+    monkeypatch.setattr(pi, "_filtered_holder_namespace", lambda: "fixture-network")
+    monkeypatch.setattr(pi, "_seat_owner", lambda *_a, **_kw: ("fixture-owner",))
+    monkeypatch.setattr(pi, "_compose_launch_prefix", lambda _cwd, owner, *_a: list(owner))
+    checks = []
+    real_run = pi.subprocess.run
+    real_popen = pi.subprocess.Popen
+
+    def identity_probe(argv, **kwargs):
+        if argv[0] != "fixture-owner":
+            return real_run(argv, **kwargs)
+        assert argv[1:4] == ["/bin/sh", "-c", pi._SEAT_PROBE]
+        assert Path(argv[-1]).is_file()
+        checks.append(kwargs["timeout"])
+        return SimpleNamespace(stdout="\n".join(pi._expected_seat_identity(argv[:1])))
+
+    monkeypatch.setattr(pi.subprocess, "run", identity_probe)
+
+    def at_spawn(argv, **kwargs):
+        if argv[0] != "fixture-owner":
+            return real_popen(argv, **kwargs)
+        assert checks
+        assert any(os.pread(fd, len(world.image), 0) == world.image for fd in kwargs["pass_fds"])
+        raise _LaunchReached
+
+    monkeypatch.setattr(pi.subprocess, "Popen", at_spawn)
+    for _ in range(2):
+        with pytest.raises(_LaunchReached):
+            if route == "launcher":
+                launcher.launch([str(world.agy)], action="review", cwd=world.tmp, env=world.env)
+            else:
+                monkeypatch.setenv("PATH", world.env["PATH"])
+                monkeypatch.setenv("HOME", world.env["HOME"])
+                result = run_bounded(
+                    _request((str(world.agy),), world.tmp, allowed_action="review"),
+                    provider="agy",
+                )
+                pytest.fail(f"review was refused before spawn: {result}")
+    assert checks == [30, 30]
+    assert cold_image == [world.digest]
+    assert not world.marker.exists()

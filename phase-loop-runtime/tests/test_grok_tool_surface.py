@@ -45,6 +45,16 @@ CONTRACT_DIGESTS = {
     "argv-parse-summary.json": "382a8d0690d07237d990774973b0ac236b4542d22e9499ab50e14b21f3f9df6b",
 }
 CONTRACT_BINARY = "a3dface51d9bdc71fd121e0481dd02d9b46a721f7a6b892f756480e9666eba1f"
+# Some Python 3.12 builds omit these Linux fcntl names.
+_F_ADD_SEALS = getattr(fcntl, "F_ADD_SEALS", 1033)
+_F_GET_SEALS = getattr(fcntl, "F_GET_SEALS", 1034)
+_F_SEAL_WRITE = getattr(fcntl, "F_SEAL_WRITE", 0x08)
+_EXPECTED_CONFIG_SEALS = (
+    getattr(fcntl, "F_SEAL_SEAL", 0x01)
+    | getattr(fcntl, "F_SEAL_SHRINK", 0x02)
+    | getattr(fcntl, "F_SEAL_GROW", 0x04)
+    | _F_SEAL_WRITE
+)
 REFUSED = "grok_tool_surface_unverified"
 #: The real reader, before any fixture stands in for the allow-list lane L2a ships.
 _SHIPPED_ALLOWLIST_DIGEST = gts.egress_allowlist_digest
@@ -278,7 +288,7 @@ def _memfd(data: bytes, *, seals: int = gts._CONFIG_SEALS, offset: int = 0) -> i
     os.write(descriptor, data)
     os.lseek(descriptor, offset, os.SEEK_SET)
     if seals:
-        fcntl.fcntl(descriptor, fcntl.F_ADD_SEALS, seals)
+        fcntl.fcntl(descriptor, _F_ADD_SEALS, seals)
     return descriptor
 
 
@@ -1339,9 +1349,8 @@ def test_the_config_descriptor_is_sealed_at_its_start(monkeypatch):
     assert os.pread(descriptor, 4096, 0) == SEAT_CONFIG
     assert os.lseek(descriptor, 0, os.SEEK_CUR) == 0
     assert os.readlink(f"/proc/self/fd/{descriptor}").startswith("/memfd:seat-config")
-    assert fcntl.fcntl(descriptor, fcntl.F_GET_SEALS) == gts._CONFIG_SEALS == (
-        fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE)
-    assert gts._F_GET_SEALS == fcntl.F_GET_SEALS
+    assert fcntl.fcntl(descriptor, _F_GET_SEALS) == gts._CONFIG_SEALS == _EXPECTED_CONFIG_SEALS
+    assert gts._F_GET_SEALS == _F_GET_SEALS
     assert os.fstat(descriptor).st_size == gts.SEAT_CONFIG_SIZE == 424
     for change in (lambda: os.pwrite(descriptor, b"#", 0), lambda: os.ftruncate(descriptor, 0),
                    lambda: os.ftruncate(descriptor, 4096)):
@@ -1476,7 +1485,7 @@ def _config_change(case, profile, root):
         "second_file": second_file,
         "unsealed": lambda: swapped(_memfd(SEAT_CONFIG, seals=0)),
         "write_seal_absent": lambda: swapped(_memfd(
-            SEAT_CONFIG, seals=gts._CONFIG_SEALS & ~fcntl.F_SEAL_WRITE)),
+            SEAT_CONFIG, seals=gts._CONFIG_SEALS & ~_F_SEAL_WRITE)),
         "regular_file": lambda: swapped(_held(os.open(host, os.O_RDONLY | os.O_CLOEXEC))),
         "consumed": lambda: swapped(_memfd(SEAT_CONFIG, offset=len(SEAT_CONFIG))),
         "not_passed": lambda: _swap_config(
@@ -1740,7 +1749,7 @@ def test_the_config_is_composed_only_with_the_grok_review_proxy(seat):
             assert tuple(arguments[start:start + len(projection)]) == projection
             assert descriptor in composed.pass_fds and len(composed.pass_fds) == 4
             assert os.pread(descriptor, 4096, 0) == SEAT_CONFIG
-            assert fcntl.fcntl(descriptor, fcntl.F_GET_SEALS) == gts._CONFIG_SEALS
+            assert fcntl.fcntl(descriptor, _F_GET_SEALS) == gts._CONFIG_SEALS
             ca = ["--perms", "0444", "--ro-bind-data", "<fd>", home + "/" + gts.PROXY_PROJECTED_PATHS[0]]
             rest = _mount_words((*arguments[:start], *arguments[start + len(projection):]))
             index = next(i for i in range(len(rest)) if rest[i:i + len(ca)] == ca)
@@ -2115,7 +2124,11 @@ def test_the_measurement_launch_returns_the_profiles_scan_values(monkeypatch):
     monkeypatch.setattr(pi, "require_grok_admission", lambda *a, **k: True)
     monkeypatch.setattr(pi, "seat_profile", seat_profile)
     monkeypatch.setattr(gts, "verify_measurement_context", lambda *a, **k: "0" * 64)
-    monkeypatch.setattr(pi, "launch_owned", lambda *a, **k: (_ for _ in ()).throw(OSError()))
+    def refuse_launch(*_argv, preflight_role, **_kwargs):
+        assert preflight_role is gts.LaunchPreflightRole.MEASUREMENT
+        raise OSError
+
+    monkeypatch.setattr(pi, "launch_owned", refuse_launch)
     stage = SimpleNamespace(identity=("/fixture/grok", "0" * 64), binary="/fixture/grok", env={})
     options = dict(proxy=_proxy(), prefix=PREFIX, argv=["grok", "-p", ""], form=["grok", "-p", ""],
                    argv_digest="0" * 64, cwd="/fixture", sessions="/fixture", log_fd=-1)
