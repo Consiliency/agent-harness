@@ -490,6 +490,9 @@ def test_committed_marker_survives_retirement_error_and_rejects_stale_evidence(t
     plan = peer.repo / PLAN
     assert runner.reconcile(peer.repo, peer.roadmap, read_only=True).phases[ALIAS] == "planned"
     assert marker.read_bytes() == raw
+    alias = tmp_path / "linked-checkout"
+    alias.symlink_to(peer.repo, target_is_directory=True)
+    assert runner.reconcile(alias, alias / ROADMAP, read_only=True).phases[ALIAS] == "planned"
 
     def refused():
         with pytest.raises(ValueError, match="Pi publication"):
@@ -511,7 +514,76 @@ def test_committed_marker_survives_retirement_error_and_rejects_stale_evidence(t
     assert marker.read_bytes() == raw
 
 
-def test_other_roadmap_cannot_import_pending_plan(tmp_path):
+@pytest.mark.parametrize("unlink_target", ["marker", "plan"])
+def test_publication_cleanup_error_preserves_original(tmp_path, unlink_target):
+    peer, policy, package = setup(tmp_path)
+    marker = thin.intent_path(peer.repo, peer.roadmap)
+    destination = peer.repo / PLAN
+    blocked = marker if unlink_target == "marker" else destination
+    primary = OSError("publication sync failed")
+    sync = os.fsync
+    unlink = Path.unlink
+    failure = thin.PiPlanRun.failure
+    errors = []
+
+    def fail_sync(fd):
+        if blocked.exists():
+            raise primary
+        sync(fd)
+
+    def fail_unlink(path, *args, **kwargs):
+        if path == blocked:
+            raise OSError("simulated unlink failure")
+        return unlink(path, *args, **kwargs)
+
+    def record(plan, result, error):
+        errors.append(error)
+        return failure(plan, result, error)
+
+    with (
+        patch.object(os, "fsync", fail_sync),
+        patch.object(Path, "unlink", fail_unlink),
+        patch.object(thin.PiPlanRun, "failure", record),
+        pytest.raises(ValueError, match="Pi publication"),
+    ):
+        run_fixture(peer, target_for(peer, policy, package))
+    assert errors == [primary]
+    assert any("cleanup" in note for note in primary.__notes__)
+    assert marker.exists() and destination.exists() == (unlink_target == "plan")
+    assert peer.spawn.count("node") == 1
+    assert not any(e["status"] == "planned" for e in read_events(peer.repo))
+
+
+def test_exclusive_intent_collision_preserves_foreign_marker(tmp_path):
+    peer, policy, package = setup(tmp_path)
+    marker = thin.intent_path(peer.repo, peer.roadmap)
+    begin = thin.Publication.begin
+
+    def collide(*args):
+        marker.write_bytes(b"another attempt")
+        return begin(*args)
+
+    with patch.object(thin.Publication, "begin", side_effect=collide), pytest.raises(ValueError, match="Pi publication"):
+        run_fixture(peer, target_for(peer, policy, package))
+    assert marker.read_bytes() == b"another attempt"
+    assert not (peer.repo / PLAN).exists()
+    assert peer.spawn.count("node") == 1
+
+
+@pytest.mark.parametrize("style", ["plain", "quoted", "indented"])
+def test_other_roadmap_cannot_import_pending_plan(tmp_path, monkeypatch, style):
+    original = plan_bytes
+
+    def styled(roadmap):
+        data = original(roadmap)
+        if style == "quoted":
+            return data.replace(f"roadmap: {ROADMAP}".encode(), f'roadmap: "{ROADMAP}"'.encode())
+        if style == "indented":
+            start, body, rest = data.split(b"---", 2)
+            return b"---".join((start, body.replace(b"\n", b"\n  ").rstrip() + b"\n", rest))
+        return data
+
+    monkeypatch.setattr(sys.modules[__name__], "plan_bytes", styled)
     peer, policy, package = setup(tmp_path)
     other = peer.roadmap.with_name("phase-plans-v2.md")
     other.write_bytes(peer.roadmap.read_bytes())
@@ -530,6 +602,8 @@ def test_other_roadmap_cannot_import_pending_plan(tmp_path):
     with patch.object(thin.PiPlanRun, "_publish", inspect):
         assert_accepted(peer, target_for(peer, policy, package))
     assert observed == [("unplanned", [])]
+    entry, = json.loads(listing.read_bytes())["plans"]
+    assert entry["roadmap_ref"]["file"] == ROADMAP
 
 
 def test_publication_replaced_after_receipts_is_not_committed_or_removed(tmp_path):

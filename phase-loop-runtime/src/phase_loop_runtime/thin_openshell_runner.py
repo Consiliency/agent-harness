@@ -1256,8 +1256,11 @@ class PiPlanRun:
                     self._publish_file(dirfd, content)
                 finally:
                     os.close(dirfd)
-            except BaseException:
-                self.rollback_publication()
+            except BaseException as primary:
+                try:
+                    self.rollback_publication()
+                except BaseException as cleanup:
+                    primary.add_note(f"Pi publication cleanup failed ({type(cleanup).__name__})")
                 raise
             return result
         except (_Cancelled, KeyboardInterrupt, ValueError, OSError, subprocess.SubprocessError) as error:

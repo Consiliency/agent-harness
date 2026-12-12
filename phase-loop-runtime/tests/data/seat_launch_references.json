@@ -8010,6 +8010,13 @@
   },
   {
     "count": 1,
+    "function": "import_existing_phase_plans",
+    "module": "plan_manifest",
+    "primitive": "io.read_text",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
     "function": "parseable_plan_entries",
     "module": "plan_manifest",
     "primitive": "io.read_text",

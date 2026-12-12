@@ -4,6 +4,8 @@ After loss of the writer, inspect the named marker, plan, run receipts and ledge
 under exclusive dispatch ownership. Preserve ambiguous evidence. Only after
 confirming no matching closeout, move the matching orphan aside and remove the
 inspected marker last. A reader never repairs state or sends another request.
+Retirement relies on dispatch ownership. The identity check and unlink are
+separate operations and cannot protect against concurrent external replacement.
 """
 from __future__ import annotations
 
@@ -78,8 +80,11 @@ class Publication:
                     stream.flush()
                     os.fsync(fd)
                 os.fsync(parent)
-            except BaseException:
-                owned.retire()
+            except BaseException as primary:
+                try:
+                    owned.retire()
+                except BaseException as cleanup:
+                    primary.add_note(f"Pi intent cleanup failed ({type(cleanup).__name__})")
                 raise
             return owned
         finally:
@@ -106,6 +111,9 @@ def require_settled(repo: Path, roadmap: Path, *, owner: Publication | None = No
     try:
         from .prompts import _expected_plan_artifact_path
 
+        # Resolve the checkout alias only. Links inside it remain forbidden.
+        repo = repo.resolve(strict=True)
+        path = intent_path(repo, roadmap)
         raw, info = _read(path, _MAX_INTENT_BYTES)
         record = json.loads(raw)
         phase = record["phase"]

@@ -19,7 +19,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Iterator
 
 from . import roadmap_assumptions
-from .discovery import PLAN_RE
+from .discovery import PLAN_RE, normalize_roadmap_ref, parse_frontmatter
 from .models import PHASE_STATUSES
 
 
@@ -712,7 +712,10 @@ def import_existing_phase_plans(repo: Path) -> DotfilesPlanManifest:
         rel_path = plan_path.relative_to(repo).as_posix()
         slug = f"{version}-{phase_alias}"
         timestamp = _timestamp_for_path(plan_path)
-        roadmap_file = _frontmatter_value(plan_path, "roadmap")
+        # Match discovery exactly. The publication guard uses this reference
+        # before importing a plan from another roadmap with the same alias.
+        metadata = parse_frontmatter(plan_path.read_text(encoding="utf-8"))
+        roadmap_file = normalize_roadmap_ref(metadata.get("roadmap", ""))
         roadmap_ref = (
             DotfilesPlanRef(
                 slug=Path(roadmap_file).stem,
