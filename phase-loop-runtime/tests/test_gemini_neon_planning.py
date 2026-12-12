@@ -4,7 +4,7 @@ Before Gemini 4 Argon they used the `pro` alias, which renders "Gemini 3.1 Pro (
 longer accepts that label (measured 2026-10-14 on agy 1.3.1). The effort stays what the route
 asked for: the shipped policy requests max, gemini clamps it to high, so the argv is
 `gemini-4-neon-high` (never agy's `gemini-4-neon-xhigh`). Implementation defaults to
-NEON, and the review default is planned to move to Carbon separately. Workers retain Flash.
+NEON, and the review default is planned to move to Carbon separately.
 Argon stays selectable by explicit model and by PHASE_LOOP_GEMINI_MODEL.
 """
 
@@ -110,8 +110,8 @@ def test_implementer_and_worker_classes_are_not_argon(model_class):
     assert "argon" not in resolve_model_class("gemini", model_class)
 
 
-def test_worker_class_is_not_neon():
-    assert "neon" not in resolve_model_class("gemini", "worker")
+def test_worker_class_defaults_to_neon_high():
+    assert resolve_model_class("gemini", "worker") == "gemini-4-neon-high"
 
 
 @pytest.mark.parametrize("action", PLANNING_ACTIONS)

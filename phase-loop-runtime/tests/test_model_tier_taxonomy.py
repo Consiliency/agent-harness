@@ -446,23 +446,20 @@ class ChannelRouteModelBindingTest(unittest.TestCase):
 
 
 class GeminiWorkerLiteNoteTest(unittest.TestCase):
-    """agent-harness#1718: document the Gemini worker (3.8 Flash) vs lite (3.5 Flash) split."""
-
-    def test_gemini_capability_note_explains_worker_and_lite_generation_difference(self):
+    def test_gemini_capability_note_documents_worker_default_and_lite_target(self):
         from phase_loop_runtime.advisor_board.harness_mapping import _GEMINI_MODEL_ID_ALIASES
         from phase_loop_runtime.capability_registry import provider_policy_capabilities
         from phase_loop_runtime.profiles import resolve_model_class
 
-        self.assertEqual(resolve_model_class("gemini", "worker"), "gemini-3.8-flash-high")
+        self.assertEqual(resolve_model_class("gemini", "worker"), "gemini-4-neon-high")
         self.assertEqual(resolve("lite", "gemini").model_id, "gemini-3.5-flash-lite")
         self.assertEqual(
             _GEMINI_MODEL_ID_ALIASES["gemini-3.5-flash-lite"],
             "gemini-3.5-flash-high",
         )
         notes = " ".join(provider_policy_capabilities()["gemini"].notes)
-        self.assertIn("worker class (3.8 Flash)", notes)
-        self.assertIn("lite tier / `gemini-3.5-flash-lite` alias (3.5 Flash)", notes)
-        self.assertIn("different Flash generations", notes)
+        self.assertIn("worker classes default to `gemini-4-neon-high`", notes)
+        self.assertIn("lite tier retains the aspirational `gemini-3.5-flash-lite` id", notes)
 
 
 if __name__ == "__main__":

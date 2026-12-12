@@ -19,9 +19,17 @@ from __future__ import annotations
 import json
 import os
 import unittest
+from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
-from _launchspec_golden_cases import build_cases
+from _launchspec_golden_cases import _base_request, build_cases
+from phase_loop_runtime.launcher import build_launch_spec
+from phase_loop_runtime.models import ExecutionPolicyRule
+from phase_loop_runtime.profiles import (
+    resolve_execution_policy,
+    resolve_model_selection_from_policy,
+)
 
 _GOLDEN_PATH = Path(__file__).parent / "data" / "launchspec_golden" / "launchspec_golden.json"
 
@@ -52,6 +60,35 @@ class LaunchSpecGoldenTest(unittest.TestCase):
                     json.dumps(golden[name], indent=2, sort_keys=True),
                     f"LaunchSpec for {name!r} diverged from the pre-refactor golden",
                 )
+
+
+class GeminiWorkerLaunchSpecTest(unittest.TestCase):
+    def test_worker_default_renders_neon_high_and_refuses_conflicting_effort(self):
+        with patch.dict(os.environ):
+            os.environ.pop("PHASE_LOOP_GEMINI_MODEL", None)
+            request = _base_request("gemini")
+            for effort in (None, "medium"):
+                with self.subTest(effort=effort):
+                    policy = resolve_execution_policy(
+                        action=request.action, executor=request.executor,
+                        model_selection=request.model_selection,
+                        plan_policy=ExecutionPolicyRule(
+                            action=request.action, model_class="worker", effort=effort,
+                        ),
+                    )
+                    selection = resolve_model_selection_from_policy(
+                        profile=request.model_selection.profile, resolved_policy=policy,
+                    )
+                    spec = build_launch_spec(replace(request, model_selection=selection))
+                    self.assertEqual(spec.selected_model, "gemini-4-neon-high")
+                    if effort is None:
+                        self.assertTrue(spec.available)
+                        self.assertEqual(spec.command[:3], ["agy", "--model", "gemini-4-neon-high"])
+                        self.assertEqual(spec.effective_effort, "high")
+                    else:
+                        self.assertFalse(spec.available)
+                        self.assertEqual(spec.unavailable_blocker_class, "contract_bug")
+                        self.assertIn("conflicts with requested effort", spec.reason)
 
 
 if __name__ == "__main__":
