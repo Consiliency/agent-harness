@@ -1193,15 +1193,21 @@ def build_parser() -> argparse.ArgumentParser:
               "falsifiers on this host and records its pass; `reap PATH` removes a retained "
               "seat directory; `store-token` stores a Claude seat-token override (read with no "
               "echo, or from stdin) bound to the account you are logged in to now; "
-              "`token-status` shows that binding (never the token)."),
+              "`token-status` shows that binding (never the token); "
+              "`smoke` checks one local jailed subscription seat."),
     )
     seat_sandbox_sub.add_argument("seat_sandbox_action",
-                                  choices=("qualify", "reap", "store-token", "token-status"))
+                                  choices=("qualify", "reap", "store-token", "token-status", "smoke"))
     seat_sandbox_sub.add_argument("seat_sandbox_path", metavar="PATH", nargs="?")
     seat_sandbox_sub.add_argument(
         "--leg", dest="seat_sandbox_leg", metavar="LEG",
-        help="qualify: the registered leg whose jail to qualify (default: claude)")
+        help="registered leg for qualify or smoke (required for smoke)")
     seat_sandbox_sub.add_argument("--force", action="store_true", help="qualify: retry a cached refusal")
+    seat_sandbox_sub.add_argument("--repeat", action="store_true", help="smoke: repeat after success")
+    seat_sandbox_sub.add_argument("--json", dest="smoke_json", action="store_true",
+                                  help="smoke: emit the metadata receipt as JSON")
+    seat_sandbox_sub.add_argument("--timeout", dest="smoke_timeout", type=int, metavar="SECONDS",
+                                  help="smoke: per-attempt timeout from 1 to 900 (default: 900)")
     # placement reap (agent-harness#896): the lease journal's reaper for non-local
     # placement. It contacts a backend only when a lease with a free lock names it.
     placement_sub = subparsers.add_parser(
@@ -3626,6 +3632,22 @@ def _seat_sandbox_command(args: argparse.Namespace) -> int:
 
     if getattr(args, "force", False) and args.seat_sandbox_action != "qualify":
         print("seat-sandbox: --force applies only to qualify", file=sys.stderr)
+        return 2
+    if args.seat_sandbox_action == "smoke":
+        from .seat_smoke import LEGS, cli_main
+
+        if args.seat_sandbox_leg not in LEGS or args.seat_sandbox_path is not None:
+            print("seat-sandbox smoke requires --leg {claude,codex,gemini,grok} and no PATH",
+                  file=sys.stderr)
+            return 2
+        timeout = 900 if args.smoke_timeout is None else args.smoke_timeout
+        if not 1 <= timeout <= 900:
+            print("seat-sandbox smoke: --timeout must be from 1 to 900", file=sys.stderr)
+            return 2
+        return cli_main(args.seat_sandbox_leg, timeout, repeat=args.repeat,
+                        json_output=args.smoke_json or args.json)
+    if args.repeat or args.smoke_json or args.json or args.smoke_timeout is not None:
+        print("seat-sandbox: --repeat, --json and --timeout apply only to smoke", file=sys.stderr)
         return 2
     if args.seat_sandbox_action == "store-token":
         return _seat_store_token()

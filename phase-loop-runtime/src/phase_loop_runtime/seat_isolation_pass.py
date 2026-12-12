@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 import hashlib
 import json
 import re
@@ -28,7 +28,24 @@ class BoundaryUnavailable(QualificationError):
         self.code = f"seat_jail_qualification_{reason}"
 
 
-def preflight(verify, projection, *, deadline_at=None, force=False) -> ValidatedPass:
+@dataclass(frozen=True)
+class PassSnapshot:
+    pass_key_digest: str
+    evidence_sha256: str | None = None
+    pass_mtime_ns: int | None = None
+    evidence_mtime_ns: int | None = None
+
+
+@dataclass
+class BoundaryObservation:
+    outcome: str = "not_checked"
+    before: PassSnapshot | None = None
+    after: PassSnapshot | None = None
+    cached: bool = False
+
+
+def preflight(verify, projection, *, deadline_at=None, force=False, observation=None,
+              check_active=None) -> ValidatedPass:
     """Qualify with the exact projection held by this caller."""
     from .seat_isolation_probe import _PROBE_DEADLINE_AT, qualify_boundary
 
@@ -45,7 +62,10 @@ def preflight(verify, projection, *, deadline_at=None, force=False) -> Validated
         finally:
             _PROBE_DEADLINE_AT.reset(token)
 
-    return ensure_boundary_pass(verify, qualify=qualify, deadline_at=deadline_at, force=force)
+    return ensure_boundary_pass(
+        verify, qualify=qualify, deadline_at=deadline_at, force=force,
+        observation=observation, check_active=check_active,
+    )
 
 
 ValidatedPass = tuple[dict[str, object], VerifiedBoundary]
@@ -70,17 +90,18 @@ def _directories(store: Path | None = None) -> tuple[Path, ...]:
     return store.parent.parent, store.parent, store
 
 
-def _read(path: Path, cap: int) -> bytes | None:
-    return seat_jail._read_private_file(path.parent, path.name, cap)
-
-
-def read_pass(live: VerifiedBoundary, *, store: Path | None = None) -> dict[str, object] | None:
+def read_pass(live: VerifiedBoundary, *, store: Path | None = None,
+              observed: Callable[[PassSnapshot], None] | None = None) -> dict[str, object] | None:
     """Return the pass only when the private record and its evidence agree."""
     store = store if store is not None else _store()
     if any(seat_jail.pass_store_dir_problem(path) for path in _directories(store)):
         return None
     digest = live.boundary.digest
-    record = seat_jail._parse_json(_read(store / f"{digest}.json", seat_jail._PASS_RECORD_CAP))
+    mtimes: list[int] = []
+    metadata = {"mtime": mtimes.append} if observed is not None else {}
+    record = seat_jail._parse_json(seat_jail._read_private_file(
+        store, f"{digest}.json", seat_jail._PASS_RECORD_CAP, **metadata,
+    ))
     if not isinstance(record, dict) or any(record.get(field) != value for field, value in (
         ("schema", PASS_SCHEMA), ("boundary_digest", digest), ("result", "pass"),
     )):
@@ -88,7 +109,9 @@ def read_pass(live: VerifiedBoundary, *, store: Path | None = None) -> dict[str,
     evidence_sha = record.get("evidence_sha256")
     if not isinstance(evidence_sha, str) or not re.fullmatch("[0-9a-f]{64}", evidence_sha):
         return None
-    raw = _read(store / f"{evidence_sha}.evidence.json", seat_jail._PASS_EVIDENCE_CAP)
+    raw = seat_jail._read_private_file(
+        store, f"{evidence_sha}.evidence.json", seat_jail._PASS_EVIDENCE_CAP, **metadata,
+    )
     if raw is None or hashlib.sha256(raw).hexdigest() != evidence_sha:
         return None
     evidence = seat_jail._parse_json(raw)
@@ -96,6 +119,8 @@ def read_pass(live: VerifiedBoundary, *, store: Path | None = None) -> dict[str,
         ("schema", EVIDENCE_SCHEMA), ("boundary", asdict(live.boundary)), ("result", "pass"),
     )):
         return None
+    if observed is not None:
+        observed(PassSnapshot(digest, evidence_sha, *mtimes))
     return record
 
 
@@ -140,6 +165,8 @@ def ensure_boundary_pass(
     lock_wait_s: float = PROBE_DEADLINE_S,
     force: bool = False,
     deadline_at: float | None = None,
+    observation: BoundaryObservation | None = None,
+    check_active: Callable[[], None] | None = None,
 ) -> ValidatedPass:
     """Return the pass and exact live binding after admission and verification.
 
@@ -150,10 +177,22 @@ def ensure_boundary_pass(
         if deadline_at is not None and time.monotonic() >= deadline_at:
             raise BoundaryUnavailable("timeout")
 
+    if observation is not None:
+        observation.outcome = "unavailable"
+    if check_active is not None:
+        check_active()
     live = verify()
     store = _store()
-    existing = read_pass(live, store=store)
+    snapshots: list[PassSnapshot] = []
+    read_options = {"observed": snapshots.append} if observation is not None else {}
+    existing = read_pass(live, store=store, **read_options)
+    if observation is not None:
+        observation.before = observation.after = (
+            snapshots.pop() if existing is not None else PassSnapshot(live.boundary.digest)
+        )
     if existing is not None:
+        if observation is not None:
+            observation.outcome = "reused"
         seat_jail_autoqualify._remember(
             str(store / live.boundary.digest),
             seat_jail_autoqualify.Outcome(seat_jail_autoqualify.QUALIFIED),
@@ -168,13 +207,25 @@ def ensure_boundary_pass(
         if seat_jail.pass_store_dir_problem(path):
             raise BoundaryUnavailable("store_unsafe")
 
+    published = False
+    publication: list[PassSnapshot] = []
+
+    def before_probe():
+        if check_active is not None:
+            check_active()
+        if deadline_at is not None and time.monotonic() + PROBE_DEADLINE_S > deadline_at:
+            raise BoundaryUnavailable("deadline_insufficient")
+
     def verdict(_):
         return read_pass(live, store=store) is not None, "missing"
 
     def attempt(_):
+        nonlocal published
         if verify() != live:
             raise BoundaryUnavailable("binding_changed")
-        if deadline_at is not None and time.monotonic() >= deadline_at:
+        if observation is not None:
+            before_probe()
+        elif deadline_at is not None and time.monotonic() >= deadline_at:
             raise BoundaryUnavailable("deadline_insufficient")
         measured, evidence = qualify(live)
         if measured != live or verify() != measured:
@@ -182,16 +233,34 @@ def ensure_boundary_pass(
         if evidence.get("result") != "pass":
             raise QualificationError("isolation qualification did not pass")
         check_deadline()
-        return _publish(store, measured, evidence)
+        if check_active is not None:
+            check_active()
+        record = _publish(store, measured, evidence)
+        published = True
+        if observation is not None:
+            if read_pass(measured, store=store, observed=publication.append) != record:
+                raise BoundaryUnavailable("binding_changed")
+        return record
 
     outcome = seat_jail_autoqualify.ensure_qualified(
         live.boundary.leg, boundary_digest=live.boundary.digest, store=store,
         verdict=verdict, qualify=attempt, lock_wait_s=lock_wait_s, force=force,
         lock_deadline_at=deadline_at,
+        **({"before_lock": before_probe, "lock_check": check_active} if observation is not None else {}),
     )
     if not outcome.qualified:
+        if observation is not None:
+            observation.cached = outcome.cached
+            # A cancellation during the existing lock wait or probe keeps its typed reason.
+            if check_active is not None:
+                check_active()
         raise BoundaryUnavailable(outcome.reason or "error")
-    record = read_pass(live, store=store)
+    record = read_pass(live, store=store, **read_options)
     if record is None or verify() != live:
         raise BoundaryUnavailable("binding_changed")
+    if observation is not None:
+        observation.after = snapshots.pop()
+        if published and observation.after != publication[0]:
+            raise BoundaryUnavailable("binding_changed")
+        observation.outcome = "freshly_qualified" if published else "concurrently_published"
     return record, live

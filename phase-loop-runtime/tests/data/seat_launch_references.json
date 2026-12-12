@@ -11391,6 +11391,13 @@
   },
   {
     "count": 1,
+    "function": "_private_output",
+    "module": "seat_smoke",
+    "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
     "function": "BoardCostMeasurementStore._with_lock",
     "module": "seat_standing_grant",
     "primitive": "io.open",

@@ -2541,9 +2541,11 @@ def pass_store_dir_problem(path: Path) -> str | None:
     return None
 
 
-def _read_private_file(directory: Path, name: str, cap: int) -> bytes | None:
+def _read_private_file(directory: Path, name: str, cap: int, *,
+                       mtime: Callable[[int], None] | None = None) -> bytes | None:
     """Read ``directory/name`` safely or not at all: no link, no block on a FIFO or device,
-    a regular file owned by the euid, not group/other-writable, within ``cap``."""
+    a regular file owned by the euid, not group/other-writable, within ``cap``.
+    An optional callback gets the same descriptor's verified modification time."""
     if "/" in name or name in ("", ".", ".."):
         return None
     flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -2566,6 +2568,13 @@ def _read_private_file(directory: Path, name: str, cap: int) -> bytes | None:
             if total > cap:
                 return None
             chunks.append(chunk)
+        if mtime is not None:
+            after = os.fstat(fd)
+            if (after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (
+                info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+            ):
+                return None
+            mtime(after.st_mtime_ns)
         return b"".join(chunks)
     except OSError:
         return None
