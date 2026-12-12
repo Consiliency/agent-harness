@@ -1,0 +1,11 @@
+{
+  "_note": "Consiliency/agent-harness#2658 permitted golden delta: only the command executor default selected_model changes.",
+  "changes": [
+    {
+      "case": "command",
+      "current": "gpt-6.3-astra",
+      "field": "selected_model",
+      "pre_2658": "gpt-6.2-astra"
+    }
+  ]
+}

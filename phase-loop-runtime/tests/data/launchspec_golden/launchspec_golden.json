@@ -518,7 +518,7 @@
     "requested_effort": "medium",
     "selected_agent": null,
     "selected_effort": "medium",
-    "selected_model": "gpt-6.2-astra",
+    "selected_model": "gpt-6.3-astra",
     "selected_variant": null,
     "terminal_summary_artifact": "terminal-summary.json",
     "timeout_posture": "runner_managed",

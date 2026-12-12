@@ -6,6 +6,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+- Default OpenAI heavy, planner, reviewer and board seats to `gpt-6.3-astra`.
+  Codex implementation continues to use `gpt-6.2-sol`, and explicit
+  `gpt-6.2-astra` seats remain supported (Consiliency/agent-harness#2658).
+  The shared model registry changes the agy validator source-closure test pin.
+  The validator verdict vector, agy profile, and seat QCI retain their existing
+  identities, so current qualification records and receipts remain valid.
+
 - Check active manifest frozen-input seals against live files, preserve
   explicitly marked historical seals, and align the HOLD seal with its roadmap
   (Consiliency/agent-harness#2656).

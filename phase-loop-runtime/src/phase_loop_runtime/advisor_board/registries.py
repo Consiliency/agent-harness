@@ -250,7 +250,8 @@ class DefaultHarnessRegistry:
 # max; lower it only where there is concrete evidence a model caps out below max
 # (none of the built-3 do — codex's ``xhigh`` IS canonical ``max``).
 _MODEL_DEFS: tuple[tuple[str, str, str], ...] = (
-    ("gpt-6.2-astra", "codex", "max"),  # panel/board default OpenAI seat since 2026-11-19
+    ("gpt-6.3-astra", "codex", "max"),  # panel/board default OpenAI seat
+    ("gpt-6.2-astra", "codex", "max"),  # explicit seat (the prior default, since 2026-11-19)
     ("gpt-6.2-sol", "codex", "max"),  # explicit seat (codex execute/repair default); not a board default
     ("gpt-6-astra", "codex", "max"),  # explicit seat (the prior panel default, before 2026-11-19)
     ("gpt-5.6-sol", "codex", "max"),  # explicit legacy seat (fleet default before 2026-09-04)
