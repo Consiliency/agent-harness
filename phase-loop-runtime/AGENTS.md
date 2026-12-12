@@ -10,10 +10,14 @@ swap and I/O and stall every other user's work. This happened on 2026-11-04.
 
 On a shared host, agents must not run:
 
-- `scripts/local_check.py --full`, because it selects the whole suite (and `-n auto` when xdist is installed);
+- `scripts/local_check.py --full` or any other whole-suite run;
 - pytest with `-n`;
-- `make check` or any other whole-suite run;
+- `make check`;
 - several test runs in parallel from one task.
+
+The local checker defaults to serial tests on detected shared hosts and at most
+two workers elsewhere. It never selects `-n auto`. It refuses `--full` on shared
+hosts without an explicit owner override specifying CPU and memory limits.
 
 On a shared host, agents may run:
 

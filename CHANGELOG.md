@@ -6,12 +6,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
-- Add `phase-loop seat-sandbox smoke` for one local jailed subscription seat.
-  Its metadata receipt records verified jail-pass reuse and supports a bounded
-  second attempt after cleanup (Consiliency/agent-harness#2646).
-  The Claude SDK proof inputs now include the smoke command and isolation
-  pass handling. Recompute the SDK proof for this release.
-
+- While offline Pi plan publication is pending, `phase-loop status` exits 2
+  with inspection guidance. JSON callers receive `pi_plan_publication_pending`
+  and no provisional phase status (Consiliency/agent-harness#2700).
 - Thin OpenShell Pi OAuth lanes report upstream usage limits as a typed quota
   refusal, with a bounded retry delay when supplied by the provider. Pi handles
   ordinary rate limits unless the provider requests a wait longer than 60
@@ -32,6 +29,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   and points operators to the user manager's `Delegate=` setting in a
   `user@.service` drop-in (agent-harness#2647).
 
+- Add `phase-loop seat-sandbox smoke` for one local jailed subscription seat.
+  Its metadata receipt records verified jail-pass reuse and supports a bounded
+  second attempt after cleanup (Consiliency/agent-harness#2646).
+  The Claude SDK proof inputs now include the smoke command and isolation
+  pass handling. Recompute the SDK proof for this release.
+
 ### Changed
 
 - Owned seat launches share typed preflight outcomes while measuring identity on
@@ -39,6 +42,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   with `phase-loop seat-sandbox qualify` (Consiliency/agent-harness#2622).
 
 ### Fixed
+
+- Hosted CI installs sandbox prerequisites from Ubuntu archives so third-party
+  apt outages no longer interrupt setup (Consiliency/agent-harness#2672).
 
 - Default Gemini worker execution to Neon High (`gemini-4-neon-high`).
   Explicit model selections retain their existing precedence

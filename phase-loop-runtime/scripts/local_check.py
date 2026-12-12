@@ -9,6 +9,8 @@ Default: lint (ruff, CI's pinned version and config) plus the tests your diff ca
 
 - every changed `phase-loop-runtime/tests/test_*.py`;
 - every test that imports a changed `phase_loop_runtime` module (by dotted name);
+- the Claude order audit when its indirect proof inputs change;
+- both launch inventories for runtime Python changes, plus consumers of their hooks and reference data;
 - tests that name a changed `phase-loop-runtime/scripts/` file (scripts load by path);
 - the CI guard tests when workflows, `ci/`, or the Gate A script changed;
 - the whole suite when a shared fixture/config file changed (conftest, pyproject).
@@ -17,9 +19,10 @@ The diff is against `git merge-base HEAD <base>` (default `origin/main`) plus un
 untracked files. Tests run under `env -i` with a throwaway HOME and only the system PATH, which is how
 CI-only failures (a test leaning on this host's login, config or PATH) reproduce locally.
 
-What this does NOT cover, so CI still matters: tests that consume a changed module
-without importing it by name (golden files, subprocess CLIs, string-keyed lookups), and Gate
-A's install-from-wheel clean room. `--full` closes the first.
+The two launch inventories inspect the whole runtime, so they can dominate a small
+change. Use --dry-run to see the selection and named pytest files for fast iteration.
+Other package scans and indirect dependencies (test helpers, golden files, subprocess CLIs) can
+still be missed. Hosted CI covers the full suite and Gate A checks the installed wheel.
 """
 from __future__ import annotations
 
@@ -28,6 +31,7 @@ import ast
 import hashlib
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -47,6 +51,19 @@ CPU_LIMIT_ENV = "LOCAL_CHECK_CPU_LIMIT"
 MEMORY_LIMIT_GIB_ENV = "LOCAL_CHECK_MEMORY_LIMIT_GIB"
 _FALSY_ENV = frozenset({"", "0", "false", "no", "off"})
 _TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
+# The order audit reads these files through SDK proof bindings or source substitutions.
+CLAUDE_ORDER_INPUTS = frozenset({
+    "phase_loop_runtime.panel_invoker", "phase_loop_runtime.seat_jail",
+    "phase_loop_runtime.seat_uid", "phase_loop_runtime.provider_tree_proof",
+    "phase_loop_runtime.seat_resource_caps", "phase_loop_runtime.seat_resource_caps_enter",
+})
+SCRATCH_INVENTORY = "tests/test_agent_cli_scratch_inventory_1147.py"
+REFERENCE_INVENTORY = "tests/test_seat_reference_inventory.py"
+INVENTORY_INPUTS = {
+    f"{PKG}/tests/_scratch_audit_hook.py": (SCRATCH_INVENTORY, "_scratch_audit_hook"),
+    f"{PKG}/tests/launch_audit_hook.py": (REFERENCE_INVENTORY, "launch_audit_hook"),
+    f"{PKG}/tests/data/seat_launch_references.json": (REFERENCE_INVENTORY, "seat_launch_references.json"),
+}
 CI_GUARD_GLOBS = ("tests/test_ci_*.py", "tests/test_*workflow*.py")
 CI_TRIGGERS = (".github/workflows/", "ci/", f"{PKG}/scripts/gate_a_cleanroom.sh")
 FULL_TRIGGERS = (f"{PKG}/tests/conftest.py", f"{PKG}/pyproject.toml", f"{PKG}/tests/phase_loop_test_utils.py")
@@ -119,7 +136,10 @@ def imports_module(text: str, dotted: str) -> bool:
 
     A file this interpreter cannot parse (newer syntax than the host Python, NUL bytes)
     fails OPEN: select it if it names the module at all (#1031 r2)."""
-    names = imported_modules(text)
+    return _matches_import(imported_modules(text), text, dotted)
+
+
+def _matches_import(names: set[str] | None, text: str, dotted: str) -> bool:
     if names is None:
         return dotted in text
     return any(name == dotted or name.startswith(dotted + ".") for name in names)
@@ -141,10 +161,30 @@ def select(pkg_root: Path, files: list[str]) -> tuple[list[str] | None, list[str
         hits = set()
         for test in sorted((pkg_root / "tests").glob("test_*.py")):
             text = test.read_text(encoding="utf-8", errors="replace")
-            if any(imports_module(text, m) for m in modules):
+            names = imported_modules(text)
+            if any(_matches_import(names, text, m) for m in modules):
                 hits.add(f"tests/{test.name}")
         reasons.append(f"{len(hits)} test file(s) importing {len(modules)} changed module(s)")
         tests |= hits
+        audit = "tests/test_seats_claude_order.py"
+        if not CLAUDE_ORDER_INPUTS.isdisjoint(modules) and (pkg_root / audit).is_file() and audit not in tests:
+            tests.add(audit)
+            reasons.append("Claude order audit reads a changed proof input")
+    # Both inventories scan the entire package, including modules they never import.
+    # Use diff paths so a deleted source or helper still triggers its consumers.
+    inventories = set()
+    if any(f.startswith(f"{PKG}/src/phase_loop_runtime/") and f.endswith(".py") for f in files):
+        inventories.update((SCRATCH_INVENTORY, REFERENCE_INVENTORY))
+    inputs = [entry for path, entry in INVENTORY_INPUTS.items() if path in files]
+    if inputs:
+        inventories.update(audit for audit, _ in inputs)
+        marker = re.compile(r"\b(?:" + "|".join(re.escape(name) for _, name in inputs) + r")\b")
+        inventories.update(f"tests/{test.name}" for test in (pkg_root / "tests").glob("test_*.py")
+                           if marker.search(test.read_text(encoding="utf-8", errors="replace")))
+    extra = {path for path in inventories - tests if (pkg_root / path).is_file()}
+    if extra:
+        reasons.append(f"{len(extra)} additional launch inventory or input consumer test file(s)")
+        tests |= extra
     scripts = [Path(f).name for f in files if f.startswith(f"{PKG}/scripts/") and f.endswith((".py", ".sh"))]
     if scripts:
         # Scripts are loaded by PATH (spec_from_file_location, subprocess), not imported.
