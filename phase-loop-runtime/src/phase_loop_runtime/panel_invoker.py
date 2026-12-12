@@ -10742,10 +10742,12 @@ def launch_provider(argv, *, process_owner=(), retain_caps=(), probe_owner=None,
         if process_owner.dependency is not None:
             process_owner.dependency.revalidate()
         revalidate_subject = None
-        if (process_owner.leg == "claude" and process_owner.provider_argv0 in argv
+        provider_argv0 = getattr(process_owner, "provider_argv0", None)
+        if (seat_caps and getattr(process_owner, "leg", None) == "claude"
+                and provider_argv0 and provider_argv0 in argv
                 and _claude_discovery_route(argv) and trace_output is None):
-            if (probe_owner.provider_path != process_owner.provider_path
-                    or probe_owner.provider_argv0 != process_owner.provider_argv0):
+            if (getattr(probe_owner, "provider_path", None) != process_owner.provider_path
+                    or getattr(probe_owner, "provider_argv0", None) != provider_argv0):
                 raise _seat_jail.SeatSandboxRefused(_seat_jail.refused("identity"))
             preflight = _seat_preflight.LaunchPreflight(
                 _seat_preflight.LaunchPreflightRole.REGISTERED_JAIL,

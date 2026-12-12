@@ -299,7 +299,7 @@ def test_registered_claude_keeps_qualified_mount_and_preflight(tmp_path, monkeyp
         def launch():
             return panel.launch_provider(
                 [destination, "--tools", "Read"], process_owner=jail, probe_owner=jail,
-                qualification_deadline_at=deadline,
+                qualification_deadline_at=deadline, seat_caps="fixture",
             )
 
         if outcome == "ready":

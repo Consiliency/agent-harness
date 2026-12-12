@@ -507,5 +507,6 @@ def test_live_jailed_claude_help_uses_registered_launch(monkeypatch, tmp_path):
             jails.append(jail)
         jail, probe = jails
         argv = [jail.provider_argv0, "--tools", "Read"]
-        panel_invoker.launch_provider(argv, process_owner=jail, probe_owner=probe)
+        panel_invoker.launch_provider(argv, process_owner=jail, probe_owner=probe,
+                                      seat_caps=seat_resource_caps.live_seat_key())
     assert reached_review == [argv]
