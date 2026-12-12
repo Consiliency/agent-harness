@@ -722,3 +722,16 @@ def test_missing_model_diagnostic_when_no_profile_matches(lane):
     assert "needs a model" in result.output
     assert not any(verb in call["args"] for call in lane.calls() for verb in ("create", "upload", "exec"))
 
+
+
+def test_lane_sweep_preserves_offline_planner_label(lane):
+    jobs = lane.root / "objects.json"
+    planning_name = "pl-pi-123456789abcd"
+    owner = thin._owner()
+    jobs.write_text(json.dumps({
+        planning_name: {"name": planning_name, "workspace": "default", "phase": "Stopped",
+                        "labels": {"phase-loop-runner": owner, "phase-loop-plan-run": "another-run", "expires": "1"}},
+    }))
+    assert lane.launch().returncode == 0
+    assert planning_name in json.loads(jobs.read_text())
+    assert not any(call["args"][:2] == ["delete", planning_name] for call in lane.calls())

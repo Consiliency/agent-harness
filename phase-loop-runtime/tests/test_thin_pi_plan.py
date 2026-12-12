@@ -1,0 +1,620 @@
+"""Scripted, standalone Pi planning through the packaged runner.
+
+From a candidate environment where `phase-loop` is on PATH:
+
+    fixture=/absolute/path/to/phase-loop-runtime/tests/test_thin_pi_plan.py
+    entry=$(readlink -f "$(command -v phase-loop)")
+    work=$(mktemp -d)
+    (cd "$work" && env -u PYTHONPATH timeout 90 "$(dirname "$entry")/python" -IB \
+      -c 'import runpy, sys; runpy.run_path(sys.argv[1], run_name="__main__")' "$fixture")
+    rmdir "$work"
+
+The script creates a temporary Git repository, approves its exact tracked inputs,
+and invokes the real runner with scripted preflight, gateway and relay replies.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import sysconfig
+import tarfile
+import tempfile
+import threading
+import time
+
+import pytest
+from dataclasses import replace
+from unittest.mock import patch
+
+from phase_loop_runtime import panel_invoker, runner, thin_openshell_runner as thin
+from phase_loop_runtime.discovery import select_roadmap
+from phase_loop_runtime.events import read_events
+from phase_loop_runtime.launcher import AuthPreflightResult
+from phase_loop_runtime.observability import stop_file
+from phase_loop_runtime.plan_manifest import DotfilesPlanEntry, DotfilesPlanRef, append_entry
+
+
+ALIAS = "OFFLINE"
+ROADMAP = "specs/phase-plans-v1.md"
+PLAN = "plans/phase-plan-v1-OFFLINE.md"
+VERSION = "1.10.0"
+SKILLS = ("phase-loop-supervisor", "phase-loop-closeout")
+LABEL = "phase-loop-plan-run"
+
+
+def git(repo, *args):
+    return subprocess.check_output(
+        ["git", "-C", str(repo), *args], env=thin.host_git_env(offline=True),
+    ).decode().strip()
+
+
+def commit(repo):
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+        "-c", "commit.gpgsign=false", "-c", "maintenance.auto=false", "commit", "-qm", "fixture")
+
+
+def plan_bytes(roadmap):
+    return f"""---
+phase_loop_plan_version: 1
+phase: {ALIAS}
+roadmap: {ROADMAP}
+roadmap_sha256: {hashlib.sha256(roadmap.read_bytes()).hexdigest()}
+---
+# {ALIAS}: Scripted planning
+
+## Context
+A synthetic plan.
+
+## Interface Freeze Gates
+None.
+
+## Lane Index & Dependencies
+SL-1 — Documentation sweep
+  Depends on: (none)
+  Parallel-safe: no
+
+## Lanes
+### SL-1 — Documentation sweep
+- Owned files: `README.md`
+
+## Execution Notes
+Manual closeout.
+
+## Acceptance Criteria
+- [ ] AC-1 — proven by `test_real_runner_persists_planned_acceptance`; falsified by a path-entered
+  mutation that allows an invalid `{PLAN}` to reach publication.
+
+## Verification
+Inspect the plan.
+
+## Spec Closeout Plan
+- contract: `spec_delta_closeout.v1`
+- decision: `no_spec_delta`
+- target surfaces: none
+- evidence paths: none
+- metadata_only: true
+""".encode()
+
+
+class ScriptedPeer:
+    """Scripted OpenShell and node children at the process boundary."""
+
+    def __init__(self, root, repo, roadmap, cancel, scenario):
+        self.root, self.repo, self.roadmap, self.cancel, self.scenario = root, repo, roadmap, cancel, scenario
+        self.calls = []
+        self.spawn = []
+        self.jobs = {}
+        self.relay_running = False
+        self.upload = {}
+        self.preflights = 0
+        self.expiry = None
+        self.on_transfer = None
+        self.foreign = {"name": "pl-pi-1000000000000", "workspace": "default", "phase": "Stopped",
+                        "labels": {"phase-loop-runner": "foreign", "expires": "1"}}
+        self.jobs[self.foreign["name"]] = self.foreign
+
+    def preflight(self, spec, *, check_cancel):
+        check_cancel()
+        self.preflights += 1
+        assert spec.executor == "pi"
+        return AuthPreflightResult(ok=self.scenario != "preflight", metadata={"scripted": True})
+
+    def cli(self, gateway, *args, timeout, cancelled=None):
+        assert gateway.profile == "scripted-mtls"
+        assert timeout > 0
+        if cancelled and cancelled():
+            raise thin._Cancelled
+        self.spawn.append("openshell")
+        self.calls.append(args)
+        op = args[0]
+        if op == "version":
+            return self.reply(b"openshell 0.1.12")
+        if op == "list":
+            if self.scenario == "slot":
+                assert len(self.jobs) == gateway.max_sandboxes
+                if sum(call[0] == "list" for call in self.calls) == 2:
+                    self.cancel.set()
+            return self.reply({"sandboxes": list(self.jobs.values()), "next_page_token": ""})
+        if op == "create":
+            name = args[args.index("--name") + 1]
+            labels = dict(args[i + 1].split("=", 1) for i, arg in enumerate(args) if arg == "--label")
+            self.expiry = int(labels["expires"])
+            assert labels[LABEL]
+            assert "--no-auto-providers" in args and args[args.index("--approval-mode") + 1] == "manual"
+            records = list(self.repo.glob(".phase-loop/runs/*/pi-plan-recovery.json"))
+            assert len(records) == 1 and records[0].stat().st_mode & 0o777 == 0o600
+            assert json.loads(records[0].read_text())["state"] == "create_pending"
+            if self.scenario == "late":
+                return self.reply(code=1)
+            if self.scenario == "foreign":
+                labels[LABEL] = "other-run"
+            self.jobs[name] = {"name": name, "workspace": "default", "phase": "Ready", "labels": labels}
+            if self.scenario == "ambiguous":
+                return self.reply(code=1)
+            return self.reply()
+        if op == "get":
+            job = self.jobs.get(args[1])
+            return self.reply(job, code=0 if job is not None else 1)
+        if op == "delete":
+            assert not (self.repo / PLAN).exists()
+            assert not self.relay_running
+            if self.scenario == "delete-failure":
+                return self.reply(code=1)
+            if self.scenario != "delete-still-present":
+                del self.jobs[args[1]]
+            return self.reply()
+        if op == "upload":
+            if args[3].endswith("phase-loop-input.tar"):
+                with tarfile.open(args[2]) as archive:
+                    self.upload = {item.name: archive.extractfile(item).read() for item in archive if item.isfile()}
+                if self.scenario == "transfer":
+                    self.cancel.set()
+                if self.scenario == "stop-file":
+                    stop_file(self.repo).touch()
+                if self.on_transfer:
+                    self.on_transfer()
+            return self.reply()
+        if op == "exec":
+            assert args[:2] == ("exec", "-n")
+            assert args[2] in self.jobs
+            assert "--no-extensions" in args and "--no-session" in args
+            assert "--model" in args and "gpt-fixture" in args
+            assert args[-1] == "@/work/prompt.txt"
+            assert "pi --version" in args[7] and "--thinking" in args
+            return self.reply()
+        if op == "download":
+            path = Path(args[3])
+            self.download(Path(args[2]).name, path)
+            if self.scenario == "download" and path.name == "phase-loop-plan.tar":
+                self.cancel.set()
+            return self.reply()
+        raise AssertionError(args)
+
+    @staticmethod
+    def reply(body=b"", *, code=0):
+        return subprocess.CompletedProcess(
+            ["openshell"], code, body if isinstance(body, bytes) else json.dumps(body).encode(), b"",
+        )
+
+    def stage_relay(self, _toolkit, scratch):
+        archive = scratch / "relay.tar"
+        archive.write_bytes(b"scripted relay")
+        return archive
+
+    def relay(self, gateway, name, argv, scratch, *, seconds, env, command, check_cancel):
+        self.spawn.append("node")
+        self.relay_running = True
+        try:
+            self.cli(gateway, "exec", "-n", name, "--", *argv, timeout=seconds)
+            if self.scenario == "relay":
+                self.cancel.set()
+            check_cancel()
+        finally:
+            self.relay_running = self.scenario == "relay-left-running"
+
+    def download(self, name, dest):
+        if name == "phase-loop-pi-version.txt":
+            value = {"bad-version": "garbled", "skew": "1.6.0"}.get(self.scenario, VERSION)
+            dest.write_text(value + "\n")
+        elif name == "phase-loop-result.txt":
+            dest.write_text(json.dumps({
+                "terminal_status": "blocked" if self.scenario == "closeout" else "planned",
+                "verification_status": "not_run", "dirty_paths": [PLAN], "produced_if_gates": [],
+                "next_action": None, "blocker_class": None, "blocker_summary": None,
+                "human_required": False, "required_human_inputs": [],
+            }))
+        else:
+            assert name == "phase-loop-plan.tar"
+            data = plan_bytes(self.roadmap)
+            if self.scenario == "validator":
+                data = data.replace(b"## Verification", b"## Incomplete")
+            if self.scenario == "hints":
+                data += b"\n## Dispatch Hints\n- preferred executors: non-executor\n"
+            with tarfile.open(dest, "w") as archive:
+                item = tarfile.TarInfo("../" + PLAN if self.scenario == "traversal" else PLAN)
+                item.size = len(data)
+                if self.scenario in {"symlink", "hardlink"}:
+                    item.type = tarfile.SYMTYPE if self.scenario == "symlink" else tarfile.LNKTYPE
+                    item.linkname = ROADMAP
+                    item.size = 0
+                archive.addfile(item, io.BytesIO(data))
+                if self.scenario == "extra":
+                    archive.addfile(tarfile.TarInfo("other.md"))
+
+
+def setup(root, scenario="ok"):
+    repo = root / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q", "--template=")
+    roadmap = repo / ROADMAP
+    roadmap.parent.mkdir()
+    roadmap.write_text(
+        "# Synthetic roadmap\n\n"
+        "> **Status (2026-12-12): ACTIVE — created this date, nothing executed yet.**\n\n"
+        f"### Phase 1 — Scripted planning ({ALIAS})\n\n"
+        "### Phase 2 — Remains unplanned (LATER)\n"
+    )
+    (repo / "README.md").write_text("Scripted planning fixture.\n")
+    (repo / ".gitignore").write_text("/.phase-loop/\n")
+    (repo / "plans").mkdir()
+    for skill in SKILLS:
+        folder = repo / "phase-loop-pi" / "skills" / skill
+        (folder / "references").mkdir(parents=True)
+        (folder / "SKILL.md").write_text(f"# {skill}\nRead [fixture](references/fixture.md).\n")
+        (folder / "references/fixture.md").write_text("Synthetic skill reference.\n")
+    policy = root / "policy.yaml"
+    policy.write_text("version: 1\nfilesystem_policy:\n  read_write: [/work, /tmp]\nnetwork_policies: {}\n")
+    package = root / "pi-package"
+    package.mkdir()
+    (package / "package.json").write_text(json.dumps({"name": "@mariozechner/pi-coding-agent", "version": VERSION}))
+    commit(repo)
+    cancel = threading.Event()
+    peer = ScriptedPeer(root, repo, roadmap, cancel, scenario)
+    return peer, policy, package
+
+
+def target_for(peer, policy, package):
+    return thin.OfflinePiPlanTarget(
+        gateway=thin._Gateway(
+            "scripted-mtls", 1 if peer.scenario == "slot" else 2, "fixture/pi@sha256:" + "a" * 64, policy, "openai", ("pi",),
+            peer.root / "toolkit", package, peer.root / "unused", "/work", pi_model="gpt-fixture",
+        ),
+        policy_sha256=hashlib.sha256(policy.read_bytes()).hexdigest(),
+        base_sha=git(peer.repo, "rev-parse", "HEAD"),
+        approved_inputs=tuple(git(peer.repo, "ls-files").splitlines()),
+        timeout_seconds=45,
+        preflight=peer.preflight,
+        cli=peer.cli,
+        stage_relay=peer.stage_relay,
+        relay=peer.relay,
+        relay_stopped=lambda: not peer.relay_running,
+    )
+
+
+def options(peer):
+    return dict(repo=peer.repo, roadmap=select_roadmap(peer.repo, peer.roadmap), phase=ALIAS,
+                executor="pi", max_phases=1, full_phase=False, closeout_mode="manual",
+                dispatch_lock_enabled=True, parallel_dispatch=False, run_mode="autonomous",
+                cancel_event=peer.cancel)
+
+
+def artifacts(peer):
+    root, = peer.repo.glob(".phase-loop/runs/*-offline-plan")
+    return tuple(json.loads((root / name).read_text()) for name in ("launch.json", "terminal-summary.json"))
+
+
+def trapped(*_args, **_kwargs):
+    raise AssertionError("native path used by scripted planning")
+
+
+def run_fixture(peer, target, **overrides):
+    with (
+        patch.multiple(runner, launch_with_spec=trapped, run_auth_preflight=trapped),
+        patch.object(panel_invoker, "run_provider", trapped),
+        patch.multiple(thin, _cli=trapped, _cli_env=trapped),
+        patch.multiple(thin.thin_pi_oauth, run=trapped, stage_relay=trapped),
+    ):
+        return runner.run_loop(**(options(peer) | {"pi_plan_target": target} | overrides))
+
+
+def assert_accepted(peer, target):
+    snapshot, results = run_fixture(peer, target)
+    assert [item.returncode for item in results] == [0], [item.output for item in results]
+    assert snapshot.phases[ALIAS] == "planned"
+    assert snapshot.phases["LATER"] == "unplanned"
+    assert (peer.repo / PLAN).read_bytes() == plan_bytes(peer.roadmap)
+    closeouts = [e for e in read_events(peer.repo) if e["action"] == "executor.closeout"]
+    assert [e["status"] for e in closeouts] == ["planned"]
+    launch, terminal = artifacts(peer)
+    evidence = launch["pi_plan_acceptance"]
+    assert terminal["pi_plan_acceptance"] == evidence
+    assert evidence["verdict"] == "passed"
+    assert evidence["caller_pi_version"] == evidence["guest_pi_version"] == VERSION
+    assert evidence["plan_sha256"] == hashlib.sha256((peer.repo / PLAN).read_bytes()).hexdigest()
+    assert evidence["cleanup_confirmed"]
+    assert set(evidence["caller_validation"].values()) == {"passed"}
+    assert launch["harness_lane_assignment"] is None
+    assert peer.preflights == 1
+    assert set(peer.spawn) == {"openshell", "node"}
+    assert peer.spawn.count("node") == 1
+    assert tuple(peer.jobs) == (peer.foreign["name"],)
+    prompt = peer.upload["prompt.txt"].decode()
+    assert str(peer.repo) not in prompt
+    assert ROADMAP in prompt and PLAN in prompt and "Dev0" in prompt
+    for skill in SKILLS:
+        assert peer.upload[f"skills/{skill}/references/fixture.md"] == b"Synthetic skill reference.\n"
+    manifest = json.loads(peer.upload["phase-loop-input-manifest.json"])
+    assert all(manifest["files"][path] == hashlib.sha256(content).hexdigest()
+               for path, content in peer.upload.items() if path != "phase-loop-input-manifest.json")
+    assert evidence["input_sha256"] == hashlib.sha256(peer.upload["phase-loop-input-manifest.json"]).hexdigest()
+    return evidence
+
+
+def test_real_runner_persists_planned_acceptance(tmp_path):
+    peer, policy, package = setup(tmp_path)
+    target = target_for(peer, policy, package)
+    popen = subprocess.Popen
+    trusted = {Path(sys.executable).name, "git", "git.real"}
+
+    def audited_popen(argv, *args, **kwargs):
+        assert Path(argv[0]).name in trusted, argv[0]
+        return popen(argv, *args, **kwargs)
+
+    with patch.object(subprocess, "Popen", audited_popen):
+        assert_accepted(peer, target)
+
+
+def test_configuration_does_not_select_offline_planning(tmp_path, monkeypatch):
+    peer, policy, package = setup(tmp_path)
+    monkeypatch.setenv(thin.CONFIG_ENV, str(policy))
+    attempted = []
+
+    def local(spec, **_kwargs):
+        attempted.append(spec.prompt_bundle.product_action)
+        return runner.LaunchResult(spec.command, 1, "scripted default path")
+
+    with patch.multiple(runner, launch_with_spec=local,
+                        run_auth_preflight=lambda _spec: AuthPreflightResult(ok=True)):
+        runner.run_loop(**options(peer))
+    assert attempted == ["plan"]
+    assert not peer.calls
+
+
+@pytest.mark.parametrize("scenario", [
+    "slot", "transfer", "stop-file", "relay", "download", "closeout", "validator", "hints",
+    "symlink", "hardlink", "extra", "traversal", "bad-version", "skew",
+    "ambiguous", "late", "foreign", "delete-failure", "delete-still-present", "relay-left-running",
+])
+def test_failed_run_cannot_publish(tmp_path, scenario):
+    peer, policy, package = setup(tmp_path, scenario)
+    _, results = run_fixture(peer, target_for(peer, policy, package))
+    assert len(results) == 1 and results[0].failed, results
+    assert not (peer.repo / PLAN).exists()
+    assert not any(e["status"] == "planned" for e in read_events(peer.repo))
+    launch, terminal = artifacts(peer)
+    evidence = launch["pi_plan_acceptance"]
+    assert terminal["pi_plan_acceptance"] == evidence
+    assert evidence["verdict"] == "refused"
+    if scenario == "skew":
+        assert (evidence["caller_pi_version"], evidence["guest_pi_version"]) == (VERSION, "1.6.0")
+    if scenario == "bad-version":
+        assert evidence["guest_pi_version"] is None
+    deletes = [call for call in peer.calls if call[0] == "delete"]
+    assert all(call[1] != peer.foreign["name"] for call in deletes)
+    if scenario in {"slot", "foreign", "late", "relay-left-running"}:
+        assert not deletes
+    else:
+        assert len(deletes) == 1
+    if scenario == "slot":
+        assert [call[0] for call in peer.calls] == ["version", "list", "list"]
+    else:
+        record, = peer.repo.glob(".phase-loop/runs/*/pi-plan-recovery.json")
+        state = json.loads(record.read_text())["state"]
+        expected = {
+            "foreign": "ownership_unverified",
+            "late": "create_unknown",
+            "delete-failure": "delete_unverified",
+            "delete-still-present": "delete_unverified",
+            "relay-left-running": "relay_unverified",
+        }.get(scenario, "deleted")
+        assert state == expected
+
+
+@pytest.mark.parametrize("overrides", [
+    {"force_replan": True}, {"full_phase": True}, {"max_phases": 2}, {"observe": False},
+    {"phase": None}, {"executor": "codex"}, {"closeout_mode": "push"}, {"dispatch_lock_enabled": False},
+    {"parallel_dispatch": True}, {"jevdrill_adapter": object()}, {"product_action_override": "execute"},
+])
+def test_incompatible_invocation_refuses_before_admission(tmp_path, overrides):
+    peer, policy, package = setup(tmp_path)
+    with pytest.raises(ValueError, match="offline Pi planning"):
+        run_fixture(peer, target_for(peer, policy, package), **overrides)
+    assert not peer.calls
+
+
+@pytest.mark.parametrize("change", ["stale", "link", "dirty", "oversize", "unapproved", "skills", "manifest"])
+def test_bad_inputs_have_no_transport_calls(tmp_path, change):
+    peer, policy, package = setup(tmp_path)
+    expected = peer.repo / PLAN
+    if change == "stale":
+        expected.write_text("old plan")
+        commit(peer.repo)
+    elif change == "link":
+        expected.symlink_to("missing")
+    elif change == "dirty":
+        (peer.repo / "README.md").write_text("changed")
+    elif change == "oversize":
+        with (peer.repo / "big").open("wb") as stream:
+            stream.truncate(77 * 1024 * 1024)
+        commit(peer.repo)
+    elif change == "skills":
+        (peer.repo / "phase-loop-pi/skills/phase-loop-supervisor/references/fixture.md").unlink()
+        commit(peer.repo)
+    elif change == "manifest":
+        append_entry(peer.repo, DotfilesPlanEntry(
+            slug="v1-OFFLINE", file=PLAN, type="phase", status="committed",
+            created_at="2026-12-12T00:00:00Z", updated_at="2026-12-12T00:00:00Z",
+            owner_skill="phase-loop-supervisor", phase_alias=ALIAS,
+            roadmap_ref=DotfilesPlanRef("phase-plans-v1", ROADMAP, "phase", "committed"),
+        ))
+        commit(peer.repo)
+    target = target_for(peer, policy, package)
+    if change == "unapproved":
+        target = replace(target, approved_inputs=tuple(p for p in target.approved_inputs if p != ROADMAP))
+    if change == "skills":
+        _, results = run_fixture(peer, target)
+        assert results[0].failed and "skill reference is missing" in results[0].output
+    else:
+        with pytest.raises(ValueError):
+            run_fixture(peer, target)
+    assert not peer.calls
+
+
+def test_dry_run_never_preflights_or_transports(tmp_path):
+    peer, policy, package = setup(tmp_path)
+    run_fixture(peer, target_for(peer, policy, package), dry_run=True)
+    assert not peer.calls and not peer.preflights
+    assert not (peer.repo / PLAN).exists()
+
+
+def test_expiry_outlasts_deadline_and_cleanup(tmp_path):
+    peer, policy, package = setup(tmp_path)
+    target = target_for(peer, policy, package)
+    before = time.time()
+    assert_accepted(peer, target)
+    assert peer.expiry > before + target.timeout_seconds + thin._PLAN_CLEANUP_SECONDS
+
+
+def test_cancellation_after_transport_returns(tmp_path):
+    peer, policy, package = setup(tmp_path)
+    target = target_for(peer, policy, package)
+    launch = runner.launch_jevdrill
+
+    def cancel_after_launch(*args, **kwargs):
+        result = launch(*args, **kwargs)
+        peer.cancel.set()
+        return result
+
+    with patch.object(runner, "launch_jevdrill", cancel_after_launch):
+        _, results = run_fixture(peer, target)
+    assert results[0].interrupted
+    assert not (peer.repo / PLAN).exists()
+    assert not any(e["status"] == "planned" for e in read_events(peer.repo))
+    assert not any(a.get("pi_plan_acceptance", {}).get("verdict") == "passed" for a in artifacts(peer))
+
+
+def test_preflight_refusal_blocks_create(tmp_path):
+    peer, policy, package = setup(tmp_path, "preflight")
+    _, results = run_fixture(peer, target_for(peer, policy, package))
+    assert not results and not peer.calls and peer.preflights == 1
+    assert not (peer.repo / PLAN).exists()
+
+
+def test_deadline_reserves_upload_and_cleanup_before_transport(tmp_path):
+    peer, policy, package = setup(tmp_path)
+    budget = thin.PiPlanRun._budget
+
+    def near_deadline(attempt, ceiling, *, cleanup_reserved=False):
+        if cleanup_reserved:
+            ceiling = min(ceiling, 2)
+        return budget(attempt, ceiling, cleanup_reserved=cleanup_reserved)
+
+    with patch.object(thin.PiPlanRun, "_budget", near_deadline):
+        _, results = run_fixture(peer, target_for(peer, policy, package))
+    assert results[0].failed and "upload and cleanup budget" in results[0].output
+    assert not peer.calls
+
+
+def test_caller_validation_observes_cancellation(tmp_path):
+    peer, policy, package = setup(tmp_path)
+    run_child = thin._run_child
+
+    def cancel_in_validation(argv, **kwargs):
+        peer.cancel.set()
+        return run_child(argv, **kwargs)
+
+    with patch.object(thin, "_run_child", cancel_in_validation):
+        _, results = run_fixture(peer, target_for(peer, policy, package))
+    assert results[0].interrupted
+    assert tuple(peer.jobs) == (peer.foreign["name"],)
+    assert not (peer.repo / PLAN).exists()
+
+
+@pytest.mark.parametrize("change", ["tracked-input", "destination"])
+def test_after_cleanup_rechecks_inputs_and_destination(tmp_path, change):
+    peer, policy, package = setup(tmp_path)
+    target = target_for(peer, policy, package)
+    launch = runner.launch_jevdrill
+
+    def concurrent_write(*args, **kwargs):
+        result = launch(*args, **kwargs)
+        path = peer.repo / (PLAN if change == "destination" else "README.md")
+        path.write_text("other writer\n")
+        return result
+
+    with patch.object(runner, "launch_jevdrill", concurrent_write):
+        _, results = run_fixture(peer, target)
+    assert results[0].failed
+    assert tuple(peer.jobs) == (peer.foreign["name"],)
+    if change == "destination":
+        assert (peer.repo / PLAN).read_text() == "other writer\n"
+    else:
+        assert not (peer.repo / PLAN).exists()
+    assert not any(a.get("pi_plan_acceptance", {}).get("verdict") == "passed" for a in artifacts(peer))
+
+
+def test_rediscovery_failure_rolls_back_publication(tmp_path):
+    peer, policy, package = setup(tmp_path)
+    discover = thin.find_plan_artifact
+
+    def missing_after_publication(repo, phase, roadmap=None):
+        if repo == peer.repo and (repo / PLAN).exists():
+            return None
+        return discover(repo, phase, roadmap=roadmap)
+
+    with patch.object(thin, "find_plan_artifact", missing_after_publication):
+        _, results = run_fixture(peer, target_for(peer, policy, package))
+    assert results[0].failed
+    assert not (peer.repo / PLAN).exists()
+    assert not any(e["status"] == "planned" for e in read_events(peer.repo))
+
+
+def test_disabled_operator_dispatch_lock_refuses(tmp_path, monkeypatch):
+    peer, policy, package = setup(tmp_path)
+    monkeypatch.setenv("PHASE_LOOP_DISPATCH_LOCK", "false")
+    with pytest.raises(ValueError, match="offline Pi planning"):
+        run_fixture(peer, target_for(peer, policy, package))
+    assert not peer.calls
+
+
+def test_acceptance_write_failure_has_no_planned_event(tmp_path):
+    peer, policy, package = setup(tmp_path)
+    persist = runner._persist_pi_plan_acceptance
+
+    def fail_after_write(artifacts, summary, evidence):
+        written = persist(artifacts, summary, evidence)
+        if evidence["verdict"] == "passed":
+            raise OSError("synthetic acceptance write failure")
+        return written
+
+    with patch.object(runner, "_persist_pi_plan_acceptance", fail_after_write):
+        with pytest.raises(OSError, match="synthetic acceptance write failure"):
+            run_fixture(peer, target_for(peer, policy, package))
+    assert not (peer.repo / PLAN).exists()
+    assert not any(e["status"] == "planned" for e in read_events(peer.repo))
+    assert not any(a.get("pi_plan_acceptance", {}).get("verdict") == "passed" for a in artifacts(peer))
+
+
+if __name__ == "__main__":
+    assert sys.flags.isolated and sys.dont_write_bytecode and "PYTHONPATH" not in os.environ
+    assert Path(thin.__file__).resolve().is_relative_to(Path(sysconfig.get_path("purelib")).resolve())
+    with tempfile.TemporaryDirectory(prefix="scripted-pi-plan-") as directory:
+        peer, policy, package = setup(Path(directory))
+        print(json.dumps(assert_accepted(peer, target_for(peer, policy, package)), sort_keys=True))
