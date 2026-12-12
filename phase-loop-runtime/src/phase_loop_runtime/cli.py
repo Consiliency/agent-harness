@@ -175,7 +175,7 @@ from .events_migration import MigrationError, migrate_ledger
 from .migrate_handoffs import migrate_handoffs, records_to_json
 from .observability import append_work_unit_metric, build_notification_payload, build_terminal_summary, build_work_unit_metric, hotfix_run_artifacts, run_notification_command
 from .pipeline_adapter.flag import allow_lane_ir_override_enabled, dispatch_lock_enabled, parallel_dispatch_enabled
-from .pi_plan_publication import PendingPublication
+from .pi_plan_publication import PendingPublication, PendingPublicationAtAdmission
 from .profiles import DEFAULT_PROFILES
 from .provenance import ValidationFinding, event_provenance, roadmap_sha256, snapshot_provenance, validate_roadmap_phase_headings
 from .reconcile import reconcile
@@ -2350,6 +2350,11 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
                 improvement_plan=Path(args.improvement_plan).expanduser().resolve() if getattr(args, "improvement_plan", None) else None,
             ),
         )
+    except PendingPublicationAtAdmission:
+        # Use the original subcommand because execute remaps its mode.
+        if args.command not in {None, "run", "resume", "dry-run"}:
+            raise
+        return _emit_pending_pi_reader(repo, roadmap, as_json=as_json)
     except (SkillBundleResolutionError, SkillSourcePluginError) as exc:
         error_code = (
             "skill_bundle_resolution_failed"
