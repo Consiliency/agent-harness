@@ -1884,24 +1884,44 @@ def test_skipped_block_before_horizontal_rule_does_not_erase_generic_proposal(tm
 def test_plain_text_improvements_setext_scan_is_linear_time(tmp_path):
     import time
 
+    def assert_linear_scaling(operation, small_input, large_input):
+        cpu_times = []
+        for value in (small_input, large_input):
+            cpu_samples = []
+            wall_samples = []
+            for _ in range(3):
+                wall_start = time.monotonic()
+                cpu_start = time.thread_time()
+                operation(value)
+                cpu_samples.append(time.thread_time() - cpu_start)
+                wall_samples.append(time.monotonic() - wall_start)
+            cpu_times.append(min(cpu_samples))
+            assert min(wall_samples) < 5, operation.__name__
+
+        # With 4x as many lines, a quadratic scan would take about 16x the
+        # CPU time. Thread CPU time excludes time spent waiting to run.
+        small_time, large_time = cpu_times
+        assert large_time < 8 * small_time, (
+            f"{operation.__name__}: {small_time:.6f}s for 600 lines, "
+            f"{large_time:.6f}s for 2400 lines"
+        )
+
     root = tmp_path / "skills"
-    plain_lines = [f"Retry cap step {i}." for i in range(1200)]
+    plain_lines = [f"Retry cap step {i}." for i in range(2400)]
     plain_lines[600] = "Fix agent-harness#1371 before merging."
-    improvements = "\n".join(plain_lines)
+    improvements = "\n".join(plain_lines[:1200])
     assert len(improvements.encode("utf-8")) < 32_768
 
-    start = time.monotonic()
-    units = rc._split_improvement_units(improvements)
-    split_elapsed = time.monotonic() - start
+    assert len(rc._split_improvement_units(improvements)) == 1200
+    indented_lines = [f"  Retry cap step {i}." for i in range(2400)]
+    assert not rc._unit_is_non_proposal(["- None."] + indented_lines[:1200])
 
-    assert len(units) == 1200
-    assert split_elapsed < 0.25
-
-    indented_unit = ["- None."] + [f"  Retry cap step {i}." for i in range(1200)]
-    start = time.monotonic()
-    assert not rc._unit_is_non_proposal(indented_unit)
-    non_prop_elapsed = time.monotonic() - start
-    assert non_prop_elapsed < 0.25
+    assert_linear_scaling(
+        rc._split_improvement_units, "\n".join(plain_lines[:600]), "\n".join(plain_lines)
+    )
+    assert_linear_scaling(
+        rc._unit_is_non_proposal, ["- None."] + indented_lines[:600], ["- None."] + indented_lines
+    )
 
     put(root, "codex-plan-phase", "repo", "branch", "run1", reflection(
         worked="", didnt="", improvements=improvements,
