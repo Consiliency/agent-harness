@@ -459,6 +459,76 @@ Path(result).write_text(str(status))
         assert status_path.read_text() == "200"
 
 
+@pytest.mark.parametrize(("status", "body", "retry", "category"), [
+    (429, "fixture body", "17", "quota:17"),
+    (429, "fixture body", None, "quota"),
+    (429, "fixture body", "999999", "quota:86400"),
+    (429, "fixture body", "invalid", "quota"),
+    (429, "fixture body", "Sun, 06 Nov 1994 08:49:37 GMT", "quota:0"),
+    (403, "The ChatGPT user has reached their Subscription Sharing usage limit.", None, "quota"),
+    (400, '{"error":{"code":"insufficient_quota"}}', None, "quota"),
+    (403, "Forbidden", None, "auth"),
+    (400, "ordinary client error", None, "exit"),
+    (503, "ordinary upstream failure", "17", "exit"),
+])
+def test_proxy_classifies_upstream_failures(loopback, tmp_path, status, body, retry, category):
+    preload = tmp_path / "fake-https.mjs"
+    headers = {"retry-after": retry} if retry is not None else {}
+    preload.write_text(f"""
+import https from "node:https";
+import {{ syncBuiltinESMExports }} from "node:module";
+import {{ PassThrough, Readable }} from "node:stream";
+https.request = (_options, onResponse) => {{
+    const request = new PassThrough();
+    request.once("finish", () => {{
+        const response = Readable.from([Buffer.from({json.dumps(body)})], {{ objectMode: false }});
+        response.statusCode = {status};
+        response.headers = {json.dumps(headers)};
+        onResponse(response);
+    }});
+    return request;
+}};
+syncBuiltinESMExports();
+""")
+    received = tmp_path / "guest-response"
+    loopback.config["argv"] = [sys.executable, "-c", """
+import sys
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+port, received = sys.argv[1:3]
+try:
+    urlopen(Request(f"http://127.0.0.1:{port}/openai/v1/responses", data=b"{}"), timeout=4)
+except HTTPError as error:
+    Path(received).write_text(f"{error.code} {error.read().decode()}")
+sys.exit(1)
+""", str(loopback.config["proxyPort"]), str(received)]
+    with _listen(loopback) as port:
+        result = _call(loopback, port, preload=preload)
+    assert result.returncode == 1
+    assert result.stderr.strip() == f"PI_OAUTH_ERROR:{category}"
+    if category == "exit":
+        assert received.read_text() == f"{status} {body}"
+    elif category.startswith("quota"):
+        assert not received.exists()
+
+
+@pytest.mark.parametrize(("marker", "retry"), [("quota:17", 17), ("quota", None), ("quota:99999", None)])
+def test_caller_parses_quota_failure(marker, retry):
+    env = os.environ.copy()
+    deadline = time.monotonic() + 5
+    with (
+        relay._child([sys.executable, "-c", f"print('PI_OAUTH_ERROR:{marker}'); raise SystemExit(1)"], env) as caller,
+        relay._child([sys.executable, "-c", "import time; time.sleep(10)"], env) as forward,
+        relay._child([sys.executable, "-c", "import time; time.sleep(10)"], env) as guest,
+        pytest.raises(relay.RelayFailure) as exc,
+    ):
+        relay._run_caller(caller, forward, guest, deadline, lambda: None)
+    assert exc.value.category == "quota"
+    assert exc.value.retry_after_seconds == retry
+
+
 @pytest.mark.parametrize("failure", ["forward", "caller"])
 def test_link_failure_tears_down_process_groups(tmp_path, monkeypatch, failure):
     sandbox = "pl-pi-" + "a" * 13

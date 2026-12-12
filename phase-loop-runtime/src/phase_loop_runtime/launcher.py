@@ -438,6 +438,8 @@ class LaunchResult:
     jevdrill_usage: dict[str, Any] | None = None
     executor_input_manifest: dict[str, Any] | None = None
     jevdrill_protocol_diagnostics: dict[str, Any] | None = None
+    failure_category: str | None = None
+    retry_after_seconds: int | None = None
     jevdrill_timings: dict[str, Any] | None = None
 
 
@@ -5177,6 +5179,8 @@ def _result_with_spec(result: LaunchResult, spec: LaunchSpec) -> LaunchResult:
         jevdrill_usage=result.jevdrill_usage,
         executor_input_manifest=result.executor_input_manifest,
         jevdrill_protocol_diagnostics=result.jevdrill_protocol_diagnostics,
+        failure_category=result.failure_category,
+        retry_after_seconds=result.retry_after_seconds,
     )
 
 

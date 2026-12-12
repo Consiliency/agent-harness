@@ -19,12 +19,68 @@ const ENDPOINTS = Object.freeze({
 const CODEX_ACCOUNT_CLAIM = "https://api.openai.com/auth";
 const KEY_BYTES = 32;
 const GUEST_HANDSHAKE_MS = 1000;
+const FAILURE_CATEGORIES = new Set(["auth", "route", "link", "exit", "refused", "quota"]);
+const QUOTA_PREFIX_BYTES = 8192;
+const MAX_RETRY_AFTER_SECONDS = 86400;
+const QUOTA_SIGNAL = /\b(?:usage_limit_reached|insufficient_quota|quota_exceeded|rate_limit_exceeded|subscription sharing usage limit)\b/i;
 
 class RelayFailure extends Error {
-    constructor(category) {
+    constructor(category, retryAfterSeconds) {
         super(category);
         this.category = category;
+        this.retryAfterSeconds = retryAfterSeconds;
     }
+}
+
+function retryAfterSeconds(value) {
+    if (typeof value !== "string") return undefined;
+    if (/^\d+$/.test(value)) return Math.min(Number(value), MAX_RETRY_AFTER_SECONDS);
+    if (!/^[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(value)) return undefined;
+    const seconds = Math.ceil((Date.parse(value) - Date.now()) / 1000);
+    return Number.isNaN(seconds) ? undefined : Math.max(0, Math.min(seconds, MAX_RETRY_AFTER_SECONDS));
+}
+
+function forwardResponse(upstream, response, callback, refuse) {
+    const status = response.statusCode;
+    const auth = (status >= 300 && status < 400) || status === 401 || status === 403;
+    const finish = (prefix) => {
+        let error;
+        if (status === 429 || (prefix && QUOTA_SIGNAL.test(prefix.toString("utf8")))) {
+            error = new RelayFailure("quota", retryAfterSeconds(response.headers["retry-after"]));
+        } else if (auth) {
+            error = new RelayFailure("auth");
+        }
+        if (error) {
+            refuse(error);
+            response.destroy();
+            upstream.destroy(error);
+        } else {
+            if (prefix?.length) response.unshift(prefix);
+            callback(response);
+        }
+    };
+    if (!(status >= 400 && status < 500) || status === 429) {
+        finish();
+        return;
+    }
+    // Inspect a bounded prefix of client errors, then replay it for ordinary responses.
+    const onError = (error) => upstream.destroy(error);
+    const onEnd = () => {
+        response.removeListener("readable", onReadable);
+        response.removeListener("error", onError);
+        finish();
+    };
+    const onReadable = () => {
+        const prefix = response.read(QUOTA_PREFIX_BYTES);
+        if (prefix === null) return;
+        response.removeListener("readable", onReadable);
+        response.removeListener("end", onEnd);
+        response.removeListener("error", onError);
+        finish(prefix);
+    };
+    response.on("error", onError);
+    response.once("end", onEnd);
+    response.on("readable", onReadable);
 }
 
 function codexAccount(token) {
@@ -270,14 +326,10 @@ async function caller(config) {
                     log: (message) => { failure ??= message.startsWith("credential_") ? "auth" : "refused"; },
                     forward: (opts, callback) => {
                         const upstream = httpsRequest(opts, (response) => {
-                            if ((response.statusCode >= 300 && response.statusCode < 400)
-                                || response.statusCode === 401 || response.statusCode === 403) {
-                                failure ??= "auth";
-                                response.destroy();
-                                upstream.destroy(new RelayFailure("auth"));
-                                return;
-                            }
-                            callback(response);
+                            forwardResponse(upstream, response, callback, (error) => {
+                                if (error.category === "quota") reject(error);
+                                else failure ??= error.category;
+                            });
                         });
                         return upstream;
                     },
@@ -334,7 +386,10 @@ async function main(args) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
     main(process.argv.slice(2)).catch((error) => {
-        const category = error instanceof RelayFailure ? error.category : "refused";
-        process.stderr.write("PI_OAUTH_ERROR:" + category + "\n", () => process.exit(1));
+        const category = error instanceof RelayFailure && FAILURE_CATEGORIES.has(error.category)
+            ? error.category : "refused";
+        const retry = category === "quota" && error.retryAfterSeconds !== undefined
+            ? ":" + error.retryAfterSeconds : "";
+        process.stderr.write("PI_OAUTH_ERROR:" + category + retry + "\n", () => process.exit(1));
     });
 }

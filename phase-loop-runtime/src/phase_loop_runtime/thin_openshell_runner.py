@@ -532,7 +532,10 @@ def _attempt(gateway: _Gateway, spec: LaunchSpec, repo: Path, prepare: Callable[
         if creating and not created and time.monotonic() < deadline:
             return LaunchResult(spec.command, 1, "OpenShell sandbox create timed out")
         return LaunchResult(spec.command, 124, "OpenShell lane timed out", timed_out=True)
-    except (_Refused, thin_pi_oauth.ToolkitRefused, thin_pi_oauth.RelayFailure) as error:
+    except thin_pi_oauth.RelayFailure as error:
+        return LaunchResult(spec.command, 1, str(error), failure_category=error.category,
+                            retry_after_seconds=error.retry_after_seconds)
+    except (_Refused, thin_pi_oauth.ToolkitRefused) as error:
         return LaunchResult(spec.command, 1, str(error))
     except (OSError, ValueError, subprocess.SubprocessError):
         return LaunchResult(spec.command, 1, "OpenShell Pi OAuth relay or patch refused")
