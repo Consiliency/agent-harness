@@ -34,6 +34,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Hosted CI installs sandbox prerequisites from Ubuntu archives so third-party
+  apt outages no longer interrupt setup (Consiliency/agent-harness#2672).
+
 - Default Gemini worker execution to Neon High (`gemini-4-neon-high`).
   Explicit model selections retain their existing precedence
   (Consiliency/agent-harness#2630).
