@@ -69,7 +69,7 @@ jobs:
               # Keep the separate runs' empty-file failure without masking collection errors.
               collected = {item.nodeid.split("::", 1)[0] for item in session.items}
               missing = [path for path in files if path not in collected]
-              if missing and not session.testsfailed:
+              if session.items and missing and not session.testsfailed:
                   pytest.exit(f"No tests collected for {', '.join(missing)}", returncode=5)
 
           sys.exit(pytest.main(["-q", "-rws", *files], plugins=[sys.modules[__name__]]))
