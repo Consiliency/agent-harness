@@ -103,3 +103,25 @@ def test_installed_selector_round_trip(tmp_path, monkeypatch):
     advisory.unlink()
     assert select().stdout.strip() == str(active)
     assert not (repo / ".phase-loop" / "state.json").exists()
+
+
+def test_shipped_claude_executor_selects_only_for_implicit_version():
+    executor = BUNDLE.joinpath("claude-execute-phase")
+    text = executor.joinpath("references", "interactive-steps.md").read_text(encoding="utf-8")
+    assert "auto-detected highest" not in text.lower()
+    step = text.split("## Step 1 — Resolve + parse plan doc", 1)[1].split("\n## ", 1)[0]
+    assert step.index("skip interactive selection in adapter mode") < step.index("$PLAN_DOC")
+    assert step.index("$PLAN_DOC") < step.index("<plan-path>") < step.index("$PLAN_VERSION") < step.index(SELECTOR)
+    assert 'with `"$PLAN_SPEC"`' in step and "repo root" in step
+    assert "nonzero exit" in step and "empty output" in step and "missing file" in step
+    assert r"exactly one `v\d+`" in step and "basename" in step and "never default to `v1`" in step
+    assert "do not authorize execution" in step
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX console-script layout")
+def test_selector_without_runtime_cannot_supply_a_version(tmp_path):
+    result = subprocess.run(
+        ["/bin/sh", "-c", SELECTOR], cwd=tmp_path, env={"PATH": str(tmp_path)},
+        capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode != 0 and not result.stdout.strip()

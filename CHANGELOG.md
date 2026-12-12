@@ -35,6 +35,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   runner-selected roadmap. Explicit advisory drafts stay available for review
   with execution blocked.
 
+- Claude interactive execution now derives an omitted plan version from the
+  selected roadmap and stops if it cannot identify a single version.
+
 - Owned seat launches share typed preflight outcomes while measuring identity on
   each launch. Registered jails retain their boundary passes and can be warmed
   with `phase-loop seat-sandbox qualify` (Consiliency/agent-harness#2622).
