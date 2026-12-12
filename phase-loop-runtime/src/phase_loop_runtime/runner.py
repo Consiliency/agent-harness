@@ -4658,12 +4658,13 @@ def run_loop(
                             "required_human_inputs": (),
                             "access_attempts": (),
                         }
-                child_automation = (
-                    validated_plan_closeout if validated_plan_closeout is not None else _parsed_child_automation(result, spec)
-                )
-                # A finished Agent View session stays open in the app until it is stopped; stop
-                # it only now that its closeout passed schema verification, never on a failure.
-                stop_verified_agent_view_session(result, child_automation, cwd=spec.wrapped_cwd or None)
+                if validated_plan_closeout is not None:
+                    # Offline Pi has already verified its plan and owns no Agent View session.
+                    child_automation = validated_plan_closeout
+                else:
+                    child_automation = _parsed_child_automation(result, spec)
+                    # Stop a finished Agent View session only after closeout verification.
+                    stop_verified_agent_view_session(result, child_automation, cwd=spec.wrapped_cwd or None)
                 if runner_verification:
                     child_automation["runner_verification"] = runner_verification
                 if failed_launch_closeout_override and child_automation:

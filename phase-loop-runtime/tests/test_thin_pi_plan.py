@@ -367,7 +367,10 @@ def test_real_runner_persists_planned_acceptance(tmp_path):
         assert Path(argv[0]).name in trusted, argv[0]
         return popen(argv, *args, **kwargs)
 
-    with patch.object(subprocess, "Popen", audited_popen):
+    with (
+        patch.object(subprocess, "Popen", audited_popen),
+        patch.object(runner, "stop_verified_agent_view_session", side_effect=trapped),
+    ):
         assert_accepted(peer, target)
 
 
