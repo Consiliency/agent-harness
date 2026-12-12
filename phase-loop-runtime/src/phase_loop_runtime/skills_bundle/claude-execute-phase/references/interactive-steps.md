@@ -23,12 +23,12 @@ SKILL_DIR="$SKILL_ROOT/claude-execute-phase"
 
 ## Environment variables
 
-Plan-location variables are inherited from `claude-plan-phase` so the two skills resolve the same defaults:
+For interactive runs, resolve the plan path in Step 1.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `PLAN_SPEC` | Auto-detected highest `specs/phase-plans-v*.md` | Path to spec file (used only for version extraction here). |
-| `PLAN_VERSION` | Extracted `v\d+` from spec filename | Version token embedded in plan-doc filename. |
+| `PLAN_SPEC` | Active roadmap (Step 1) | Path to spec file (used only for version extraction here). |
+| `PLAN_VERSION` | Derived from the selected basename (Step 1) | Version token embedded in plan-doc filename. |
 | `PLAN_PHASE_ALIASES` | Built-in alias table | Path to alias-map JSON. |
 | `PLAN_DOC` | `plans/phase-plan-<VERSION>-<PHASE_ALIAS>.md` | Override the resolved plan-doc path directly. |
 | `EXECUTE_MERGE_TARGET` | Current branch at invocation | Branch lanes merge into. |
@@ -95,7 +95,26 @@ If absent, proceed standalone — the plan doc is authoritative either way.
 
 ## Step 1 — Resolve + parse plan doc
 
-Resolve in order: `$PLAN_DOC` → `<plan-path>` arg → default path built from `$PLAN_VERSION` + phase alias argument.
+Keep the runner-supplied plan and skip interactive selection in adapter mode.
+
+For interactive runs, use `$PLAN_DOC` first, then the `<plan-path>` argument.
+If neither is supplied, use an explicit `$PLAN_VERSION` with the phase alias.
+These overrides bypass roadmap selection and do not authorize execution.
+
+Only when deriving the version, run the planner's selector from the repo root
+(POSIX virtual environment shown). For an explicit spec, end the command
+with `"$PLAN_SPEC"` as an extra argument. Otherwise run it as shown.
+
+```sh
+entry=$(command -v phase-loop) && entry=$(realpath "$entry") &&
+  "${entry%/*}/python" -IB -c 'import sys; from pathlib import Path; from phase_loop_runtime.discovery import select_roadmap; print(select_roadmap(Path.cwd(), *sys.argv[1:]))'
+```
+
+Stop on a nonzero exit, empty output, an ambiguous result or a missing file.
+Report the reason and any selector diagnostics. Extract exactly one `v\d+`
+from the selected file's basename. Stop if there are zero or multiple matches,
+and never default to `v1` or guess by version. For either version source,
+use `plans/phase-plan-<VERSION>-<PHASE_ALIAS>.md`.
 
 `Read` the plan doc. Parse these sections (headings are stable IDs from `claude-plan-phase`):
 
