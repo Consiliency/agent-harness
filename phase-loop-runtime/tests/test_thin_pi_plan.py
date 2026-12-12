@@ -15,6 +15,7 @@ and invokes the real runner with scripted preflight, gateway and relay replies.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import io
 import json
@@ -32,7 +33,7 @@ import pytest
 from dataclasses import replace
 from unittest.mock import patch
 
-from phase_loop_runtime import panel_invoker, runner, thin_openshell_runner as thin
+from phase_loop_runtime import events, panel_invoker, runner, thin_openshell_runner as thin
 from phase_loop_runtime.discovery import select_roadmap
 from phase_loop_runtime.events import read_events
 from phase_loop_runtime.launcher import AuthPreflightResult
@@ -330,7 +331,11 @@ def assert_accepted(peer, target):
     assert snapshot.phases[ALIAS] == "planned"
     assert snapshot.phases["LATER"] == "unplanned"
     assert (peer.repo / PLAN).read_bytes() == plan_bytes(peer.roadmap)
-    closeouts = [e for e in read_events(peer.repo) if e["action"] == "executor.closeout"]
+    ledger = read_events(peer.repo)
+    assert [e["action"] for e in ledger if e["status"] == "planned"][:2] == [
+        "executor.closeout", "state_transition",
+    ]
+    closeouts = [e for e in ledger if e["action"] == "executor.closeout"]
     assert [e["status"] for e in closeouts] == ["planned"]
     launch, terminal = artifacts(peer)
     evidence = launch["pi_plan_acceptance"]
@@ -604,6 +609,119 @@ def test_disabled_operator_dispatch_lock_refuses(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="offline Pi planning"):
         run_fixture(peer, target_for(peer, policy, package))
     assert not peer.calls
+
+
+@pytest.mark.parametrize(("action", "after", "fault", "expected"), [
+    ("executor.closeout", False, OSError, []),
+    ("executor.closeout", True, OSError, ["executor.closeout"]),
+    ("executor.closeout", True, KeyboardInterrupt, ["executor.closeout"]),
+    ("state_transition", False, OSError, ["executor.closeout"]),
+    ("state_transition", True, OSError, ["executor.closeout", "state_transition"]),
+])
+def test_planned_ledger_write_boundary(tmp_path, action, after, fault, expected):
+    peer, policy, package = setup(tmp_path)
+    append = events._append_jsonl
+    failure = fault("scripted write failure")
+
+    def write(path, payload):
+        if payload["action"] == action and payload["status"] == "planned":
+            if after:
+                append(path, payload)
+            raise failure
+        append(path, payload)
+
+    with patch.object(events, "_append_jsonl", write), pytest.raises(fault) as caught:
+        run_fixture(peer, target_for(peer, policy, package))
+    assert caught.value is failure
+    planned = [e for e in read_events(peer.repo) if e["status"] == "planned"]
+    assert [e["action"] for e in planned] == expected
+    launch, terminal = artifacts(peer)
+    evidence = launch["pi_plan_acceptance"]
+    assert evidence == terminal["pi_plan_acceptance"]
+    assert evidence["cleanup_confirmed"] and peer.spawn.count("node") == 1
+    if expected:
+        assert evidence["verdict"] == "passed"
+        assert (peer.repo / PLAN).read_bytes() == plan_bytes(peer.roadmap)
+        binding = planned[0]["metadata"]["pi_plan_closeout"]
+        assert binding == {"attempt_id": evidence["attempt_id"], "plan_sha256": evidence["plan_sha256"]}
+    else:
+        assert evidence["verdict"] == "refused"
+        assert not (peer.repo / PLAN).exists()
+
+
+@pytest.mark.parametrize("field", ["attempt_id", "plan_sha256", "roadmap", "phase", "action", "status"])
+def test_planned_ledger_readback_ignores_lookalike(tmp_path, field):
+    peer, policy, package = setup(tmp_path)
+    append = events._append_jsonl
+
+    def write(path, payload):
+        if payload["action"] == "executor.closeout" and payload["status"] == "planned":
+            payload = json.loads(json.dumps(payload))
+            if field in ("attempt_id", "plan_sha256"):
+                payload["metadata"]["pi_plan_closeout"][field] = "other"
+            else:
+                payload[field] = "other"
+            append(path, payload)
+            raise OSError("closeout not written")
+        append(path, payload)
+
+    with patch.object(events, "_append_jsonl", write), pytest.raises(OSError, match="closeout not written"):
+        run_fixture(peer, target_for(peer, policy, package))
+    assert not (peer.repo / PLAN).exists()
+    assert all(a["pi_plan_acceptance"]["verdict"] == "refused" for a in artifacts(peer))
+
+
+@pytest.mark.parametrize("read_error", [OSError, ValueError, KeyboardInterrupt])
+def test_planned_ledger_indeterminate_retains_plan(tmp_path, read_error):
+    peer, policy, package = setup(tmp_path)
+    append = events._append_jsonl
+    failure = OSError("closeout write uncertain")
+    with patch.object(runner, "read_events", wraps=read_events) as read:
+        def write(path, payload):
+            if payload["action"] == "executor.closeout" and payload["status"] == "planned":
+                read.side_effect = read_error("cannot read ledger")
+                raise failure
+            append(path, payload)
+
+        with patch.object(events, "_append_jsonl", write), pytest.raises(OSError) as caught:
+            run_fixture(peer, target_for(peer, policy, package))
+    assert caught.value is failure
+    assert (peer.repo / PLAN).read_bytes() == plan_bytes(peer.roadmap)
+    launch, terminal = artifacts(peer)
+    assert launch["pi_plan_acceptance"] == terminal["pi_plan_acceptance"]
+    assert launch["pi_plan_acceptance"]["verdict"] == "indeterminate"
+    assert terminal["terminal_status"] == "blocked"
+    assert "ledger" in terminal["next_action"]
+    assert peer.spawn.count("node") == 1
+
+
+@pytest.mark.parametrize("secondary", ["rollback", "receipts"])
+def test_planned_ledger_recovery_keeps_original_error(tmp_path, secondary):
+    peer, policy, package = setup(tmp_path)
+    persist = runner._persist_pi_plan_acceptance
+    failure = OSError("initial receipt failure")
+
+    def fail_write(artifacts, summary, evidence):
+        if evidence["verdict"] == "passed":
+            raise failure
+        if secondary == "receipts":
+            raise ValueError("receipt write failed")
+        return persist(artifacts, summary, evidence)
+
+    with (
+        patch.object(runner, "_persist_pi_plan_acceptance", fail_write),
+        patch.object(thin.PiPlanRun, "rollback_publication", side_effect=OSError("rollback failed"))
+        if secondary == "rollback" else contextlib.nullcontext(),
+        pytest.raises(OSError) as caught,
+    ):
+        run_fixture(peer, target_for(peer, policy, package))
+    assert caught.value is failure
+    assert any(secondary in note for note in failure.__notes__)
+    if secondary == "rollback":
+        assert (peer.repo / PLAN).read_bytes() == plan_bytes(peer.roadmap)
+        assert all(a["pi_plan_acceptance"]["verdict"] == "indeterminate" for a in artifacts(peer))
+    else:
+        assert not (peer.repo / PLAN).exists()
 
 
 def test_event_failure_after_planned_closeout_preserves_acceptance(tmp_path):
