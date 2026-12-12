@@ -883,30 +883,14 @@ def test_codex_admission_probes_do_not_increment_spawn_counter_and_sdk_proof_hol
         subject_destination=codex_runtime.CODEX_RUNTIME_DESTINATIONS[0],
     )
 
-    class FakeProcess:
-        def __init__(self, out: str) -> None:
-            self._out = out
-            self.returncode = 0
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def communicate(self, *args, **kwargs):
-            return (self._out, "")
-
-        def kill(self):
-            pass
-
-        def wait(self):
-            return 0
-
     def fake_launch_owned(cmd, **kwargs):
         pi._count_provider_spawn()
         out = EXEC_HELP_0_167_0 if "--help" in cmd else FEATURES_0_167_0
-        return FakeProcess(out)
+        return subprocess.Popen(
+            [sys.executable, "-c", "import sys; print(sys.argv[1])", out],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=kwargs.get("text", False), start_new_session=True,
+        )
 
     monkeypatch.setattr(
         pi, "_seat_command_profile",
@@ -926,7 +910,7 @@ def test_codex_admission_probes_do_not_increment_spawn_counter_and_sdk_proof_hol
         assert done.returncode == 0
         assert counter.count == 1
 
-    # Claude SDK proof bindings must remain intact (no edits to hashed proof regions).
+    # The Claude SDK proof audit must accept the executing checkout's inputs.
     # In standalone-from-wheel Gate A, repo-tree plans/ and .github/workflows/ inputs
     # are absent while the admission-probe spawn-counter checks above remain active.
     from source_checkout import is_source_checkout

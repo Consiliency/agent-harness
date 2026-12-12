@@ -1006,6 +1006,9 @@ SDK_PROOF_FILES: tuple[str, ...] = (
     # JAILCORE and TEAMHOST inputs now used to resolve and bind the jailed provider subject.
     f"{RUNTIME_DIR}/executable_dependency_startup.py",
     f"{RUNTIME_DIR}/seat_profiles.py",
+    # Compatibility requirements and the typed gate can refuse the SDK CLI before launch.
+    f"{RUNTIME_DIR}/seat_provider_compatibility.py",
+    f"{RUNTIME_DIR}/seat_preflight.py",
     f"{RUNTIME_DIR}/seat_qualification_key.py",
     f"{RUNTIME_DIR}/seat_route.py",
     f"{RUNTIME_DIR}/seat_route_contract.py",
@@ -1029,6 +1032,10 @@ SDK_PROOF_REGIONS: Mapping[str, tuple[str, ...]] = MappingProxyType({
         # The jailed CLI's command, launch, liveness and teardown.
         "_broker_claude_tui_command", "_claude_panel_settings", "_prepare_jailed_claude",
         "_resolved_jail_subject",
+        # The SDK CLI's metadata probe runs through the jailed owner and checks the same subject.
+        "_claude_discovery_route", "_discover_review_cli", "_compatibility_subject",
+        "_observe_provider_cli", "_owned_claude_discovery", "_capture_compatibility_command",
+        "_fresh_window_launch_jails", "_BOARD_CANCEL",
         "_run_leg_with_liveness", "launch_provider", "_cleanup_jailed_seat",
         "_JailedSeat", "_BROKER_CLAUDE_DIRECT_REQUEST", "_JAILED_CLAUDE_TOOL_CONTROLS",
         # The host worker's launcher and duplex leg, and what they call.
@@ -1053,7 +1060,7 @@ SDK_PROOF_REGIONS: Mapping[str, tuple[str, ...]] = MappingProxyType({
         "_window_trace_argv", "_WINDOW_TRACE_SYSCALLS"),
     _JAIL: (
         "seat_env", "secret_encodings", "contains_secret", "build_seat_jail",
-        "setpriv_drop", "BWRAP", "JAIL_CAP_ADD", "memfd_with", "_F_ADD_SEALS",
+        "setpriv_drop", "token_pipe", "BWRAP", "JAIL_CAP_ADD", "memfd_with", "_F_ADD_SEALS",
         "_QUALIFICATION_PROBE_SUBJECT"),
     _UID: (
         "lease_seat_id", "seat_uid_available", "teardown_in_h", "trusted_module_argv",
@@ -1093,7 +1100,9 @@ SDK_PROOF_UNBOUND: Mapping[str, frozenset[str]] = MappingProxyType({
         "_grok_jailed_spawn_check",
         "_require_jailed_seat_identity", "_require_qualified_jail", "_require_seat_identity",
         "_resolve_claude_executable", "_seat_command_profile", "_validate_jail_dependency",
-        "launch_owned",
+        # Only the non-jailed administrative fallback uses run_provider. The SDK path
+        # always supplies the registered jail's help launcher.
+        "launch_owned", "run_provider",
         # Grok tool-surface, lane L2c: the board leg's grok-review egress and final check in
         # `_run_leg_with_liveness`. Both are on its unjailed branch, after the jailed branch
         # has returned, so never on the Claude SDK path, whose leg is always jailed

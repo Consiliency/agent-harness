@@ -8570,7 +8570,7 @@ def _gemini_launch_needs_login(command, gemini_profile=None) -> bool:
     """Whether a Gemini seat launch will talk to the provider. The image's ``--help``
     measurement (``agy_qualification._run_help``) makes no request, so the state of the login
     cannot matter to it; every other launch needs a login that outlasts it."""
-    return list(command[1:]) != ["--help"]
+    return not (gemini_profile is not None and list(command[1:]) == ["--help"])
 
 
 def _claude_launch_needs_login(command) -> bool:
