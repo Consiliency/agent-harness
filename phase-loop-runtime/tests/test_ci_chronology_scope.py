@@ -583,7 +583,7 @@ def test_the_wheel_smoke_keeps_gate_a_parity():
     smoke_prereq = {line.strip() for line in step("wheel-smoke", prereq)["run"].splitlines()}
     gate_prereq = {line.strip() for line in step("cleanroom", prereq)["run"].splitlines()}
     assert {line for line in smoke_prereq if line and not line.startswith("#")} <= gate_prereq
-    for needed in ("sudo apt-get install -y bubblewrap slirp4netns iptables util-linux",
+    for needed in ("bash scripts/ci/install-ubuntu-packages.sh bubblewrap slirp4netns iptables util-linux",
                    "sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0"):
         assert needed in smoke_prereq
     smoke = step("wheel-smoke", "Wheel smoke — build, install, probe")

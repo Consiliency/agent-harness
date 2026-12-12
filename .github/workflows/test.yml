@@ -289,8 +289,7 @@ jobs:
 
       - name: Install review sandbox and seat egress prerequisites
         run: |
-          sudo apt-get update
-          sudo apt-get install -y bubblewrap slirp4netns iptables util-linux uidmap socat ripgrep openssl
+          bash scripts/ci/install-ubuntu-packages.sh bubblewrap slirp4netns iptables util-linux uidmap socat ripgrep openssl
           # Only this ephemeral CI runner: unshare must be allowed to create the
           # user/network namespaces whose enforcement the integration tests prove.
           if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
@@ -632,8 +631,7 @@ jobs:
 
       - name: Install review sandbox prerequisites
         run: |
-          sudo apt-get update
-          sudo apt-get install -y bubblewrap slirp4netns iptables util-linux
+          bash scripts/ci/install-ubuntu-packages.sh bubblewrap slirp4netns iptables util-linux
           # Only this ephemeral CI runner: unshare must be allowed to create the
           # user/network namespaces whose enforcement the integration tests prove.
           if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
@@ -1058,8 +1056,7 @@ jobs:
 
       - name: Install review sandbox prerequisites
         run: |
-          sudo apt-get update
-          sudo apt-get install -y bubblewrap slirp4netns iptables util-linux
+          bash scripts/ci/install-ubuntu-packages.sh bubblewrap slirp4netns iptables util-linux
           # Only this ephemeral CI runner: unshare must be allowed to create the
           # user/network namespaces whose enforcement the integration tests prove.
           if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
@@ -1142,8 +1139,7 @@ jobs:
 
       - name: Install review sandbox prerequisites
         run: |
-          sudo apt-get update
-          sudo apt-get install -y bubblewrap slirp4netns iptables util-linux
+          bash scripts/ci/install-ubuntu-packages.sh bubblewrap slirp4netns iptables util-linux
           if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
