@@ -404,6 +404,97 @@ def test_pending_status_is_read_only(tmp_path, args, capsys):
         assert ROADMAP in out and "phase-loop handoff" not in out
 
 
+@pytest.mark.parametrize("command", ["state", "handoff", "monitor"])
+@pytest.mark.parametrize("mode", ["text", "global", "local"])
+def test_pending_reader_preserves_evidence(tmp_path, command, mode, capsys):
+    from phase_loop_runtime import cli
+    from phase_loop_runtime.handoff import tui_handoff_path
+    from phase_loop_runtime.state import state_path
+
+    peer, _, _ = setup(tmp_path)
+    repo = peer.repo
+    prefix = ["--repo", str(repo), "--roadmap", ROADMAP]
+    plan = repo / PLAN
+    plan.write_bytes(plan_bytes(peer.roadmap))
+    # Seed a stale planned snapshot and handoff that must not escape on refusal.
+    assert cli.main([*prefix, "handoff", "--json"]) == 0
+    capsys.readouterr()
+    assert json.loads(state_path(repo).read_text())["phases"][ALIAS] == "planned"
+    marker = thin.intent_path(repo, peer.roadmap)
+    marker.write_text("malformed-private-marker")
+    listing = repo / "plans/manifest.json"
+    listing.write_text('{"schema_version":1,"plans":[]}')
+    watched = [state_path(repo), tui_handoff_path(repo), events.event_path(repo), listing, plan, marker]
+    # State and monitor do ordinary topology and stale-loop housekeeping before reconciliation.
+    if command == "handoff":
+        lock = repo / ".git/index.lock"
+        lock.write_bytes(b"held")
+        watched.extend([repo / ".git/index", lock])
+
+    def evidence():
+        return [(p.read_bytes(), p.stat().st_mtime_ns) if p.exists() else None for p in watched]
+
+    before = evidence()
+    args = ["--json", command] if mode == "global" else [command]
+    if mode == "local":
+        args.append("--json")
+    if command == "monitor":
+        args.extend(["--once", "--notify-command", "unused"])
+    with patch.multiple(cli, write_state=trapped, write_tui_handoff=trapped, run_notification_command=trapped):
+        assert cli.main([*prefix, *args]) == 2
+    out, err = capsys.readouterr()
+    assert evidence() == before
+    assert "Traceback" not in out + err and "malformed-private-marker" not in out + err
+    assert str(marker) not in out + err and "planned" not in out
+    assert ROADMAP in out and f".phase-loop/{marker.name}" in out and "exclusive dispatch ownership" in out
+    if mode != "text":
+        payload = json.loads(out)
+        assert payload["roadmap"] == ROADMAP and payload["runnable"] is False
+        assert payload["error_code"] == "pi_plan_publication_pending"
+        assert payload["human_required"] is False and payload["blocker_class"] == "concurrent_dispatch"
+        assert "tui_handoff_path" not in payload and not payload.get("phases")
+        if command == "monitor":
+            assert payload["state"] is None and payload["notifications"] == []
+            status = payload["monitor_status"]
+            assert status["event_kind"] == status["current_status"] == "blocked"
+            assert status["current_phase"] is None and status["human_required"] is False
+            assert marker.name in status["recommended_action"]
+
+
+@pytest.mark.parametrize("command", ["state", "handoff", "monitor"])
+def test_pending_reader_only_handles_publication_error(tmp_path, command):
+    from phase_loop_runtime import cli
+
+    peer, _, _ = setup(tmp_path)
+    reader = "reconcile" if command == "handoff" else "inspect_state"
+    with patch.object(cli, reader, side_effect=ValueError("different error")):
+        with pytest.raises(ValueError, match="different error"):
+            cli.main(["--repo", str(peer.repo), command])
+
+
+def test_pending_reader_stops_on_later_monitor_poll(tmp_path, capsys):
+    from phase_loop_runtime import cli
+    from phase_loop_runtime.pi_plan_publication import PendingPublication
+
+    peer, _, _ = setup(tmp_path)
+    first = {"monitor_status": {"event_kind": "terminal_exit"}}
+    receipt = {"returncode": 0}
+    with (
+        patch.object(cli, "inspect_state", side_effect=[first, PendingPublication("private")]) as read,
+        patch.object(cli, "run_notification_command", return_value=receipt) as notify,
+        patch.object(cli.time, "sleep") as sleep,
+    ):
+        assert cli.main([
+            "--repo", str(peer.repo), "monitor", "--json", "--notify-command", "unused",
+            "--notify-on", "terminal_exit", "--notify-on", "blocked",
+        ]) == 2
+    out, _ = capsys.readouterr()
+    assert "private" not in out and read.call_count == 2
+    assert json.loads(out)["notifications"] == [receipt]
+    notify.assert_called_once()
+    sleep.assert_called_once_with(60)
+
+
 def test_pending_status_only_handles_publication_error(tmp_path):
     from phase_loop_runtime import cli
 
@@ -413,7 +504,8 @@ def test_pending_status_only_handles_publication_error(tmp_path):
             cli.main(["--repo", str(peer.repo), "status"])
 
 
-def test_pending_status_follows_bound_closeout(tmp_path):
+@pytest.mark.parametrize("command", ["status", "state", "monitor", "handoff"])
+def test_pending_status_follows_bound_closeout(tmp_path, command):
     from phase_loop_runtime import cli
 
     peer, policy, package = setup(tmp_path)
@@ -424,9 +516,23 @@ def test_pending_status_follows_bound_closeout(tmp_path):
     def observe():
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            code = cli.main(["--repo", str(peer.repo), "status", "--json"])
+            args = [command, "--json"]
+            if command == "monitor":
+                args.append("--once")
+            code = cli.main(["--repo", str(peer.repo), *args])
         payload = json.loads(out.getvalue())
-        observations.append((code, payload["phases"].get(ALIAS), marker.exists()))
+        if code == 2:
+            assert payload["error_code"] == "pi_plan_publication_pending"
+            assert not payload.get("phases") and not payload.get("state")
+            phase = None
+        elif command == "handoff":
+            assert payload["tui_handoff_exists"]
+            assert "Current status: planned" in Path(payload["tui_handoff_path"]).read_text()
+            phase = "planned"
+        else:
+            state = payload["state"] if command == "monitor" else payload
+            phase = state["phases"].get(ALIAS)
+        observations.append((code, phase, marker.exists()))
 
     def write(path, payload):
         if payload["action"] == "executor.closeout" and payload["status"] == "planned":

@@ -175,6 +175,7 @@ from .events_migration import MigrationError, migrate_ledger
 from .migrate_handoffs import migrate_handoffs, records_to_json
 from .observability import append_work_unit_metric, build_notification_payload, build_terminal_summary, build_work_unit_metric, hotfix_run_artifacts, run_notification_command
 from .pipeline_adapter.flag import allow_lane_ir_override_enabled, dispatch_lock_enabled, parallel_dispatch_enabled
+from .pi_plan_publication import PendingPublication
 from .profiles import DEFAULT_PROFILES
 from .provenance import ValidationFinding, event_provenance, roadmap_sha256, snapshot_provenance, validate_roadmap_phase_headings
 from .reconcile import reconcile
@@ -2169,7 +2170,11 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
         raise
 
     if command == "state":
-        print(render_state_inspection(inspect_state(repo, roadmap), as_json=as_json))
+        try:
+            summary = inspect_state(repo, roadmap)
+        except PendingPublication:
+            return _emit_pending_pi_reader(repo, roadmap, as_json=as_json)
+        print(render_state_inspection(summary, as_json=as_json))
         return 0
     if command == "monitor":
         result = monitor_loop(
@@ -2185,8 +2190,6 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
         print(result["rendered"])
         return int(result["returncode"])
     if command == "status":
-        from .pi_plan_publication import PendingPublication
-
         try:
             snapshot = status_snapshot(repo, roadmap, pipeline_mode=args.pipeline_mode or "standalone", read_only=True)
         except PendingPublication:
@@ -2214,7 +2217,10 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
     if command == "handoff":
         # #62: handoff is a read/render path — reconcile read-only so it cannot
         # dirty plans/manifest.json (matches the status guarantee).
-        snapshot = reconcile(repo, roadmap, read_only=True)
+        try:
+            snapshot = reconcile(repo, roadmap, read_only=True)
+        except PendingPublication:
+            return _emit_pending_pi_reader(repo, roadmap, as_json=as_json)
         write_state(repo, snapshot)
         path = write_tui_handoff(repo, roadmap, snapshot, action="handoff")
         if as_json:
@@ -7019,8 +7025,8 @@ def _roadmap_status_refusal_diagnostic(
     return diag
 
 
-def _emit_pending_pi_status(repo: Path, roadmap: Path, *, as_json: bool) -> int:
-    """Report a transient publication without persisting a provisional snapshot."""
+def _pending_pi_diagnostic(repo: Path, roadmap: Path) -> dict[str, object]:
+    """Describe the intended publication without echoing the marker or stale state."""
     from .discovery import roadmap_repo_relative_path
     from .pi_plan_publication import intent_path
     from .runtime_paths import PHASE_LOOP_DIRNAME
@@ -7031,11 +7037,31 @@ def _emit_pending_pi_status(repo: Path, roadmap: Path, *, as_json: bool) -> int:
         f"Offline Pi plan publication is pending ({marker}). Wait for the writer to finish. "
         "If this persists, inspect the plan, ledger and run receipts under exclusive dispatch ownership."
     )
+    return {
+        "roadmap": display,
+        "runnable": False,
+        "error_code": "pi_plan_publication_pending",
+        "human_required": False,
+        "blocker_class": "concurrent_dispatch",
+        "blocker_summary": summary,
+    }
+
+
+def _emit_pending_pi_reader(repo: Path, roadmap: Path, *, as_json: bool) -> int:
+    diag = _pending_pi_diagnostic(repo, roadmap)
+    if as_json:
+        print(json.dumps(diag, indent=2, sort_keys=True))
+    else:
+        print(f"Roadmap: {diag['roadmap']}\n{diag['blocker_summary']}")
+    return 2
+
+
+def _emit_pending_pi_status(repo: Path, roadmap: Path, *, as_json: bool) -> int:
     if not as_json:
         # Normal text rendering suggests handoff and repair, which are premature here.
-        print(f"Roadmap: {display}\n{summary}")
-        return 2
+        return _emit_pending_pi_reader(repo, roadmap, as_json=False)
 
+    diag = _pending_pi_diagnostic(repo, roadmap)
     snapshot = StateSnapshot(
         timestamp=utc_now(),
         repo=str(repo),
@@ -7045,11 +7071,11 @@ def _emit_pending_pi_status(repo: Path, roadmap: Path, *, as_json: bool) -> int:
         last_action="status",
         human_required=False,
         blocker_class="concurrent_dispatch",
-        blocker_summary=summary,
+        blocker_summary=str(diag["blocker_summary"]),
         git_topology=collect_git_topology(repo, no_optional_locks=True),
     )
     payload = _loads_strict_json(render_status(snapshot, as_json=True, no_optional_locks=True))
-    payload.update(roadmap=display, runnable=False, error_code="pi_plan_publication_pending")
+    payload.update(diag)
     print(json.dumps(payload, indent=2, sort_keys=True))
     return 2
 
@@ -7176,7 +7202,29 @@ def monitor_loop(
     watched = set(notify_on or default_notify)
     notifications: list[dict[str, object]] = []
     while True:
-        summary = inspect_state(repo, roadmap)
+        try:
+            summary = inspect_state(repo, roadmap)
+        except PendingPublication:
+            # A refused poll is not a phase event. Retain earlier notifications only.
+            diag = _pending_pi_diagnostic(repo, roadmap)
+            payload = {
+                **diag,
+                "repo": str(repo),
+                "state": None,
+                "notifications": notifications,
+                "monitor_status": {
+                    **diag,
+                    "event_kind": "blocked",
+                    "current_phase": None,
+                    "current_status": "blocked",
+                    "recommended_action": diag["blocker_summary"],
+                },
+            }
+            if as_json:
+                rendered = json.dumps(payload, indent=2, sort_keys=True)
+            else:
+                rendered = f"Roadmap: {diag['roadmap']}\n{_render_monitor_payload(payload)}"
+            return {"returncode": 2, "rendered": rendered}
         monitor_status = summary.get("monitor_status") if isinstance(summary.get("monitor_status"), dict) else {}
         event_kind = str(monitor_status.get("event_kind") or "heartbeat")
         if notify_command and event_kind in watched and event_kind != last_event_kind:
