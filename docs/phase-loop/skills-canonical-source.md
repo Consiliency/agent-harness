@@ -7,6 +7,14 @@ cutover (decision **A — agent-harness owns the skill sources**).
 
 ## Canonical source location
 
+When a phase planner receives no roadmap path, it uses the runtime's
+`phase_loop_runtime.discovery.select_roadmap` at the repository root. This
+respects active authority, state and registry checks before legacy discovery.
+A higher version or a conflicting builder handoff cannot replace that choice.
+A caller can name an advisory roadmap for manual drafting. The planner reports
+blocked execution in both the summary and automation handoff until the runner
+can select that roadmap.
+
 Execution guidance records observed outcomes and bounded detailed-plan deviations.
 It preserves phase ownership, required checks and publication admission. Newly
 discovered prerequisites carry their source; optional work is recorded for later.
