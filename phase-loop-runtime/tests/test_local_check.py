@@ -60,6 +60,87 @@ def test_a_changed_module_selects_its_importers_and_not_a_prefix_namesake(lc, pk
     assert tests == ["tests/test_uses_a.py", "tests/test_uses_a_leaf.py"]
 
 
+def test_select_parses_each_candidate_once_for_multiple_changes(lc, pkg, monkeypatch):
+    calls = []
+    parse = lc.imported_modules
+
+    def count(text):
+        calls.append(text)
+        return parse(text)
+
+    monkeypatch.setattr(lc, "imported_modules", count)
+    broken = pkg / "tests/test_bad.py"
+    broken.write_text("import phase_loop_runtime.unknown\nif (")
+    changed = ["phase-loop-runtime/src/phase_loop_runtime/" + name + ".py"
+               for name in ("other", "pkg/a", "unknown")]
+    tests, _ = lc.select(pkg, changed)
+    assert tests == ["tests/test_bad.py", "tests/test_uses_a.py", "tests/test_uses_a_leaf.py"]
+    assert len(calls) == len(list(broken.parent.glob("test_*.py")))
+    tests, _ = lc.select(pkg, changed[:-1])
+    assert "tests/test_bad.py" not in tests
+    calls.clear()
+    lc.select(pkg, ["phase-loop-runtime/tests/test_own.py", "phase-loop-runtime/scripts/tool.py",
+                    ".github/workflows/test.yml", "README.md"])
+    assert not calls
+
+
+def test_launch_inventories_follow_runtime_sources(lc, pkg):
+    scratch = "tests/test_agent_cli_scratch_inventory_1147.py"
+    references = "tests/test_seat_reference_inventory.py"
+    (pkg / scratch).write_text("")
+    (pkg / references).write_text("from phase_loop_runtime.pkg import a\n")
+    src = "phase-loop-runtime/src/"
+    for path in ("phase_loop_runtime/removed.py", "phase_loop_runtime/pkg/__init__.py"):
+        tests, _ = lc.select(pkg, [src + path])
+        assert {scratch, references} <= set(tests)
+    tests, reasons = lc.select(pkg, [src + "phase_loop_runtime/pkg/a.py"] * 2)
+    assert tests == sorted([scratch, references, "tests/test_uses_a.py", "tests/test_uses_a_leaf.py"])
+    assert "3 test file(s) importing 2 changed module(s)" in reasons
+    assert any("launch inventor" in reason for reason in reasons)
+    assert lc.select(pkg, [src + "phase_loop_runtime_x/a.py", src + "phase_loop_runtime/a.json"])[0] == []
+    (pkg / scratch).unlink()
+    assert lc.select(pkg, [src + "phase_loop_runtime/removed.py"])[0] == [references]
+
+
+@pytest.mark.parametrize(("path", "marker", "audit"), [
+    ("_scratch_audit_hook.py", "_scratch_audit_hook", "test_agent_cli_scratch_inventory_1147.py"),
+    ("launch_audit_hook.py", "launch_audit_hook", "test_seat_reference_inventory.py"),
+    ("data/seat_launch_references.json", "seat_launch_references.json", "test_seat_reference_inventory.py"),
+])
+def test_launch_inventory_inputs_select_consumers_without_import_parses(lc, pkg, monkeypatch, path, marker, audit):
+    monkeypatch.setattr(lc, "imported_modules", lambda _: pytest.fail("unexpected import parse"))
+    tests = pkg / "tests"
+    (tests / audit).write_text("")
+    (tests / "test_consumer.py").write_text(repr(marker))
+    (tests / "test_unrelated.py").write_text(repr("other_" + marker + "_extra"))
+    changed = "phase-loop-runtime/tests/" + path
+    assert lc.select(pkg, [changed, changed])[0] == sorted(["tests/" + audit, "tests/test_consumer.py"])
+    assert lc.select(pkg, [changed + ".bak"])[0] == []
+    (tests / audit).unlink()
+    assert lc.select(pkg, [changed])[0] == ["tests/test_consumer.py"]
+
+
+def test_order_audit_tracks_proof_inputs(lc, pkg):
+    from phase_loop_runtime import claude_seat_transport as ct
+
+    inputs = set(ct.SDK_PROOF_REGIONS)
+    for aliases in ct.SDK_PROOF_ALIASES.values():
+        inputs.update(aliases.values())
+    # The order audit also rewrites source snippets in these two files.
+    inputs.update(f"phase-loop-runtime/src/phase_loop_runtime/{name}.py"
+                  for name in ("seat_resource_caps", "seat_resource_caps_enter"))
+    audit = "tests/test_seats_claude_order.py"
+    assert lc.select(pkg, sorted(inputs))[0] == []  # absent from this fixture
+    (pkg / audit).write_text("import phase_loop_runtime.claude_seat_transport\n")
+    for path in sorted(inputs):
+        # No changed source file on disk, as with the old side of a rename.
+        tests, reasons = lc.select(pkg, [path])
+        assert tests == [audit], path
+        assert "0 test file(s) importing 1 changed module(s)" in reasons
+        assert any("order audit" in reason for reason in reasons)
+    assert lc.select(pkg, ["phase-loop-runtime/src/phase_loop_runtime/panel_invoker_x.py"])[0] == []
+
+
 def test_a_changed_test_and_ci_plumbing(lc, pkg):
     tests, reasons = lc.select(pkg, ["phase-loop-runtime/tests/test_own.py", ".github/workflows/test.yml"])
     assert tests == ["tests/test_ci_x.py", "tests/test_own.py"]
