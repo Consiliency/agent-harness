@@ -117,7 +117,7 @@ def test_held_subject_rejects_replacement(tmp_path):
         revalidate()
 
 
-def test_updated_codex_discovers_fresh_surface_and_reuses_boundary(tmp_path, monkeypatch, host):
+def test_updated_codex_discovers_fresh_surface_and_reuses_boundary(tmp_path, monkeypatch, host):  # noqa: F811 - pytest fixture
     from phase_loop_runtime import seat_codex_credential as credential
     from phase_loop_runtime import seat_isolation_pass, seat_profile_codex, seat_route
     from phase_loop_runtime.seat_jail_qualification import QualificationError

@@ -2987,7 +2987,7 @@ def test_seat_memory_through_jailed_grok_runner(memory_host, tmp_path, monkeypat
 from test_seat_profiles import operator_home  # noqa: F401, E402
 
 
-def test_review_board_continues_after_provider_compatibility_refusal(tmp_path, monkeypatch, operator_home):
+def test_review_board_continues_after_provider_compatibility_refusal(tmp_path, monkeypatch, operator_home):  # noqa: F811 - pytest fixture
     from phase_loop_runtime import panel_invoker
     from phase_loop_runtime.advisor_board import composition
 
