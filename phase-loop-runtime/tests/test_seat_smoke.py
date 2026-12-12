@@ -489,6 +489,31 @@ def test_cli_signal_before_start_cleans_up_and_restores_context(owned, capsys, m
     assert signal.getsignal(signum) is previous
 
 
+def test_signal_during_event_wait_never_reenters_event_set(monkeypatch):
+    class GuardedEvent(Event):
+        def set(self):
+            assert not self.waiting, "signal handler re-entered the event lock"
+            super().set()
+
+        def wait(self, timeout=None):
+            self.waiting = True
+            try:
+                handler = signal.getsignal(signal.SIGTERM)
+                handler(signal.SIGTERM, None)
+                handler(signal.SIGTERM, None)
+                return False
+            finally:
+                self.waiting = False
+
+    parent = GuardedEvent()
+    monkeypatch.setattr(panel, "_BOARD_CANCEL", panel.ContextVar("test_parent", default=parent))
+    with smoke._command_cancellation() as cancel:
+        assert cancel.wait(0.25)
+        assert cancel.is_set()
+    assert panel._BOARD_CANCEL.get() is parent
+    assert parent.is_set()
+
+
 def test_cancel_during_cleanup_stops_repeat(owned, capsys):
     owned.advance = lambda phase: owned.cancelled.set() if phase == "cleanup" else None
     attempt, = run(capsys, "codex", "--repeat", code=1)["legs"]
@@ -630,21 +655,27 @@ def test_monitored_launch_keeps_attempt_deadlines(owned, capsys, monkeypatch):
     prepare = backing.prepare_review_isolation_authorization
     dispatch = panel._default_spawn_via_provider
     preflight = panel._seat_preflight.LaunchPreflight
-    monitor = SimpleNamespace(cancel=owned.cancelled, record={}, observe=lambda: None)
+    def monitored_dispatch(*args, **kwargs):
+        # The synthetic monitor must use the command's cancellation source,
+        # which also observes signals, not just the inherited parent Event.
+        cancel = panel._BOARD_CANCEL.get()
+        assert cancel.event is owned.cancelled
+        monitor = SimpleNamespace(cancel=cancel, record={}, observe=lambda: None)
+        return dispatch(*args, **kwargs, review_monitor=monitor)
+
     observed = []
 
     def monitored_preflight(*args, **kwargs):
         if args[0] is panel._seat_preflight.LaunchPreflightRole.REGISTERED_JAIL:
             attempt = panel._OWNED_REVIEW_ATTEMPT.get()
-            assert kwargs["cancel"] is monitor.cancel
+            assert kwargs["cancel"] is attempt.cancel is panel._BOARD_CANCEL.get()
             assert kwargs["deadline_at"] == attempt.deadline
             observed.append(attempt.qualification_deadline)
         return preflight(*args, **kwargs)
 
     monkeypatch.setattr(backing, "prepare_review_isolation_authorization",
                         lambda *a, **k: prepare(*a, **k, monitoring_policy="heartbeat_only"))
-    monkeypatch.setattr(panel, "_default_spawn_via_provider",
-                        lambda *a, **k: dispatch(*a, **k, review_monitor=monitor))
+    monkeypatch.setattr(panel, "_default_spawn_via_provider", monitored_dispatch)
     monkeypatch.setattr(panel._seat_preflight, "LaunchPreflight", monitored_preflight)
     run(capsys)
     assert owned.broker_timeouts == [None]

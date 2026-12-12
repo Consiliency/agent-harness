@@ -414,24 +414,48 @@ def _private_output():
             yield
 
 
+class _SmokeCancellation:
+    """Expose cancellation without taking the Event lock from a signal handler."""
+
+    def __init__(self, event: threading.Event):
+        self.event = event
+        self.signalled = False
+
+    def stop(self, *_):
+        # A signal can interrupt Event.wait while its non-reentrant lock is held.
+        self.signalled = True
+
+    def set(self):
+        self.event.set()
+
+    def is_set(self):
+        return self.signalled or self.event.is_set()
+
+    def wait(self, timeout=None):
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while not self.is_set():
+            remaining = 0.25 if deadline is None else deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if self.event.wait(min(remaining, 0.25)):
+                return True
+        return self.is_set()
+
+    def propagate(self):
+        if self.signalled:
+            self.event.set()
+
+
 @contextlib.contextmanager
 def _command_cancellation():
     """Share one cooperative stop across the broker, preflight and both attempts."""
-    cancel = panel._BOARD_CANCEL.get() or threading.Event()
+    cancel = _SmokeCancellation(panel._BOARD_CANCEL.get() or threading.Event())
     with contextlib.ExitStack() as stack:
         stack.callback(panel._BOARD_CANCEL.reset, panel._BOARD_CANCEL.set(cancel))
         if threading.current_thread() is threading.main_thread():
-            # A second signal must not re-enter Event.set while it holds its lock.
-            stopping = False
-
-            def stop(*_):
-                nonlocal stopping
-                if not stopping:
-                    stopping = True
-                    cancel.set()
-
+            stack.callback(cancel.propagate)
             for signum in (signal.SIGINT, signal.SIGTERM):
-                previous = signal.signal(signum, stop)
+                previous = signal.signal(signum, cancel.stop)
                 stack.callback(signal.signal, signum, previous)
         yield cancel
 

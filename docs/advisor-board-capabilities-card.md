@@ -355,7 +355,8 @@ counters. Unobserved counters are null. Smoke retains no private leg
 transcript. Review text and provider streams stay private.
 
 SIGINT and SIGTERM request cooperative cancellation. The command runs
-cleanup and skips any pending repeat. Gemini smoke refuses an expired or
+cleanup and skips any pending repeat. Repeated signals do not bypass
+cleanup. A cancelled attempt exits with code 1. Gemini smoke refuses an expired or
 near-expiry login before review without attempting a token refresh.
 
 The per-attempt timeout is 1–900 seconds and defaults to 900. Admission,
