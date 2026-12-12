@@ -12757,6 +12757,111 @@
   },
   {
     "count": 1,
+    "function": "PiPlanRun.__init__",
+    "module": "thin_openshell_runner",
+    "primitive": "io.read_text",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "PiPlanRun.__init__",
+    "module": "thin_openshell_runner",
+    "primitive": "io.stat",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "PiPlanRun._blob",
+    "module": "thin_openshell_runner",
+    "primitive": "io.stat",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "PiPlanRun._launch.before_create",
+    "module": "thin_openshell_runner",
+    "primitive": "io.stat",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "PiPlanRun._publish",
+    "module": "thin_openshell_runner",
+    "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "PiPlanRun._publish_file",
+    "module": "thin_openshell_runner",
+    "primitive": "io.lstat",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "PiPlanRun._publish_file",
+    "module": "thin_openshell_runner",
+    "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "PiPlanRun._publish_file",
+    "module": "thin_openshell_runner",
+    "primitive": "io.stat",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "PiPlanRun._save_recovery",
+    "module": "thin_openshell_runner",
+    "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "PiPlanRun._stage",
+    "module": "thin_openshell_runner",
+    "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "PiPlanRun._stage",
+    "module": "thin_openshell_runner",
+    "primitive": "io.read_text",
+    "role": "host-io"
+  },
+  {
+    "count": 2,
+    "function": "PiPlanRun._stage",
+    "module": "thin_openshell_runner",
+    "primitive": "io.stat",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "PiPlanRun._stage.write",
+    "module": "thin_openshell_runner",
+    "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "PiPlanRun.check_inputs",
+    "module": "thin_openshell_runner",
+    "primitive": "io.stat",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "PiPlanRun.rollback_publication",
+    "module": "thin_openshell_runner",
+    "primitive": "io.lstat",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
     "function": "_apply_patch",
     "module": "thin_openshell_runner",
     "primitive": "subprocess.run",
@@ -12767,13 +12872,6 @@
     "function": "_apply_patch.apply",
     "module": "thin_openshell_runner",
     "primitive": "subprocess.run",
-    "role": "host-helper"
-  },
-  {
-    "count": 1,
-    "function": "_cli",
-    "module": "thin_openshell_runner",
-    "primitive": "subprocess.Popen",
     "role": "host-helper"
   },
   {
@@ -12792,9 +12890,9 @@
   },
   {
     "count": 1,
-    "function": "_read_return",
+    "function": "_plan_return",
     "module": "thin_openshell_runner",
-    "primitive": "io.lstat",
+    "primitive": "io.open",
     "role": "host-io"
   },
   {
@@ -12803,6 +12901,13 @@
     "module": "thin_openshell_runner",
     "primitive": "io.open",
     "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_run_child",
+    "module": "thin_openshell_runner",
+    "primitive": "subprocess.Popen",
+    "role": "host-helper"
   },
   {
     "count": 1,

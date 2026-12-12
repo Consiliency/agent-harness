@@ -16,7 +16,10 @@ import sys
 import time
 from dataclasses import asdict, replace
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, NamedTuple, Sequence
+
+if TYPE_CHECKING:
+    from .thin_openshell_runner import OfflinePiPlanTarget
 
 _MAX_JSON_DEPTH = 128
 
@@ -1517,7 +1520,38 @@ def run_loop(
     run_mode: str = "autonomous",
     jevdrill_adapter: object | None = None,
     cancel_event=None,
+    pi_plan_target: OfflinePiPlanTarget | None = None,
 ) -> tuple[StateSnapshot, list[LaunchResult]]:
+    pi_plan = None
+    if pi_plan_target is not None:
+        from .lane_launch import lane_placement_mode
+        from .pipeline_adapter.flag import dispatch_lock_enabled as operator_dispatch_lock_enabled
+        from .thin_openshell_runner import OfflinePiPlanTarget, PiPlanRun
+
+        if (
+            type(pi_plan_target) is not OfflinePiPlanTarget or os.name != "posix"
+            or not isinstance(phase, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*", phase)
+            or executor != "pi" or max_phases != 1 or full_phase or not observe
+            or run_mode != "autonomous" or closeout_mode != "manual"
+            or not dispatch_lock_enabled or not operator_dispatch_lock_enabled()
+            or parallel_dispatch or phase_scheduler_mode != "off"
+            or jevdrill_adapter is not None or lease_authority is not None
+            or action != "run" or product_action_override not in {None, "plan"} or force_replan
+            or work_unit_mode or rotate_executors or command_template or command_adapter_name
+            or fallback_executors or bypass_approvals or enable_tier_3 or allow_unowned_reason is not None
+            or allow_cross_phase_dirty_reason is not None
+            or source_bundle_path or os.environ.get("PHASE_LOOP_SOURCE_BUNDLE")
+            or (pipeline_mode or os.environ.get("PHASE_LOOP_PIPELINE_MODE") or "standalone") != "standalone"
+            or "PI_SANDBOX_PLACEMENT" in os.environ or lane_placement_mode() != "disabled"
+        ):
+            raise ValueError("offline Pi planning requires one explicit standalone Pi plan with manual serial closeout")
+        repo = Path(repo).resolve()
+        phase = phase.upper()
+        pi_plan = PiPlanRun(pi_plan_target, repo, roadmap, phase, cancel_event)
+        roadmap = pi_plan.roadmap
+        if phase not in {alias.upper() for alias in parse_roadmap_phases(roadmap)}:
+            raise ValueError("offline Pi planning phase is missing from the selected roadmap")
+        pi_plan.check_destination()
     if jevdrill_adapter is not None and (parallel_dispatch or phase_scheduler_mode != "off"):
         raise ValueError("JEV Drill integration requires serial phase dispatch")
     if closeout_mode not in CLOSEOUT_MODES:
@@ -1704,6 +1738,8 @@ def run_loop(
 
     snapshot = reconcile(repo, roadmap)
     classifications = snapshot.phases
+    if pi_plan is not None and classifications.get(phase) != "unplanned":
+        raise ValueError("offline Pi planning requires an unplanned phase")
     selected = _select_ready_phase(repo, roadmap, classifications, phase)
     results: list[LaunchResult] = []
     # agent-harness#2051: governed executor refusals recorded in this run. A run that
@@ -2751,6 +2787,8 @@ def run_loop(
                         launch_action = "execute"
                     else:
                         launch_action = "plan"
+            if pi_plan is not None and launch_action != "plan":
+                raise ValueError("offline Pi planning requires a resolved plan action")
             planner_source_bundle_context = None
             execution_source_bundle_context = None
             if launch_action == "plan":
@@ -3157,6 +3195,8 @@ def run_loop(
                     )
                     if (refused := _governed_executor_refused(dispatch_decision.selected_executor)) is not None:
                         return refused
+            if pi_plan is not None and not dispatch_decision.blocked and dispatch_decision.selected_executor != "pi":
+                raise ValueError("offline Pi planning dispatch attempted executor substitution")
             if autosel_selection is not None and autosel_selection.is_auto:
                 # A genuine layer-2/3 auto-pick that was actually consulted: surface
                 # the provenance + the discoverable escape hatch (change #6).
@@ -3892,6 +3932,8 @@ def run_loop(
                 # agent-harness#2051: the spec the registered builder returned is routed or
                 # substitutes another executor for the selected one.
                 return _record_governed_refusal(exc.refusal)
+            if pi_plan is not None:
+                pi_plan.check_spec(spec)
             if spec.available:
                 _launcher_module.refuse_unwired_executor_spec(spec, dry_run=dry_run)
             if (spec.available and not dry_run and launch_action != "review"
@@ -3971,6 +4013,8 @@ def run_loop(
                     ),
                 )
                 return (_DispatchOutcome("break", None), None)
+            if pi_plan is not None and not dry_run and not pi_plan.cancelled():
+                pi_plan.check_inputs()
             artifacts = run_artifacts(repo, alias, launch_action, len(results) + 1, spec) if observe else {}
             run_scratch: RunScratchHandle | None = None
             if not dry_run:
@@ -4016,7 +4060,9 @@ def run_loop(
                 if run_scratch is not None
                 else contextlib.nullcontext()
             ):
-                preflight = run_auth_preflight(spec) if not dry_run else None
+                preflight = None
+                if not dry_run:
+                    preflight = pi_plan.preflight(spec) if pi_plan is not None else run_auth_preflight(spec)
             if preflight and preflight.metadata and artifacts:
                 merge_launch_metadata(artifacts.get("metadata"), {"auth_preflight_result": preflight.metadata})
             if preflight and not preflight.ok:
@@ -4152,6 +4198,7 @@ def run_loop(
             result,
             *,
             reduction_blocker: dict[str, object] | None = None,
+            validated_plan_closeout: dict[str, object] | None = None,
         ) -> "_DispatchOutcome":
             nonlocal current, phase_aliases, snapshot, wave_index
             artifacts = prep.artifacts
@@ -4260,7 +4307,9 @@ def run_loop(
             # GAPS §3.1: acceptance keeps the launcher's own exit, even when a trusted closeout
             # below normalizes the result for reduction.
             acceptance_launcher_failed = result.failed or not result.available
-            failed_launch_closeout = _trusted_failed_launch_closeout(result, spec) if result.failed else None
+            failed_launch_closeout = (
+                _trusted_failed_launch_closeout(result, spec) if result.failed and pi_plan is None else None
+            )
             if failed_launch_closeout is not None:
                 failed_launch_closeout_override = {
                     "reason": "failed wrapper returned a trusted shared automation closeout",
@@ -4278,10 +4327,18 @@ def run_loop(
                     )
             launch_contract_reason: dict[str, str] = {}
             launch_contract_blocker = _launch_contract_blocker(
-                result, artifacts, spec.executor, alias, spec=spec, reason_out=launch_contract_reason
+                result, artifacts, spec.executor, alias, spec=spec, reason_out=launch_contract_reason,
+                validated_closeout=validated_plan_closeout,
             )
             if result.failed:
                 launch_blocker = launch_contract_blocker or _executor_launch_failure_blocker(spec.executor, alias, result.output)
+                if pi_plan is not None and launch_blocker is None:
+                    launch_blocker = {
+                        "human_required": False,
+                        "blocker_class": "contract_bug",
+                        "blocker_summary": result.output,
+                        "required_human_inputs": (),
+                    }
                 classifications[alias] = "blocked" if launch_blocker else "unknown"
                 failure_cleanup = cleanup_run_tmp(
                     run_scratch,
@@ -4307,6 +4364,10 @@ def run_loop(
                     failure_metadata["terminal_summary"] = _persist_terminal_summary(
                         artifacts,
                         apply_run_tmp_cleanup_summary(failure_metadata["terminal_summary"], failure_cleanup),
+                    )
+                if pi_plan is not None:
+                    failure_metadata["terminal_summary"] = _persist_pi_plan_acceptance(
+                        artifacts, failure_metadata["terminal_summary"], pi_plan.evidence,
                     )
                 append_event(
                     repo,
@@ -4377,6 +4438,11 @@ def run_loop(
                         run_tmp_cleanup=contract_cleanup,
                     ),
                 )
+                if pi_plan is not None:
+                    pi_plan.rollback_publication()
+                    failure_metadata["terminal_summary"] = _persist_pi_plan_acceptance(
+                        artifacts, failure_metadata["terminal_summary"], pi_plan.evidence,
+                    )
                 append_event(
                     repo,
                     LoopEvent(
@@ -4515,17 +4581,18 @@ def run_loop(
                 if post_launch in {"planned", "complete", "blocked", "unknown", "executed", "awaiting_phase_closeout"}
                 else ("planned" if dry_run else "executed")
             )
-            set_phase_status(
-                repo,
-                roadmap,
-                alias,
-                classifications,
-                status_after_launch,
-                reason="launch_result_reduction",
-                trigger=launch_action,
-                selection=selection,
-                action=action,
-            )
+            if pi_plan is None or status_after_launch != "planned":
+                set_phase_status(
+                    repo,
+                    roadmap,
+                    alias,
+                    classifications,
+                    status_after_launch,
+                    reason="launch_result_reduction",
+                    trigger=launch_action,
+                    selection=selection,
+                    action=action,
+                )
             event_blocker = None
             child_automation: dict[str, object] = {}
             post_launch_plan = find_plan_artifact(repo, alias, roadmap=roadmap)
@@ -4591,10 +4658,13 @@ def run_loop(
                             "required_human_inputs": (),
                             "access_attempts": (),
                         }
-                child_automation = _parsed_child_automation(result, spec)
-                # A finished Agent View session stays open in the app until it is stopped; stop
-                # it only now that its closeout passed schema verification, never on a failure.
-                stop_verified_agent_view_session(result, child_automation, cwd=spec.wrapped_cwd or None)
+                if validated_plan_closeout is not None:
+                    # Offline Pi has already verified its plan and owns no Agent View session.
+                    child_automation = validated_plan_closeout
+                else:
+                    child_automation = _parsed_child_automation(result, spec)
+                    # Stop a finished Agent View session only after closeout verification.
+                    stop_verified_agent_view_session(result, child_automation, cwd=spec.wrapped_cwd or None)
                 if runner_verification:
                     child_automation["runner_verification"] = runner_verification
                 if failed_launch_closeout_override and child_automation:
@@ -4932,17 +5002,18 @@ def run_loop(
                                 automation_status = status_after_launch
                             else:
                                 status_after_launch = automation_status_literal
-                        set_phase_status(
-                            repo,
-                            roadmap,
-                            alias,
-                            classifications,
-                            status_after_launch,
-                            reason="launch_result_reduction",
-                            trigger=launch_action,
-                            selection=selection,
-                            action=action,
-                        )
+                        if pi_plan is None or status_after_launch != "planned":
+                            set_phase_status(
+                                repo,
+                                roadmap,
+                                alias,
+                                classifications,
+                                status_after_launch,
+                                reason="launch_result_reduction",
+                                trigger=launch_action,
+                                selection=selection,
+                                action=action,
+                            )
                         automation_human_required = str(child_automation.get("automation_human_required", "")).lower() == "true"
                         automation_blocker_class = _optional_automation_literal(child_automation.get("automation_blocker_class"))
                         automation_blocker_summary = _optional_automation_literal(child_automation.get("automation_blocker_summary"))
@@ -4983,17 +5054,18 @@ def run_loop(
                 and event_blocker is None
             ):
                 status_after_launch = "planned"
-                set_phase_status(
-                    repo,
-                    roadmap,
-                    alias,
-                    classifications,
-                    status_after_launch,
-                    reason="planning_launch_produced_plan",
-                    trigger=launch_action,
-                    selection=selection,
-                    action=action,
-                )
+                if pi_plan is None:
+                    set_phase_status(
+                        repo,
+                        roadmap,
+                        alias,
+                        classifications,
+                        status_after_launch,
+                        reason="planning_launch_produced_plan",
+                        trigger=launch_action,
+                        selection=selection,
+                        action=action,
+                    )
             if post_launch_plan is not None:
                 plan = post_launch_plan
 
@@ -5006,7 +5078,7 @@ def run_loop(
                 dispatch_decision=dispatch_decision,
                 child_automation=child_automation,
             )
-            if executor_closeout_event is not None:
+            if executor_closeout_event is not None and pi_plan is None:
                 append_event(repo, executor_closeout_event)
             if event_blocker is None and child_automation:
                 ratification_blocker = _emit_ratification_if_reached(
@@ -5313,6 +5385,22 @@ def run_loop(
                     "required_human_inputs": post_snapshot.required_human_inputs,
                     "access_attempts": post_snapshot.access_attempts,
                 }
+            if pi_plan is not None and (
+                status_after_launch != "planned" or event_blocker is not None
+                or executor_closeout_event is None or executor_closeout_event.status != "planned"
+            ):
+                pi_plan.rollback_publication()
+                if event_blocker is None:
+                    event_blocker = {
+                        "human_required": False,
+                        "blocker_class": "contract_bug",
+                        "blocker_summary": "Offline Pi planning did not reduce to a planned closeout.",
+                        "required_human_inputs": (),
+                    }
+                status_after_launch = set_phase_status(
+                    repo, roadmap, alias, classifications, "blocked", reason="pi_plan_closeout_refused",
+                    trigger=launch_action, selection=selection, action=action,
+                )
             will_auto_closeout = status_after_launch == "awaiting_phase_closeout" and closeout_mode != "manual"
             if run_scratch is not None and not will_auto_closeout:
                 launch_succeeded = (
@@ -5362,6 +5450,21 @@ def run_loop(
                     "policy_pin": rotation_policy_pin,
                     "on_policy_pin": rotation_state.on_policy_pin,
                 }
+            if pi_plan is not None and not dry_run:
+                accepted = status_after_launch == "planned"
+                if accepted:
+                    pi_plan.evidence["verdict"] = "passed"
+                launch_metadata["terminal_summary"] = _persist_pi_plan_acceptance(
+                    artifacts, launch_metadata["terminal_summary"], pi_plan.evidence,
+                )
+                if accepted:
+                    set_phase_status(
+                        repo, roadmap, alias, classifications, "planned", reason="launch_result_reduction",
+                        trigger=launch_action, selection=selection, action=action,
+                    )
+                    append_event(repo, executor_closeout_event)
+                    # A later bookkeeping failure cannot retract this durable closeout.
+                    pi_plan.committed = True
             event = LoopEvent(
                 timestamp=utc_now(),
                 repo=str(repo),
@@ -6124,8 +6227,11 @@ def run_loop(
                     if prep_scratch is not None
                     else contextlib.nullcontext()
                 ):
+                    launch_callable = launch_with_spec if pi_plan is None else functools.partial(
+                        pi_plan.launch, artifacts=prep.artifacts,
+                    )
                     result = launch_jevdrill(
-                        jevdrill_adapter, launch_with_spec, prep.spec,
+                        jevdrill_adapter, launch_callable, prep.spec,
                         run_mode=run_mode,
                         dry_run=dry_run,
                         log_path=prep.artifacts.get("log"),
@@ -6137,8 +6243,31 @@ def run_loop(
                         caller_run_id=caller_run_id,
                         lease_authority=lease_authority,
                     )
+                    validated_plan_closeout = None
+                    if pi_plan is not None:
+                        result, validated_plan_closeout = pi_plan.finish(
+                            result, prep.spec, parse_closeout=_parsed_child_automation,
+                        )
                     results.append(result)
-                    final_outcome = _finalize_phase_launch(prep, result)
+                    try:
+                        final_outcome = _finalize_phase_launch(
+                            prep, result, validated_plan_closeout=validated_plan_closeout,
+                        )
+                    except BaseException:
+                        if pi_plan is not None and not pi_plan.committed:
+                            pi_plan.rollback_publication()
+                            pi_plan.evidence["verdict"] = "refused"
+                            with contextlib.suppress(OSError):
+                                _persist_pi_plan_acceptance(
+                                    prep.artifacts,
+                                    build_terminal_summary(
+                                        terminal_status="blocked", terminal_blocker=None,
+                                        verification_status="blocked",
+                                        next_action="Inspect the offline Pi planning acceptance write failure.",
+                                    ),
+                                    pi_plan.evidence,
+                                )
+                        raise
                     scratch_finalized = True
                     return final_outcome
             finally:
@@ -12859,6 +12988,15 @@ def _launch_failure_metadata(result: LaunchResult, artifacts: dict[str, Path], *
     return payload
 
 
+def _persist_pi_plan_acceptance(
+    artifacts: dict[str, Path], summary: dict[str, object], evidence: dict[str, object],
+) -> dict[str, object]:
+    acceptance = dict(evidence)
+    summary = _persist_terminal_summary(artifacts, {**summary, "pi_plan_acceptance": acceptance})
+    merge_launch_metadata(artifacts["metadata"], {"pi_plan_acceptance": acceptance})
+    return summary
+
+
 def _persist_terminal_summary(
     artifacts: dict[str, Path],
     summary: dict[str, object],
@@ -13567,6 +13705,7 @@ def _launch_contract_blocker(
     *,
     spec=None,
     reason_out: dict[str, str] | None = None,
+    validated_closeout: dict[str, object] | None = None,
 ) -> dict[str, object] | None:
     """The zero-exit launch-contract blocker, if any.
 
@@ -13623,7 +13762,7 @@ def _launch_contract_blocker(
             "access_attempts": (),
         }, "cleanup_left_child")
     if spec is not None:
-        parsed = _parsed_child_automation(result, spec)
+        parsed = validated_closeout if validated_closeout is not None else _parsed_child_automation(result, spec)
         failure = parsed.get("native_closeout_extraction_failure") or {}
         if failure.get("reason") == "executor_exited_without_closeout":
             return selected({
