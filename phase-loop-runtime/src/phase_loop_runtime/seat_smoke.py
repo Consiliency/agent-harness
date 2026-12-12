@@ -8,8 +8,10 @@ import json
 import logging
 import os
 from pathlib import Path
+import signal
 import subprocess
 import tempfile
+import threading
 import time
 
 from . import panel_invoker as panel
@@ -41,7 +43,7 @@ DETAIL_CODES = frozenset({
     "seat_profile_unavailable", "seat_profile_unregistered", "seat_route_row_remote",
     "sandbox_placement_required_unavailable", "sandbox_placement_driver_unavailable",
     "sandbox_placement_capacity_exhausted", "sandbox_placement_operation_timeout",
-    "seat_provider_unavailable", "seat_cli_unqualified", "seat_local_capacity_exhausted",
+    "seat_cli_unqualified", "seat_local_capacity_exhausted",
     "seat_dependency_authority_missing", "seat_resource_caps_unavailable",
     "seat_route_exception_expired", "seat_sandbox_not_staged",
     "seat_sandbox_unavailable_host", "seat_sandbox_unavailable_seat_uid",
@@ -190,12 +192,19 @@ class Attempt:
     def bind_boundary(self, verify):
         # The resolver may have released its read-only projection. Consume only
         # the same pass against the exact projection held by the provider launch.
-        live = verify()
-        snapshots = []
-        if (self.qualified is None or self.qualified[1] != live
-                or read_pass(live, observed=snapshots.append) is None
-                or snapshots[0] != self.boundary.after):
-            self.refuse("seat_jail_qualification_binding_changed")
+        previous = self.phase
+        self.transition("qualification")
+        try:
+            self.check()
+            live = verify()
+            snapshots = []
+            if (self.qualified is None or self.qualified[1] != live
+                    or read_pass(live, observed=snapshots.append) is None
+                    or snapshots[0] != self.boundary.after):
+                self.refuse("seat_jail_qualification_binding_changed")
+            self.check()
+        finally:
+            self.transition(previous)
 
     def check_policy(self):
         self.check()
@@ -242,6 +251,8 @@ class Attempt:
         self.grok_digest = digest
 
     def finish(self, status, code):
+        if self.cancel is not None and self.cancel.is_set() and status == "OK":
+            status, code = "FAILED", "review_operation_cancelled"
         if code == "timeout" and self.deadline_phase is None:
             self.deadline_phase = "inference" if self.launched else self.phase
         if time.monotonic() >= self.deadline:
@@ -339,6 +350,7 @@ def _attempt(leg, timeout):
             )
             try:
                 _stage_authority(repo, attempt)
+                attempt.check()
                 model = backing.harden_subscription_model(leg, panel.DEFAULT_LEG_MODELS[leg])
                 seat = Seat(model, "high", harness=leg)
                 board = Board("seat-smoke", "review", (seat,))
@@ -348,6 +360,7 @@ def _attempt(leg, timeout):
                 backing.activate_review_isolation_authorization(
                     authorization, board, _BUNDLE, mode="review", canonical_repo_authority=repo,
                 )
+                attempt.check()
                 result = panel._default_spawn_via_provider(
                     leg, _BUNDLE, model=model, effort=seat.effort, seat_key=seat.seat_key,
                     brief_append=_BRIEF_APPEND,
@@ -363,6 +376,9 @@ def _attempt(leg, timeout):
                     status = "FAILED"
                 if code is None and result[0] == "TIMEOUT":
                     code = "timeout"
+            except (TimeoutError, subprocess.TimeoutExpired):
+                attempt.deadline_phase = attempt.deadline_phase or attempt.phase
+                raise
             finally:
                 attempt.transition("cleanup")
                 backing.close_review_isolation_authorization(authorization)
@@ -398,10 +414,32 @@ def _private_output():
             yield
 
 
+@contextlib.contextmanager
+def _command_cancellation():
+    """Share one cooperative stop across the broker, preflight and both attempts."""
+    cancel = panel._BOARD_CANCEL.get() or threading.Event()
+    with contextlib.ExitStack() as stack:
+        stack.callback(panel._BOARD_CANCEL.reset, panel._BOARD_CANCEL.set(cancel))
+        if threading.current_thread() is threading.main_thread():
+            # A second signal must not re-enter Event.set while it holds its lock.
+            stopping = False
+
+            def stop(*_):
+                nonlocal stopping
+                if not stopping:
+                    stopping = True
+                    cancel.set()
+
+            for signum in (signal.SIGINT, signal.SIGTERM):
+                previous = signal.signal(signum, stop)
+                stack.callback(signal.signal, signum, previous)
+        yield cancel
+
+
 def cli_main(leg: str, timeout: int, *, repeat: bool, json_output: bool) -> int:
-    with _private_output():
+    with _command_cancellation() as cancel, _private_output():
         attempts = [_attempt(leg, timeout)]
-        if repeat and attempts[0]["status"] == "OK":
+        if repeat and attempts[0]["status"] == "OK" and not cancel.is_set():
             attempts.append(_attempt(leg, timeout))
     status = attempts[-1]["status"]
     receipt = {"schema": "seat_smoke.v1", "leg": leg, "status": status, "legs": attempts}

@@ -5,6 +5,7 @@ from dataclasses import replace
 import datetime as dt
 import json
 import os
+import signal
 import subprocess
 import sys
 from threading import Event
@@ -24,6 +25,7 @@ from seat_real_path_guard import _install_real_path_provider_guard
 
 PRIVATE = "provider fixture output 5ce18f"
 _CODEX_ADAPTER = panel._exec_jailed_codex_leg
+_CLAUDE_LOGIN_PROOF = panel._jailed_claude_login_proof
 
 
 @pytest.fixture(autouse=True)
@@ -146,7 +148,7 @@ def owned(monkeypatch, tmp_path):
 
     def admit(_env, *, subject_path, cancel_event):
         assert subject_path == tmp_path / "selected-provider"
-        assert cancel_event is fixture.cancelled
+        assert cancel_event is panel._BOARD_CANCEL.get() and cancel_event is not None
         if fixture.agy_cold:
             raise ValueError(PRIVATE)
         return SimpleNamespace(source="subject", image=SimpleNamespace(sha256="a" * 64),
@@ -162,7 +164,7 @@ def owned(monkeypatch, tmp_path):
 
         def run_credentialless_client(self, adapter, *, deadline_s, cancel_event):
             fixture.broker_timeouts.append(deadline_s)
-            assert cancel_event is fixture.cancelled
+            assert cancel_event is panel._BOARD_CANCEL.get() and cancel_event is not None
             status, body = adapter()
             return {"status": status, "text": body}, self.evidence
 
@@ -261,7 +263,8 @@ def test_one_owned_jail_and_review(owned, capsys, leg):
     assert len(owned.broker_timeouts) == 1
 
 
-def test_codex_adapter_projects_review_and_stream_counters(owned, capsys, monkeypatch):
+@pytest.mark.parametrize("expire", [False, True])
+def test_codex_adapter_projects_review_and_stream_counters(owned, capsys, monkeypatch, expire):
     from phase_loop_runtime import seat_codex_credential as credential
     from phase_loop_runtime.seat_codex_runtime import CODEX_RUNTIME_ROOT
 
@@ -301,6 +304,8 @@ def test_codex_adapter_projects_review_and_stream_counters(owned, capsys, monkey
         assert "--json" in argv and seat_key.startswith("codex:")
         before_spawn()
         owned.starts.append("codex")
+        if expire:
+            panel._OWNED_REVIEW_ATTEMPT.get().inference_deadline = time.monotonic() - 1
         return subprocess.Popen([sys.executable, "-c", payload], **kwargs)
 
     def read(_holder, _root, name, _cap):
@@ -315,8 +320,14 @@ def test_codex_adapter_projects_review_and_stream_counters(owned, capsys, monkey
     monkeypatch.setattr(panel, "_cleanup_jailed_seat", cleanup)
     monkeypatch.setattr(panel._seat_uid, "read_in_h", read)
     monkeypatch.setattr(panel._seat_resource_caps, "capped_popen", capped)
-    attempt, = run(capsys)["legs"]
+    attempt, = run(capsys, code=int(expire))["legs"]
     assert owned.starts == ["codex"]
+    if expire:
+        assert attempt["detail"] == "timeout"
+        assert attempt["deadline_phase"] == "inference"
+        assert attempt["timing_ms"]["cleanup"] is not None
+        assert owned.releases == ["jail", "broker", "lease"]
+        return
     assert attempt["exec"] == {
         "exit_code": 0, "signal": None, "stage": "terminal_event",
         "duration_ms": attempt["exec"]["duration_ms"],
@@ -324,6 +335,49 @@ def test_codex_adapter_projects_review_and_stream_counters(owned, capsys, monkey
         "event_count": 3, "tool_call_count": 1,
     }
     assert attempt["exec"]["duration_ms"] >= 0
+
+
+def test_claude_login_proof_does_not_consume_review(owned, capsys, monkeypatch):
+    prepare = panel._prepare_jailed_claude
+    capped = panel._seat_resource_caps.capped_popen
+    credentials = panel._seat_credentials
+    probes = []
+
+    def prepare_claude(*args, **kwargs):
+        seat = prepare(*args, **kwargs)
+        seat.seat_dir = args[1]
+        seat.token = b"synthetic-test-value"
+        seat.source = credentials.SOURCE_LOGIN
+        seat.expires_at = None
+        seat.login_snapshot = credentials.ClaudeLoginSnapshot(
+            credentials.SeatCredential(seat.token, seat.source, None), True,
+            credentials.login_context_digest(credentials._session_env({})),
+        )
+        return seat
+
+    def login(seat, *, quiescence_latch):
+        assert quiescence_latch is not None
+        result = _CLAUDE_LOGIN_PROOF(seat, {}, quiescence_latch=quiescence_latch)
+        attempt = panel._OWNED_REVIEW_ATTEMPT.get()
+        assert attempt.inference_deadline is None and not attempt.launched
+        probes.append(result.auth_method)
+        return result
+
+    def start(argv, *, seat_key, before_spawn, **kwargs):
+        if argv[-3:] != ["auth", "status", "--json"]:
+            return capped(argv, seat_key=seat_key, before_spawn=before_spawn, **kwargs)
+        before_spawn()
+        reply = json.dumps(dict(loggedIn=True, apiProvider="firstParty", authMethod="oauth_token"))
+        return subprocess.Popen([sys.executable, "-c", f"print({reply!r})"], **kwargs)
+
+    monkeypatch.setattr(panel, "_prepare_jailed_claude", prepare_claude)
+    monkeypatch.setattr(panel, "_jailed_claude_login_proof", login)
+    monkeypatch.setattr(panel, "_build_claude_auth_jail",
+                        lambda seat, *_: replace(seat.jail, provider_argv0="fixture-auth"))
+    monkeypatch.setattr(panel._seat_resource_caps, "capped_popen", start)
+    run(capsys, "claude")
+    assert probes == ["oauth_token"]
+    assert owned.starts == ["claude"]
 
 
 def test_repeat_reuses_verified_files(owned, capsys):
@@ -407,6 +461,70 @@ def test_cancelled_before_launch(owned, capsys):
     attempt, = run(capsys, code=1)["legs"]
     assert attempt["detail"] == "review_operation_cancelled"
     assert owned.starts == owned.probes == []
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+def test_cli_signal_before_start_cleans_up_and_restores_context(owned, capsys, monkeypatch, signum):
+    # Exercise the CLI default rather than injecting a pre-existing cancel event.
+    monkeypatch.setattr(panel, "_BOARD_CANCEL", panel.ContextVar("test_default", default=None))
+    previous = signal.getsignal(signum)
+    observed = []
+
+    def interrupt(phase):
+        if phase == "admission":
+            handler = signal.getsignal(signum)
+            # Never deliver a signal to the test runner's own handler.
+            if callable(handler) and handler is not previous:
+                signal.raise_signal(signum)
+                observed.append(panel._BOARD_CANCEL.get().is_set())
+
+    owned.advance = interrupt
+    attempt, = run(capsys, "codex", "--repeat", code=1)["legs"]
+    assert observed == [True]
+    assert attempt["detail"] == "review_operation_cancelled"
+    assert not owned.starts
+    assert owned.releases.count("lease") == owned.releases.count("broker") == 1
+    assert owned.stage_roots and all(not path.exists() for path in owned.stage_roots)
+    assert panel._BOARD_CANCEL.get() is None
+    assert signal.getsignal(signum) is previous
+
+
+def test_cancel_during_cleanup_stops_repeat(owned, capsys):
+    owned.advance = lambda phase: owned.cancelled.set() if phase == "cleanup" else None
+    attempt, = run(capsys, "codex", "--repeat", code=1)["legs"]
+    assert attempt["status"] == "FAILED"
+    assert attempt["detail"] == "review_operation_cancelled"
+    assert owned.starts == ["codex"]
+    assert owned.releases == ["jail", "broker", "lease"]
+
+
+def test_staging_timeout_is_admission(owned, capsys, monkeypatch):
+    def timeout(*args):
+        raise subprocess.TimeoutExpired("fixture", 1)
+
+    monkeypatch.setattr(smoke, "_stage_authority", timeout)
+    attempt, = run(capsys, code=1)["legs"]
+    assert attempt["deadline_phase"] == "admission"
+    assert attempt["detail"] == "timeout"
+    assert owned.starts == []
+
+
+def test_repeat_exposes_republication_of_same_key(owned, capsys, monkeypatch):
+    original = smoke._attempt
+
+    def publish_after_first(*args):
+        result = original(*args)
+        if len(owned.starts) == 1:
+            passes._publish(passes._store(), owned.boundary("codex"), {"result": "pass"})
+            for artifact in passes._store().glob("*.json"):
+                os.utime(artifact, ns=(10_000_000, 20_000_000))
+        return result
+
+    monkeypatch.setattr(smoke, "_attempt", publish_after_first)
+    first, second = [a["isolation"] for a in run(capsys, "codex", "--repeat")["legs"]]
+    assert second["outcome"] == "reused"
+    assert first["after"]["pass_key_digest"] == second["before"]["pass_key_digest"]
+    assert first["after"] != second["before"] == second["after"]
 
 
 def test_concurrent_publication_is_not_reuse(owned, capsys, monkeypatch):

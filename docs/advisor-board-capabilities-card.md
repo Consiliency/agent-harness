@@ -351,7 +351,12 @@ metadata. `OK` means the review completed with a valid verdict and cleanup
 succeeded. `UNAVAILABLE` means admission refused. `FAILED` means an attempted
 review or its cleanup failed. Exit codes are 0 for success, 1 for a non-OK
 receipt, and 2 for usage errors. Output contains typed reasons and execution
-counters. Review text and provider streams stay private.
+counters. Unobserved counters are null. Smoke retains no private leg
+transcript. Review text and provider streams stay private.
+
+SIGINT and SIGTERM request cooperative cancellation. The command runs
+cleanup and skips any pending repeat. Gemini smoke refuses an expired or
+near-expiry login before review without attempting a token refresh.
 
 The per-attempt timeout is 1–900 seconds and defaults to 900. Admission,
 qualification (including verified lookup and lock wait), inference, and
@@ -379,7 +384,9 @@ same host, account and boundary. Compare the earlier `after` snapshot with
 the later `before` and `after` snapshots. All three must have the same pass
 key, evidence digest and two file mtimes. The later attempt must report
 `reused` and start zero new probes. Apply the same comparison between two
-attempts in one `--repeat` receipt.
+attempts in one `--repeat` receipt. An initial hit after another process
+replaced a pass can still say `reused`. Different snapshots rule out
+continuity across the two attempts.
 
 **Advisory runs over a standalone document** (agent-harness#802):
 
