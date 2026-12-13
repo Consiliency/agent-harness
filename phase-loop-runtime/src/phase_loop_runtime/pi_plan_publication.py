@@ -30,6 +30,10 @@ class PendingPublication(ValueError):
     """The publication is not confirmed. Automatic dispatch must stop."""
 
 
+class PendingPublicationAtAdmission(PendingPublication):
+    """The runner saw an unsettled plan before dispatching any work."""
+
+
 def intent_path(repo: Path, roadmap: Path) -> Path:
     key = roadmap_repo_relative_path(repo, roadmap)
     return phase_loop_dir(repo) / f"pi-plan-{hashlib.sha256(os.fsencode(key)).hexdigest()}.pending"

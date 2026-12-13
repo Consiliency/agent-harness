@@ -174,7 +174,7 @@ from .discovery import (
     verification_commands_from_plan,
 )
 from .dispatch_lock import DispatchLock, DispatchLockContention
-from .pi_plan_publication import require_settled
+from .pi_plan_publication import PendingPublication, PendingPublicationAtAdmission, require_settled
 from .events import append_event, append_payload, event_path, read_events
 from .fleet_metrics import record_phase_fleet_metrics
 from .evidence_audit import run_tier3_runner_audit
@@ -1462,6 +1462,14 @@ def _in_run_mode_scope(effective_mode: Callable[[Mapping[str, Any]], str | None]
     return decorate
 
 
+def _admission_snapshot(repo: Path, roadmap: Path) -> StateSnapshot:
+    # Later reconciliations may follow real work. Never label those safe to retry.
+    try:
+        return reconcile(repo, roadmap)
+    except PendingPublication as exc:
+        raise PendingPublicationAtAdmission(*exc.args) from exc
+
+
 @_in_run_mode_scope(lambda args: args["run_mode"] if args["run_mode"] in RUN_MODES else None)
 def run_loop(
     repo: Path,
@@ -1648,7 +1656,7 @@ def run_loop(
             "blocker_summary": f"Invalid executor rotation options: {exc}",
             "required_human_inputs": (),
         }
-        snapshot = reconcile(repo, roadmap)
+        snapshot = _admission_snapshot(repo, roadmap)
         selected = _select_ready_phase(repo, roadmap, snapshot.phases, phase)
         snapshot = StateSnapshot(
             timestamp=utc_now(),
@@ -1737,7 +1745,7 @@ def run_loop(
             heartbeat_enabled=heartbeat_enabled,
         )
 
-    snapshot = reconcile(repo, roadmap)
+    snapshot = _admission_snapshot(repo, roadmap)
     classifications = snapshot.phases
     if pi_plan is not None and classifications.get(phase) != "unplanned":
         raise ValueError("offline Pi planning requires an unplanned phase")
@@ -1917,7 +1925,10 @@ def run_loop(
         )
     with dispatch_lock_context, loop_context:
         # Admission above predates the lock. Another writer may have exited in between.
-        require_settled(repo, roadmap)
+        try:
+            require_settled(repo, roadmap)
+        except PendingPublication as exc:
+            raise PendingPublicationAtAdmission(*exc.args) from exc
 
         def _run_deferred_phase_closeout(
             phase_alias: str,
