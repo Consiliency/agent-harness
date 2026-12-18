@@ -35,6 +35,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   and points operators to the user manager's `Delegate=` setting in a
   `user@.service` drop-in (agent-harness#2647).
 
+- Add `phase-loop seat-sandbox smoke` for one local jailed subscription seat.
+  Its metadata receipt records verified jail-pass reuse and supports a bounded
+  second attempt after cleanup (Consiliency/agent-harness#2646).
+  The Claude SDK proof inputs now include the smoke command and isolation
+  pass handling. Recompute the SDK proof for this release.
+
 ### Changed
 
 - Owned seat launches share typed preflight outcomes while measuring identity on
