@@ -36,12 +36,34 @@ Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for ha
 
 ## Inputs
 
-- Roadmap path: default highest `specs/phase-plans-v*.md`.
+- Roadmap path: use the caller's path when supplied. Otherwise resolve the active roadmap below.
 - Phase selector: alias, phase number, or fuzzy phase name.
 - Output path: default `plans/phase-plan-<VERSION>-<PHASE_ALIAS>.md`.
 - `<PHASE_ALIAS>` MUST be uppercase exactly as declared in the roadmap (e.g., `FOUND`, `DESIGNFOUND`), not lowercase. The runner uses the uppercase alias to locate the plan artifact; lowercase or alternate filename variants force an extra plan-iteration roundtrip.
 
-If no roadmap path is explicit, first check the current repo and branch handoff from `gemini-phase-roadmap-builder` using `phase_loop_runtime.models` and `phase_loop_runtime.skill_paths`: read the repo-local handoff resolver target `$(phase-loop skill-paths handoff-root --repo .)/gemini-phase-roadmap-builder/latest.md`, validate `from`, `repo`, `repo_root`, `branch`, `branch_slug`, `commit`, and `artifact`, then use the artifact only if it exists under the current repo root. Ignore missing or mismatched handoffs unless the user explicitly asks to reuse cross-branch state.
+Keep the runner-supplied roadmap and phase and skip interactive selection
+in adapter mode. For interactive selection, start at the repo root. Use
+the runtime's Python (POSIX virtual environment shown).
+
+```sh
+entry=$(command -v phase-loop) && entry=$(realpath "$entry") &&
+  "${entry%/*}/python" -IB -c 'import sys; from pathlib import Path; from phase_loop_runtime.discovery import select_roadmap; print(select_roadmap(Path.cwd(), *sys.argv[1:]))'
+```
+
+Write the selected roadmap as a repo-relative path in plan frontmatter.
+With no path, use the selector result or stop and report the error. If the
+runtime is unavailable, ask for an explicit drafting path. Never guess by version.
+
+For explicit manual authoring, append the quoted path to the command above
+to check execution eligibility. If refused or unverified, keep the requested
+draft for review only (including advisory roadmaps). Report the reason and
+`Next command: none`. Set `automation.status=blocked`, `next_skill: none` and
+`next_command: none` in the handoff.
+
+A builder handoff is context only. Use `$(phase-loop skill-paths handoff-root --repo .)/gemini-phase-roadmap-builder/latest.md`
+only when `from`, `repo`, `repo_root`, `branch`, `branch_slug`, `commit` and
+`artifact` match this checkout and the selected roadmap under its root.
+Cross-branch context requires an explicit request.
 
 ## Shared Protocol
 

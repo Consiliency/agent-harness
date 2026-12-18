@@ -37,6 +37,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Changed
 
+- Phase planners for Claude, Codex, Gemini and OpenCode now default to the
+  runner-selected roadmap. Explicit advisory drafts stay available for review
+  with execution blocked.
+
 - Owned seat launches share typed preflight outcomes while measuring identity on
   each launch. Registered jails retain their boundary passes and can be warmed
   with `phase-loop seat-sandbox qualify` (Consiliency/agent-harness#2622).
