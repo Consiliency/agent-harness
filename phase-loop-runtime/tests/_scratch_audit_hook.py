@@ -206,9 +206,11 @@ def _runtime_caller() -> tuple[str, str] | None:
     return ("<unattributed: no frame outside the standard library>", "")
 
 
-#: The only launch sites where a named EXCEPTION decision is applied (the provider launch
-#: interface's `child_scratch=`). An exception decision anywhere else was not set there.
-_EXCEPTION_SITES = frozenset({"launch_provider", "run_provider"})
+#: The launch sites applying a named exception, including checks through the verified
+#: owner's private scratch layout.
+_EXCEPTION_SITES = frozenset({
+    "launch_provider", "run_provider", "_capture_compatibility_command", "_require_seat_identity",
+})
 
 
 def _decision_problem(env: object, function: str) -> str | None:

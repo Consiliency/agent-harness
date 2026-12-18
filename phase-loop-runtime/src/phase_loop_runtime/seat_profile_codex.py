@@ -5,7 +5,7 @@ import subprocess
 import time
 from types import MappingProxyType
 
-from .seat_codex_cli_shape import JAILED_CODEX_DISABLED_FEATURES, codex_cli_shape_problem
+from .seat_codex_cli_shape import JAILED_CODEX_DISABLED_FEATURES
 from .seat_route_contract import (
     ArgvInputs, ConfigSurface, ContainmentEvidence, CredentialDelivery, JailProfile,
     Precondition, WindowRows,
@@ -167,9 +167,10 @@ def codex_admission_gate(
     deadline_s: float | None = None,
 ):
     from . import seat_codex_credential as credential, seat_codex_runtime
-    from . import panel_invoker as pi, seat_admission, seat_jail
+    from . import panel_invoker as pi, sandbox_egress, seat_admission, seat_jail
     from .executable_dependency import ExecutableDependencyError
     from .seat_subject import SeatSubject
+    from . import seat_provider_compatibility as compatibility
 
     def _refuse(code: str):
         return seat_admission._refuses(leg, code)
@@ -209,7 +210,7 @@ def codex_admission_gate(
         except (OSError, subprocess.SubprocessError):
             return _refuse(seat_jail.refused("jail_build"))
         executable = dependency.subject_source if dependency is not None else subject.subject_path
-    texts = []
+    discovery = None
     try:
         validate_codex_projection(dependency)
         if dependency is not None and runtime is not None:
@@ -244,22 +245,26 @@ def codex_admission_gate(
                 dependency.revalidate()
         if executable is None:
             return _refuse("seat_provider_unavailable")
-        for args in (("exec", "--help"), ("features", "list")):
-            if runtime is not None:
-                runtime.revalidate()
-            elif dependency is not None and callable(getattr(dependency, "revalidate", None)):
-                dependency.revalidate()
-            done = pi.run_provider(
-                [str(executable), *args],
-                env=dict(env),
-                capture_output=True,
-                text=True,
-                timeout=30,
-                count_spawn=False,
-                **({"standalone_runtime": runtime} if runtime is not None else {}),
-                **({"dependency": dependency} if dependency is not None else {}),
-            )
-            texts.append(done.stdout if done.returncode == 0 else "")
+        deadline = time.monotonic() + deadline_s if deadline_s is not None else None
+        discovery = compatibility.Discovery(
+            deadline_at=deadline, cancel=pi._BOARD_CANCEL.get(), timeout_s=60,
+        )
+        observations = pi._observe_provider_cli(
+            executable, env, compatibility.CODEX_COMMANDS, discovery=discovery,
+            dependency=dependency, standalone_runtime=runtime,
+            revalidate=getattr(runtime or dependency, "revalidate", lambda: None),
+        )
+        compatibility.require_codex(*observations)
+    except compatibility.CompatibilityUnavailable as exc:
+        if exc.reason == "cancelled":
+            raise pi._ReviewOperationCancelled("review_operation_cancelled") from None
+        return _refuse("seat_jail_qualification_timeout" if exc.reason == "timed_out"
+                       else "codex_seat_cli_shape")
+    except sandbox_egress.SeatIdentityUnverified as exc:
+        if (isinstance(exc.__cause__, subprocess.TimeoutExpired)
+                or (discovery is not None and time.monotonic() >= discovery.deadline_at)):
+            return _refuse("seat_jail_qualification_timeout")
+        raise
     except FileNotFoundError:
         return _refuse("seat_provider_unavailable")
     except ExecutableDependencyError:
@@ -273,8 +278,6 @@ def codex_admission_gate(
             runtime.close()
         if owns_dependency and dependency is not None and getattr(dependency, "_jailcore_owned", False):
             dependency.close()
-    if codex_cli_shape_problem(*texts):
-        return _refuse("codex_seat_cli_shape")
     return None
 
 

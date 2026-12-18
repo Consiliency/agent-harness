@@ -1,0 +1,201 @@
+"""Local command-surface observations for owned provider transports."""
+
+from __future__ import annotations
+
+import os
+import re
+import selectors
+import subprocess
+import time
+from dataclasses import dataclass
+from hashlib import sha256
+
+from .seat_codex_cli_shape import codex_cli_shape_problem
+
+
+class CompatibilityUnavailable(OSError):
+    """A fixed diagnostic from local discovery."""
+
+    def __init__(self, reason: str):
+        self.reason = reason
+        super().__init__(reason)
+
+
+class CompatibilityTimedOut(CompatibilityUnavailable, subprocess.TimeoutExpired):
+    def __init__(self):
+        CompatibilityUnavailable.__init__(self, "timed_out")
+
+    def __str__(self):
+        return self.reason
+
+
+@dataclass(frozen=True)
+class Observation:
+    text: str
+
+    @property
+    def sha256(self) -> str:
+        return sha256(self.text.encode()).hexdigest()
+
+
+class Discovery:
+    """Spend one monotonic budget across all observations for a launch."""
+
+    output_limit = 256 * 1024
+
+    def __init__(self, *, deadline_at=None, cancel=None, timeout_s=15):
+        limit = time.monotonic() + timeout_s
+        self.deadline_at = limit if deadline_at is None else min(limit, deadline_at)
+        self.cancel = cancel
+
+    def remaining(self) -> float:
+        if self.cancel is not None and self.cancel.is_set():
+            raise CompatibilityUnavailable("cancelled")
+        left = self.deadline_at - time.monotonic()
+        if left <= 0:
+            raise CompatibilityTimedOut()
+        return left
+
+    def capture(self, process: "subprocess.Popen[bytes]") -> tuple[bytes, bytes]:
+        """Drain both pipes without accumulating more than the observation cap."""
+        stdout, stderr = bytearray(), bytearray()
+        with selectors.DefaultSelector() as selector:
+            for pipe, buffer in ((process.stdout, stdout), (process.stderr, stderr)):
+                selector.register(pipe, selectors.EVENT_READ, buffer)
+            while selector.get_map():
+                for key, _ in selector.select(min(0.1, self.remaining())):
+                    chunk = os.read(key.fd, min(8192, self.output_limit + 1 - len(stdout) - len(stderr)))
+                    if not chunk:
+                        selector.unregister(key.fd)
+                        continue
+                    key.data.extend(chunk)
+                    if len(stdout) + len(stderr) > self.output_limit:
+                        raise CompatibilityUnavailable("malformed")
+        while process.poll() is None:
+            try:
+                process.wait(timeout=min(0.1, self.remaining()))
+            except subprocess.TimeoutExpired:
+                continue
+        self.remaining()
+        return bytes(stdout), bytes(stderr)
+
+
+def observed_help(returncode: int, stdout: bytes | str, stderr: bytes | str = "") -> Observation:
+    if returncode:
+        raise CompatibilityUnavailable("transport")
+    try:
+        text = "".join(part.decode("utf-8") if isinstance(part, bytes) else part
+                       for part in (stdout, stderr))
+    except UnicodeError:
+        raise CompatibilityUnavailable("malformed") from None
+    if not text.strip() or "\0" in text or len(text.encode()) > Discovery.output_limit:
+        raise CompatibilityUnavailable("malformed")
+    return Observation(text)
+
+
+def require_codex(exec_help: Observation, features: Observation) -> None:
+    if codex_cli_shape_problem(exec_help.text, features.text):
+        raise CompatibilityUnavailable("capability")
+
+
+def require_stream_options(observation: Observation, options: dict[str, str | None]) -> None:
+    """Check declarations in CLI help and the framing choices listed for each option."""
+    declarations: dict[str, list[str]] = {}
+    current: list[str] = []
+    for line in observation.text.splitlines():
+        if re.match(r"^\s+(?:-[A-Za-z],?\s+)?--[\w-]+", line):
+            option = re.search(r"--[\w-]+", line).group()
+            current = declarations.setdefault(option, [])
+        current.append(line)
+    if not declarations:
+        raise CompatibilityUnavailable("malformed")
+    for option, value in options.items():
+        if option not in declarations:
+            raise CompatibilityUnavailable("capability")
+        if value is not None and not re.search(
+            rf"(?<![\w-]){re.escape(value)}(?![\w-])", "\n".join(declarations[option]),
+        ):
+            raise CompatibilityUnavailable("transport")
+
+
+def _route_options(argv) -> dict[str, str | None]:
+    options = {}
+    for index, arg in enumerate(argv):
+        if arg.startswith("--"):
+            flag, equals, value = arg.partition("=")
+            options[flag] = value if equals else next(iter(argv[index + 1:index + 2]), None)
+    return options
+
+
+def require_agy(observation: Observation, argv) -> None:
+    framing = {"--input-format": "stream-json", "--output-format": "stream-json"}
+    flags = ("--model", "--sandbox", "--mode", "--add-dir", "--disable-slash-commands",
+             "--print", "--print-timeout", "--dangerously-skip-permissions")
+    used = _route_options(argv)
+    require_stream_options(observation, {
+        **framing, **{flag: None for flag in flags if flag in used},
+    })
+
+
+def require_claude(observation: Observation, argv) -> None:
+    flags = (
+        "--no-chrome", "--model", "--effort", "--session-id", "--resume",
+        "--setting-sources", "--settings", "--strict-mcp-config", "--mcp-config", "--agents",
+        "--permission-mode", "--tools", "--allowedTools", "--disallowedTools",
+        "--disable-slash-commands", "--name", "--verbose", "--no-session-persistence",
+    )
+    used = _route_options(argv)
+    required = {option: None for option in flags if option in used}
+    for option in ("--input-format", "--output-format"):
+        if option in used:
+            value = used[option]
+            if value not in {"text", "json", "stream-json"}:
+                raise CompatibilityUnavailable("transport")
+            required[option] = value
+    if "-p" in argv or "--print" in used:
+        required["--print"] = None
+    require_stream_options(observation, required)
+
+
+ACTIONS = {
+    "cancelled": "retry the cancelled provider compatibility check",
+    "timed_out": "retry the provider compatibility check",
+    "malformed": "check the selected provider transport's local discovery response",
+    "transport": "check the selected provider transport",
+    "capability": "report the missing capability in the current provider channel build",
+    "subject_changed": "retry with the current provider executable",
+}
+
+
+def require_owned_codex(exec_help: Observation, features: Observation, argv) -> None:
+    from .seat_codex_cli_shape import _features
+
+    flags = ("--disable", "--ignore-user-config", "--ignore-rules", "--ephemeral", "--json",
+             "--cd", "--skip-git-repo-check", "--sandbox", "--model", "--output-last-message")
+    required = {flag: None for flag in flags if flag in argv}
+    if "-c" in argv or "--config" in argv:
+        required["--config"] = None
+    if "--sandbox" in argv:
+        required["--sandbox"] = argv[argv.index("--sandbox") + 1]
+    require_stream_options(exec_help, required)
+    disabled = {value for flag, value in zip(argv, argv[1:]) if flag == "--disable"}
+    if not disabled.issubset(_features(features.text)):
+        raise CompatibilityUnavailable("capability")
+
+
+CODEX_COMMANDS = (("exec", "--help"), ("features", "list"))
+
+
+def observe_commands(commands, *, discovery, invoke, revalidate):
+    observations = {}
+    for args in commands:
+        discovery.remaining()
+        revalidate()
+        if args not in observations:
+            process = invoke(args)
+            discovery.remaining()
+            observations[args] = observed_help(
+                process.returncode, process.stdout, getattr(process, "stderr", "") or "",
+            )
+    revalidate()
+    return [observations[args] for args in commands]

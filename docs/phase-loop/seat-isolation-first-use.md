@@ -59,3 +59,20 @@ The credential refresh uses the admitted image. A later stage with a recorded
 image binding verifies that binding through lookup. The executing doctor uses
 lookup for its verdict, while inventory, offline doctor and watch remain
 observational. Qualification measurements use their candidate image directly.
+
+## Provider compatibility
+
+For EC-JAILCORE-4, owned review seats discover the command surface of the
+selected executable before starting the review. Claude CLI help covers the
+TUI, print and SDK CLI transports. The SDK worker readiness handshake runs
+independently. Codex exec uses its help and feature listing. Gemini checks stream
+framing options from agy help. The probes use local commands without inference.
+Version strings are diagnostic. Existing login and image admission checks
+still apply.
+
+A compatibility failure affects that seat. Check the selected transport when
+the CLI does not declare its framing or returns malformed help. Report missing
+capabilities for the current channel build. Retry a timed-out check or retry
+with the current executable when its identity changes during discovery.
+Operator details use fixed reasons and actions. The reusable isolation pass
+continues to apply to its verified boundary.

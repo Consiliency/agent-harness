@@ -1,0 +1,321 @@
+import subprocess
+import sys
+import threading
+import time
+
+import pytest
+
+from test_seat_isolation_boundary import host  # noqa: F401
+
+from phase_loop_runtime import panel_invoker as panel, seat_provider_compatibility as compatibility
+from test_seat_codex_cli_shape import EXEC_HELP_0_167_0, FEATURES_0_167_0
+
+
+AGY_HELP = """Usage: agy [flags]
+  --input-format <format> (text, stream-json)
+  --output-format <format> (text, stream-json)
+  --sandbox
+  --mode <mode>
+  --disable-slash-commands
+  --print [prompt]
+  --print-timeout <duration>
+"""
+
+
+def test_stream_surface_ignores_version_and_additive_options():
+    argv = ["agy", "--sandbox", "--mode", "plan", "--print=", "--print-timeout", "8s"]
+    before = compatibility.observed_help(0, AGY_HELP)
+    after = compatibility.observed_help(0, "agy 42.13.9-future\n" + AGY_HELP + "  --added\n")
+    compatibility.require_agy(before, argv)
+    compatibility.require_agy(after, argv)
+    assert before.sha256 != after.sha256
+
+
+@pytest.mark.parametrize(
+    ("help_text", "reason"),
+    [
+        (AGY_HELP.replace("--sandbox", "--different"), "capability"),
+        (AGY_HELP.replace("stream-json", "unknown-stream"), "transport"),
+        ("missing usage", "malformed"),
+        ("", "malformed"),
+        (b"\xff", "malformed"),
+    ],
+)
+def test_stream_surface_refusal_contains_only_fixed_reason(help_text, reason):
+    with pytest.raises(compatibility.CompatibilityUnavailable) as error:
+        observed = compatibility.observed_help(0, help_text)
+        compatibility.require_agy(observed, ["agy", "--sandbox"])
+    assert error.value.reason == reason
+    detail = panel._exception_failure(error.value)
+    assert panel._finalize_leg_detail(detail) == detail
+    assert not panel._is_harness_code(str(detail))
+
+
+def test_claude_stream_and_resume_requirements_follow_selected_cli():
+    help_text = compatibility.observed_help(0, """Usage: claude
+  -p, --print
+  -r, --resume [id]
+  --input-format <format> (text, stream-json)
+  --output-format <format> (text, stream-json)
+  --tools <tools>
+""")
+    compatibility.require_claude(help_text, ["claude", "--tools", "", "--resume", "id"])
+    compatibility.require_claude(help_text, ["claude", "-p", "--output-format", "stream-json"])
+    with pytest.raises(compatibility.CompatibilityUnavailable, match="transport"):
+        compatibility.require_claude(help_text, ["claude", "-p", "--input-format", "other"])
+
+
+def test_codex_surface_reuses_jailed_contract():
+    exec_help = compatibility.observed_help(0, EXEC_HELP_0_167_0)
+    features = compatibility.observed_help(0, FEATURES_0_167_0)
+    compatibility.require_codex(exec_help, features)
+    without_json = compatibility.observed_help(0, exec_help.text.replace("--json", "--other"))
+    with pytest.raises(compatibility.CompatibilityUnavailable, match="capability"):
+        compatibility.require_codex(without_json, features)
+
+
+@pytest.mark.parametrize("outcome", ["ready", "malformed", "timed_out", "cancelled"])
+def test_bounded_capture_of_fake_executable(outcome):
+    cancel = threading.Event()
+    deadline = time.monotonic() + (0.15 if outcome == "timed_out" else 5)
+    discovery = compatibility.Discovery(deadline_at=deadline, cancel=cancel)
+    discovery.output_limit = 256
+    code = {
+        "ready": "import sys; print('stdout'); print('stderr', file=sys.stderr)",
+        "malformed": "print('X' * 257)",
+        "timed_out": "import time; time.sleep(30)",
+        "cancelled": "import time; time.sleep(30)",
+    }[outcome]
+    with subprocess.Popen(
+        [sys.executable, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        start_new_session=True,
+    ) as process:
+        timer = threading.Timer(0.05, cancel.set)
+        if outcome == "cancelled":
+            timer.start()
+        try:
+            if outcome == "ready":
+                assert discovery.capture(process) == (b"stdout\n", b"stderr\n")
+            else:
+                with pytest.raises(compatibility.CompatibilityUnavailable, match=outcome):
+                    discovery.capture(process)
+        finally:
+            if timer.is_alive():
+                timer.cancel()
+                timer.join()
+            panel._terminate_process_group(process)
+        assert process.poll() is not None
+
+
+def test_held_subject_rejects_replacement(tmp_path):
+    provider = tmp_path / "claude"
+    provider.write_bytes(b"original")
+    revalidate = panel._compatibility_subject(str(provider), None)
+    provider.rename(tmp_path / "previous")
+    provider.write_bytes(b"replacement")
+    with pytest.raises(compatibility.CompatibilityUnavailable, match="subject_changed"):
+        revalidate()
+
+
+def test_updated_codex_discovers_fresh_surface_and_reuses_boundary(tmp_path, monkeypatch, host):  # noqa: F811 - pytest fixture
+    from phase_loop_runtime import seat_codex_credential as credential
+    from phase_loop_runtime import seat_isolation_pass, seat_profile_codex, seat_route
+    from phase_loop_runtime.seat_jail_qualification import QualificationError
+    from phase_loop_runtime.seat_profiles import profile_for
+    from test_seat_isolation_boundary import release, verifier
+
+    monkeypatch.setattr(credential, "read_auth", lambda env: b"fixture")
+    for name in ("subscription_login_problem", "token_margin_problem", "scope_problem"):
+        monkeypatch.setattr(credential, name, lambda *a, **k: None)
+
+    probes = []
+    observed = []
+
+    original_observe = panel._observe_provider_cli
+
+    def observe(executable, env, commands, *, dependency, discovery, **kwargs):
+        assert executable == dependency.subject_source
+        observed.append((tuple(commands), discovery))
+        return original_observe(executable, env, commands, dependency=dependency,
+                                discovery=discovery, **kwargs)
+
+    def qualify(binding):
+        probes.append(binding)
+        return binding, {"result": "pass"}
+
+    monkeypatch.setattr(panel, "_observe_provider_cli", observe)
+    home = tmp_path / "login"
+    codex_home = home / ".codex"
+    codex_home.mkdir(parents=True)
+    (codex_home / "auth.json").write_text("{}")
+    env = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
+
+    def consume(verify, projection):
+        record, live = seat_isolation_pass.ensure_boundary_pass(verify, qualify=qualify)
+        seat_isolation_pass.require_launch_binding((record, live), verify)
+        assert seat_profile_codex.codex_admission_gate(
+            "codex", env, True, executable=projection.subject_source, dependency=projection,
+        ) is None
+        return record, live
+
+    def enter(version):
+        help_text = f"Codex {version}\n{EXEC_HELP_0_167_0}"
+        script = (
+            "#!/usr/bin/python3\n"
+            "import sys\n"
+            f"if sys.argv[1:] == ['exec', '--help']: print({help_text!r})\n"
+            f"elif sys.argv[1:] == ['features', 'list']: print({FEATURES_0_167_0!r})\n"
+            "else: sys.exit(2)\n"
+        )
+        subject, authority = release(tmp_path, version, binary=script.encode())
+        verifier(monkeypatch, subject, authority)
+        return seat_route._projection_for_launch(
+            profile_for("codex"), {}, boundary_variant=None, consume=consume,
+        )
+
+    old_record, old_binding = enter("0.167.0")
+    new_record, new_binding = enter("42.13.9-future")
+    assert old_binding.projection_digest != new_binding.projection_digest
+    assert old_binding.boundary.credential_environment == new_binding.boundary.credential_environment
+    assert old_binding.boundary == new_binding.boundary
+    assert old_record == new_record
+    assert probes == [old_binding]
+    assert [commands for commands, _ in observed] == [compatibility.CODEX_COMMANDS] * 2
+    assert observed[0][1] is not observed[1][1]
+    with pytest.raises(QualificationError):
+        seat_isolation_pass.require_launch_binding((old_record, old_binding), lambda: new_binding)
+
+
+def test_jailed_gemini_uses_admitted_help_and_remeasures_replacement(tmp_path, monkeypatch):
+    from phase_loop_runtime import agy_qualification, gemini_heartbeat, seat_jail
+
+    monkeypatch.setattr(agy_qualification, "_HELP_MEMO", {})
+    measured = []
+    help_text = AGY_HELP + "  --model <model>\n  --dangerously-skip-permissions\n"
+
+    original_measure = agy_qualification._run_help
+
+    def measure(image, env, **kwargs):
+        measured.append(image.sha256)
+        return original_measure(image, env, **kwargs)
+
+    monkeypatch.setattr(agy_qualification, "_run_help", measure)
+    launched = []
+    image = None
+    original_launch = panel._run_leg_with_liveness
+
+    def final_launch(command, **kwargs):
+        if command[1:] == ["--help"]:
+            return original_launch(command, **kwargs)
+        assert image.fd is None
+        launched.append(kwargs["seat_jail"].provider_path)
+        return panel._LegRun(1, "", "")
+
+    monkeypatch.setattr(panel, "_run_leg_with_liveness", final_launch)
+    monkeypatch.setattr(panel, "_cleanup_jailed_seat", lambda *args, **kwargs: None)
+    env = {"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"}
+    credential = tmp_path / ".gemini/antigravity-cli/antigravity-oauth-token"
+    credential.parent.mkdir(parents=True)
+    credential.touch(mode=0o600)
+    for version in ("original", "future"):
+        provider = tmp_path / version
+        transcript = f"agy {version}\n{help_text}"
+        script = (
+            "#!/usr/bin/python3\n"
+            "import sys\n"
+            "if sys.argv[1:] != ['--help']: sys.exit(2)\n"
+            f"print({transcript!r})\n"
+        )
+        provider.write_bytes(script.encode())
+        image = gemini_heartbeat.VerifiedImage.from_bytes(script.encode())
+        try:
+            # Prime the normal admission memo only for the original image.
+            if version == "original":
+                agy_qualification.measure_help(image, env, agy_qualification.agy_profile_digest())
+            jail = seat_jail.SeatJail(
+                leg="gemini", process_owner=(), path_map={}, env={}, pass_fds=(),
+                seccomp_fd=-1, profile_id="", profile_digest="", filter_digest="",
+                provider_path=str(provider),
+            )
+            seat = panel._JailedGeminiSeat(
+                jail, jail, 1, b"", tmp_path, tmp_path, image_sha256=image.sha256,
+                compatibility_image=image, compatibility_env=env, private_proxy_token=b"proxy fixture",
+            )
+            panel._exec_jailed_gemini_leg(
+                seat, deadline_s=10, model="fixture", prompt="fixture", broker_evidence=None,
+            )
+        finally:
+            image.close()
+    assert len(set(measured)) == len(measured) == 2
+    assert launched == [str(tmp_path / "original"), str(tmp_path / "future")]
+
+
+@pytest.mark.parametrize("outcome", ["ready", "replacement", "timeout", "cancel"])
+def test_registered_claude_keeps_qualified_mount_and_preflight(tmp_path, monkeypatch, outcome):
+    from phase_loop_runtime import seat_jail, seat_resource_caps
+
+    provider = tmp_path / "claude"
+    provider.write_bytes(b"fixture executable")
+    destination = "/seat/bin/claude"
+    prefix = ["--ro-bind", str(provider), destination]
+    jail = seat_jail.SeatJail(
+        leg="claude", process_owner=tuple(prefix), path_map={}, env={}, pass_fds=(),
+        seccomp_fd=-1, profile_id="", profile_digest="", filter_digest="",
+        provider_path=str(provider), provider_argv0=destination, seat_ids=(1, 1),
+    )
+    monkeypatch.setattr(panel, "_compose_launch_prefix", lambda *a, **k: list(prefix))
+    monkeypatch.setattr(panel, "_compose_seat_jail_prefix", lambda *_: list(prefix))
+    monkeypatch.setattr(panel, "_require_qualified_jail", lambda *a, **k: None)
+    monkeypatch.setattr(panel, "_require_jailed_seat_identity", lambda *a, **k: None)
+    monkeypatch.setattr(panel, "_require_launch_proof", lambda *a, **k: None)
+    calls = []
+    cancel = threading.Event()
+
+    def capture(owner, argv, **kwargs):
+        assert owner == prefix
+        assert argv == [destination, "--help"]
+        calls.append("help")
+        if outcome == "replacement":
+            provider.rename(tmp_path / "previous")
+            provider.write_bytes(b"new image")
+        help_text = b"Claude " + provider.read_bytes() + b"\nUsage: claude\n  --tools <tools>\n"
+        return subprocess.CompletedProcess(argv, 0, help_text, b"")
+
+    def final_launch(command, *, before_spawn=None, **kwargs):
+        if before_spawn is not None:
+            before_spawn()
+        assert command == [*prefix, destination, "--tools", "Read"]
+        calls.append("review")
+        return object()
+
+    monkeypatch.setattr(panel, "_capture_compatibility_command", capture)
+    monkeypatch.setattr(seat_resource_caps, "capped_popen", final_launch)
+    cancel_token = panel._BOARD_CANCEL.set(cancel)
+    try:
+        if outcome == "cancel":
+            cancel.set()
+        deadline = time.monotonic() + (-1 if outcome == "timeout" else 5)
+
+        def launch():
+            return panel.launch_provider(
+                [destination, "--tools", "Read"], process_owner=jail, probe_owner=jail,
+                qualification_deadline_at=deadline, seat_caps="fixture",
+            )
+
+        if outcome == "ready":
+            launch()
+            provider.write_bytes(b"42.13.9-future")
+            launch()
+            assert calls == ["help", "review", "help", "review"]
+        elif outcome == "replacement":
+            with pytest.raises(compatibility.CompatibilityUnavailable, match="subject_changed"):
+                launch()
+            assert calls == ["help"]
+        else:
+            wanted = (panel._ReviewOperationCancelled if outcome == "cancel"
+                      else panel._sandbox_egress.SeatIdentityUnverified)
+            with pytest.raises(wanted):
+                launch()
+            assert not calls
+    finally:
+        panel._BOARD_CANCEL.reset(cancel_token)

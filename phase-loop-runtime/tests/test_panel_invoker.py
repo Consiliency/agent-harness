@@ -1218,6 +1218,7 @@ def test_seats_firstseat_exec_record_window_launch_uses_fresh_seat_directory(
         review_dir, seat_dir, authorization, seat_id, holder_pid, prompt_parts, egress,
         *, env=None, review_monitor=None, quiescence_latch=None, credential="live",
     ):
+        assert pi._AGY_JAIL_BUDGET.get()[1] is False
         prepared.append(Path(seat_dir))
         return Seat(review_dir=Path(review_dir), seat_dir=Path(seat_dir))
 
@@ -1383,6 +1384,7 @@ def test_seats_firstseat_exec_record_window_board_uses_fresh_gemini_seat(
         prompt_parts, egress, *, env=None, review_monitor=None,
         quiescence_latch=None, credential="live",
     ):
+        assert pi._AGY_JAIL_BUDGET.get()[1] is False
         jail = _gemini_jail(seat_dir.parent / "argv-projection", proxy=egress.proxy_url)
         try:
             _assert_credential_free_gemini_jail(jail, proxy_token)
@@ -2980,3 +2982,66 @@ def test_seat_memory_through_jailed_grok_runner(memory_host, tmp_path, monkeypat
     assert result[0] == "OK"
     snapshot = result.leg_exec_metadata["seat_memory"]
     assert (snapshot["peak_bytes"], snapshot["max"], snapshot["state"]) == (456, 1, "final")
+
+
+from test_seat_profiles import operator_home  # noqa: F401, E402
+
+
+def test_review_board_continues_after_provider_compatibility_refusal(tmp_path, monkeypatch, operator_home):  # noqa: F811 - pytest fixture
+    from phase_loop_runtime import panel_invoker
+    from phase_loop_runtime.advisor_board import composition
+
+    monkeypatch.setattr(panel_invoker, "board_preflight_requalify", lambda *a, **kw: None)
+    monkeypatch.setattr(panel_invoker, "_publish_seat_modes", lambda *a, **kw: ())
+    composed = composition.compose_review_board_report(
+        is_available=lambda vendor: True, auth_ok=lambda vendor: True,
+    )
+    provider_starts = []
+    fixture = tmp_path / "claude"
+    fixture.write_text(
+        "#!/usr/bin/python3\n"
+        "import sys\n"
+        "if sys.argv[1:] != ['--help']: sys.exit(2)\n"
+        "print('Usage: claude\\n  --model <name>\\n  transcript-canary')\n"
+    )
+    fixture.chmod(0o700)
+    seen = []
+    original_capture = panel_invoker._capture_compatibility_command
+
+    def capture(prefix, argv, **kwargs):
+        assert argv[-2:] == ["/run/phase-loop-seat/provider", "--help"]
+        assert str(fixture) in prefix
+        seen.append(argv)
+        return original_capture(prefix, argv, **kwargs)
+
+    monkeypatch.setattr(panel_invoker, "_capture_compatibility_command", capture)
+
+    def spawn(leg, artifact, **kwargs):
+        if leg == "claude":
+            command = [str(fixture), "-p", "--output-format", "stream-json"]
+            env = {"HOME": str(operator_home), "PATH": "/usr/bin:/bin"}
+            with panel_invoker._sandbox_egress.isolated_network(required=True) as prefix:
+                token = panel_invoker._EGRESS_LAUNCH_PREFIX.set(tuple(prefix))
+                try:
+                    with panel_invoker._seat_command_profile(command, env=env, cwd=tmp_path) as (owned, profile):
+                        panel_invoker.launch_owned(
+                            owned, role=panel_invoker.SeatLaunchRole.PROVIDER_REVIEW, profile=profile,
+                            cwd=str(tmp_path),
+                        )
+                finally:
+                    panel_invoker._EGRESS_LAUNCH_PREFIX.reset(token)
+        provider_starts.append(leg)
+        return "OK", "AGREE"
+
+    report = invoke_sanctioned_review_transport(
+        composed.board, "fixture", spawn=spawn, base_env=_hermetic_base_env(tmp_path),
+        matrix=_hermetic_matrix(), landing_tier="plan", president_invoke=deferring_president,
+        max_concurrency=1,
+    )
+    assert len(seen) == 1
+    assert set(provider_starts) == {"gemini", "codex", "grok"}
+    incompatible = next(leg for leg in report.legs if leg.leg == "claude")
+    assert incompatible.status == "DEGRADED"
+    assert "provider_compatibility_capability" in incompatible.detail
+    assert "transcript-canary" not in incompatible.detail
+    assert all(leg.status == "OK" for leg in report.legs if leg is not incompatible)
