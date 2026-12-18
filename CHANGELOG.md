@@ -43,6 +43,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Refreshing installed skills preserves each skill's top-level `reflections/`
+  and rejects source bundles containing runtime notes in that location
+  (Consiliency/agent-harness#2685).
+
 - Hosted CI installs sandbox prerequisites from Ubuntu archives so third-party
   apt outages no longer interrupt setup (Consiliency/agent-harness#2672).
 
