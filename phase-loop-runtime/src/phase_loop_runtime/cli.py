@@ -6687,7 +6687,9 @@ def _run_train_status_command(*, parser: argparse.ArgumentParser, args: argparse
 
     Reads the SAME default ledger path as ``run-train`` and prints per-node status
     (status, branch, PR URL, merge order, merged SHA). Never writes — safe to run
-    between draft-PR creation, review, and merge/reverify.
+    between draft-PR creation, review, and merge/reverify. ``--json`` appends the
+    additive export from ``train_status_view`` after the legacy keys; the human
+    text is unchanged.
     """
     import json as _json
 
@@ -6735,13 +6737,17 @@ def _run_train_status_command(*, parser: argparse.ArgumentParser, args: argparse
         return 1
 
     # Prefer the train roadmap's topo order (also surfaces not-yet-run nodes as
-    # 'pending'); fall back to ledger order if the train can't be parsed.
+    # 'pending'); fall back to ledger order if the train can't be parsed. The
+    # roadmap is retained for the JSON export only once parse AND topo order
+    # succeed, so a fallback never leaks partially trusted node metadata.
     node_order: list[str] = []
+    roadmap = None
     try:
         from .train_roadmap import parse_train_roadmap
 
-        roadmap = parse_train_roadmap(train_path.read_text(encoding="utf-8"))
-        node_order = [node.node_id for node in roadmap.topo_order()]
+        parsed = parse_train_roadmap(train_path.read_text(encoding="utf-8"))
+        node_order = [node.node_id for node in parsed.topo_order()]
+        roadmap = parsed
     except Exception:
         node_order = sorted(
             state.keys(),
@@ -6769,7 +6775,23 @@ def _run_train_status_command(*, parser: argparse.ArgumentParser, args: argparse
         )
 
     if bool(getattr(args, "json", False)):
-        print(_json.dumps({"ledger_path": str(ledger_path), "nodes": rows}, indent=2))
+        from .train_status_view import TRAIN_REVIEW_NODE_ID, direct_dependencies, row_extension, train_fields
+
+        declared = {node.node_id: node for node in roadmap.nodes} if roadmap is not None else {}
+        depends_on = direct_dependencies(roadmap) if roadmap is not None else {}
+        for nid, row in zip(node_order, rows, strict=True):
+            row.update(row_extension(nid, state.get(nid), declared.get(nid), depends_on.get(nid)))
+        payload = {
+            "ledger_path": str(ledger_path),
+            "nodes": rows,
+            **train_fields(
+                train_file=train_file,
+                train_id=train_path.stem,
+                roadmap_parsed=roadmap is not None,
+                review_rec=state.get(TRAIN_REVIEW_NODE_ID),
+            ),
+        }
+        print(_json.dumps(payload, indent=2))
         return 0
 
     print(f"train-status: {ledger_path}")

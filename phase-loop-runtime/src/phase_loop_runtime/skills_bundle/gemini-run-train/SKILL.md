@@ -48,6 +48,38 @@ Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for ha
   drift: the node republishes as a new PR by the existing resume rule.
 - Inspect `phase-loop train-status --train <file>` to check the ledger without
   modifying state.
+- Add `--json` for a read-only export. It keeps the legacy keys and adds node
+  `kind`, `repo`, `plan_path`, `mode`, direct `depends_on`, `ledger_status`,
+  `admitted_head_sha`, `pr_number`, plus `train_id` and a historical train-level
+  `review`. A `null` value means the data is unavailable.
+- Optional tracker mirroring reads that export. Mirror only rows with `kind=node` as
+  system `phase-loop-train` with identifier `<train_id>::<node_id>`, and map each
+  direct `Depends on` upstream as a predecessor. Link the PR and full merged SHA.
+  Import only through an independently maintained one-to-one binding verified
+  against coordinator origin, resolved roadmap, ledger scope, repo and plan. Skip
+  conflicting, renamed, ambiguous or incomplete mappings and IDs containing `::`.
+  On `created=false`, read back and verify the target before making changes.
+  Never overwrite, auto-complete or clear dependencies from partial data.
+- For this bridge, limit cross-workstream dependencies to two **normal**
+  workstreams in one entity. Keep a restricted predecessor in its own workstream.
+  Across entities use only authorized links. Skip any link that would disclose
+  restricted work.
+- Group top-level T3 threads only when `t3_thread_group` is already advertised
+  and all items are **normal**. Use `train_<slug>` with the unchanged `train_id`,
+  or an explicitly bound `ws_<workstream_uuid>` or `task_<root_task_uuid>`.
+  Use canonical lowercase Tasks UUIDs. Skip ambiguous keys and keys outside
+  `^[A-Za-z0-9_-]{1,64}$`. A display key carries no tracker identity or authority.
+- Show a normal workstream name only to people allowed to see its entity.
+  Keep restricted names, task titles and text out of external labels. Never
+  link to restricted work from tasks outside its workstream.
+  If a workstream becomes restricted, remove groups named after it or its
+  tasks or carrying their display IDs. Renaming keeps the ID. Retitle affected
+  threads and retire identifying outside links. Change only your own authorized
+  items. Report the rest privately to someone with a grant on that workstream,
+  never to a group owner without one. Earlier copies may persist.
+- Broker admission, SHA-pinned review, coordinator checks and sequential merge
+  with downstream re-verification stay authoritative under `run-train`. See
+  `docs/phase-loop/cross-repo-train-authoring.md` for fields and both conventions.
 
 ## Inputs
 
