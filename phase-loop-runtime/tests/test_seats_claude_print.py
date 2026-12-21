@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import subprocess
 import types
 
 import pytest
@@ -105,6 +106,14 @@ def test_jailed_print_propagates_discovery_timeout(monkeypatch):
 
     with pytest.raises(CompatibilityTimedOut):
         drive(monkeypatch, timeout)
+
+
+def test_jailed_print_keeps_ordinary_review_timeout(monkeypatch):
+    def timeout(session):
+        raise subprocess.TimeoutExpired("claude", 60)
+
+    status, text, codes, _, _ = drive(monkeypatch, timeout)
+    assert (status, text, codes) == ("TIMEOUT", "", [cp.RESULT_UNPROVEN])
 
 
 def test_the_argv_is_the_jailed_tui_command_plus_the_declared_delta(monkeypatch):
