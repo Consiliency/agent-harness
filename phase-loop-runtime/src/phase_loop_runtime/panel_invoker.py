@@ -8419,8 +8419,12 @@ def _compatibility_subject(executable, subject):
         return subject.revalidate
     if not os.path.isabs(executable):
         raise CompatibilityUnavailable("subject_changed")
+
     def identity():
-        info = os.stat(executable, follow_symlinks=False)
+        try:
+            info = os.stat(executable, follow_symlinks=False)
+        except OSError as exc:
+            raise CompatibilityUnavailable("subject_changed") from exc
         if not stat.S_ISREG(info.st_mode):
             raise CompatibilityUnavailable("subject_changed")
         return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
@@ -8522,6 +8526,7 @@ def _discover_review_cli(harness, executable, argv, env, *, dependency=None,
             compatibility.require_claude(observations[0], argv)
         else:
             compatibility.require_owned_codex(*observations, argv)
+        discovery.remaining()
         return revalidate
     except compatibility.CompatibilityUnavailable as exc:
         if exc.reason == "cancelled":
@@ -8560,6 +8565,7 @@ def _require_agy_compatibility(image, env, argv, *, deadline_at=None, cancel=Non
             _EXEC_OBSERVATION.reset(token)
         discovery.remaining()
         compatibility.require_agy(compatibility.observed_help(0, help_bytes), argv)
+        discovery.remaining()
     except compatibility.CompatibilityUnavailable as exc:
         if exc.reason == "cancelled":
             raise _ReviewOperationCancelled("review_operation_cancelled") from None
@@ -9888,7 +9894,8 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
             if harness == "claude" and _claude_discovery_route(command):
                 discover_cli = True
             elif harness == "codex":
-                discover_cli = "exec" in command
+                from . import seat_window_supply
+                discover_cli = "exec" in command and seat_window_supply.active_ledger() is None
             elif (harness == "gemini" and not _measuring_qualification_candidate()
                   and "--input-format" in command
                   and list(command[command.index("--input-format") + 1:][:1]) == ["stream-json"]):

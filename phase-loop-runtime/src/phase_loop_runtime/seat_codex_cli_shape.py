@@ -86,9 +86,9 @@ _OPTION = re.compile(
     r"^[ \t]+(?:(?P<short>-[A-Za-z]),[ \t]+)?(?P<long>--[a-z0-9][a-z0-9-]*)"
     r"(?P<value>[ =]<[^>\n]+>(?:\.\.\.)?)?(?:[ \t]{2,}.*)?$"
 )
-_POSSIBLE = re.compile(r"\[possible values:[ \t]*(?P<values>[^\]]*)\]")
+_POSSIBLE = re.compile(r"\[possible values:(?P<values>[^\[\]]*)\]")
 # One ``codex features list`` row: name, stage (one or two words), enabled.
-_FEATURE = re.compile(r"^(?P<name>[a-z0-9][a-z0-9_.]*)[ \t]+\S.*?[ \t]+(?:true|false)[ \t]*$")
+_FEATURE = re.compile(r"^(?P<name>[a-z0-9][a-z0-9_.]*)[ \t]+\S(?:.*\S)?[ \t]+(?:true|false)$")
 
 
 def _options(exec_help: str) -> dict[str, tuple[str | None, bool, str]]:
@@ -102,6 +102,7 @@ def _options(exec_help: str) -> dict[str, tuple[str | None, bool, str]]:
     for position, (index, match) in enumerate(found):
         end = found[position + 1][0] if position + 1 < len(found) else len(lines)
         block = "\n".join(lines[index:end])
+        block = re.split(r"\n[ \t]*-", block, maxsplit=1)[0]
         options.setdefault(match["long"], (match["short"], match["value"] is not None, block))
     return options
 

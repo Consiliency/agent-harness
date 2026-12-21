@@ -68,7 +68,8 @@ TUI, print and SDK CLI transports. The SDK worker readiness handshake runs
 independently. Codex exec uses its help and feature listing. Gemini checks stream
 framing options from agy help. The probes use local commands without inference.
 Qualification windows keep their existing launch limits. They add no Claude
-help command to the approved seat launches.
+or Codex discovery commands to the approved seat launches. The separately
+budgeted Codex admission check still runs.
 Version strings are diagnostic. Existing login and image admission checks
 still apply.
 

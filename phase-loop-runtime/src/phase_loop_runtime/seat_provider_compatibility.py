@@ -102,16 +102,19 @@ def require_codex(exec_help: Observation, features: Observation) -> None:
         raise CompatibilityUnavailable("capability")
 
 
-def require_stream_options(observation: Observation, options: dict[str, str | None]) -> None:
+def require_stream_options(observation: Observation, options: dict[str, str | None], *,
+                           alias: tuple[str, str] | None = None) -> None:
     """Check declarations in CLI help and the framing choices listed for each option."""
     declarations: dict[str, list[str]] = {}
     current: list[str] = []
     for line in observation.text.splitlines():
-        match = re.match(r"^\s+(?:-[A-Za-z],?\s+)?(--[\w-]+)", line)
+        match = re.match(r"^\s+(?:(-\w),?\s+)?(--[\w-]+)(?=\s|=|$)", line)
         if match:
-            current = declarations.setdefault(match[1], [])
+            if alias and match[2] == alias[0] and match[1] != alias[1]:
+                raise CompatibilityUnavailable("capability")
+            current = declarations.setdefault(match[2], [])
             current.append(line[match.end():].strip())
-        elif line and not line[0].isspace():
+        elif line and (not line[0].isspace() or line.lstrip().startswith("-")):
             current = []
         elif current:
             current.append(line.strip())
@@ -124,9 +127,12 @@ def require_stream_options(observation: Observation, options: dict[str, str | No
             continue
         block = " ".join(declarations[option])
         # Claude wraps choices, Codex labels possible values, and agy lists formats inline.
-        choices = re.search(r"\(choices:\s*([^)]*)\)|\[possible values:\s*([^\]]*)\]", block)
+        choices = re.search(r"\(choices:|\[possible values:", block)
         if choices:
-            values = choices[1] or choices[2] or ""
+            end = block.find(")" if choices[0].startswith("(") else "]", choices.end())
+            if end == -1:
+                raise CompatibilityUnavailable("transport")
+            values = block[choices.end():end]
         else:
             declaration = re.sub(r"^<[^>]+>\s*", "", declarations[option][0])
             inline = re.match(
@@ -179,7 +185,7 @@ def require_claude(observation: Observation, argv) -> None:
             required[option] = value
     if "-p" in argv or "--print" in used:
         required["--print"] = None
-    require_stream_options(observation, required)
+    require_stream_options(observation, required, alias=("--print", "-p") if "-p" in argv else None)
 
 
 ACTIONS = {
@@ -203,7 +209,7 @@ def require_owned_codex(exec_help: Observation, features: Observation, argv) -> 
         required["--config"] = None
     if "--sandbox" in argv:
         required["--sandbox"] = argv[argv.index("--sandbox") + 1]
-    require_stream_options(exec_help, required)
+    require_stream_options(exec_help, required, alias=("--config", "-c") if "-c" in argv else None)
     disabled = {value for flag, value in zip(argv, argv[1:]) if flag == "--disable"}
     if not disabled.issubset(_features(features.text)):
         raise CompatibilityUnavailable("capability")

@@ -234,6 +234,8 @@ def test_a_changed_value_shape_is_named(before, after, named):
 @pytest.mark.parametrize("values", [
     "[possible values: read-only, workspace-write]",
     "[possible values: read-only, workspace-write, danger-full-access-v2]",
+    "  -x <MODE> [possible values: danger-full-access]",
+    pytest.param("[possible values:" + " " * 65536 + "danger-full-access", id="unclosed"),
     "",
 ])
 def test_a_missing_sandbox_value_is_named(values):

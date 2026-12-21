@@ -357,7 +357,9 @@ class PresidentInvoke:
         except Exception as exc:  # a broken route is a typed failure, never a descent
             # A cancelled operation stops the whole walk: no later rung may launch.
             self._raise_if_cancelled(rung, seat)
-            detail = f"president {rung!r} route failed: {type(exc).__name__}: {exc}"
+            refusal = panel_invoker._caused_refusal_code(exc)
+            detail = (str(refusal) if isinstance(refusal, panel_invoker._ProviderCompatibilityDetail)
+                      else f"president {rung!r} route failed: {type(exc).__name__}: {exc}")
             self._record(rung, seat, "failed", "president_invocation_failed", detail)
             return {"status": "failed", "code": "president_invocation_failed", "detail": detail}
 
@@ -663,6 +665,7 @@ class PresidentInvoke:
             with _president_agy_environment(
                 panel_invoker._broker_leg_env(self.base_env, "gemini"),
             ) as env:
+                from .seat_provider_compatibility import CompatibilityTimedOut
                 try:
                     from .seat_resource_caps import _LaunchClass, _seat_scope
                     seat_key = f"president:gemini:{self.invocation}:{uuid.uuid4().hex}"
@@ -672,6 +675,8 @@ class PresidentInvoke:
                             input_text=protocol.transport,
                             **({"quiescence_latch": latch} if latch is not None else {}),
                         )
+                except CompatibilityTimedOut:
+                    raise
                 except subprocess.TimeoutExpired:
                     return 124, "", "Gemini president deadline exceeded"
         if proc.returncode != 0:

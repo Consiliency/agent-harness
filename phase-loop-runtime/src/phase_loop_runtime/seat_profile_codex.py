@@ -255,6 +255,7 @@ def codex_admission_gate(
             revalidate=getattr(runtime or dependency, "revalidate", lambda: None),
         )
         compatibility.require_codex(*observations)
+        discovery.remaining()
     except compatibility.CompatibilityUnavailable as exc:
         if exc.reason == "cancelled":
             raise pi._ReviewOperationCancelled("review_operation_cancelled") from None

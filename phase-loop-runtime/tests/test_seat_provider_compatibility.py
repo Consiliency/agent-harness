@@ -72,6 +72,10 @@ def test_claude_stream_and_resume_requirements_follow_selected_cli():
     "(text, json)\n          This option does not support stream-json",
     "Output format text. Example (stream-json)",
     "Usage example, stream-json",
+    "(text, json)\n  -i <format> (choices: text, stream-json)",
+    "(text, json)\n  -1 [possible values: text, stream-json]",
+    pytest.param("(choices:" + " " * 65536 + "stream-json", id="unclosed-choices"),
+    pytest.param("[possible values:" + " " * 65536 + "stream-json", id="unclosed-values"),
 ])
 def test_unrelated_framing_cannot_satisfy_output_format(description):
     help_text = compatibility.observed_help(0, "  --output-format <format> " + description)
@@ -127,6 +131,57 @@ def test_owned_codex_exec_requires_its_selected_surface(tmp_path, monkeypatch, e
         argv, env={}, cwd=tmp_path, role=panel.SeatLaunchRole.PROVIDER_ADMIN,
     ) as (_, profile):
         assert profile.compatibility_check is None
+
+
+def test_owned_codex_requires_selected_config_alias():
+    help_text = compatibility.observed_help(0, EXEC_HELP_0_167_0.replace("-c, --config", "    --config"))
+    features = compatibility.observed_help(0, FEATURES_0_167_0)
+    compatibility.require_owned_codex(help_text, features, ["codex", "exec", "--config", "a=b"])
+    with pytest.raises(compatibility.CompatibilityUnavailable, match="capability"):
+        compatibility.require_owned_codex(help_text, features, ["codex", "exec", "-c", "a=b"])
+
+
+def test_malformed_codex_feature_row_does_not_declare_a_capability():
+    features = compatibility.observed_help(0, "hooks stable" + " " * 65536 + "unknown")
+    with pytest.raises(compatibility.CompatibilityUnavailable, match="capability"):
+        compatibility.require_owned_codex(
+            compatibility.observed_help(0, EXEC_HELP_0_167_0), features, ["codex", "exec", "--disable", "hooks"],
+        )
+
+
+def test_review_budget_includes_parsing(tmp_path, monkeypatch):
+    executable = tmp_path / "claude"
+    executable.write_bytes(b"fixture")
+    cancel = threading.Event()
+    monkeypatch.setattr(compatibility, "require_claude", lambda *args: cancel.set())
+    with pytest.raises(panel._ReviewOperationCancelled):
+        panel._discover_review_cli(
+            "claude", str(executable), ["claude", "-p"], {}, cancel=cancel,
+            invoke=lambda *args: subprocess.CompletedProcess([], 0, b"  -p, --print"),
+        )
+
+
+def test_selected_claude_print_alias_must_be_declared():
+    help_text = compatibility.observed_help(0, "  --print")
+    compatibility.require_claude(help_text, ["claude", "--print"])
+    with pytest.raises(compatibility.CompatibilityUnavailable, match="capability"):
+        compatibility.require_claude(help_text, ["claude", "-p"])
+
+
+def test_window_keeps_its_single_codex_seat_start(tmp_path, monkeypatch):
+    from phase_loop_runtime import seat_window_supply as supply
+
+    executable = tmp_path / "codex"
+    executable.write_bytes(b"fixture")
+    monkeypatch.setattr(panel, "_seat_provider_source", lambda *a: ("codex", str(executable)))
+    monkeypatch.setattr(panel, "seat_profile", lambda **kw: contextlib.nullcontext(
+        (str(executable), panel.SeatProfile(env={}))))
+    argv = ["codex", "exec", "--sandbox", "read-only"]
+    ledger = supply.WindowLedger(tmp_path / "ledger.jsonl", supply.required_envelope("gemini"))
+    with supply.ledger_scope(ledger), supply.item_scope("codex_seat"):
+        with supply.provider_start(argv), panel._seat_command_profile(argv, env={}, cwd=tmp_path) as (_, profile):
+            assert profile.compatibility_check is None
+    assert ledger.counts()["codex_seat"] == 1
 
 
 def test_codex_surface_reuses_jailed_contract():
@@ -210,12 +265,49 @@ def test_discovery_and_review_timeouts_stay_distinct(tmp_path, monkeypatch, vend
     assert run() == (124, "", "timeout after 60s")
 
 
-def test_held_subject_rejects_replacement(tmp_path):
+def test_brokered_president_reports_discovery_failure(monkeypatch):
+    from phase_loop_runtime import president_adapter
+    from phase_loop_runtime.advisor_board.backing import CredentiallessAdapterFailure
+    from phase_loop_runtime.advisor_board.fixtures import DEFAULT_BOARD
+
+    def fail(*args):
+        raise CredentiallessAdapterFailure("broker") from compatibility.CompatibilityTimedOut(15)
+
+    president = president_adapter.PresidentInvoke(DEFAULT_BOARD, base_env={})
+    monkeypatch.setattr(president, "_launch", fail)
+    result = president._invoke("gemini", "prompt")
+    assert result["code"] == "president_invocation_failed"
+    assert result["detail"] == "provider_compatibility_timed_out (retry the provider compatibility check)"
+
+
+def test_bounded_gemini_president_preserves_discovery_timeout(tmp_path, monkeypatch):
+    from phase_loop_runtime import president_adapter
+    from phase_loop_runtime.advisor_board.fixtures import DEFAULT_BOARD
+
+    def fail(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(panel, "_run_leg_with_liveness", fail)
+    monkeypatch.setattr(panel, "_broker_leg_env", lambda *args: {})
+    monkeypatch.setattr(president_adapter, "_president_agy_environment", contextlib.nullcontext)
+    president = president_adapter.PresidentInvoke(DEFAULT_BOARD, base_env={})
+    failure = compatibility.CompatibilityTimedOut(15)
+    with pytest.raises(compatibility.CompatibilityTimedOut):
+        president._launch_gemini("model", "prompt", tmp_path)
+    failure = subprocess.TimeoutExpired("agy", 60)
+    assert president._launch_gemini("model", "prompt", tmp_path) == (
+        124, "", "Gemini president deadline exceeded",
+    )
+
+
+@pytest.mark.parametrize("replacement", [True, False])
+def test_held_subject_rejects_replacement(tmp_path, replacement):
     provider = tmp_path / "claude"
     provider.write_bytes(b"original")
     revalidate = panel._compatibility_subject(str(provider), None)
     provider.rename(tmp_path / "previous")
-    provider.write_bytes(b"replacement")
+    if replacement:
+        provider.write_bytes(b"replacement")
     with pytest.raises(compatibility.CompatibilityUnavailable, match="subject_changed"):
         revalidate()
 
