@@ -9890,13 +9890,15 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
         check_compatibility = None
         agy_stream_argv = None
         if SeatLaunchRole(role) is SeatLaunchRole.PROVIDER_REVIEW and executable is not None:
+            from . import seat_window_supply
+
             discover_cli = False
             if harness == "claude" and _claude_discovery_route(command):
                 discover_cli = True
             elif harness == "codex":
-                from . import seat_window_supply
                 discover_cli = "exec" in command and seat_window_supply.active_ledger() is None
-            elif (harness == "gemini" and not _measuring_qualification_candidate()
+            elif (harness == "gemini" and seat_window_supply.active_ledger() is None
+                  and not _measuring_qualification_candidate()
                   and "--input-format" in command
                   and list(command[command.index("--input-format") + 1:][:1]) == ["stream-json"]):
                 agy_stream_argv = command
@@ -20169,6 +20171,10 @@ _AGY_JAIL_BUDGET: ContextVar[tuple[float | None, bool]] = ContextVar(
 
 @contextmanager
 def _agy_jail_budget(timeout_s, *, discover_compatibility=True):
+    from . import seat_window_supply
+
+    if seat_window_supply.active_ledger() is not None:
+        discover_compatibility = False
     token = _AGY_JAIL_BUDGET.set((time.monotonic() + timeout_s, discover_compatibility))
     try:
         yield
@@ -23482,9 +23488,11 @@ def _exec_jailed_gemini_leg(
         command = _jailed_gemini_command(model)
         image = getattr(seat, "compatibility_image", None)
         if image is not None:
+            from . import seat_window_supply
+
             seat.compatibility_image = None
             try:
-                if window_board is None:
+                if window_board is None and seat_window_supply.active_ledger() is None:
                     cancel = review_monitor.cancel if review_monitor is not None else _BOARD_CANCEL.get()
                     deadline_at = None if review_monitor is not None else time.monotonic() + deadline_s
                     preflight = _seat_preflight.LaunchPreflight(

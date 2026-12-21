@@ -106,20 +106,29 @@ def require_stream_options(observation: Observation, options: dict[str, str | No
                            alias: tuple[str, str] | None = None) -> None:
     """Check declarations in CLI help and the framing choices listed for each option."""
     declarations: dict[str, list[str]] = {}
+    indents: dict[str, int] = {}
     current: list[str] = []
+    alias_found = alias is None
     for line in observation.text.splitlines():
-        match = re.match(r"^\s+(?:(-\w),?\s+)?(--[\w-]+)(?=\s|=|$)", line)
+        match = re.match(r"^\s+(?:(-\w),?\s+)?(--[\w-]+(?:,\s*--[\w-]+)*)(?=\s|=|$)", line)
         if match:
-            if alias and match[2] == alias[0] and match[1] != alias[1]:
-                raise CompatibilityUnavailable("capability")
-            current = declarations.setdefault(match[2], [])
-            current.append(line[match.end():].strip())
+            current = [line[match.end():].strip()]
+            indent = len(line) - len(line.lstrip())
+            for name in re.split(r",\s*", match[2]):
+                # Wrapped prose can begin with a reference to another option.
+                if name not in declarations or indent < indents[name]:
+                    declarations[name] = current
+                    indents[name] = indent
+                if alias == (name, match[1]):
+                    alias_found = True
         elif line and (not line[0].isspace() or line.lstrip().startswith("-")):
             current = []
         elif current:
             current.append(line.strip())
     if not declarations:
         raise CompatibilityUnavailable("malformed")
+    if not alias_found:
+        raise CompatibilityUnavailable("capability")
     for option, value in options.items():
         if option not in declarations:
             raise CompatibilityUnavailable("capability")

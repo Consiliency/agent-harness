@@ -133,6 +133,42 @@ def test_owned_codex_exec_requires_its_selected_surface(tmp_path, monkeypatch, e
         assert profile.compatibility_check is None
 
 
+@pytest.mark.parametrize("names", [
+    "--allowedTools, --allowed-tools",
+    "--allowed-tools, --allowedTools",
+])
+def test_claude_accepts_comma_separated_long_aliases(names):
+    help_text = compatibility.observed_help(0, f"""  -p, --print
+  {names} <tools...>
+  --disallowedTools, --disallowed-tools <tools...>
+""")
+    argv = ["claude", "-p", "--allowedTools", "Read", "--disallowedTools", "Edit"]
+    compatibility.require_claude(help_text, argv)
+    missing = compatibility.observed_help(0, help_text.text.replace("--allowedTools", "--allowedToolsExtra"))
+    with pytest.raises(compatibility.CompatibilityUnavailable, match="capability"):
+        compatibility.require_claude(missing, argv)
+
+
+@pytest.mark.parametrize("separator", [" ", "\n          "])
+def test_codex_wrapped_reference_does_not_change_declared_alias(separator):
+    extra = "\n      --check-keys\n          Fail on unknown keys from" + separator + "--config or the config file"
+    help_text = compatibility.observed_help(0, EXEC_HELP_0_167_0 + extra)
+    features = compatibility.observed_help(0, FEATURES_0_167_0)
+    compatibility.require_owned_codex(help_text, features, ["codex", "exec", "-c", "a=b"])
+
+
+@pytest.mark.parametrize("before", [True, False])
+def test_wrapped_reference_cannot_override_format_choices(before):
+    reference = "  --other\n          See\n          --output-format for details\n"
+    declaration = "  --output-format <format> (choices: text, stream-json)\n"
+    help_text = reference + declaration if before else declaration + reference
+    argv = ["claude", "--output-format", "stream-json"]
+    compatibility.require_claude(compatibility.observed_help(0, help_text), argv)
+    changed = help_text.replace("text, stream-json", "text").replace("for details", "(choices: stream-json)")
+    with pytest.raises(compatibility.CompatibilityUnavailable, match="transport"):
+        compatibility.require_claude(compatibility.observed_help(0, changed), argv)
+
+
 def test_owned_codex_requires_selected_config_alias():
     help_text = compatibility.observed_help(0, EXEC_HELP_0_167_0.replace("-c, --config", "    --config"))
     features = compatibility.observed_help(0, FEATURES_0_167_0)
@@ -168,20 +204,29 @@ def test_selected_claude_print_alias_must_be_declared():
         compatibility.require_claude(help_text, ["claude", "-p"])
 
 
-def test_window_keeps_its_single_codex_seat_start(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("vendor", "window", "args"), [
+    ("codex", "gemini", ["exec", "--sandbox", "read-only"]),
+    ("gemini", "codex", ["--input-format", "stream-json", "--output-format", "stream-json"]),
+])
+def test_window_keeps_its_single_seat_start(tmp_path, monkeypatch, vendor, window, args):
     from phase_loop_runtime import seat_window_supply as supply
 
-    executable = tmp_path / "codex"
+    executable = tmp_path / ("agy" if vendor == "gemini" else "codex")
     executable.write_bytes(b"fixture")
-    monkeypatch.setattr(panel, "_seat_provider_source", lambda *a: ("codex", str(executable)))
-    monkeypatch.setattr(panel, "seat_profile", lambda **kw: contextlib.nullcontext(
-        (str(executable), panel.SeatProfile(env={}))))
-    argv = ["codex", "exec", "--sandbox", "read-only"]
-    ledger = supply.WindowLedger(tmp_path / "ledger.jsonl", supply.required_envelope("gemini"))
-    with supply.ledger_scope(ledger), supply.item_scope("codex_seat"):
+    monkeypatch.setattr(panel, "_seat_provider_source", lambda *a: (vendor, str(executable)))
+
+    def seat_profile(**kwargs):
+        assert kwargs.get("agy_stream_argv") is None
+        return contextlib.nullcontext((str(executable), panel.SeatProfile(env={})))
+
+    monkeypatch.setattr(panel, "seat_profile", seat_profile)
+    argv = [executable.name, *args]
+    ledger = supply.WindowLedger(tmp_path / "ledger.jsonl", supply.required_envelope(window))
+    item = f"{vendor}_seat"
+    with supply.ledger_scope(ledger), supply.item_scope(item):
         with supply.provider_start(argv), panel._seat_command_profile(argv, env={}, cwd=tmp_path) as (_, profile):
             assert profile.compatibility_check is None
-    assert ledger.counts()["codex_seat"] == 1
+    assert ledger.counts()[item] == 1
 
 
 def test_codex_surface_reuses_jailed_contract():
@@ -379,6 +424,41 @@ def test_updated_codex_discovers_fresh_surface_and_reuses_boundary(tmp_path, mon
     assert observed[0][1] is not observed[1][1]
     with pytest.raises(QualificationError):
         seat_isolation_pass.require_launch_binding((old_record, old_binding), lambda: new_binding)
+
+
+def test_jailed_gemini_coseat_preserves_window_start_with_cold_help(tmp_path, monkeypatch):
+    from phase_loop_runtime import agy_qualification, gemini_heartbeat, seat_jail, seat_window_supply as supply
+
+    monkeypatch.setattr(agy_qualification, "_HELP_MEMO", {})
+    ledger = supply.WindowLedger(tmp_path / "ledger.jsonl", supply.required_envelope("codex"))
+    provider = tmp_path / "agy"
+    provider.write_bytes(b"fixture")
+    image = gemini_heartbeat.VerifiedImage.from_bytes(provider.read_bytes())
+    jail = seat_jail.SeatJail(
+        leg="gemini", process_owner=(), path_map={}, env={}, pass_fds=(),
+        seccomp_fd=-1, profile_id="", profile_digest="", filter_digest="",
+        provider_path=str(provider),
+    )
+    seat = panel._JailedGeminiSeat(
+        jail, jail, 1, b"", tmp_path, tmp_path, image_sha256=image.sha256,
+        compatibility_image=image, compatibility_env={"HOME": str(tmp_path)}, private_proxy_token=b"fixture",
+    )
+
+    def launch(command, **kwargs):
+        assert "--help" not in command
+        assert image.fd is None
+        supply.provider_start(command)
+        return panel._LegRun(1, "", "")
+
+    monkeypatch.setattr(panel, "_run_leg_with_liveness", launch)
+    monkeypatch.setattr(panel, "_cleanup_jailed_seat", lambda *args, **kwargs: None)
+    with contextlib.closing(image), supply.ledger_scope(ledger), supply.item_scope("gemini_seat"):
+        with panel._agy_jail_budget(10):
+            assert panel._AGY_JAIL_BUDGET.get()[1] is False
+        panel._exec_jailed_gemini_leg(
+            seat, deadline_s=10, model="fixture", prompt="fixture", broker_evidence=None,
+        )
+    assert ledger.counts()["gemini_seat"] == 1
 
 
 def test_jailed_gemini_uses_admitted_help_and_remeasures_replacement(tmp_path, monkeypatch):
