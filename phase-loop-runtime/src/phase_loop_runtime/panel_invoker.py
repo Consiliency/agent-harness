@@ -160,7 +160,6 @@ from . import seat_uid as _seat_uid
 from . import seat_preflight as _seat_preflight
 from . import seat_route as _seat_route
 from . import seat_profiles as _seat_profiles
-from .seat_provider_compatibility import CompatibilityTimedOut
 from .seat_window_supply import WindowRefused as _WindowRefused
 from . import claude_seat_transport as _claude_seat_transport
 from . import seat_route_contract as _seat_route_contract
@@ -18048,6 +18047,8 @@ def _run_claude_print_session(
     ``mode`` is accepted for parity with the TUI session; completion is judged by the
     caller's classifier on the returned text.
     """
+    from .seat_provider_compatibility import CompatibilityTimedOut
+
     del mode
     if backstop_s is None:
         backstop_s = max(1, int(timeout_s), _MAX_LEG_TIMEOUT_S)
@@ -23455,6 +23456,8 @@ def _exec_jailed_gemini_leg(
     review working, and a subagent or any event P3 did not record ends the leg typed. Every
     byte the parent keeps is scanned for the access token first. The seat directories are
     torn down in H before H exits."""
+    from .seat_provider_compatibility import CompatibilityTimedOut
+
     proc = None
     window_started = False
     try:
@@ -25425,6 +25428,8 @@ def _exec_leg(
     renders through ``render_seat_invocation`` (incl. the agy leg, where effort is
     baked into the model string). ``env is None`` keeps ``_subscription_env()``.
     """
+    from .seat_provider_compatibility import CompatibilityTimedOut
+
     if quiescence_latch is not None:
         quiescence_latch.raise_if_set()
     brokered = broker_prompt is not None
