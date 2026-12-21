@@ -1257,8 +1257,10 @@ def test_other_routes_respect_their_required_launch_capabilities(fixture_cli, tm
         from .brokered_codex_control import use_unregistered_codex_broker
         use_unregistered_codex_broker(monkeypatch)
         cli = fixture_cli.path.with_name("codex")
+        from test_seat_codex_cli_shape import CODEX_DISCOVERY_SCRIPT
         cli.write_text(
             "#!/usr/bin/python3\nimport sys\nfrom pathlib import Path\n"
+            f"{CODEX_DISCOVERY_SCRIPT}"
             "if 'exec' not in sys.argv: raise SystemExit(0)\n"
             "sys.stdin.read()\n"
             "Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text('No blocking findings.\\nAGREE')\n"

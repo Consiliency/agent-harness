@@ -478,8 +478,10 @@ def test_public_board_real_broker_and_fixture_cli(tmp_path, monkeypatch, empty, 
     monkeypatch.setattr(sandbox_egress, "isolated_network", owned_network)
     script = tmp_path / "codex"
     count = tmp_path / "attempts"
+    from test_seat_codex_cli_shape import CODEX_DISCOVERY_SCRIPT
     script.write_text(
         "#!/usr/bin/python3\nimport sys,time\nfrom pathlib import Path\n"
+        f"{CODEX_DISCOVERY_SCRIPT}"
         "if 'exec' not in sys.argv: raise SystemExit(0)\n"
         "caps = next(line.split()[1] for line in Path('/proc/self/status').read_text().splitlines() if line.startswith('CapBnd:'))\n"
         "assert int(caps, 16) == 0, 'provider capability policy differs from the common owner'\n"
@@ -1168,8 +1170,10 @@ def test_bounded_broker_expiry_returns_leg_after_successful_cleanup(tmp_path, mo
         monotonic=expired_clock,
         monotonic_ns=time.monotonic_ns,
     ))
+    from test_seat_codex_cli_shape import CODEX_DISCOVERY_SCRIPT
     script.write_text(
         "#!/usr/bin/python3\nimport os,sys,time\nfrom pathlib import Path\n"
+        f"{CODEX_DISCOVERY_SCRIPT}"
         "if 'exec' not in sys.argv: raise SystemExit(0)\n"
         f"Path({str(marker)!r}).write_text(os.readlink('/proc/self/ns/pid')+' '+str(os.getpid()))\n"
         "sys.stdin.read()\ntime.sleep(60)\n"

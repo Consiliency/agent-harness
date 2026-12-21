@@ -1009,6 +1009,8 @@ SDK_PROOF_FILES: tuple[str, ...] = (
     # Compatibility requirements and the typed gate can refuse the SDK CLI before launch.
     f"{RUNTIME_DIR}/seat_provider_compatibility.py",
     f"{RUNTIME_DIR}/seat_preflight.py",
+    # The active qualification ledger determines whether a help probe is permitted.
+    f"{RUNTIME_DIR}/seat_window_supply.py",
     f"{RUNTIME_DIR}/seat_qualification_key.py",
     f"{RUNTIME_DIR}/seat_route.py",
     f"{RUNTIME_DIR}/seat_route_contract.py",

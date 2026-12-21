@@ -146,10 +146,12 @@ def test_heartbeat_profile_uses_private_access_copy(operator_home, tmp_path):
 
 def test_codex_caller_redacts_the_returned_and_retained_review(operator_home, tmp_path, monkeypatch):
     from phase_loop_runtime import sandbox_egress
+    from test_seat_codex_cli_shape import CODEX_DISCOVERY_SCRIPT
 
     executable = tmp_path / 'provider-entry'
-    executable.write_text('''#!/usr/bin/python3
+    executable.write_text(f'''#!/usr/bin/python3
 import json,os,pathlib,sys
+{CODEX_DISCOVERY_SCRIPT}
 if 'login' in sys.argv:
  print('Logged in');sys.exit(0)
 state=json.loads((pathlib.Path.home()/'.codex/auth.json').read_text())

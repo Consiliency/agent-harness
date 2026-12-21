@@ -187,6 +187,12 @@ def _without_line(text: str, needle: str) -> str:
     return "\n".join(kept) + "\n"
 
 
+CODEX_DISCOVERY_SCRIPT = (
+    f"if sys.argv[1:] == ['exec', '--help']: print({EXEC_HELP_0_167_0!r}); sys.exit(0)\n"
+    f"if sys.argv[1:] == ['features', 'list']: print({FEATURES_0_167_0!r}); sys.exit(0)\n"
+)
+
+
 def _declaration(long: str) -> str:
     pattern = re.compile(rf"(-[A-Za-z], )?{re.escape(long)}( <[^>]+>(\.\.\.)?)?")
     found = [line.strip() for line in EXEC_HELP_0_167_0.splitlines()

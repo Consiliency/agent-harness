@@ -534,6 +534,8 @@ def run_jailed(
                 **({"quiescence_latch": quiescence_latch} if quiescence_latch is not None else {}),
                 **({"review_monitor": review_monitor} if review_monitor is not None else {}),
             )
+        except pi.CompatibilityTimedOut:
+            raise
         except subprocess.TimeoutExpired:
             timed_out = True
         stream.finish()

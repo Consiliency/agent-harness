@@ -2487,6 +2487,17 @@ def test_two_reapers_collect_an_owner_record_once(monkeypatch, tmp_path):
     assert caps._reap_dead_seats(caps._LaunchClass.BOARD) == {"stale": 0, "unknown": 0}
 
 
+def test_spawn_hook_preserves_compatibility_refusal(memory_host):
+    from phase_loop_runtime.seat_provider_compatibility import CompatibilityUnavailable
+
+    def refuse():
+        raise CompatibilityUnavailable("subject_changed")
+
+    with pytest.raises(CompatibilityUnavailable, match="subject_changed") as error:
+        memory_host.launch("fixture", before_spawn=refuse)
+    assert caps.spawn_evidence_of(error.value) is not None
+
+
 def test_scoped_refusal_cleans_exact_record_and_dropins(namespace_manager):
     with pytest.raises(seat_jail.SeatSandboxRefused):
         with caps._seat_scope("refused-seat"):

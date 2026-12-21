@@ -160,6 +160,7 @@ from . import seat_uid as _seat_uid
 from . import seat_preflight as _seat_preflight
 from . import seat_route as _seat_route
 from . import seat_profiles as _seat_profiles
+from .seat_provider_compatibility import CompatibilityTimedOut
 from .seat_window_supply import WindowRefused as _WindowRefused
 from . import claude_seat_transport as _claude_seat_transport
 from . import seat_route_contract as _seat_route_contract
@@ -6368,13 +6369,6 @@ def _exception_failure(exc: BaseException) -> object:
     """An exception as a leg failure. Its message is never PARSED into a detail: it is kept
     only when it EQUALS one of our fixed literals; otherwise it is an unknown failure whose
     text goes only to the private per-leg log (a full staging disk gets its own template)."""
-    from . import seat_provider_compatibility as compatibility
-
-    if (type(exc) in {compatibility.CompatibilityUnavailable, compatibility.CompatibilityTimedOut}
-            and exc.reason in compatibility.ACTIONS):
-        return _ProviderCompatibilityDetail(
-            f"provider_compatibility_{exc.reason} ({compatibility.ACTIONS[exc.reason]})",
-        )
     if type(exc) is _seat_jail.SeatSandboxRefused and exc.code in _HARNESS_DETAIL_CODES:
         # agent-harness#1132: a seat-jail refusal carries exactly one code of our own.
         return exc.code
@@ -6425,7 +6419,14 @@ _CODED_MESSAGE_TYPES: tuple[type, ...] = (
 def _typed_refusal_code(exc: BaseException) -> str | None:
     """The one harness code an exception of ours carries, by EXACT type, or ``None``. A code
     is a typed attribute, or an argument that EQUALS one of our literals; no text is parsed."""
+    from . import seat_provider_compatibility as compatibility
+
     kind = type(exc)
+    if (kind in {compatibility.CompatibilityUnavailable, compatibility.CompatibilityTimedOut}
+            and type(exc.reason) is str and exc.reason in compatibility.ACTIONS):
+        return _ProviderCompatibilityDetail(
+            f"provider_compatibility_{exc.reason} ({compatibility.ACTIONS[exc.reason]})",
+        )
     if kind is _seat_jail.SeatSandboxRefused:
         code = exc.code
     elif kind is BrokerTransportControlCharacterError:
@@ -8403,6 +8404,11 @@ def _refresh_gemini_credential(home, image):
 
 
 def _claude_discovery_route(argv) -> bool:
+    from . import seat_window_supply
+
+    # A qualification window has no dispatch allowance for a Claude help probe.
+    if seat_window_supply.active_ledger() is not None:
+        return False
     return any(arg.partition("=")[0] in {"--tools", "--input-format", "--output-format"}
                for arg in argv)
 
@@ -9882,8 +9888,8 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
             discover_cli = False
             if harness == "claude" and _claude_discovery_route(command):
                 discover_cli = True
-            elif harness == "codex" and (dependency is not None or standalone_runtime is not None):
-                discover_cli = "exec" in command and "--json" in command
+            elif harness == "codex":
+                discover_cli = "exec" in command
             elif (harness == "gemini" and not _measuring_qualification_candidate()
                   and "--input-format" in command
                   and list(command[command.index("--input-format") + 1:][:1]) == ["stream-json"]):
@@ -18074,6 +18080,8 @@ def _run_claude_print_session(
             quiescence_latch=session_latch,
             **({"review_monitor": review_monitor} if review_monitor is not None else {}),
         )
+    except CompatibilityTimedOut:
+        raise
     except subprocess.TimeoutExpired:
         return 124, "", _HarnessCode(f"timeout after {backstop_s}s"), ""
     finally:
@@ -23562,11 +23570,9 @@ def _exec_jailed_gemini_leg(
             native_run=broker_evidence,
             **({"review_monitor": review_monitor} if review_monitor is not None else {}),
         )
+    except CompatibilityTimedOut:
+        raise
     except subprocess.TimeoutExpired as exc:
-        from .seat_provider_compatibility import CompatibilityTimedOut
-
-        if isinstance(exc, CompatibilityTimedOut):
-            raise
         if broker_evidence is not None and isinstance(exc.stdout, str):
             _retain_agy_stream_progress(broker_evidence, exc.stdout, protocol, tooled=True)
         proc = None
@@ -25606,6 +25612,8 @@ def _exec_leg(
                     **({"review_monitor": review_monitor} if review_monitor is not None else {}),
                     **({"research_seat": research_seat} if research_seat is not None else {}),
                 )
+            except CompatibilityTimedOut:
+                raise
             except subprocess.TimeoutExpired:
                 return 124, "", _HarnessCode(f"timeout after {deadline_s}s")
             if quiescence_latch is not None:
@@ -25867,6 +25875,8 @@ def _exec_leg(
                         input_text=None, quiescence_latch=quiescence_latch,
                         child_scratch=leg_scratch,
                     )
+            except CompatibilityTimedOut:
+                raise
             except subprocess.TimeoutExpired as exc:
                 if quiescence_latch is not None:
                     quiescence_latch.raise_if_set()

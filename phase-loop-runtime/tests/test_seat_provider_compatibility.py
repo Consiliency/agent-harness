@@ -1,3 +1,4 @@
+import contextlib
 import subprocess
 import sys
 import threading
@@ -65,6 +66,69 @@ def test_claude_stream_and_resume_requirements_follow_selected_cli():
         compatibility.require_claude(help_text, ["claude", "-p", "--input-format", "other"])
 
 
+@pytest.mark.parametrize("description", [
+    "(text, json)\nExamples:\n  claude -p --input-format stream-json",
+    "(text, json)  See --input-format stream-json",
+    "(text, json)\n          This option does not support stream-json",
+    "Output format text. Example (stream-json)",
+    "Usage example, stream-json",
+])
+def test_unrelated_framing_cannot_satisfy_output_format(description):
+    help_text = compatibility.observed_help(0, "  --output-format <format> " + description)
+    with pytest.raises(compatibility.CompatibilityUnavailable, match="transport"):
+        compatibility.require_claude(help_text, ["claude", "--output-format", "stream-json"])
+
+
+def test_wrapped_and_inline_format_choices():
+    observation = compatibility.observed_help(0, """  --input-format <format> (choices:
+                                     "text", "stream-json")
+  --output-format   Output format for print mode (text, json, stream-json) (default text)
+""")
+    compatibility.require_agy(observation, ["agy"])
+
+
+@pytest.mark.parametrize("reason", ["timed_out", "capability", "subject_changed"])
+def test_wrapped_compatibility_refusal_keeps_its_action(reason):
+    from phase_loop_runtime.advisor_board.backing import CredentiallessAdapterFailure
+
+    wrapped = CredentiallessAdapterFailure("untrusted diagnostic")
+    wrapped.__cause__ = (compatibility.CompatibilityTimedOut(15) if reason == "timed_out"
+                         else compatibility.CompatibilityUnavailable(reason))
+    assert panel._finalize_leg_detail(panel._exception_failure(wrapped)) == (
+        f"provider_compatibility_{reason} ({compatibility.ACTIONS[reason]})"
+    )
+
+
+@pytest.mark.parametrize("extra", [[], ["--json"]])
+def test_owned_codex_exec_requires_its_selected_surface(tmp_path, monkeypatch, extra):
+    executable = tmp_path / "codex"
+    executable.write_bytes(b"fixture")
+    monkeypatch.setattr(panel, "_seat_provider_source", lambda *a: ("codex", str(executable)))
+    monkeypatch.setattr(panel, "seat_profile", lambda **kw: contextlib.nullcontext(
+        (str(executable), panel.SeatProfile(env={}))))
+    observed = []
+
+    def observe(subject, env, commands, **kwargs):
+        observed.append((subject, commands))
+        return (compatibility.observed_help(0, EXEC_HELP_0_167_0.replace("--json", "--gone")),
+                compatibility.observed_help(0, FEATURES_0_167_0))
+
+    monkeypatch.setattr(panel, "_observe_provider_cli", observe)
+    argv = ["codex", "exec", "--sandbox", "read-only", *extra]
+    with panel._seat_command_profile(argv, env={}, cwd=tmp_path) as (_, profile):
+        assert profile.compatibility_check is not None
+        if extra:
+            with pytest.raises(compatibility.CompatibilityUnavailable, match="capability"):
+                profile.compatibility_check(deadline_at=None, cancel=None)
+        else:
+            profile.compatibility_check(deadline_at=None, cancel=None)()
+    assert observed == [(str(executable), compatibility.CODEX_COMMANDS)]
+    with panel._seat_command_profile(
+        argv, env={}, cwd=tmp_path, role=panel.SeatLaunchRole.PROVIDER_ADMIN,
+    ) as (_, profile):
+        assert profile.compatibility_check is None
+
+
 def test_codex_surface_reuses_jailed_contract():
     exec_help = compatibility.observed_help(0, EXEC_HELP_0_167_0)
     features = compatibility.observed_help(0, FEATURES_0_167_0)
@@ -74,16 +138,17 @@ def test_codex_surface_reuses_jailed_contract():
         compatibility.require_codex(without_json, features)
 
 
-@pytest.mark.parametrize("outcome", ["ready", "malformed", "timed_out", "cancelled"])
+@pytest.mark.parametrize("outcome", ["ready", "malformed", "timed_out", "closed_pipes", "cancelled"])
 def test_bounded_capture_of_fake_executable(outcome):
     cancel = threading.Event()
-    deadline = time.monotonic() + (0.15 if outcome == "timed_out" else 5)
+    deadline = time.monotonic() + (0.15 if outcome in {"timed_out", "closed_pipes"} else 5)
     discovery = compatibility.Discovery(deadline_at=deadline, cancel=cancel)
     discovery.output_limit = 256
     code = {
         "ready": "import sys; print('stdout'); print('stderr', file=sys.stderr)",
         "malformed": "print('X' * 257)",
         "timed_out": "import time; time.sleep(30)",
+        "closed_pipes": "import os, time; os.close(1); os.close(2); time.sleep(2)",
         "cancelled": "import time; time.sleep(30)",
     }[outcome]
     with subprocess.Popen(
@@ -96,6 +161,10 @@ def test_bounded_capture_of_fake_executable(outcome):
         try:
             if outcome == "ready":
                 assert discovery.capture(process) == (b"stdout\n", b"stderr\n")
+            elif outcome == "closed_pipes":
+                with pytest.raises(compatibility.CompatibilityTimedOut):
+                    discovery.capture(process)
+                assert process.poll() is None
             else:
                 with pytest.raises(compatibility.CompatibilityUnavailable, match=outcome):
                     discovery.capture(process)
@@ -105,6 +174,40 @@ def test_bounded_capture_of_fake_executable(outcome):
                 timer.join()
             panel._terminate_process_group(process)
         assert process.poll() is not None
+
+
+def test_compatibility_timeout_preserves_subprocess_fields():
+    with pytest.raises(subprocess.TimeoutExpired) as error:
+        compatibility.Discovery(timeout_s=0).remaining()
+    assert error.value.cmd == "provider compatibility check"
+    assert error.value.timeout == 0
+    assert error.value.output is error.value.stdout is error.value.stderr is None
+
+
+@pytest.mark.parametrize("vendor", ["claude", "codex", "gemini"])
+def test_discovery_and_review_timeouts_stay_distinct(tmp_path, monkeypatch, vendor):
+    def launch(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(panel, "_run_leg_with_liveness", launch)
+    monkeypatch.setattr(panel, "_leg_auth_ok", lambda *a, **kw: (True, ""))
+    monkeypatch.setattr(panel, "_probe_codex_command_sandbox", lambda *a, **kw: None)
+
+    def run():
+        if vendor != "claude":
+            return panel._exec_leg(vendor, tmp_path, tmp_path, deadline_s=60)
+        return panel._run_claude_print_session(
+            ["claude", "-p"], "", env={}, cwd=tmp_path, timeout_s=60, backstop_s=60,
+        )[:3]
+
+    failure = compatibility.CompatibilityTimedOut(15)
+    with pytest.raises(compatibility.CompatibilityTimedOut) as error:
+        run()
+    assert panel._exception_failure(error.value) == (
+        "provider_compatibility_timed_out (retry the provider compatibility check)"
+    )
+    failure = subprocess.TimeoutExpired(vendor, 60)
+    assert run() == (124, "", "timeout after 60s")
 
 
 def test_held_subject_rejects_replacement(tmp_path):
@@ -250,7 +353,7 @@ def test_jailed_gemini_uses_admitted_help_and_remeasures_replacement(tmp_path, m
     assert launched == [str(tmp_path / "original"), str(tmp_path / "future")]
 
 
-@pytest.mark.parametrize("outcome", ["ready", "replacement", "timeout", "cancel"])
+@pytest.mark.parametrize("outcome", ["ready", "window", "replacement", "timeout", "cancel"])
 def test_registered_claude_keeps_qualified_mount_and_preflight(tmp_path, monkeypatch, outcome):
     from phase_loop_runtime import seat_jail, seat_resource_caps
 
@@ -307,6 +410,14 @@ def test_registered_claude_keeps_qualified_mount_and_preflight(tmp_path, monkeyp
             provider.write_bytes(b"42.13.9-future")
             launch()
             assert calls == ["help", "review", "help", "review"]
+        elif outcome == "window":
+            from phase_loop_runtime import seat_window_supply as supply
+
+            ledger = supply.WindowLedger(tmp_path / "ledger.jsonl", supply.required_envelope("codex"))
+            with supply.ledger_scope(ledger), supply.item_scope("claude_seat"):
+                launch()
+            assert ledger.counts()["claude_seat"] == 1
+            assert calls == ["review"]
         elif outcome == "replacement":
             with pytest.raises(compatibility.CompatibilityUnavailable, match="subject_changed"):
                 launch()

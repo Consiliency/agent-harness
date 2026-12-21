@@ -97,6 +97,16 @@ def drive(monkeypatch, script, *, rc=0, stderr="", chunk=None, evidence=None,
 # §4a item 4: the argv.
 # --------------------------------------------------------------------------------------
 
+def test_jailed_print_propagates_discovery_timeout(monkeypatch):
+    from phase_loop_runtime.seat_provider_compatibility import CompatibilityTimedOut
+
+    def timeout(session):
+        raise CompatibilityTimedOut(15)
+
+    with pytest.raises(CompatibilityTimedOut):
+        drive(monkeypatch, timeout)
+
+
 def test_the_argv_is_the_jailed_tui_command_plus_the_declared_delta(monkeypatch):
     _s, _t, _c, _e, seen = drive(monkeypatch, lambda s: _lines(_init(s), _result(s)))
     command = seen["command"]

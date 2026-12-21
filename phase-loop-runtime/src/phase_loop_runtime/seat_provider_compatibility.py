@@ -22,8 +22,9 @@ class CompatibilityUnavailable(OSError):
 
 
 class CompatibilityTimedOut(CompatibilityUnavailable, subprocess.TimeoutExpired):
-    def __init__(self):
+    def __init__(self, timeout_s):
         CompatibilityUnavailable.__init__(self, "timed_out")
+        subprocess.TimeoutExpired.__init__(self, "provider compatibility check", timeout_s)
 
     def __str__(self):
         return self.reason
@@ -44,8 +45,10 @@ class Discovery:
     output_limit = 256 * 1024
 
     def __init__(self, *, deadline_at=None, cancel=None, timeout_s=15):
-        limit = time.monotonic() + timeout_s
+        started = time.monotonic()
+        limit = started + timeout_s
         self.deadline_at = limit if deadline_at is None else min(limit, deadline_at)
+        self.timeout_s = max(0, self.deadline_at - started)
         self.cancel = cancel
 
     def remaining(self) -> float:
@@ -53,7 +56,7 @@ class Discovery:
             raise CompatibilityUnavailable("cancelled")
         left = self.deadline_at - time.monotonic()
         if left <= 0:
-            raise CompatibilityTimedOut()
+            raise CompatibilityTimedOut(self.timeout_s)
         return left
 
     def capture(self, process: "subprocess.Popen[bytes]") -> tuple[bytes, bytes]:
@@ -72,8 +75,9 @@ class Discovery:
                     if len(stdout) + len(stderr) > self.output_limit:
                         raise CompatibilityUnavailable("malformed")
         while process.poll() is None:
+            wait_s = min(0.1, self.remaining())
             try:
-                process.wait(timeout=min(0.1, self.remaining()))
+                process.wait(timeout=wait_s)
             except subprocess.TimeoutExpired:
                 continue
         self.remaining()
@@ -103,18 +107,39 @@ def require_stream_options(observation: Observation, options: dict[str, str | No
     declarations: dict[str, list[str]] = {}
     current: list[str] = []
     for line in observation.text.splitlines():
-        if re.match(r"^\s+(?:-[A-Za-z],?\s+)?--[\w-]+", line):
-            option = re.search(r"--[\w-]+", line).group()
-            current = declarations.setdefault(option, [])
-        current.append(line)
+        match = re.match(r"^\s+(?:-[A-Za-z],?\s+)?(--[\w-]+)", line)
+        if match:
+            current = declarations.setdefault(match[1], [])
+            current.append(line[match.end():].strip())
+        elif line and not line[0].isspace():
+            current = []
+        elif current:
+            current.append(line.strip())
     if not declarations:
         raise CompatibilityUnavailable("malformed")
     for option, value in options.items():
         if option not in declarations:
             raise CompatibilityUnavailable("capability")
-        if value is not None and not re.search(
-            rf"(?<![\w-]){re.escape(value)}(?![\w-])", "\n".join(declarations[option]),
-        ):
+        if value is None:
+            continue
+        block = " ".join(declarations[option])
+        # Claude wraps choices, Codex labels possible values, and agy lists formats inline.
+        choices = re.search(r"\(choices:\s*([^)]*)\)|\[possible values:\s*([^\]]*)\]", block)
+        if choices:
+            values = choices[1] or choices[2] or ""
+        else:
+            declaration = re.sub(r"^<[^>]+>\s*", "", declarations[option][0])
+            inline = re.match(
+                r"(?:(?:Input|Output) format(?: for print mode)?\s*)?"
+                r"\(([\w-]+(?:\s*[,|]\s*[\w-]+)*)\)", declaration,
+            )
+            if inline:
+                values = inline[1]
+            elif re.fullmatch(r"[\w-]+(?:\s*[,|]\s*[\w-]+)*", declaration):
+                values = declaration
+            else:
+                raise CompatibilityUnavailable("transport")
+        if value not in {item.strip(' "') for item in re.split(r"[,|]", values)}:
             raise CompatibilityUnavailable("transport")
 
 
@@ -171,7 +196,8 @@ def require_owned_codex(exec_help: Observation, features: Observation, argv) -> 
     from .seat_codex_cli_shape import _features
 
     flags = ("--disable", "--ignore-user-config", "--ignore-rules", "--ephemeral", "--json",
-             "--cd", "--skip-git-repo-check", "--sandbox", "--model", "--output-last-message")
+             "--cd", "--skip-git-repo-check", "--sandbox", "--model", "--output-last-message",
+             "--output-schema")
     required = {flag: None for flag in flags if flag in argv}
     if "-c" in argv or "--config" in argv:
         required["--config"] = None
