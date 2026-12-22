@@ -54,8 +54,8 @@ class PhaseLoopLauncherTest(unittest.TestCase):
         self.assertEqual(selection.effort, "max")
         execute_selection = resolve_profile_for_executor(action="execute", executor="claude")
         # design-model-tier-taxonomy.md (operator-ratified): implementation → regular
-        # (sonnet-5-5 at medium since the 0.7.27 implementer roster).
-        self.assertEqual(execute_selection.model, "claude-sonnet-5-5")
+        # (Sonnet 5.6 at medium).
+        self.assertEqual(execute_selection.model, "claude-sonnet-5-6")
         self.assertEqual(execute_selection.effort, "medium")
         self.assertEqual(selection.source, "claude_default")
 

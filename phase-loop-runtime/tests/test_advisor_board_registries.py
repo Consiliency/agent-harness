@@ -182,7 +182,6 @@ class PopulatedRegistryTests(unittest.TestCase):
 
     def test_claude_sonnet_5_5_is_an_explicit_claude_seat_not_a_default(self) -> None:
         # A board config may seat claude-sonnet-5-5; no board default or preset names it.
-        # Since the 0.7.27 implementer roster it IS the Claude regular (implementer) tier.
         from phase_loop_runtime import capability_registry
         from phase_loop_runtime.advisor_board import DEFAULT_MODEL_REGISTRY
         from phase_loop_runtime.advisor_board.backing import HARDEN_SUPPORTED_SUBSCRIPTION_ROUTES
@@ -199,7 +198,10 @@ class PopulatedRegistryTests(unittest.TestCase):
         self.assertEqual(DEFAULT_LEG_MODELS["claude"], "claude-opus-5-6")
         self.assertEqual(HARDEN_SUPPORTED_SUBSCRIPTION_ROUTES["claude"], "claude-opus-5-6")
         self.assertNotIn("claude-sonnet-5-5", {s.model for board in PRESETS.values() for s in board.seats})
-        self.assertEqual(capability_registry.CLAUDE_REGULAR_MODEL, "claude-sonnet-5-5")
+        self.assertEqual(capability_registry.CLAUDE_REGULAR_MODEL, "claude-sonnet-5-6")
+        self.assertEqual(DEFAULT_MODEL_REGISTRY.get("claude-sonnet-5-6").default_lane, "claude")
+        self.assertNotIn("claude-sonnet-5-6", DEFAULT_REVIEW_SEAT_ALIASES)
+        self.assertNotIn("claude-sonnet-5-6", {s.model for board in PRESETS.values() for s in board.seats})
         self.assertNotIn(
             "claude-sonnet-5-5",
             {

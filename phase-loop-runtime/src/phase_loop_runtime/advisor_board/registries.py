@@ -258,6 +258,7 @@ _MODEL_DEFS: tuple[tuple[str, str, str], ...] = (
     ("gpt-6-sol", "codex", "max"),  # explicit seat (codex's own default model); not a board default
     ("gpt-6.1-sol", "codex", "max"),  # explicit seat (prior codex implementer default); not a board default
     ("claude-sonnet-5", "claude", "max"),
+    ("claude-sonnet-5-6", "claude", "max"),  # implementation and repair
     ("claude-sonnet-5-5", "claude", "max"),  # explicit seat, selected by board config; not a board default
     ("claude-opus-4-8", "claude", "max"),
     ("claude-opus-5-6", "claude", "max"),  # panel/board default Claude seat

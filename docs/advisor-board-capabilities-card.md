@@ -89,7 +89,7 @@ actionable message, before any subprocess is spawned. Source of truth:
 ### Models
 
 Claude uses Opus 5.6 (`claude-opus-5-6`) for roadmap, planning and review.
-Routine implementation and repair use Sonnet 5.5 (`claude-sonnet-5-5`).
+Routine implementation and repair use Sonnet 5.6 (`claude-sonnet-5-6`) at medium effort.
 An existing governed escalation to the planner class uses Opus 5.6.
 
 **Supervising Opus 5.6.** Opus 5.6 can invent details or recommend work beyond the brief. When delegating or supervising, verify critical claims against the source, a reproducible test, or primary evidence. Tie each requested change to an agreed requirement or a demonstrated defect. Keep optional improvements separate from blockers.
@@ -104,6 +104,7 @@ An existing governed escalation to the planner class uses Opus 5.6.
 | `gpt-6-sol`      | codex         | `codex`      | codex, opencode   | max            |
 | `gpt-6.1-sol`    | codex         | `codex`      | codex, opencode   | max            |
 | `claude-sonnet-5`| claude        | `claude`     | claude            | max            |
+| `claude-sonnet-5-6`| claude      | `claude`     | claude            | max            |
 | `claude-sonnet-5-5`| claude      | `claude`     | claude            | max            |
 | `claude-opus-4-8`| claude        | `claude`     | claude            | max            |
 | `claude-opus-5`  | claude        | `claude`     | claude            | max            |
@@ -130,7 +131,7 @@ An existing governed escalation to the planner class uses Opus 5.6.
 
 `gpt-6.1-sol` is likewise an explicit seat, not a default: it answers to the `sol` alias, so a governed policy requiring `sol` accepts a board that seats it. It is launch-tested on `codex` only; the `opencode` pair is registered by vendor family and is not launch-verified. No board default or preset names it; it was the codex regular tier (the codex implementer model) from the 0.7.27 implementer roster until `gpt-6.2-sol` replaced it. The production review entry points (`phase-loop advisor-board`, the governed review gate, run-train) compose `code-review` with `compose_review_board()` and do not read the user board file, so today a user `[[boards]]` entry cannot move their codex seat; the shipped default moves through the model roster (agent-harness#1171).
 
-`claude-sonnet-5-5` (Claude Sonnet 5.5) is likewise an explicit seat, not a default. It is registered only: it answers to the `fable` alias, the Anthropic seat, so a governed policy requiring `fable` accepts a board that seats it. It does not answer to `gemini`, so seating it where the gemini seat would sit does not satisfy a policy that requires `gemini`. It runs only on the `claude` lane. It is not a TUI-policy model (that is the `claude-fable-*` and `claude-opus-*` prefixes), so it is routed like `claude-sonnet-5`. No board default or preset names it. Since the 0.7.27 implementer roster it is the Claude regular tier, and therefore the implementer model; `claude-sonnet-5` stays an accepted explicit model. As with `gpt-6.1-sol`, there is no user-config route to it in the production review entry points yet (agent-harness#1171).
+`claude-sonnet-5-6` is the Claude implementer model. The previous `claude-sonnet-5-5` remains available explicitly and still answers to the `fable` review alias. Changing the implementer does not change which models satisfy that review policy.
 
 **Effort is model-first `{model, effort}`**, split out of the model name and mapped
 per harness by `render_seat_invocation`: `claude` → `--effort <level>`, `codex` →

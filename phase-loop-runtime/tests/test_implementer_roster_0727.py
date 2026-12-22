@@ -1,7 +1,7 @@
 """The 0.7.27 implementer roster (maintainer ruling 2026-10-14).
 
 Implementation (execute / repair, the ``implementer`` class) runs on
-``gemini-4-neon`` at high, ``gpt-6.2-sol`` at medium (Sol 6.1 until 2026-11-19), ``claude-sonnet-5-5`` at
+``gemini-4-neon`` at high, ``gpt-6.2-sol`` at medium (Sol 6.1 until 2026-11-19), ``claude-sonnet-5-6`` at
 medium and ``grok-4.7`` at high. The Gemini worker runs ``gemini-4-neon-high``.
 The roster must hold on BOTH resolution paths -- the executor defaults
 (``resolve_profile_for_executor``) and the runner's shipped model policy -- and must be
@@ -25,13 +25,13 @@ from phase_loop_runtime.prompts import build_prompt
 ROSTER = {  # model-id-source: test pins the 0.7.27 implementer roster under test
     "gemini": ("gemini-4-neon", "high"),
     "codex": ("gpt-6.2-sol", "medium"),
-    "claude": ("claude-sonnet-5-5", "medium"),
+    "claude": ("claude-sonnet-5-6", "medium"),
     "grok": ("grok-4.7", "high"),
 }
 ARGV = {  # model-id-source: test pins the rendered provider argv
     "gemini": ["--model", "gemini-4-neon-high"],
     "codex": ["--model", "gpt-6.2-sol", "-c", 'model_reasoning_effort="medium"'],
-    "claude": ["--model", "claude-sonnet-5-5", "--effort", "medium"],
+    "claude": ["--model", "claude-sonnet-5-6", "--effort", "medium"],
     "grok": ["-m", "grok-4.7", "--reasoning-effort", "high"],
 }
 ROADMAP = Path("/repo/specs/phase-plans-v1.md")
@@ -145,6 +145,7 @@ def test_shipped_policy_without_an_executor_keeps_its_effort():
     ("gemini", "gemini-3.8-flash", "medium", ["--model", "gemini-3.8-flash-medium"]),
     ("codex", "gpt-5.6-terra", "high", ["--model", "gpt-5.6-terra", "-c", 'model_reasoning_effort="high"']),
     ("claude", "claude-sonnet-5", "high", ["--model", "claude-sonnet-5", "--effort", "high"]),
+    ("claude", "claude-sonnet-5-5", "high", ["--model", "claude-sonnet-5-5", "--effort", "high"]),
 ])
 def test_explicit_operator_settings_still_win(executor, model, effort, run, monkeypatch):
     monkeypatch.setenv("PHASE_LOOP_CLAUDE_ROUTE", "agent_view")
@@ -157,7 +158,7 @@ def test_explicit_operator_settings_still_win(executor, model, effort, run, monk
 @pytest.mark.parametrize(("executor", "effort", "run"), [
     ("gemini", "medium", ["--model", "gemini-4-neon-medium"]),
     ("codex", "high", ["--model", "gpt-6.2-sol", "-c", 'model_reasoning_effort="high"']),
-    ("claude", "high", ["--model", "claude-sonnet-5-5", "--effort", "high"]),
+    ("claude", "high", ["--model", "claude-sonnet-5-6", "--effort", "high"]),
     ("grok", "medium", ["-m", "grok-4.7", "--reasoning-effort", "medium"]),
 ])
 @pytest.mark.parametrize("action", ["execute", "repair"])
@@ -417,7 +418,7 @@ def test_governed_repair_escalation_launch_argv_carries_escalated_high_effort_17
 # for the post-flip executor (claude -> medium on execute/repair), while still
 # honoring explicit operator/plan effort pins, explicit pi overrides, and None.
 @pytest.mark.parametrize("action", ["execute", "repair"])
-@pytest.mark.parametrize("model", ["claude-sonnet-5-5", " claude-sonnet-5-5 ", "anthropic/claude-sonnet-5-5"])
+@pytest.mark.parametrize("model", ["claude-sonnet-5-6", " claude-sonnet-5-6 ", "anthropic/claude-sonnet-5-6"])
 def test_pi_to_claude_flip_resolves_shipped_effort_from_post_flip_executor(action, model):
     policy = _shipped("pi", action, model=model)
     assert (policy.executor, policy.model, policy.effort) == ("claude", model.strip(), "medium")

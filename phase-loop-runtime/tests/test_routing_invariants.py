@@ -39,9 +39,9 @@ class RoutingInvariantsTest(unittest.TestCase):
     def test_empty_policy_resolution_unchanged(self):
         self.assertEqual(_resolve("plan", "codex"), ("gpt-6.3-astra", "high"))
         # design-model-tier-taxonomy.md (operator-ratified): claude implementation
-        # uses the regular tier (sonnet-5-5 at medium since the 0.7.27 roster); the
+        # uses the regular tier (Sonnet 5.6 at medium); the
         # executor-default path agrees.
-        self.assertEqual(_resolve("execute", "claude"), ("claude-sonnet-5-5", "medium"))
+        self.assertEqual(_resolve("execute", "claude"), ("claude-sonnet-5-6", "medium"))
 
     # 2 — the worker class never authors a final patch.
     def test_worker_never_authors_a_patch(self):

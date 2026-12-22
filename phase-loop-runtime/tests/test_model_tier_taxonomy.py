@@ -26,7 +26,7 @@ class TierMatrixTest(unittest.TestCase):
         expected = {
             ("ultra", "claude"): ("claude-opus-5-6", "max", False),
             ("heavy", "claude"): ("claude-opus-5-6", "xhigh", False),
-            ("regular", "claude"): ("claude-sonnet-5-5", "medium", False),
+            ("regular", "claude"): ("claude-sonnet-5-6", "medium", False),
             ("lite", "claude"): ("claude-haiku-4-5-20251001", "low", False),
             ("ultra", "codex"): ("gpt-6.3-astra", "max", False),
             ("heavy", "codex"): ("gpt-6.3-astra", "xhigh", False),
@@ -105,7 +105,7 @@ class RoleToTierTest(unittest.TestCase):
 
     def test_execute_target_is_regular_sonnet_on_claude(self):
         # resolve() encodes the taxonomy target end-state for implementation.
-        self.assertEqual(resolve("execute", "claude").model_id, "claude-sonnet-5-5")
+        self.assertEqual(resolve("execute", "claude").model_id, "claude-sonnet-5-6")
 
     def test_unknown_role_and_vendor_raise(self):
         with self.assertRaises(ValueError):
@@ -365,7 +365,7 @@ class ChannelRouteModelBindingTest(unittest.TestCase):
         self.assertNotIn("--effort", spec.command)
         # Provenance: selected_model and recorded effort fields are INTENDED tier settings,
         # explicitly stamped unbound (agent-harness#1710).
-        self.assertEqual(spec.selected_model, "claude-sonnet-5-5")
+        self.assertEqual(spec.selected_model, "claude-sonnet-5-6")
         self.assertEqual(spec.selected_effort, "medium")
         self.assertIn(_CHANNEL_SESSION_MODEL_UNBOUND_WARNING, spec.claude_route_warnings)
         self.assertTrue(_CHANNEL_SESSION_MODEL_UNBOUND_WARNING.startswith("session_model_unbound:"))
@@ -389,7 +389,7 @@ class ChannelRouteModelBindingTest(unittest.TestCase):
         base = LaunchResult(command=spec.command, returncode=0, executor="claude", claude_route_result={})
         result = _result_with_spec(base, spec)
         md = result.event_metadata()
-        self.assertEqual(md.get("selected_model"), "claude-sonnet-5-5")
+        self.assertEqual(md.get("selected_model"), "claude-sonnet-5-6")
         self.assertEqual(md.get("requested_effort"), "medium")
         self.assertEqual(md.get("policy_effort"), "medium")
         self.assertEqual(md.get("effective_effort"), "medium")
@@ -438,7 +438,7 @@ class ChannelRouteModelBindingTest(unittest.TestCase):
                     os.environ[k] = v
 
         # The persisted artifact records selected_model and selected_effort AND the route + unbound caveat.
-        self.assertEqual(launch_json.get("selected_model"), "claude-sonnet-5-5")
+        self.assertEqual(launch_json.get("selected_model"), "claude-sonnet-5-6")
         self.assertEqual(launch_json.get("selected_effort"), "medium")
         self.assertEqual(launch_json.get("claude_route"), "claude_channel")
         self.assertIn(_CHANNEL_SESSION_MODEL_UNBOUND_WARNING, launch_json.get("claude_route_warnings", []))

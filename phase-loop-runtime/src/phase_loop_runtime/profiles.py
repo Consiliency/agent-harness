@@ -138,11 +138,8 @@ EXECUTOR_MODEL_OVERRIDES = {
     },
 }
 
-# Implementation effort per executor -- the 0.7.27 implementer roster (maintainer,
-# 2026-10-14): Gemini 3.8 Flash high, Sol 6.1 medium, Sonnet 5.5 medium, Grok 4.7
-# high. ONE source for both resolution paths: the executor defaults below and the
-# runner's shipped model policy (shipped_model_policy_rule). An executor not listed
-# keeps the shipped policy's own implementation effort.
+# Executor defaults and shipped model policy share these implementation efforts.
+# Unlisted executors keep the shipped policy's own implementation effort.
 IMPLEMENTER_EFFORTS: dict[str, str] = {
     "gemini": "high",
     "codex": "medium",

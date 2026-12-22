@@ -8,7 +8,7 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 - Claude roadmap, planning and review now default to Opus 5.6
   (`claude-opus-5-6`), including the Anthropic review and president seats.
-  Routine implementation and repair stay on Sonnet 5.5. Existing `fable`
+  Routine implementation and repair use Sonnet 5.6 at medium effort. Existing `fable`
   policies and explicit model selections remain supported.
 
 - While offline Pi plan publication is pending, the `phase-loop` commands

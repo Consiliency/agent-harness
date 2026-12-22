@@ -126,7 +126,7 @@ Resolve tier names to model IDs via the Model tiers table in `SKILL.md`.
 
 The tiers in [Model tiers](../SKILL.md#model-tiers-edit-on-anthropic-releases) map to the runtime `model_class` axis: implementer = strong, worker = fast.
 The planner (heavy), reviewer (ultra) and `frontier` tier all use Opus 5.6
-(`claude-opus-5-6`). Routine implementation and repair stay on Sonnet 5.5.
+(`claude-opus-5-6`). Routine implementation and repair use Sonnet 5.6 at medium effort.
 Governed repairs can escalate to the planner class after repeated failures.
 This skill's retry ladder is `fast → strong → frontier`.
 The default `run_mode` is `autonomous` — no panel,

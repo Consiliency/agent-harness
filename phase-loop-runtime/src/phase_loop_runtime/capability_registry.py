@@ -25,9 +25,7 @@ DEFAULT_LANE_EXECUTOR = "pi"
 # Claude planning and review share Opus 5.6. The tiers retain their own effort policies.
 CLAUDE_ULTRA_MODEL = "claude-opus-5-6"  # model-id-source: Claude planning and review default
 CLAUDE_HEAVY_MODEL = CLAUDE_ULTRA_MODEL
-# Regular (implementer) retargeted to Sonnet 5.5 for the 0.7.27 implementer roster
-# (maintainer, 2026-10-14). `claude-sonnet-5` stays an accepted explicit model.
-CLAUDE_REGULAR_MODEL = "claude-sonnet-5-5"  # model-id-source: SSOT constant definition (regular tier)
+CLAUDE_REGULAR_MODEL = "claude-sonnet-5-6"  # model-id-source: Claude implementation and repair default
 CLAUDE_LITE_MODEL = "claude-haiku-4-5-20251001"  # model-id-source: SSOT constant definition (lite tier, dated snapshot)
 _CLAUDE_BASE_ALLOWED_TOOLS = ("Bash", "Read", "Edit", "MultiEdit", "Write", "Glob", "Grep", "LS")
 _CLAUDE_COLLABORATION_TOOLS = (
