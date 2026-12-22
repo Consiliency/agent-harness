@@ -126,7 +126,7 @@ Resolve tier names to model IDs via the Model tiers table in `SKILL.md`.
 
 The tiers in [Model tiers](../SKILL.md#model-tiers-edit-on-anthropic-releases) map to the runtime `model_class` axis: implementer = strong, worker = fast.
 (The planner class routes to the heavy model `claude-opus-5` — the same model as
-`frontier`. The reviewer class routes to the ULTRA model `claude-opus-5-5`, a
+`frontier`. The reviewer class routes to the ULTRA model `claude-opus-5-6`, a
 review-tier model above that execute table.) The shipped `model_policy` dispatches **implementation at the
 implementer class**. The runtime's `model_class`-escalation bookkeeping is
 runner-internal and is NOT applied to the launched model — see

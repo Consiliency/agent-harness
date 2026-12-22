@@ -10,7 +10,7 @@ title from message 1; a seat started with `--name` made none, so nothing overwri
 The label is built by the runtime from facts it already holds, so it works in a client repo with
 no cooperation from the driving agent: `<repo> · <mode> · [<topic> ·] <seat> · <UTC date time>`.
 The seat part is the board's seat key without its leading harness segment (the label already
-says it is a Claude seat), e.g. `claude-opus-5-5:high:correctness`, so two Claude seats that
+says it is a Claude seat), e.g. `claude-opus-5-6:high:correctness`, so two Claude seats that
 differ only in their lens get different names. It comes from runtime metadata, never from the
 review material.
 
@@ -72,8 +72,8 @@ def sanitize(text: object, limit: int = _MAX_PART) -> str:
 
 
 def _seat_part(seat: str | None) -> str:
-    """The seat key without its leading harness segment (`claude:claude-opus-5-5:high:x` ->
-    `claude-opus-5-5:high:x`). A key with nothing after the first colon, or none, is kept."""
+    """The seat key without its leading harness segment (`claude:claude-opus-5-6:high:x` ->
+    `claude-opus-5-6:high:x`). A key with nothing after the first colon, or none, is kept."""
     head, separator, rest = str(seat or "").partition(":")
     chosen = rest if separator and sanitize(rest, _MAX_SEAT) else head
     return sanitize(chosen, _MAX_SEAT)

@@ -88,6 +88,8 @@ actionable message, before any subprocess is spawned. Source of truth:
 
 ### Models
 
+**Supervising Opus 5.6.** Opus 5.6 can invent details or recommend work beyond the brief. When delegating or supervising, verify critical claims against the source, a reproducible test, or primary evidence. Tie each requested change to an agreed requirement or a demonstrated defect. Keep optional improvements separate from blockers.
+
 | Model            | Vendor family | Default lane | Runnable by       | Effort ceiling |
 | ---------------- | ------------- | ------------ | ----------------- | -------------- |
 | `gpt-6.3-astra`  | codex         | `codex`      | codex, opencode   | max            |
@@ -102,6 +104,7 @@ actionable message, before any subprocess is spawned. Source of truth:
 | `claude-opus-4-8`| claude        | `claude`     | claude            | max            |
 | `claude-opus-5`  | claude        | `claude`     | claude            | max            |
 | `claude-haiku-4-5-20251001`| claude | `claude`     | claude            | max            |
+| `claude-opus-5-6`  | claude      | `claude`     | claude            | max            |
 | `claude-opus-5-5`  | claude      | `claude`     | claude            | max            |
 | `claude-fable-5-1` | claude      | `claude`     | claude            | max            |
 | `claude-fable-5` | claude        | `claude`     | claude            | max            |
@@ -200,7 +203,7 @@ on any host other than Claude Code through the subscription TUI adapter (amended
 direct HTTP call, gateway backing or alternate endpoint; a native fill counts only once its
 verdict is bound.
 
-| host ↓ / seat vendor → | Anthropic (`claude-opus-5-5` / Fable) | OpenAI (`gpt-6.3-astra`) | Google (`gemini-4-neon`) | xAI (`grok-4.7`) |
+| host ↓ / seat vendor → | Anthropic (`claude-opus-5-6` / Fable) | OpenAI (`gpt-6.3-astra`) | Google (`gemini-4-neon`) | xAI (`grok-4.7`) |
 |---|---|---|---|---|
 | Claude Code | native sub-agent (emit → fill → invoke) | `codex` CLI | `agy` CLI | `grok` CLI |
 | `codex` | TUI adapter (self-PTY) | native `codex` subagent | `agy` CLI | `grok` CLI |
@@ -222,15 +225,15 @@ the matrix at load time).
 
 | Preset                  | Purpose               | Seats (model · effort · harness · lens) |
 | ----------------------- | --------------------- | ---------------------------------------- |
-| `default`               | premerge-review       | gpt-6.3-astra · high · codex · red-team ; gemini-4-neon · high · gemini · alternative-approach ; claude-opus-5-5 · high · claude · correctness ; grok-4.7 · high · grok · adversarial |
-| `code-review`           | code-review           | grok-4.7 · high · grok · adversarial ; claude-opus-5-5 · high · claude · correctness ; gpt-6.3-astra · high · codex · red-team ; gemini-4-neon · high · gemini · alternative-approach |
+| `default`               | premerge-review       | gpt-6.3-astra · high · codex · red-team ; gemini-4-neon · high · gemini · alternative-approach ; claude-opus-5-6 · high · claude · correctness ; grok-4.7 · high · grok · adversarial |
+| `code-review`           | code-review           | grok-4.7 · high · grok · adversarial ; claude-opus-5-6 · high · claude · correctness ; gpt-6.3-astra · high · codex · red-team ; gemini-4-neon · high · gemini · alternative-approach |
 | `brainstorm`            | brainstorm            | claude-sonnet-5 · medium · claude · adversarial ; gpt-6.3-astra · medium · codex · supportive ; gemini-4-neon · high · gemini · lateral |
 | `doc-edit`              | doc-edit              | claude-sonnet-5 · low · claude · copyedit ; gpt-6.3-astra · low · codex · structure |
-| `legal-review`          | legal-review          | gpt-6.3-astra · high · codex · opposing-counsel ; gemini-4-neon · high · gemini · risk-liability ; claude-opus-5-5 · high · claude · authority-verification |
-| `legal-strategy-review` | legal-strategy-review | gpt-6.3-astra · high · codex · red-team ; gemini-4-neon · high · gemini · alternatives ; claude-opus-5-5 · high · claude · downside-ethics |
+| `legal-review`          | legal-review          | gpt-6.3-astra · high · codex · opposing-counsel ; gemini-4-neon · high · gemini · risk-liability ; claude-opus-5-6 · high · claude · authority-verification |
+| `legal-strategy-review` | legal-strategy-review | gpt-6.3-astra · high · codex · red-team ; gemini-4-neon · high · gemini · alternatives ; claude-opus-5-6 · high · claude · downside-ethics |
 | `legal-brainstorm`      | legal-brainstorm      | claude-sonnet-5 · medium · claude · aggressive ; gpt-6.3-astra · medium · codex · conservative ; gemini-4-neon · high · gemini · creative |
-| `general`               | general               | gpt-6.3-astra · high · codex · adversarial ; gemini-4-neon · high · gemini · alternative ; claude-opus-5-5 · high · claude · completeness |
-| `solo`                  | general               | claude-opus-5-5 · high · claude · completeness |
+| `general`               | general               | gpt-6.3-astra · high · codex · adversarial ; gemini-4-neon · high · gemini · alternative ; claude-opus-5-6 · high · claude · completeness |
+| `solo`                  | general               | claude-opus-5-6 · high · claude · completeness |
 
 **Catch-alls for unmodeled tasks.** `general` (top-tier cross-vendor panel) and
 `solo` (one top-end member) are the domain-agnostic fallbacks — hand either any task
@@ -244,14 +247,12 @@ the sum). `max_concurrency` is the knob: `None` (default) = parallel; `1` =
 sequential (the opt-in escape hatch for debugging / rate-limits / a constrained
 host); `N` = cap at N. Result order is always preserved regardless of finish order.
 
-**Review-class boards run on Opus 5.5, never the implementer.** Pre-merge and legal
-review are mid-tier decisions where being wrong is expensive, so the review-class
-boards (`default`, `code-review`, `legal-review`, `legal-strategy-review`) seat
-Opus 5.5 (`claude-opus-5-5`) on the claude lane — the maintainer's default for now
-(2026-09-23), replacing every former Fable default; Fable (`claude-fable-5-1`) remains
-an explicit, selectable id — decoupled from the implementer model `claude-sonnet-5-5`
-(`panel_invoker.DEFAULT_LEG_MODELS["claude"]` is the single source of truth, so the live
-governed gates `governed_review` / `governed_premerge` also review on Opus 5.5). The divergent-thinking boards (`brainstorm`, `doc-edit`,
+**Claude review seats default to Opus 5.6.** The `default`, `code-review`,
+`legal-review` and `legal-strategy-review` boards use `claude-opus-5-6`.
+The governed review and premerge gates use the same model through
+`panel_invoker.DEFAULT_LEG_MODELS["claude"]`. Explicit `claude-opus-5-5` and
+`claude-fable-5-1` seats remain supported under the `fable` alias.
+The divergent-thinking boards (`brainstorm`, `doc-edit`,
 `legal-brainstorm`) deliberately keep Sonnet, where a diverse / cheap voice is the
 right tool. The legal boards encode the PRIMARY review lens per seat; the richer
 4-lens-per-seat + apex-Opus seat + verify-round + retrieval-grounded
@@ -262,7 +263,7 @@ citation-verification treatment is a documented deep-seat follow-on
 The explicit `PANEL_LEGS == (codex, gemini, claude)` and `invoke_panel` API stay
 separately frozen for legacy callers (proven in `tests/test_advisor_board_golden.py`).
 
-The president availability ladder is Fable (the Anthropic seat — Opus 5.5 by default) → Sol → Grok 4.7 → Gemini 4 NEON
+The president availability ladder is Fable (the Anthropic seat — Opus 5.6 by default) → Sol → Grok 4.7 → Gemini 4 NEON
 (`Sol` is the GPT seat alias, not the Sol product: `gpt-6.3-astra` by default; `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6-astra`, `gpt-6.1-sol` and `gpt-5.6-sol` are accepted as explicit ids).
 It advances only on typed unavailability, not on disagreement or a blocking ruling.
 `requires_president` landing policies execute it (`invoke_board(president_invoke=)`)
@@ -663,7 +664,7 @@ egress remains a DEGRADED leg with the exception detail, never an isolation clai
 
 A Claude panel seat appears in the Claude app's session list as `<repo> · <mode> · [<topic> ·]
 <seat> · <UTC date time>`, for example
-`agent-harness · review · claude-opus-5-5:high:correctness · 10-09 10:42Z`. The seat part is the
+`agent-harness · review · claude-opus-5-6:high:correctness · 10-09 10:42Z`. The seat part is the
 board's seat key without its leading harness segment, so two Claude seats that differ only in
 their lens get different names. The label is at most 80 characters and always ends with the time;
 when it does not fit, the topic gives way first, then the repo, then the seat part. Without a

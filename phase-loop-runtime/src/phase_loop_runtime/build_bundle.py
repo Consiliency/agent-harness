@@ -335,16 +335,9 @@ OVERRIDE_README = "Harness-specific overlay files for this workflow skill.\n"
 # bundle. Applied uniformly to base + overrides so cross-vendor advisor-board
 # identities remain concrete regardless of which harness supplied the base.
 PRESERVE_LITERALS: tuple[str, ...] = (
-    # claude-opus-4-8 RETIRED from the skill bundle (design-model-tier-taxonomy.md):
-    # the skills now name claude-opus-5 (frontier + planning) / claude-opus-5-5 (review;
-    # replaced Fable as every default 2026-09-23, Fable remaining an explicit id). The
-    # install-output gate requires every entry here to actually appear in the bundle,
-    # so a retired id must leave this tuple.
-    # Order between these two is NOT load-bearing (executed over every skills-src
-    # SKILL.md: swapping them is byte-identical, because the `claude-opus-5` sentinel
-    # masks the prefix and no collapse regex touches the trailing `-5`). Dropping BOTH
-    # corrupts output. `claude-opus-5-5` is listed for the presence gate and literal lint.
-    "claude-opus-5-5",  # model-id-source: verbatim literal preserved through brand-collapse (ultra tier + review default)
+    # Preserve the default review model and explicit prior model across harnesses.
+    "claude-opus-5-6",  # model-id-source: verbatim review default
+    "claude-opus-5-5",  # model-id-source: verbatim prior default
     "claude-opus-5",  # model-id-source: verbatim literal preserved through brand-collapse (heavy tier)
     "claude-fable-5-1",  # model-id-source: verbatim literal preserved through brand-collapse (explicit, non-default id)
     "claude-sonnet-5",  # model-id-source: verbatim literal preserved through brand-collapse
@@ -356,7 +349,7 @@ PRESERVE_LITERALS: tuple[str, ...] = (
     # Cross-vendor advisor-board display names are concrete model identities, not
     # prose about the harness currently installing the skill. Preserve them so a
     # Claude/Gemini source cannot become the nonexistent "Harness Opus/Flash".
-    "Claude Opus 5.5",
+    "Claude Opus 5.6",
     "Gemini 4 NEON",
     "Gemini 4 Argon",
     # Display-name model form as it appears in the `Co-Authored-By:` git trailer.

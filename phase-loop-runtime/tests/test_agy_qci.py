@@ -45,7 +45,7 @@ VERDICT_VECTOR_SHA256 = {
 #: The validator's source-hash closure per literal (the supplement). An edit that keeps every
 #: verdict updates this pin in a reviewed change; one that changes a verdict bumps the literal.
 VALIDATOR_CLOSURE_SHA256 = {
-    "agy_validator_v1": "b769724bccf2d1e6c986f535efb9ee5431f1a22cf432503267a382177f1fcafd",
+    "agy_validator_v1": "fef596a6f5c91cea79623f89807a2b2a6312796f81047cd5e839f01bf60fe4a0",
 }
 
 

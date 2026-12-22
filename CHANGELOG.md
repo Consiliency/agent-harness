@@ -6,6 +6,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+- Claude review, advisor boards and the Anthropic president seat now default to
+  Opus 5.6 (`claude-opus-5-6`). Existing `fable` policies and explicit Opus 5.5
+  or Fable selections remain supported.
+
 - While offline Pi plan publication is pending, the `phase-loop` commands
   `status`, `state`, `handoff` and `monitor` exit 2 with inspection guidance.
   JSON callers receive `pi_plan_publication_pending` and no provisional phase

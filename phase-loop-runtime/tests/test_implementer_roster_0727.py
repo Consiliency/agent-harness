@@ -111,7 +111,7 @@ def test_execute_launch_argv_carries_the_roster(executor, monkeypatch):
     ("codex", "review", ("gpt-6.3-astra", "high")),
     ("claude", "roadmap", ("claude-opus-5", "max")),
     ("claude", "plan", ("claude-opus-5", "max")),
-    ("claude", "review", ("claude-opus-5-5", "max")),
+    ("claude", "review", ("claude-opus-5-6", "max")),
     ("grok", "plan", ("grok-4.7", "high")),
     ("opencode", "execute", ("openai/gpt-5.6-terra", "medium")),
 ])
@@ -123,7 +123,7 @@ def test_planning_review_and_opencode_routes_are_unchanged(executor, action, exp
 @pytest.mark.parametrize(("action", "expected_model"), [
     ("roadmap", "claude-opus-5"),
     ("plan", "claude-opus-5"),
-    ("review", "claude-opus-5-5"),
+    ("review", "claude-opus-5-6"),
 ])
 def test_claude_authoring_and_review_pin_max_on_executor_default_path(action, expected_model):
     # agent-harness#1715 (follow-up 6 from agent-harness#1637): pin Claude's

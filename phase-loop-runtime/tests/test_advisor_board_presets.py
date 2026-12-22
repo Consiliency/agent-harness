@@ -35,11 +35,11 @@ class PresetTests(unittest.TestCase):
         self.assertEqual(len(general.seats), 3)
         self.assertEqual(
             {s.model for s in general.seats},
-            {"gpt-6.3-astra", "gemini-4-neon", "claude-opus-5-5"},
+            {"gpt-6.3-astra", "gemini-4-neon", "claude-opus-5-6"},
         )
         solo = PRESETS["solo"]
         self.assertEqual(len(solo.seats), 1)  # a 1-seat board is fully valid
-        self.assertEqual(solo.seats[0].model, "claude-opus-5-5")
+        self.assertEqual(solo.seats[0].model, "claude-opus-5-6")
         # neither seats Sonnet — an unmodeled task is not assumed low-stakes.
         for board in (general, solo):
             self.assertNotIn("claude-sonnet-5", {s.model for s in board.seats})
@@ -48,7 +48,7 @@ class PresetTests(unittest.TestCase):
 
     def test_default_preset_is_the_shared_default_board_fixture(self) -> None:
         # Identity, not equality: the preset is the canonical four-vendor default.
-        # The claude seat runs Opus 5.5 (review-path model), not the implementer.
+        # The claude seat runs Opus 5.6 (review-path model), not the implementer.
         self.assertIs(PRESETS["default"], DEFAULT_BOARD)
         self.assertIs(get_preset("default"), DEFAULT_BOARD)
         self.assertEqual(
@@ -56,7 +56,7 @@ class PresetTests(unittest.TestCase):
             (
                 ("gpt-6.3-astra", "high", "codex"),
                 ("gemini-4-neon", "high", "gemini"),
-                ("claude-opus-5-5", "high", "claude"),
+                ("claude-opus-5-6", "high", "claude"),
                 ("grok-4.7", "high", "grok"),
             ),
         )
@@ -80,7 +80,7 @@ class PresetTests(unittest.TestCase):
             tuple((s.model, s.effort, s.harness, s.lens) for s in seats),
             (
                 ("grok-4.7", "high", "grok", "adversarial"),
-                ("claude-opus-5-5", "high", "claude", "correctness"),
+                ("claude-opus-5-6", "high", "claude", "correctness"),
                 ("gpt-6.3-astra", "high", "codex", "red-team"),
                 ("gemini-4-neon", "high", "gemini", "alternative-approach"),
             ),
@@ -92,7 +92,7 @@ class PresetTests(unittest.TestCase):
             claude_seats = [s for s in PRESETS[name].seats if s.harness == "claude"]
             self.assertTrue(claude_seats, name)
             for s in claude_seats:
-                self.assertEqual(s.model, "claude-opus-5-5", f"{name}: {s.model}")
+                self.assertEqual(s.model, "claude-opus-5-6", f"{name}: {s.model}")
 
     def test_brainstorm_and_doc_edit_use_lower_default_effort(self) -> None:
         # The divergent-thinking boards deliberately KEEP Sonnet; their Gemini and GPT
@@ -121,12 +121,12 @@ class PresetTests(unittest.TestCase):
             "legal-review": (
                 ("gpt-6.3-astra", "high", "codex", "opposing-counsel"),
                 ("gemini-4-neon", "high", "gemini", "risk-liability"),
-                ("claude-opus-5-5", "high", "claude", "authority-verification"),
+                ("claude-opus-5-6", "high", "claude", "authority-verification"),
             ),
             "legal-strategy-review": (
                 ("gpt-6.3-astra", "high", "codex", "red-team"),
                 ("gemini-4-neon", "high", "gemini", "alternatives"),
-                ("claude-opus-5-5", "high", "claude", "downside-ethics"),
+                ("claude-opus-5-6", "high", "claude", "downside-ethics"),
             ),
             "legal-brainstorm": (
                 ("claude-sonnet-5", "medium", "claude", "aggressive"),

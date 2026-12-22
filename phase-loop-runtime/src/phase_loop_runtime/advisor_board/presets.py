@@ -5,7 +5,7 @@ Nine built-in presets, each a named, purpose-tagged, open-ended seat list:
 * ``default``     — IS ``fixtures.DEFAULT_BOARD`` (imported, not re-declared), so
                     the back-compat keystone holds by construction: the default
                     board defines the canonical four-vendor review seats (the claude seat
-                    on Opus 5.5, ``claude-opus-5-5``).
+                    on Opus 5.6, ``claude-opus-5-6``).
 * ``code-review`` — the 4-vendor cross-vendor board (grok / claude / codex /
                     gemini) at default effort, distinct lenses, composed
                     availability-aware (``composition.compose_review_board``).
@@ -14,12 +14,9 @@ Nine built-in presets, each a named, purpose-tagged, open-ended seat list:
 * ``legal-review`` / ``legal-strategy-review`` / ``legal-brainstorm`` — the legal
                     boards (see below).
 
-**Review-class boards run on frontier models, never the implementer.** Pre-merge
-and legal review are mid-tier decisions where being wrong is expensive, so the
-review-class boards (``default``, ``code-review``, ``legal-review``,
-``legal-strategy-review``) seat Opus 5.5 (``claude-opus-5-5``) on the claude lane --
-the maintainer's review default "for now" (2026-09-23; Fable ``claude-fable-5-1``
-before that) -- not the implementer ``claude-sonnet-5-5``. The catch-all ``general`` and
+**Claude review seats default to Opus 5.6.** The four review-class boards
+(``default``, ``code-review``, ``legal-review``, ``legal-strategy-review``) use
+``claude-opus-5-6`` on the Claude lane. The catch-all ``general`` and
 ``solo`` boards follow the same default. The divergent-thinking boards (``brainstorm``,
 ``doc-edit``, ``legal-brainstorm``) deliberately KEEP Sonnet — a diverse voice / a
 low-stakes copyedit / an aggressive-but-cheap ideation seat — where it is the right
@@ -79,7 +76,7 @@ DOC_EDIT_BOARD: Board = Board(
 # Each seat below encodes the PRIMARY review lens per vendor. The richer treatment
 # — four lenses per seat, an apex-Opus seat, a verify-round, and retrieval-grounded
 # citation-verification — is a documented deep-seat FOLLOW-ON (see CONTRACTS.md),
-# intentionally NOT built here. Review-class legal boards seat Opus 5.5 on claude;
+# intentionally NOT built here. Review-class legal boards seat Opus 5.6 on claude;
 # legal-brainstorm keeps Sonnet as a cheap aggressive ideation voice.
 
 # legal-review: document/contract review. Opposing-counsel adversary, risk/liability
@@ -90,7 +87,7 @@ LEGAL_REVIEW_BOARD: Board = Board(
     seats=(
         Seat(model="gpt-6.3-astra", effort="high", harness="codex", lens="opposing-counsel"),
         Seat(model="gemini-4-neon", effort="high", harness="gemini", lens="risk-liability"),
-        Seat(model="claude-opus-5-5", effort="high", harness="claude", lens="authority-verification"),
+        Seat(model="claude-opus-5-6", effort="high", harness="claude", lens="authority-verification"),
     ),
 )
 
@@ -102,7 +99,7 @@ LEGAL_STRATEGY_REVIEW_BOARD: Board = Board(
     seats=(
         Seat(model="gpt-6.3-astra", effort="high", harness="codex", lens="red-team"),
         Seat(model="gemini-4-neon", effort="high", harness="gemini", lens="alternatives"),
-        Seat(model="claude-opus-5-5", effort="high", harness="claude", lens="downside-ethics"),
+        Seat(model="claude-opus-5-6", effort="high", harness="claude", lens="downside-ethics"),
     ),
 )
 
@@ -134,7 +131,7 @@ GENERAL_BOARD: Board = Board(
     seats=(
         Seat(model="gpt-6.3-astra", effort="high", harness="codex", lens="adversarial"),
         Seat(model="gemini-4-neon", effort="high", harness="gemini", lens="alternative"),
-        Seat(model="claude-opus-5-5", effort="high", harness="claude", lens="completeness"),
+        Seat(model="claude-opus-5-6", effort="high", harness="claude", lens="completeness"),
     ),
 )
 
@@ -144,7 +141,7 @@ SOLO_BOARD: Board = Board(
     name="solo",
     purpose="general",
     seats=(
-        Seat(model="claude-opus-5-5", effort="high", harness="claude", lens="completeness"),
+        Seat(model="claude-opus-5-6", effort="high", harness="claude", lens="completeness"),
     ),
 )
 
