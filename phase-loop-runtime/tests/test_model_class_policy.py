@@ -37,7 +37,7 @@ def _resolve(action, executor, **kwargs):
 
 class ModelClassResolutionTest(unittest.TestCase):
     def test_class_to_model_per_executor(self):
-        self.assertEqual(resolve_model_class("claude", "planner"), "claude-opus-5")
+        self.assertEqual(resolve_model_class("claude", "planner"), "claude-opus-5-6")
         self.assertEqual(resolve_model_class("claude", "reviewer"), "claude-opus-5-6")
         self.assertEqual(resolve_model_class("claude", "implementer"), "claude-sonnet-5-5")
         # design-model-tier-taxonomy.md: worker class → the lite tier's DATED pin
@@ -79,10 +79,12 @@ class ShippedPolicyTest(unittest.TestCase):
     def test_execute_claude_becomes_sonnet_5_5_medium(self):
         self.assertEqual(_resolve("execute", "claude", model_policy=True), ("claude-sonnet-5-5", "medium"))
 
-    def test_review_claude_uses_reviewer_ultra(self):
-        resolved = _resolved("review", "claude", model_policy=True)
-        self.assertEqual(resolved.model_class, "reviewer")
-        self.assertEqual((resolved.model, resolved.effort), ("claude-opus-5-6", "max"))
+    def test_claude_planner_and_reviewer_share_opus_at_max(self):
+        for action, role in (("roadmap", "planner"), ("plan", "planner"), ("review", "reviewer")):
+            with self.subTest(action=action):
+                resolved = _resolved(action, "claude", model_policy=True)
+                self.assertEqual(resolved.model_class, role)
+                self.assertEqual((resolved.model, resolved.effort), ("claude-opus-5-6", "max"))
 
 
 class EffortClampTest(unittest.TestCase):
@@ -113,6 +115,10 @@ class EffortClampTest(unittest.TestCase):
 
 
 class PrecedenceTest(unittest.TestCase):
+    def test_claude_planner_preserves_explicit_opus_5(self):
+        model, _ = _resolve("plan", "claude", model_policy=True, operator_model="claude-opus-5")
+        self.assertEqual(model, "claude-opus-5")
+
     def test_gemini_worker_preserves_explicit_model_precedence(self):
         worker = ExecutionPolicyRule(action="execute", model_class="worker")
         roadmap_pin = ExecutionPolicyRule(action="execute", model="gemini-4-argon")
@@ -195,7 +201,7 @@ class AppliedModelClassEscalationTest(unittest.TestCase):
     def test_claude_escalates_to_opus_and_preserves_other_policy_fields(self):
         policy, result = self._apply("claude")
         self.assertTrue(result.applied)
-        self.assertEqual(result.policy.model, "claude-opus-5")
+        self.assertEqual(result.policy.model, "claude-opus-5-6")
         self.assertEqual(result.policy.model_class, "planner")
         self.assertEqual(result.policy.model_source, "runtime model-class escalation")
         self.assertEqual(result.policy.effort, policy.effort)

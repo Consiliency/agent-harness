@@ -699,9 +699,9 @@ class PhaseLoopRunnerTest(unittest.TestCase):
             self.assertEqual(snapshot.phases["CONTRACT"], "unplanned")
             self.assertEqual(len(results), 1)
             self.assertTrue(results[0].dry_run)
-            self.assertEqual(results[0].selected_model, "claude-opus-5")
+            self.assertEqual(results[0].selected_model, "claude-opus-5-6")
             self.assertIn("--model", results[0].command)
-            self.assertIn("claude-opus-5", results[0].command)
+            self.assertIn("claude-opus-5-6", results[0].command)
 
     def test_status_snapshot_uses_reconciled_blocked_events(self):
         with tempfile.TemporaryDirectory() as td:
@@ -2662,7 +2662,7 @@ automation:
                 )
 
             self.assertEqual(len(results), 1)
-            self.assertEqual(launched, [("claude", "claude-opus-5")])
+            self.assertEqual(launched, [("claude", "claude-opus-5-6")])
             self.assertEqual(snapshot.phases["CONTRACT"], "blocked")
             event = read_events(repo)[-1]
             self.assertEqual(event["metadata"]["repair_loop_guard"]["status"], "pivoted")
@@ -2672,7 +2672,7 @@ automation:
             self.assertTrue(escalation["applied"])
             self.assertEqual(escalation["from_model_class"], "implementer")
             self.assertEqual(escalation["model_class"], "planner")
-            self.assertEqual(escalation["effective_model"], "claude-opus-5")
+            self.assertEqual(escalation["effective_model"], "claude-opus-5-6")
 
     def test_repeated_repair_failure_blocks_without_configured_fallback_executor(self):
         with tempfile.TemporaryDirectory() as td:
@@ -2809,14 +2809,14 @@ automation:
                 )
 
             self.assertEqual(len(results), 1)
-            self.assertEqual(launched_models, ["claude-opus-5"])
+            self.assertEqual(launched_models, ["claude-opus-5-6"])
             self.assertEqual(snapshot.phases["CONTRACT"], "blocked")
             event = read_events(repo)[-1]
-            self.assertEqual(event["model"], "claude-opus-5")
+            self.assertEqual(event["model"], "claude-opus-5-6")
             escalation = event["metadata"]["repair_loop_guard"]["model_class_escalation"]
             self.assertTrue(escalation["applied"])
             self.assertEqual(escalation["from_model"], "claude-sonnet-5-5")
-            self.assertEqual(escalation["effective_model"], "claude-opus-5")
+            self.assertEqual(escalation["effective_model"], "claude-opus-5-6")
             self.assertEqual(event["metadata"]["execution_policy"]["model_source"], "runtime model-class escalation")
 
             with patch("phase_loop_runtime.runner.launch_with_spec") as second_launch:

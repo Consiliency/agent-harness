@@ -201,12 +201,8 @@ GEMINI_WORKER_MODEL = "gemini-4-neon-high"
 # ships no dated snapshot; bare ids float to latest stable — blocker 2). A version
 # bump is a single-line edit to one of these constants.
 #
-# NON-CLAUDE ULTRA: only Claude ships a distinct ultra model. For codex/gemini/grok
-# the "ultra" band IS the heavy model run at `effort=max` (OpenAI Sol-Pro, grok
-# high-reasoning, etc. are reasoning MODES, not separate catalog ids). So the
-# vendor matrices below omit an `"ultra"` entry and `resolve()` falls back to
-# `(heavy_model, effort="max")` — the operator rule "ultra when available for that
-# vendor, otherwise heavy".
+# Claude defines both tiers explicitly with the same model. Other vendors
+# omit the ultra entry and resolve it through the heavy model at max effort.
 # ===========================================================================
 
 # Per-tier advisory defaults remain part of resolve(). Action launches use the
@@ -300,7 +296,7 @@ TIER_VENDORS: tuple[str, ...] = tuple(TIER_MODELS.keys())
 # is no programmatic coordinator launch that sets a model — the coordinator IS the
 # ambient CLI session (per-node run_loop launches its own phase executors). This tier is
 # recorded on the coordinator's review artifact via supervise_selection(); an operator
-# running the supervisor session should be on the heavy model (Opus 5).
+# running the supervisor session should be on the heavy model (Opus 5.6).
 SUPERVISOR_TIER = "heavy"
 
 # Role -> tier. Roles are the product-loop actions plus `supervise` and the
@@ -371,7 +367,7 @@ def supervise_selection(vendor: str = "claude") -> TierResolution:
     phase-loop-runner orchestrator is CLI/ambient-invoked with an OPERATOR-selected
     model. So this does not BIND a launch; the run-train coordinator records the
     supervise tier on its review artifact as provenance (the operator running the
-    supervisor session should be on the heavy model, Opus 5)."""
+    supervisor session should be on the heavy model, Opus 5.6)."""
     return resolve(SUPERVISOR_TIER, vendor)
 
 
@@ -429,16 +425,9 @@ def supervise_selection(vendor: str = "claude") -> TierResolution:
 #     TRANSPORT-INHERENT carve-out (same logic as the supervise carve-out). The channel
 #     LaunchSpec stamps a `session_model_unbound` provenance warning so selected_model is not
 #     read as a bound guarantee (see launcher._CHANNEL_SESSION_MODEL_UNBOUND_WARNING).
-#   • ESCALATION-CEILING divergence (CR round-8/9 finding A-ii) — NAMED, not aligned, because the
-#     two ladders are DIFFERENT with different CEILINGS: (1) the class-escalation ladder
-#     (governed_premerge.next_escalation / _NEXT_CLASS: worker→implementer→planner) is applied
-#     by the repair-loop policy boundary after repeated governed failures, unless an explicit
-#     operator model wins; its ceiling is the PLANNER class = the HEAVY model
-#     (claude-opus-5). (2) the
-#     claude-execute-phase skill's in-lane retry-tier ladder (fast→strong→frontier) has a
-#     ceiling of `frontier` = the HEAVY model (claude-opus-5). This comment states the two
-#     CEILINGS only — it makes NO claim about when/whether the retry-tier ladder takes effect
-#     (that is skill/runner behavior it does not own; see the skill for its retry semantics).
+#   • Governed repair escalation (worker → implementer → planner) and the
+#     claude-execute-phase retry ladder (fast → strong → frontier) both top
+#     out at the heavy tier. Each path retains its own escalation rules.
 # MODEL-PATH BYPASS CLASS — CLOSED or NAMED across the FOUR phase-executor RESOLUTION seams
 # (main-loop, delegated-child runner.py:4894, harness-lane runner.py:5554, maintenance). These
 # are the only four seams that RESOLVE a model; worker_pool.py executes LaunchSpecs the main

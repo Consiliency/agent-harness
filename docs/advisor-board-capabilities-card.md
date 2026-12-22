@@ -88,6 +88,10 @@ actionable message, before any subprocess is spawned. Source of truth:
 
 ### Models
 
+Claude uses Opus 5.6 (`claude-opus-5-6`) for roadmap, planning and review.
+Routine implementation and repair use Sonnet 5.5 (`claude-sonnet-5-5`).
+An existing governed escalation to the planner class uses Opus 5.6.
+
 **Supervising Opus 5.6.** Opus 5.6 can invent details or recommend work beyond the brief. When delegating or supervising, verify critical claims against the source, a reproducible test, or primary evidence. Tie each requested change to an agreed requirement or a demonstrated defect. Keep optional improvements separate from blockers.
 
 | Model            | Vendor family | Default lane | Runnable by       | Effort ceiling |

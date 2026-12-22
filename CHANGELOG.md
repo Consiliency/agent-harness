@@ -6,9 +6,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
-- Claude review, advisor boards and the Anthropic president seat now default to
-  Opus 5.6 (`claude-opus-5-6`). Existing `fable` policies and explicit Opus 5.5
-  or Fable selections remain supported.
+- Claude roadmap, planning and review now default to Opus 5.6
+  (`claude-opus-5-6`), including the Anthropic review and president seats.
+  Routine implementation and repair stay on Sonnet 5.5. Existing `fable`
+  policies and explicit model selections remain supported.
 
 - While offline Pi plan publication is pending, the `phase-loop` commands
   `status`, `state`, `handoff` and `monitor` exit 2 with inspection guidance.

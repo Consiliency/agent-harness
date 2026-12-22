@@ -335,10 +335,10 @@ OVERRIDE_README = "Harness-specific overlay files for this workflow skill.\n"
 # bundle. Applied uniformly to base + overrides so cross-vendor advisor-board
 # identities remain concrete regardless of which harness supplied the base.
 PRESERVE_LITERALS: tuple[str, ...] = (
-    # Preserve the default review model and explicit prior model across harnesses.
-    "claude-opus-5-6",  # model-id-source: verbatim review default
+    # Keep current and prior Opus ids intact across harnesses.
+    "claude-opus-5-6",  # model-id-source: verbatim planning and review default
     "claude-opus-5-5",  # model-id-source: verbatim prior default
-    "claude-opus-5",  # model-id-source: verbatim literal preserved through brand-collapse (heavy tier)
+    "claude-opus-5",  # model-id-source: verbatim prior planning default
     "claude-fable-5-1",  # model-id-source: verbatim literal preserved through brand-collapse (explicit, non-default id)
     "claude-sonnet-5",  # model-id-source: verbatim literal preserved through brand-collapse
     "claude-haiku-4-5-20251001",  # model-id-source: verbatim literal preserved through brand-collapse (lite tier, DATED pin)
