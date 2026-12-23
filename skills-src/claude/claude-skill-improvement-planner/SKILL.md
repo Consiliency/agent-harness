@@ -138,7 +138,7 @@ Write both bodies yourself in this session, from the templates below. Do not lau
 2. Run the helper, substituting literal values when shell variables do not carry over between commands. It resolves the paths, stamps the handoff frontmatter, checks the inputs (the artifact may live outside the repo) and writes the run's reflection, its handoff and `latest.md`:
 
    ```bash
-   phase-loop skill-closeout --harness=claude --skill claude-skill-improvement-planner --repo . \
+   phase-loop skill-closeout "--harness=claude" --skill "claude-skill-improvement-planner" --repo . \
      --run-id "$RUN_ID" --artifact "$PLAN_PATH" \
      --reflection-body "$BODY_DIR/reflection.md" --handoff-body "$BODY_DIR/handoff.md"
    ```

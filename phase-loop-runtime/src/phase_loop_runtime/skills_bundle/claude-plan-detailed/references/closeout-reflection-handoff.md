@@ -15,11 +15,11 @@ Reference for `claude-plan-detailed` (linked from its `SKILL.md`, Step 8).
 Write both bodies yourself in this session, from the templates below. Do not launch an agent for close-out.
 
 1. Use the active runner's `RUN_ID`, or allocate one unique ID for this manual run. Write the two bodies as `reflection.md` and `handoff.md` in a new private directory (`BODY_DIR`) from `mktemp -d`, outside the repo.
-2. Run the helper, substituting literal values when shell variables do not carry over between commands. It resolves the paths, stamps the handoff frontmatter, checks the inputs (every artifact must exist inside the repo) and writes the run's reflection, its handoff and `latest.md`:
+2. Set `PLAN_PATH` to the path of the plan written in Step 4. Run the helper, substituting literal values when shell variables do not carry over between commands. It resolves the paths, stamps the handoff frontmatter, checks the inputs (every artifact must exist inside the repo) and writes the run's reflection, its handoff and `latest.md`:
 
    ```bash
-   phase-loop skill-closeout --harness=claude --skill claude-plan-detailed --repo . \
-     --run-id "$RUN_ID" --artifact <plan-path> \
+   phase-loop skill-closeout "--harness=claude" --skill "claude-plan-detailed" --repo . \
+     --run-id "$RUN_ID" --artifact "$PLAN_PATH" \
      --reflection-body "$BODY_DIR/reflection.md" --handoff-body "$BODY_DIR/handoff.md"
    ```
 

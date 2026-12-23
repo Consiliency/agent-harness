@@ -172,11 +172,11 @@ Append the plan's timestamp + path to `$(phase-loop skill-paths bundle-root --ha
 Write both bodies yourself in this session, from the templates below. Do not launch an agent for close-out.
 
 1. Use the active runner's `RUN_ID`, or allocate one unique ID for this manual run. Write the two bodies as `reflection.md` and `handoff.md` in a new private directory (`BODY_DIR`) from `mktemp -d`, outside the repo.
-2. Run the helper, substituting literal values when shell variables do not carry over between commands. It resolves the paths, stamps the handoff frontmatter, checks the inputs (the artifact may live outside the repo) and writes the run's reflection, its handoff and `latest.md`:
+2. Set `PLAN_PATH` to the plan path resolved in Step 0. Run the helper, substituting literal values when shell variables do not carry over between commands. It resolves the paths, stamps the handoff frontmatter, checks the inputs (the artifact may live outside the repo) and writes the run's reflection, its handoff and `latest.md`:
 
    ```bash
-   phase-loop skill-closeout --harness=<harness> --skill <harness>-skill-editor --repo . \
-     --run-id "$RUN_ID" --artifact <plan-path> \
+   phase-loop skill-closeout "--harness=<harness>" --skill "<harness>-skill-editor" --repo . \
+     --run-id "$RUN_ID" --artifact "$PLAN_PATH" \
      --reflection-body "$BODY_DIR/reflection.md" --handoff-body "$BODY_DIR/handoff.md"
    ```
 

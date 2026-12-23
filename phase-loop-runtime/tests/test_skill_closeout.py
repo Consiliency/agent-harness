@@ -387,7 +387,9 @@ def _skill_texts() -> list[tuple[str, str, str]]:
 def test_the_three_skills_close_out_inline(tree, bare, text):
     assert not re.search(r'name:\s*"[^"]*-closeout"', text)
     assert "Spawn ONE close-out agent" not in text
-    assert "phase-loop skill-closeout --harness=" in text
+    command = text.replace("<harness>", "claude")
+    assert f'phase-loop skill-closeout "--harness=claude" --skill "claude-{bare}"' in command
+    assert '--artifact "$PLAN_PATH"' in command
     assert "Do not launch an agent for close-out" in text
     # A refusal must not turn into a hand-written file; the fallback is for a missing command only.
     assert "Never write these files by hand after a refusal or a failure" in text
