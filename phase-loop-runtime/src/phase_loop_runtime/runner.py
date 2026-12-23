@@ -12915,12 +12915,12 @@ def _latest_applied_repair_model_class(
 # test IDs, counts, exit codes, line numbers, commits and expected/actual values all stay in
 # the key, and each error stays with the test that raised it.
 _REPAIR_ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-_REPAIR_TEMP_PATHS: tuple[tuple[re.Pattern[str], str], ...] = (
+_REPAIR_RUN_ROOTS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?:/private)?/var/folders/[^/\s]+/[^/\s]+/T(?=/|\b)"), "/tmp"),
     (re.compile(r"/tmp/pytest-of-[^/\s]+/pytest-\d+(?:/popen-gw\d+)?"), "<tmp>"),
-    (re.compile(r"/tmp/tmp[A-Za-z0-9_]{6,}"), "<tmp>"),
 )
-# Normalize runner noise only outside test IDs and compared values.
+_REPAIR_TEMP_DIR = (re.compile(r"/tmp/tmp[A-Za-z0-9_]{6,}"), "<tmp>")
+# Pytest roots, elapsed times and object addresses can occur inside error messages.
 _REPAIR_VOLATILE_TEXT: tuple[tuple[re.Pattern[str], str], ...] = (
     # Elapsed time, only where pytest, unittest or go test prints it.
     (
@@ -12933,12 +12933,13 @@ _REPAIR_VOLATILE_TEXT: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"^(\s*--- (?:FAIL|PASS|SKIP): \S+) \(\d+(?:\.\d+)?s\)"), r"\1"),
     (re.compile(r"^((?:FAIL|ok)[ \t]+\S+)[ \t]+\d+(?:\.\d+)?s$"), r"\1"),
     (re.compile(r"\bat 0x[0-9a-fA-F]+"), "at <address>"),
-    *_REPAIR_TEMP_PATHS,
+    *_REPAIR_RUN_ROOTS,
+)
+# Generic temp names and worker markers can themselves be the values under test.
+_REPAIR_CONTEXT_TEXT: tuple[tuple[re.Pattern[str], str], ...] = (
+    _REPAIR_TEMP_DIR,
     (re.compile(r"\[gw\d+\](?: \[ *\d{1,3}%\])?"), "[gw]"),
     (re.compile(r"[ \t]*\[ *\d{1,3}%\][ \t]*$"), ""),
-)
-# Incidental in a log line, but the very thing under test inside an assertion.
-_REPAIR_CONTEXT_TEXT: tuple[tuple[re.Pattern[str], str], ...] = (
     # A clock reading that prefixes a line or follows a word that introduces one.
     (
         re.compile(
@@ -12953,8 +12954,8 @@ _REPAIR_CONTEXT_TEXT: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 # Where a line starts to state expected or actual values. They run to the end of the line.
 _REPAIR_VALUE_RE = re.compile(
-    r"(?i)\bassert(?:ion\w*)?\b|\b(?:expected|actual|received|got|want(?:ed)?)\b"
-    r"|(?<![=!<>])[=!]=(?!=)|^\s*E\s+[-+]\s"
+    r"(?i)\bassert\b|\b(?:expected|actual|received|got|want(?:ed)?)\b"
+    r"|(?<![=!<>])[=!]=(?!=)|^\s*E\s+[-+]\s(?!\s*where\b)"
 )
 _REPAIR_DIFF_LINE_RE = re.compile(r"^[-+] ")
 _REPAIR_NODE_ID_RE = re.compile(
@@ -13004,11 +13005,12 @@ def _slot_repair_text(value: object, *, report: bool = False) -> tuple[str, list
     def hold_node(match: re.Match[str]) -> str:
         # Exact, except that a test file written to a temp directory moves every run.
         path, separator, test = match.group().partition("::")
-        for pattern, replacement in _REPAIR_TEMP_PATHS:
+        for pattern, replacement in (*_REPAIR_RUN_ROOTS, _REPAIR_TEMP_DIR):
             path = pattern.sub(replacement, path)
         return hold(path + separator + test)
 
     lines = []
+    captured = False
     for line in _REPAIR_ANSI_RE.sub("", str(value or "")).replace("\x00", "").split("\n"):
         header = _REPAIR_TEST_HEADER_RE.match(line) if report else None
         if header is not None:
@@ -13016,14 +13018,21 @@ def _slot_repair_text(value: object, *, report: bool = False) -> tuple[str, list
             line = line[:start] + hold(line[start:end]) + line[end:]
         else:
             line = _REPAIR_NODE_ID_RE.sub(hold_node, line)
+        if report:
+            if header or _REPAIR_REPORT_END_RE.match(line):
+                captured = False
+            elif _REPAIR_CAPTURED_RE.match(line.strip()):
+                captured = True
+        for pattern, replacement in _REPAIR_VOLATILE_TEXT:
+            line = pattern.sub(replacement, line)
         value_at = _REPAIR_VALUE_RE.search(line)
         split = value_at.start() if value_at is not None else len(line)
-        if (report and _REPAIR_DIFF_LINE_RE.match(line.lstrip())) or (
+        if (report and not captured and _REPAIR_DIFF_LINE_RE.match(line.lstrip())) or (
             value_at is not None and value_at.group() in {"==", "!="}
         ):
             split = 0  # The left operand is also a value.
         context = line[:split]
-        for pattern, replacement in (*_REPAIR_VOLATILE_TEXT, *_REPAIR_CONTEXT_TEXT):
+        for pattern, replacement in _REPAIR_CONTEXT_TEXT:
             context = pattern.sub(replacement, context)
         lines.append(context + line[split:])
     return "\n".join(lines), names
@@ -13049,11 +13058,16 @@ def _repair_clause_failures(clause: str, names: Sequence[str]) -> list[list[list
     lead, *rest = _REPAIR_SLOT_RE.split(clause)
     tests = [names[int(index)] for index in rest[::2]]
     after = [re.sub(r"[\s,]*(?:\band\b)?\s*$", "", text) for text in rest[1::2]]
-    stated = [re.match(r"\s*[-:]\s+(\S.*)", text) for text in after]
+    if len(tests) == 1:
+        # Keep both sides of the ID together, including any leading exception and
+        # the left operand of a comparison. Do not infer where a prose value starts.
+        detail = _tidy_repair_text(lead + "<test>" + rest[1])
+        return [[tests, [detail]]]
+    stated = [re.match(r"""['"`]?\s*[-:]\s+(\S.*)""", text) for text in after]
     raised = [_REPAIR_EXCEPTION_RE.findall(text) for text in after]
     for i, text in enumerate(after):
-        if not raised[i] and (comparison := _REPAIR_VALUE_RE.search(text)):
-            raised[i] = [text[comparison.start():]]
+        if _REPAIR_VALUE_RE.search(text):
+            raised[i] = [text]
     if any(stated) or (raised and all(raised)):
         return [
             [[test], [_tidy_repair_text(own.group(1))] if own else sorted(map(_tidy_repair_text, errors))]

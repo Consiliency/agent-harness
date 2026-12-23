@@ -197,6 +197,39 @@ def test_compared_operands_survive_context_scrubbing(left, right):
     assert report(left) != report(right)
 
 
+@pytest.mark.parametrize("first,second", [
+    ("tests/a.py::t returned 404, expected 200", "tests/a.py::t returned 500, expected 200"),
+    ("tests/a.py::t 1 != 2", "tests/a.py::t 3 != 2"),
+    ("TypeError in tests/a.py::t expected str got int", "ValueError in tests/a.py::t expected str got int"),
+    ("expected 1 got 2 in a.py::t; expected 1 got 3 in b.py::u",
+     "expected 1 got 3 in a.py::t; expected 1 got 2 in b.py::u"),
+])
+def test_comparisons_keep_the_whole_failure_clause(first, second):
+    assert _key(first) != _key(second)
+
+
+@pytest.mark.parametrize("quote", ["'", '"', "`", ""])
+def test_a_plain_error_stays_with_its_quoted_test(quote):
+    def key(first, second):
+        return _key(f"FAILED {quote}a.py::test_a{quote} - {first}; FAILED {quote}b.py::test_b{quote} - {second}")
+
+    assert key("timed out", "refused") != key("refused", "timed out")
+
+
+@pytest.mark.parametrize("first,second", [
+    ("assert <Foo object at 0x7f01> == 4", "assert <Foo object at 0x7f02> == 4"),
+    ("AssertionError: /tmp/pytest-of-ci/pytest-4/out missing",
+     "AssertionError: /tmp/pytest-of-dev/pytest-10/out missing"),
+    ("E    +  where PosixPath('/tmp/pytest-of-ci/pytest-4/x')",
+     "E    +  where PosixPath('/tmp/pytest-of-ci/pytest-5/x')"),
+    ("== 1 failed, 203 passed, 4 skipped, 3 xfailed, 2 warnings in 75.11s (0:01:15) ==",
+     "== 1 failed, 203 passed, 4 skipped, 3 xfailed, 2 warnings in 77.24s (0:01:17) =="),
+    (f"----- Captured log call -----\n- session {ONE}", f"----- Captured log call -----\n- session {TWO}"),
+])
+def test_report_noise_is_ignored_even_near_comparison_markers(first, second):
+    assert _key(GENERIC, [_stage(first)]) == _key(GENERIC, [_stage(second)])
+
+
 def test_the_blocker_class_is_part_of_the_key():
     assert _key("exit code 1") != _key("exit code 1", blocker_class="contract_bug")
 
