@@ -2420,10 +2420,13 @@ it before launch, and the authorization must carry the same digest. If the candi
 during review, approval is withdrawn. Unrelated dirty and untracked files hold a closeout.
 Ignored files are excluded. Train reviews use a private snapshot and leave the checkout intact.
 
-**Which executions need a planning review.** The first real execution of a phase, on every
-route that executes. A later attempt needs one unless the record contains a matching
-approval for the plan. The digest is checked again immediately before launch, on the copy the executor reads.
-A missing, empty or unreadable plan holds.
+**Which executions need a planning review.** The governed run loop reviews the first real
+execution or repair of a phase. Later attempts require review unless the recorded approval
+matches the plan. Dry runs, lane intent and cancellation before launch do not count as execution.
+Direct lanes, delegated children and resumed execution attempts require an existing matching
+approval and hold without starting a review if it is absent. Host preparation must preserve
+the selected plan path. The runner checks the digest on the requested plan before dispatch
+and again during lane wave preparation. A missing, empty or unreadable plan holds.
 
 **Tier.** `derive_review_landing_tier` maps raw diff entries to `docs_only`, `tests_only` or
 `production_code`. Unproven changes and protected documents such as `docs/research/spec.md`

@@ -63,6 +63,18 @@ def isolation_mint(_board, _artifact, *, mode, canonical_repo_authority, **_kwar
     )
 
 
+def approve_fixture_plan(repo, roadmap, plan, monkeypatch):
+    """Record an approval for the RUNNER phase through the real round with synthetic seats."""
+    ignore_runtime_state(repo)
+    monkeypatch.setattr(backing, "prepare_review_isolation_authorization", isolation_mint)
+    gate = review_rounds.run_review_round(
+        review_rounds.PlanReview(repo=repo, roadmap=roadmap, phase="RUNNER", plan=plan),
+        artifact=plan.read_bytes().decode(), author_vendors=frozenset({"manual"}),
+        run_mode="governed", compose=lambda: board_of(*ALL_VENDORS), invoke=agreeing_invoke,
+    )
+    assert gate.promoted, gate
+
+
 def synthetic_round_patches(*, vendors=ALL_VENDORS, invoke=agreeing_invoke):
     """``(target, name, value)`` triples that give the runner a synthetic board."""
     return (

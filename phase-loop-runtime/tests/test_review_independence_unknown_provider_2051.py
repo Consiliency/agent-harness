@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from governed_round_fixtures import approve_fixture_plan
 
 import phase_loop_runtime.governed_review as gr
 import phase_loop_runtime.runner as runner
@@ -2081,6 +2082,8 @@ def _unplaced_lane(tmp_path, monkeypatch, adapter, run_mode):
     from phase_loop_runtime.models import HarnessLaneAssignment
 
     repo, roadmap, plan = _host_phase(tmp_path, monkeypatch)
+    if run_mode == "governed":
+        approve_fixture_plan(repo, roadmap, plan, monkeypatch)
     out = runner.launch_harness_lane_work_unit(
         repo=repo, roadmap=roadmap, plan=plan, dry_run=False, executor="codex", run_mode=run_mode,
         assignment=HarnessLaneAssignment(phase="RUNNER", lane_id="SL-0", work_unit_kind="lane_execute",
@@ -2236,6 +2239,7 @@ def test_overlapping_direct_lane_calls_get_distinct_attempts(tmp_path, monkeypat
     from phase_loop_runtime.state import load_work_unit_state
 
     repo, roadmap, plan = _host_phase(tmp_path, monkeypatch)
+    approve_fixture_plan(repo, roadmap, plan, monkeypatch)
     _fake_launcher(monkeypatch)
     gate, entered = threading.Event(), threading.Event()
     held = {}
@@ -2259,6 +2263,7 @@ def test_simultaneous_direct_lane_calls_are_serialized(tmp_path, monkeypatch):
     from phase_loop_runtime.state import load_work_unit_state
 
     repo, roadmap, plan = _host_phase(tmp_path, monkeypatch)
+    approve_fixture_plan(repo, roadmap, plan, monkeypatch)
     _fake_launcher(monkeypatch)
     real_next = runner._next_work_unit_attempt
 
