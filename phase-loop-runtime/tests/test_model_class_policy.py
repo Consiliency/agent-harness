@@ -37,9 +37,9 @@ def _resolve(action, executor, **kwargs):
 
 class ModelClassResolutionTest(unittest.TestCase):
     def test_class_to_model_per_executor(self):
-        self.assertEqual(resolve_model_class("claude", "planner"), "claude-opus-5")
-        self.assertEqual(resolve_model_class("claude", "reviewer"), "claude-opus-5-5")
-        self.assertEqual(resolve_model_class("claude", "implementer"), "claude-sonnet-5-5")
+        self.assertEqual(resolve_model_class("claude", "planner"), "claude-opus-5-6")
+        self.assertEqual(resolve_model_class("claude", "reviewer"), "claude-opus-5-6")
+        self.assertEqual(resolve_model_class("claude", "implementer"), "claude-sonnet-5-6")
         # design-model-tier-taxonomy.md: worker class → the lite tier's DATED pin
         # (was the undated claude-haiku-4-5, a floating-alias shape).
         self.assertEqual(resolve_model_class("claude", "worker"), "claude-haiku-4-5-20251001")
@@ -64,9 +64,9 @@ class EmptyPolicyBackCompatTest(unittest.TestCase):
 
     def test_execute_claude_unchanged(self):
         # design-model-tier-taxonomy.md (operator-ratified): claude execute uses the
-        # regular tier (sonnet-5-5 since the 0.7.27 roster, at medium) on the
+        # regular tier (Sonnet 5.6 at medium) on the
         # empty-policy path too — the executor-default and tier/class paths agree.
-        self.assertEqual(_resolve("execute", "claude", model_policy=False), ("claude-sonnet-5-5", "medium"))
+        self.assertEqual(_resolve("execute", "claude", model_policy=False), ("claude-sonnet-5-6", "medium"))
 
 
 class ShippedPolicyTest(unittest.TestCase):
@@ -76,13 +76,15 @@ class ShippedPolicyTest(unittest.TestCase):
     def test_roadmap_is_max(self):
         self.assertEqual(_resolve("roadmap", "codex", model_policy=True)[1], "max")
 
-    def test_execute_claude_becomes_sonnet_5_5_medium(self):
-        self.assertEqual(_resolve("execute", "claude", model_policy=True), ("claude-sonnet-5-5", "medium"))
+    def test_execute_claude_becomes_sonnet_5_6_medium(self):
+        self.assertEqual(_resolve("execute", "claude", model_policy=True), ("claude-sonnet-5-6", "medium"))
 
-    def test_review_claude_uses_reviewer_ultra(self):
-        resolved = _resolved("review", "claude", model_policy=True)
-        self.assertEqual(resolved.model_class, "reviewer")
-        self.assertEqual((resolved.model, resolved.effort), ("claude-opus-5-5", "max"))
+    def test_claude_planner_and_reviewer_share_opus_at_max(self):
+        for action, role in (("roadmap", "planner"), ("plan", "planner"), ("review", "reviewer")):
+            with self.subTest(action=action):
+                resolved = _resolved(action, "claude", model_policy=True)
+                self.assertEqual(resolved.model_class, role)
+                self.assertEqual((resolved.model, resolved.effort), ("claude-opus-5-6", "max"))
 
 
 class EffortClampTest(unittest.TestCase):
@@ -113,6 +115,10 @@ class EffortClampTest(unittest.TestCase):
 
 
 class PrecedenceTest(unittest.TestCase):
+    def test_claude_planner_preserves_explicit_opus_5(self):
+        model, _ = _resolve("plan", "claude", model_policy=True, operator_model="claude-opus-5")
+        self.assertEqual(model, "claude-opus-5")
+
     def test_gemini_worker_preserves_explicit_model_precedence(self):
         worker = ExecutionPolicyRule(action="execute", model_class="worker")
         roadmap_pin = ExecutionPolicyRule(action="execute", model="gemini-4-argon")
@@ -152,13 +158,13 @@ class PrecedenceTest(unittest.TestCase):
         # to the registry heavy model.
         plan = ExecutionPolicyRule(selector="execute", action="execute", effort="low", source="phase-plan policy")
         model, effort = _resolve("execute", "claude", model_policy=True, plan_policy=plan)
-        self.assertEqual(model, "claude-sonnet-5-5")  # implementer, from model_policy
+        self.assertEqual(model, "claude-sonnet-5-6")  # implementer, from model_policy
         self.assertEqual(effort, "low")               # plan's effort wins
 
     def test_plan_policy_executor_only_inherits_shipped_model_class(self):
         plan = ExecutionPolicyRule(selector="execute", action="execute", executor="claude", source="phase-plan policy")
         model, _effort = _resolve("execute", "claude", model_policy=True, plan_policy=plan)
-        self.assertEqual(model, "claude-sonnet-5-5")  # implementer still applied
+        self.assertEqual(model, "claude-sonnet-5-6")  # implementer still applied
 
 
 class MaxEffortPlannerGuardTest(unittest.TestCase):
@@ -195,7 +201,7 @@ class AppliedModelClassEscalationTest(unittest.TestCase):
     def test_claude_escalates_to_opus_and_preserves_other_policy_fields(self):
         policy, result = self._apply("claude")
         self.assertTrue(result.applied)
-        self.assertEqual(result.policy.model, "claude-opus-5")
+        self.assertEqual(result.policy.model, "claude-opus-5-6")
         self.assertEqual(result.policy.model_class, "planner")
         self.assertEqual(result.policy.model_source, "runtime model-class escalation")
         self.assertEqual(result.policy.effort, policy.effort)

@@ -6,6 +6,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+- Claude roadmap, planning and review now default to Opus 5.6
+  (`claude-opus-5-6`), including the Anthropic review and president seats.
+  Routine implementation and repair use Sonnet 5.6 at medium effort. Existing `fable`
+  policies and explicit model selections remain supported.
+
 - `phase-loop train-status --train FILE --json` now exports the train identity,
   roadmap, node dependencies and modes, PR numbers, admitted heads and historical
   train review evidence. Existing fields, text output and `--event-log` stay

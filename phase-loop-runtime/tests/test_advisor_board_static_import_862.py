@@ -194,7 +194,7 @@ try:
     elif settings["case"] == "static":
         expected = [
             ("grok-4.7", "high", "grok", "adversarial"),
-            ("claude-opus-5-5", "high", "claude", "correctness"),
+            ("claude-opus-5-6", "high", "claude", "correctness"),
             ("gpt-6.3-astra", "high", "codex", "red-team"),
             ("gemini-4-neon", "high", "gemini", "alternative-approach"),
         ]
