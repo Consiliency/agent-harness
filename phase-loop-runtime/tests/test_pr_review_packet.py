@@ -308,7 +308,10 @@ def test_submodule_in_either_inventory_is_refused_by_path(pr):
     assert_refused(pr, "submodule_change: vendored")
     pr["reviewed"] = pr["live"]["headRefOid"]
     (repo / "added.py").write_text("added = 2\n")
-    advance(pr)
+    git(repo, "add", "added.py")
+    git(repo, *IDENTITY, "commit", "-qm", "edit only the ordinary file")
+    pr["live"]["headRefOid"] = git(repo, "rev-parse", "HEAD")
+    assert git(repo, "diff", "--name-only", pr["reviewed"], "HEAD") == "added.py"
     assert_refused(pr, "submodule_change: vendored")
 
 

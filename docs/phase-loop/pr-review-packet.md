@@ -39,7 +39,8 @@ saved, so check that its head is still the head you want reviewed.
 | `receipt.json` | Facts about this run: time, paths, metadata source and tool versions. |
 
 The full inventory (`merge_base_sha` to `head_sha`) and the delta (`since_sha` to `head_sha`) are
-read and hashed separately. Both ranges must contain only text changes, with no submodule changes. `delta_patch.raw_sha256` covers the original patch bytes;
+read and hashed separately. Both ranges must contain only text changes.
+The command rejects submodule changes and reserved review markers in either range. `delta_patch.raw_sha256` covers the original patch bytes;
 `delta_patch.escaped_sha256` covers the text as shown in the packet.
 
 `packet.md` and `manifest.json` are byte-identical when the inputs are the same. A new base tip is a
