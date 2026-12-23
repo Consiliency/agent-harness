@@ -1057,6 +1057,8 @@ def _run_bound_round(
                 )
             material.recheck()
 
+        # A fresh partial vote can pass a tierless gate, but it cannot clear a prior objection.
+        carried = [seat for seat in record.seats if seat.dissent is not None]
         gate, panel = launch(artifact, range(len(board.seats)), middle=False)
         if middle_findings:
             # History only: a blocking middle finding was already resolved or held above.
@@ -1065,12 +1067,11 @@ def _run_bound_round(
             )))
         if not gate.promoted:
             return gate
-        silent = [seat for seat in record.seats if seat.dissent is not None and seat.verdict is None]
-        if silent:
-            # Only after a new review key: a dissent carried onto this board went unanswered.
+        unresolved = [seat for seat in carried if not seat.agrees]
+        if unresolved:
             return governed_hold(
                 "governed_board_not_unanimous",
-                f"{len(silent)} seat(s) with an open dissent gave no usable verdict",
+                f"{len(unresolved)} seat(s) did not resolve their earlier dissent",
                 extra_findings=gate.findings,
             )
         material.recheck()

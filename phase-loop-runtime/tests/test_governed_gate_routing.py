@@ -181,12 +181,13 @@ def test_a_governed_repair_checks_the_plan_before_launch(phase, monkeypatch):
     assert _planning_holds(phase)[-1]["metadata"]["governed_planning"]["reason"] == "governed_dissent_standing"
 
 
-def test_governed_resume_needs_approval_before_superseding(phase, monkeypatch):
+@pytest.mark.parametrize("kind", ["lane_execute", "repair"])
+def test_governed_resume_needs_approval_before_superseding(phase, monkeypatch, kind):
     from phase_loop_runtime.models import WorkUnitIdentity
     from phase_loop_runtime.state import load_work_unit_state
 
     repo, roadmap, plan = phase.repo, phase.roadmap, phase.plan
-    identity = WorkUnitIdentity(phase="RUNNER", kind="lane_execute", lane_id="SL-0", attempt=1)
+    identity = WorkUnitIdentity(phase="RUNNER", kind=kind, lane_id="SL-0", attempt=1)
     first = runner.launch_work_unit_attempt(repo, roadmap, plan, identity, policy={"executor": "codex"}, artifacts={})
     runner.write_work_unit_state(repo, replace(first, status="blocked"), roadmap=roadmap, plan=plan,
                                  stamp_provenance=False)
@@ -330,6 +331,36 @@ def test_a_plan_changed_during_wave_preparation_holds_without_serial_fallback(tm
     assert [hold["reason"] for hold in holds] == ["governed_plan_changed"]
 
 
+@pytest.mark.parametrize("failure", ["journal", "event"])
+def test_a_lane_wave_that_fails_to_record_intent_is_no_dispatch(tmp_path, monkeypatch, failure):
+    from phase_loop_runtime import lane_wave_executor
+    from test_phase_loop_wave_runner import _concurrent_wave_body
+
+    run = _lane_wave(tmp_path, monkeypatch, _concurrent_wave_body(), placement="disabled")
+    write = lane_wave_executor._write_journal
+
+    def fail_at_intent(path, journal):
+        if any(lane["status"] == "running" for lane in journal["lanes"].values()):
+            raise OSError("synthetic journal failure")
+        return write(path, journal)
+
+    def fail_at_event(repo, event):
+        if "lane_id" in (event.metadata or {}).get("lane_scheduler", {}):
+            raise OSError("synthetic event failure")
+        return append_event(repo, event)
+
+    if failure == "journal":
+        monkeypatch.setattr(lane_wave_executor, "_write_journal", fail_at_intent)
+    else:
+        monkeypatch.setattr(runner, "append_event", fail_at_event)
+    repo, events = run()
+    settled = events[-1]
+    assert settled["reason"] == "lane_recovery_required"
+    assert {lane["status"] for lane in settled["lanes"].values()} == {"running"}
+    assert all(lane["launch_attempted"] is False for lane in settled["lanes"].values())
+    assert not runner._phase_already_dispatched(repo, "RUNNER")
+
+
 def test_a_lane_wave_cancelled_after_its_lane_events_is_no_dispatch(tmp_path, monkeypatch):
     from phase_loop_runtime import lane_wave_executor
     from test_phase_loop_wave_runner import _concurrent_wave_body
@@ -411,15 +442,17 @@ def test_a_plan_swapped_after_its_approval_is_not_executed(phase, monkeypatch):
 
 
 class PlanReplacer:
-    """A host integration that changes only the plan path (``...``: changes nothing)."""
+    """A host integration with optional substitutions during preparation."""
 
-    def __init__(self, plan=..., *, preflight=False):
-        self.plan, self.launched = plan, []
+    def __init__(self, plan=..., *, preflight=False, **changes):
+        self.changes, self.launched = changes, []
+        if plan is not ...:
+            self.changes["plan"] = plan
         if preflight:
             self.preflight_executor = lambda *, mode, dry_run, **kwargs: kwargs["executor"]
 
     def prepare(self, *, mode, dry_run, **kwargs):
-        return kwargs if self.plan is ... else {**kwargs, "plan": self.plan}
+        return {**kwargs, **self.changes}
 
     def launch(self, launch, spec, **kwargs):
         self.launched.append(spec)
@@ -451,6 +484,18 @@ def test_a_host_that_changes_only_the_plan_path_never_launches(phase, monkeypatc
     # A host with a preflight is reviewed before it prepares; otherwise no review is spent.
     assert len(rounds.requests) == int(preflight)
     assert not runner._phase_already_dispatched(phase.repo, "RUNNER")
+
+
+@pytest.mark.parametrize("field", ["repo", "action"])
+def test_a_governed_host_cannot_redirect_a_phase_dispatch(phase, monkeypatch, tmp_path, field):
+    _use(monkeypatch, _never)
+    host = PlanReplacer(repo=tmp_path) if field == "repo" else PlanReplacer(action="execute")
+    options = {} if field == "repo" else {"product_action_override": "review"}
+    snapshot, results = _loop(phase, jevdrill_adapter=host, **options)
+    assert snapshot.phases["RUNNER"] == "blocked"
+    assert results == phase.launched == host.launched == []
+    (event,) = _planning_holds(phase)
+    assert event["metadata"]["governed_planning"]["reason"] == "governed_plan_changed"
 
 
 @pytest.mark.parametrize("preflight", [False, True])
@@ -551,6 +596,15 @@ def test_a_governed_direct_launch_of_the_approved_plan_runs_without_a_review(pha
     approve_fixture_plan(phase.repo, phase.roadmap, phase.plan, monkeypatch)
     out = direct(route)
     assert phase.launched == ["codex"] and "governed_planning" not in out
+
+
+@ROUTES
+@pytest.mark.parametrize("field", ["repo", "action"])
+def test_a_governed_host_cannot_redirect_a_direct_dispatch(phase, direct, tmp_path, route, field):
+    host = PlanReplacer(repo=tmp_path) if field == "repo" else PlanReplacer(action="execute")
+    out = direct(route, action="execute" if field == "repo" else "review", jevdrill_adapter=host)
+    assert host.launched == []
+    _assert_held(phase, route, out, "governed_plan_changed")
 
 
 @ROUTES

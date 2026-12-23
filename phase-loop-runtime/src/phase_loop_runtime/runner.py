@@ -3980,10 +3980,13 @@ def run_loop(
                 )
             except GovernedExecutorRefused as exc:
                 return _record_governed_refusal(exc.refusal)
-            if run_mode == "governed" and not dry_run and launch_action in _DISPATCH_ACTIONS:
-                # The launcher reads the prepared plan, not the runner's. Refuse another one
-                # before a review is spent on it or a spec is built from it.
-                if (substituted := _plan_substitution_hold(_exec_plan, prepared_request.get("plan"))) is not None:
+            if run_mode == "governed" and not dry_run and (
+                launch_action in _DISPATCH_ACTIONS or prepared_request.get("action") in _DISPATCH_ACTIONS
+            ):
+                substituted = _dispatch_substitution_hold(
+                    launch_action, _exec_repo, prepared_request.get("action"), prepared_request.get("repo"),
+                ) or _plan_substitution_hold(_exec_plan, prepared_request.get("plan"))
+                if substituted is not None:
                     classifications[alias], _substituted_event = _planning_hold(
                         repo, roadmap, alias, selection, action, substituted,
                     )
@@ -6981,11 +6984,9 @@ def launch_delegated_child(
     _launcher_module.refuse_unwired_executor_spec(spec, dry_run=dry_run)
 
     def _held_by_planning(artifacts: Mapping[str, Path]) -> dict[str, object] | None:
-        if active_run_mode() != "governed" or dry_run or request.product_action not in _DISPATCH_ACTIONS:
+        if active_run_mode() != "governed" or dry_run:
             return None
-        held = _direct_launch_plan_hold(
-            repo, roadmap, parent_phase, selected=plan, effective=launch_request.plan,
-        )
+        held = _direct_request_hold(repo, roadmap, parent_phase, plan, request.product_action, launch_request)
         if held is None:
             return None
         artifact_paths = {key: str(value) for key, value in artifacts.items()}
@@ -8235,12 +8236,10 @@ def launch_harness_lane_work_unit(
         _launcher_module.refuse_unwired_executor_spec(spec, dry_run=dry_run)
 
     def _held_by_planning(artifacts: Mapping[str, Path]) -> dict[str, object] | None:
-        if effective_run_mode != "governed" or dry_run or not (
-            action in _DISPATCH_ACTIONS or assignment.work_unit_kind in _PLAN_EXECUTING_UNITS
-        ):
+        if effective_run_mode != "governed" or dry_run:
             return None
-        held = _direct_launch_plan_hold(
-            repo, roadmap, assignment.phase, selected=plan, effective=request.plan,
+        held = _direct_request_hold(
+            repo, roadmap, assignment.phase, plan, action, request, unit_kind=assignment.work_unit_kind,
         )
         if held is None:
             return None
@@ -15815,7 +15814,7 @@ class _null_context:
 
 _DISPATCH_ACTIONS = frozenset({"execute", "repair"})
 # Work units that carry out the plan, whatever action their caller names.
-_PLAN_EXECUTING_UNITS = frozenset({"lane_execute", "phase_reducer"})
+_PLAN_EXECUTING_UNITS = frozenset({"lane_execute", "phase_reducer", "repair"})
 # Journal states of a lane that was handed to its launcher. "prepared" and
 # "cancelled_before_launch" lanes never were.
 _LAUNCHED_LANE_STATUSES = frozenset({"running", "transport_intent", "complete", "blocked"})
@@ -15834,6 +15833,9 @@ def _lane_launched(record: object) -> bool:
     """A settled lane journal record whose worker was launched. A placed lane also carries
     its placement outcome: one refused before its worker started launched nothing."""
     if not isinstance(record, Mapping) or record.get("status") not in _LAUNCHED_LANE_STATUSES:
+        return False
+    # Older journals predate the per-lane handoff flag.
+    if record.get("launch_attempted") is False:
         return False
     placement = record.get("placement")
     return not (isinstance(placement, Mapping) and (
@@ -15936,6 +15938,22 @@ _DIRECT_PLANNING_REMEDY = (
     "Run this phase with the governed run loop so its planning gate approves this exact plan, "
     "then launch it again."
 )
+
+
+def _dispatch_substitution_hold(action, repo, prepared_action, prepared_repo):
+    if action == prepared_action and prepared_repo is not None and Path(repo) == Path(prepared_repo):
+        return None
+    return governed_hold(
+        "governed_plan_changed", "host preparation replaced the selected action or execution repository",
+    )
+
+
+def _direct_request_hold(repo, roadmap, phase, plan, action, request, *, unit_kind=None):
+    if not (action in _DISPATCH_ACTIONS or request.action in _DISPATCH_ACTIONS or unit_kind in _PLAN_EXECUTING_UNITS):
+        return None
+    return _dispatch_substitution_hold(action, repo, request.action, request.repo) or _direct_launch_plan_hold(
+        repo, roadmap, phase, selected=plan, effective=request.plan,
+    )
 
 
 def _plan_substitution_hold(selected, effective):

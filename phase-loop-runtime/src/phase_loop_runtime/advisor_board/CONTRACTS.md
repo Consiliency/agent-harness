@@ -2413,7 +2413,7 @@ call is unchanged.
 | `CloseoutReview` | the pinned `HEAD` | the staged tree object | the repository |
 | `DeltaReview` | the admitted head | the live head | a private snapshot of the live head |
 
-Review and FAB finalization use the same completeness checks. A binary or suppressed change
+Review and FAB finalization preserve internal line endings and use the same completeness checks. A binary or suppressed change
 holds, as does a diff that quotes an elision marker. `candidate_tree_manifest` computes the
 review tree digest from the candidate's Git objects. The working tree or snapshot must match
 it before launch, and the authorization must carry the same digest. If the candidate changes
@@ -2425,7 +2425,7 @@ execution or repair of a phase. Later attempts require review unless the recorde
 matches the plan. Dry runs, lane intent and cancellation before launch do not count as execution.
 Direct lanes, delegated children and resumed execution attempts require an existing matching
 approval and hold without starting a review if it is absent. Host preparation must preserve
-the selected plan path. The runner checks the digest on the requested plan before dispatch
+the selected action, execution repository and plan path for execution and repair. The runner checks the digest on the requested plan before dispatch
 and again during lane wave preparation. A missing, empty or unreadable plan holds.
 
 **Tier.** `derive_review_landing_tier` maps raw diff entries to `docs_only`, `tests_only` or

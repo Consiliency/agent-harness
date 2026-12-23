@@ -455,6 +455,21 @@ def test_a_dissent_follows_its_seat_onto_a_new_key(repo, plan):
     assert committed_range_diff(repo, first.tree, second.tree) in seats.calls[0].artifact
 
 
+def test_a_partial_vote_cannot_resolve_carried_dissent_on_a_tierless_board(repo, plan):
+    _run(_stage(repo, plan, "VALUE = 1\n"), Seats({"grok": DISAGREE}))
+    git(repo, "commit", "-q", "-m", "moved")
+    second = _stage(repo, plan, "VALUE = 2\n")
+    gate = _run(second, Seats({"grok": PARTIAL}))
+    assert (gate.promoted, gate.reason) == (False, "governed_board_not_unanimous")
+    record = _record(repo)
+    assert not record.closed and _seat(record, "grok").dissent is not None
+    assert _run(_stage(repo, plan, "VALUE = 3\n"), Seats()).promoted
+
+
+def test_a_fresh_partial_vote_keeps_tierless_policy(repo, plan):
+    assert _run(_stage(repo, plan, "VALUE = 1\n"), Seats({"grok": PARTIAL})).promoted
+
+
 def test_the_same_candidate_under_a_new_key_is_asked_with_the_earlier_findings(repo, plan):
     _run(_stage(repo, plan, "VALUE = 1\n"), Seats({"grok": DISAGREE}))
     moved = git(repo, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "moved")
@@ -810,6 +825,24 @@ def test_review_capture_and_finalization_agree_on_a_complete_diff(repo, plan, ma
         repo, "fab-run", request.base, git(repo, "rev-parse", "HEAD"), request.paths,
     )
     assert reviewable is (marker is None) and (refusal is None) is reviewable
+
+
+def test_review_and_fab_keep_internal_crlf_in_the_committed_diff(repo, plan):
+    git(repo, "config", "core.autocrlf", "false")
+    request = _stage(repo, plan, b"VALUE = 1\r\nOTHER = 2\r\n")
+    assert "+VALUE = 1\r\n+OTHER = 2" in request.diff_text
+    assert rr._complete_diff(repo, request.base, request.tree) == request.diff_text
+    panel = Seats()(board_of(*ALL_VENDORS), request.diff_text)
+    fab_producer.capture_review_at_invocation(
+        repo, "fab-run", panel, epoch=1, reviewed_bundle_text=request.diff_text,
+        reviewed_diff_text=request.diff_text, closeout_dirty_paths=request.paths,
+    )
+    git(repo, "commit", "-q", "-m", "candidate")
+    head = git(repo, "rev-parse", "HEAD")
+    assert committed_range_diff(repo, request.base, head) == request.diff_text
+    assert fab_producer._bind_reviewed_to_committed_representation(
+        repo, "fab-run", request.base, head, request.paths,
+    ) is None
 
 
 def test_a_middle_delta_that_carries_a_marker_shows_the_full_candidate(repo, plan):
