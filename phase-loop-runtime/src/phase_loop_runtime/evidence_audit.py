@@ -15,6 +15,7 @@ import re
 import subprocess
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -89,6 +90,7 @@ _PATH_HINT_RE = re.compile(r"^[A-Za-z0-9_.\-/]+\.[A-Za-z0-9]{1,8}$")
 # Skip when the "string" is actually a URL or known non-path
 _NON_PATH_PREFIXES = ("http://", "https://", "git@", "ssh://", "file://")
 UNCERTAIN_OPERATOR_REVIEW = "UNCERTAIN-OPERATOR-REVIEW"
+TIER3_NOT_EVALUATED = "not_evaluated"
 _STRICT_REFERENCE_EXTENSIONS = {
     ".baml",
     ".csv",
@@ -174,6 +176,15 @@ class EvidenceJudgment:
     specific_concerns: tuple[str, ...]
 
 
+class Tier3NotEvaluated(RuntimeError):
+    """Tier 3 stopped before any request was sent, so there is no judgment.
+
+    Deliberately neither an ``OSError`` nor a ``ValueError``: the handlers that turn a
+    failed call into an ``uncertain`` judgment must never catch it. The message is a
+    fixed, content-free reason; it never carries sample text or a path.
+    """
+
+
 @dataclass
 class Tier3Budget:
     tier3_budget: int = 3
@@ -191,6 +202,11 @@ class Tier3Budget:
         self.tier3_calls_made += 1
         return True
 
+    def release(self) -> None:
+        """Take back a reserved call that was never sent."""
+        if self.tier3_calls_made > 0:
+            self.tier3_calls_made -= 1
+
 
 @dataclass(frozen=True)
 class Tier3InvocationRecord:
@@ -198,6 +214,10 @@ class Tier3InvocationRecord:
     sample_path: str
     judgment: EvidenceJudgment
     metadata: dict[str, Any]
+
+
+def _tier3_status_json(status: str | None, reason: str | None) -> dict[str, Any]:
+    return {"tier3_status": status, "tier3_status_reason": reason} if status else {}
 
 
 @dataclass(frozen=True)
@@ -208,6 +228,9 @@ class Tier3RunnerAudit:
     operator_review_markers: tuple[dict[str, Any], ...]
     warnings: tuple[str, ...]
     blocker: dict[str, Any] | None = None
+    # Set only when the audit stopped without judging every eligible sample.
+    tier3_status: str | None = None
+    tier3_status_reason: str | None = None
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -225,6 +248,7 @@ class Tier3RunnerAudit:
                 for record in self.invocations
             ],
             **({"blocker": self.blocker} if self.blocker else {}),
+            **_tier3_status_json(self.tier3_status, self.tier3_status_reason),
         }
 
 
@@ -242,6 +266,8 @@ class EvidenceAuditResult:
     size_distribution: list[SizeDistributionFinding] = field(default_factory=list)
     tier3_enabled: bool = False
     tier3_judgments: list[EvidenceJudgment] = field(default_factory=list)
+    tier3_status: str | None = None
+    tier3_status_reason: str | None = None
 
     def is_clean(self) -> bool:
         return not (
@@ -251,6 +277,7 @@ class EvidenceAuditResult:
             or self.loose_uniform
             or self.boilerplate_text
             or self.size_distribution
+            or self.tier3_status
         )
 
     def to_json(self) -> dict[str, Any]:
@@ -321,6 +348,7 @@ class EvidenceAuditResult:
                 }
                 for judgment in self.tier3_judgments
             ]
+            payload.update(_tier3_status_json(self.tier3_status, self.tier3_status_reason))
         return payload
 
 
@@ -852,6 +880,16 @@ def build_tier3_audit_event_metadata(
     }
 
 
+def _tier3_not_evaluated_blocker(reason: str) -> dict[str, Any]:
+    return {
+        "human_required": False,
+        "blocker_class": "unretryable_external_outage",
+        "blocker_summary": f"Tier 3 evidence audit NOT run: {reason}",
+        "required_human_inputs": (),
+        "access_attempts": (),
+    }
+
+
 def run_tier3_runner_audit(
     repo: Path,
     *,
@@ -872,6 +910,7 @@ def run_tier3_runner_audit(
     markers: list[dict[str, Any]] = []
     warnings: list[str] = []
     blocker: dict[str, Any] | None = None
+    tier3_status_reason: str | None = None
     if result.duplicate_content or result.uniform_numeric or result.missing_references:
         return Tier3RunnerAudit(tier3_budget, budget.tier3_calls_made, (), (), ())
     for finding in result.loose_uniform:
@@ -902,13 +941,18 @@ def run_tier3_runner_audit(
             # The outage blocker takes precedence over any earlier judgment, and
             # the remaining samples are not attempted (each would wait out the
             # same retry budget).
-            blocker = {
-                "human_required": False,
-                "blocker_class": "unretryable_external_outage",
-                "blocker_summary": f"Tier 3 evidence audit NOT run: BAML worker {exc.kind} after the retry budget",
-                "required_human_inputs": (),
-                "access_attempts": (),
-            }
+            if not getattr(exc, "tier3_request_sent", False):
+                budget.release()
+            tier3_status_reason = f"BAML worker {exc.kind} after the retry budget"
+            blocker = _tier3_not_evaluated_blocker(tier3_status_reason)
+            break
+        except Tier3NotEvaluated as exc:
+            # No request left this process: report "not evaluated" and block. There is
+            # no judgment, warning or invocation to record, and the reserved call is
+            # returned. Earlier invocations are real and stay.
+            budget.release()
+            tier3_status_reason = str(exc)
+            blocker = _tier3_not_evaluated_blocker(tier3_status_reason)
             break
         except Exception as exc:
             judgment = _uncertain_fallback(str(exc))
@@ -940,6 +984,8 @@ def run_tier3_runner_audit(
         operator_review_markers=tuple(markers),
         warnings=tuple(warnings),
         blocker=blocker,
+        tier3_status=TIER3_NOT_EVALUATED if tier3_status_reason is not None else None,
+        tier3_status_reason=tier3_status_reason,
     )
 
 
@@ -948,14 +994,28 @@ def _read_sample_artifact(sample_path: Path, max_sample_bytes: int) -> str:
     return data.decode("utf-8", errors="replace")
 
 
+def _is_placeholder_endpoint(url: str) -> bool:
+    """True for a URL with no host, or one under the reserved ``.invalid`` domain."""
+    try:
+        host = (urllib.parse.urlsplit(url).hostname or "").rstrip(".").lower()
+    except (TypeError, ValueError):
+        return True
+    return not host or host == "invalid" or host.endswith(".invalid")
+
+
 def _execute_baml_request(request: BamlRequest, *, timeout_seconds: int) -> str:
-    data = json.dumps(request.body, allow_nan=False).encode("utf-8")
-    http_request = urllib.request.Request(
-        request.url,
-        data=data,
-        headers=request.headers,
-        method=request.method,
-    )
+    if _is_placeholder_endpoint(request.url):
+        raise Tier3NotEvaluated("the configured judge endpoint is a placeholder")
+    try:
+        data = json.dumps(request.body, allow_nan=False).encode("utf-8")
+        http_request = urllib.request.Request(
+            request.url,
+            data=data,
+            headers=request.headers,
+            method=request.method,
+        )
+    except (RecursionError, TypeError, ValueError) as exc:
+        raise Tier3NotEvaluated("the judge request could not be built") from exc
     with urllib.request.urlopen(http_request, timeout=timeout_seconds) as response:
         return response.read().decode("utf-8", errors="replace")
 
@@ -968,8 +1028,17 @@ def evaluate_suspected_fake_evidence(
     max_sample_bytes: int = 8192,
     timeout_seconds: int = 30,
 ) -> EvidenceJudgment:
+    """Judge one sample.
+
+    A failure before the request is sent raises ``Tier3NotEvaluated`` (or the typed
+    ``BamlWorkerError``). A failure of a request that was sent is an ``uncertain``
+    judgment.
+    """
     try:
         sample = _read_sample_artifact(Path(sample_path), max_sample_bytes)
+    except OSError as exc:
+        raise Tier3NotEvaluated("the evidence sample could not be read") from exc
+    try:
         request = build_baml_request(
             "EvaluateSuspectedFakeEvidence",
             {
@@ -978,6 +1047,11 @@ def evaluate_suspected_fake_evidence(
                 "expected_artifact_characteristics": str(expected),
             },
         )
+    except BamlWorkerError:
+        raise
+    except (KeyError, TypeError, ValueError) as exc:
+        raise Tier3NotEvaluated("the judge request could not be built") from exc
+    try:
         raw_response = _execute_baml_request(request, timeout_seconds=timeout_seconds)
         parsed = parse_baml_response("EvidenceJudgment", raw_response).payload
         return EvidenceJudgment(
@@ -986,7 +1060,9 @@ def evaluate_suspected_fake_evidence(
             reasoning=str(parsed["reasoning"]),
             specific_concerns=tuple(str(item) for item in parsed["specific_concerns"]),
         )
-    except BamlWorkerError:
+    except BamlWorkerError as exc:
+        # The response arrived but could not be parsed: the call itself was made.
+        exc.tier3_request_sent = True
         raise
     except (
         OSError,
@@ -1076,14 +1152,20 @@ def run_evidence_audit(
     if enable_tier_3 and not result.duplicate_content and not result.uniform_numeric and not result.missing_references:
         for finding in result.loose_uniform:
             sample_path = _tier3_sample_path(finding)
-            if sample_path.is_file():
-                result.tier3_judgments.append(
-                    evaluate_suspected_fake_evidence(
-                        finding,
-                        sample_path,
-                        expected_artifact_characteristics,
-                    )
+            if not sample_path.is_file():
+                continue
+            try:
+                judgment = evaluate_suspected_fake_evidence(
+                    finding,
+                    sample_path,
+                    expected_artifact_characteristics,
                 )
+            except Tier3NotEvaluated as exc:
+                # A BamlWorkerError still propagates typed to the caller.
+                result.tier3_status = TIER3_NOT_EVALUATED
+                result.tier3_status_reason = str(exc)
+                break
+            result.tier3_judgments.append(judgment)
 
     return result
 
@@ -1108,6 +1190,8 @@ def render_text(result: EvidenceAuditResult) -> str:
         )
     if result.tier3_enabled:
         lines.append(f"  tier3: EvidenceJudgment results:       {len(result.tier3_judgments)}")
+        if result.tier3_status:
+            lines.append(f"  tier3: {result.tier3_status}: {result.tier3_status_reason}")
     if result.is_clean():
         lines.append("")
         lines.append("CLEAN — no fake-evidence patterns detected.")

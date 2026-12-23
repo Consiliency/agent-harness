@@ -3271,8 +3271,8 @@ def run_loop(
                     "from_executor": dispatch_decision.selected_executor,
                     "to_executor": pivot_executor,
                     "reason": "repeated_repair_failure_fingerprint",
-                    "failure_fingerprint": _repair_failure_fingerprint(
-                        snapshot.blocker_class, snapshot.blocker_summary
+                    "failure_fingerprint": _current_repair_failure_fingerprint(
+                        read_events(repo), roadmap, alias, snapshot
                     ),
                     "blocker_class": snapshot.blocker_class,
                     "blocker_summary": snapshot.blocker_summary,
@@ -11354,6 +11354,8 @@ def _run_legible_panel(
         ),
         None,
     )
+    # A board with no eligible seat is blocked before the ladder runs, so no leg names it.
+    refusal = refusal or getattr(result, "president_block_reason", None)
     ruling = None
     if landing_policy is not None and landing_policy.requires_president:
         # The ladder walk is persisted BEFORE any landing decision so a refusal,
@@ -11400,6 +11402,7 @@ def _run_legible_panel(
         if ruling is None:
             raise legible_evidence.LegibleProcessBootstrapError(
                 "mandatory exact-head LEGIBLE implementation board returned no president ruling"
+                + (f" ({refusal})" if refusal else "")
             )
         if president_blocks_landing(ruling):
             raise legible_evidence.LegibleProcessBootstrapError(
@@ -12801,12 +12804,13 @@ def _recent_repeated_repair_failures(
     *,
     threshold: int = 2,
 ) -> int:
-    fingerprint = _repair_failure_fingerprint(snapshot.blocker_class, snapshot.blocker_summary)
+    events = read_events(repo)
+    fingerprint = _current_repair_failure_fingerprint(events, roadmap, phase, snapshot)
     if not fingerprint:
         return 0
     current_provenance = event_provenance(roadmap, phase)
     count = 0
-    for event in reversed(read_events(repo)):
+    for event in reversed(events):
         if str(event.get("phase", "")).upper() != phase.upper():
             continue
         if (
@@ -12825,7 +12829,11 @@ def _recent_repeated_repair_failures(
         blocker = event.get("blocker")
         if not isinstance(blocker, dict):
             break
-        if _repair_failure_fingerprint(blocker.get("blocker_class"), blocker.get("blocker_summary")) != fingerprint:
+        if _repair_failure_fingerprint(
+            blocker.get("blocker_class"),
+            blocker.get("blocker_summary"),
+            _repair_event_diagnostics(event),
+        ) != fingerprint:
             break
         count += 1
         if count >= threshold:
@@ -12841,11 +12849,13 @@ def _latest_applied_repair_model_class(
     snapshot: StateSnapshot,
 ) -> dict[str, object] | None:
     """Recover the last provenance-bound class escalation that reached launch."""
-    fingerprint = _repair_failure_fingerprint(snapshot.blocker_class, snapshot.blocker_summary)
+    events = read_events(repo)
+    fingerprint = _current_repair_failure_fingerprint(events, roadmap, phase, snapshot)
     if not fingerprint:
         return None
     current_provenance = event_provenance(roadmap, phase)
-    for event in reversed(read_events(repo)):
+    for position in range(len(events) - 1, -1, -1):
+        event = events[position]
         if str(event.get("phase", "")).upper() != phase.upper():
             continue
         if event.get("selected_executor") != executor:
@@ -12868,7 +12878,19 @@ def _latest_applied_repair_model_class(
         if not isinstance(escalation, dict) or escalation.get("applied") is not True:
             continue
         if repair_guard.get("failure_fingerprint") != fingerprint:
-            continue
+            # A guard written before the fingerprint read verification evidence holds the
+            # older key. It still names the failure it acted on, so derive that failure's
+            # key again from the events that came before the guard's own launch.
+            guarded_class = repair_guard.get("blocker_class")
+            guarded_summary = repair_guard.get("blocker_summary")
+            if _repair_failure_fingerprint(
+                guarded_class,
+                guarded_summary,
+                _latest_repair_diagnostics(
+                    events[:position], current_provenance, phase, guarded_class, guarded_summary
+                ),
+            ) != fingerprint:
+                continue
         model_class = escalation.get("model_class")
         effective_model = escalation.get("effective_model")
         model_selection = launch_request.get("model_selection")
@@ -12886,11 +12908,222 @@ def _latest_applied_repair_model_class(
     return None
 
 
-def _repair_failure_fingerprint(blocker_class: object, blocker_summary: object) -> str | None:
+# --- repair failure identity ----------------------------------------------------------------
+#
+# Two repair attempts "failed the same way" when the same tests failed with the same errors,
+# whatever the clock, the temp directory or the test order was. Only volatile text is removed:
+# counts, exit codes, line numbers, commits and expected/actual values all stay in the key.
+_REPAIR_VOLATILE_TEXT: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]"), ""),
+    # A clock reading that prefixes a line or follows a word that introduces one.
+    (
+        re.compile(
+            r"(?im)(^\s*\[?|\b(?:at|on|since|started|finished|time)[ :=]+)"
+            r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d(?:[.,]\d+)?)?(?:Z|[+-]\d\d:?\d\d)?"
+        ),
+        r"\1<time>",
+    ),
+    # Elapsed time, only where pytest, unittest or go test prints it.
+    (
+        re.compile(
+            r"\b((?:\d+ (?:failed|passed|errors?|skipped|deselected|xfailed|xpassed|warnings?)"
+            r"|no tests ran|Ran \d+ tests?) in )\d+(?:\.\d+)?s(?: \(\d+:\d\d:\d\d\))?"
+        ),
+        r"\1<elapsed>",
+    ),
+    (re.compile(r"(?m)^(\s*--- (?:FAIL|PASS|SKIP): \S+) \(\d+(?:\.\d+)?s\)"), r"\1"),
+    (re.compile(r"(?m)^((?:FAIL|ok)[ \t]+\S+)[ \t]+\d+(?:\.\d+)?s$"), r"\1"),
+    (re.compile(r"\bat 0x[0-9a-fA-F]+"), "at <address>"),
+    (re.compile(r"\b[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\b"), "<uuid>"),
+    (re.compile(r"(?i)\b(pid[ :=]+)\d+"), r"\1<pid>"),
+    (re.compile(r"(?i)(randomly[-_ ]seed[ :=]+)\d+"), r"\1<seed>"),
+    (re.compile(r"(?:/private)?/var/folders/[^/\s]+/[^/\s]+/T(?=/|\b)"), "/tmp"),
+    (re.compile(r"/tmp/pytest-of-[^/\s]+/pytest-\d+(?:/popen-gw\d+)?"), "<tmp>"),
+    (re.compile(r"/tmp/tmp[A-Za-z0-9_]{6,}"), "<tmp>"),
+    (re.compile(r"\[gw\d+\]"), "[gw]"),
+    (re.compile(r"(?m)[ \t]*\[ *\d{1,3}%\][ \t]*$"), ""),
+)
+_REPAIR_NODE_ID_RE = re.compile(
+    r"(?<![\w./-])[\w./-]+\.py(?:::[^\s\[\],;:()]+)+(?:\[[^\n]*?\](?=[\s,;:.)]|$))?"
+)
+_REPAIR_EXIT_CODE_RE = re.compile(
+    r"(?i)\bexit(?:ed)?(?:[ _-](?:with|code|status))*\s*[=:]?\s*(-?\d+)\b"
+)
+_REPAIR_EXCEPTION_RE = re.compile(
+    r"\b[A-Z]\w*(?:Error|Exception|Failure|Failed|Timeout|Interrupt|Exit)\b(?::[^\n;]*)?"
+)
+_REPAIR_COUNT_RE = re.compile(r"\b\d+ (?:failed|passed|errors?)\b")
+_REPAIR_FAILURE_LINE_RE = re.compile(
+    r"\b(?:FAILED|ERROR)\b|^E\s|^\S+:\d+:|^[\w.]*(?:Error|Exception|Failure|Interrupt|Exit)\b(?::|$)"
+)
+_REPAIR_PROGRESS_LINE_RE = re.compile(r"^(?:\S+\.py )?[.FEsxX]+$")
+
+
+def _scrub_repair_text(value: object) -> str:
+    text = str(value or "")
+    for pattern, replacement in _REPAIR_VOLATILE_TEXT:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def _repair_summary_identity(summary: str) -> dict[str, object]:
+    """The parts of a scrubbed blocker summary that identify the failure. Prose around named
+    tests is ignored only when the summary also carries their exception."""
+    node_ids = sorted(set(_REPAIR_NODE_ID_RE.findall(summary)))
+    text = _REPAIR_NODE_ID_RE.sub("<test>", summary)
+    exceptions = sorted(re.sub(r"\s+", " ", item).strip() for item in _REPAIR_EXCEPTION_RE.findall(text))
+    if node_ids and exceptions:
+        # Which test raised which error matters too, so each test keeps the text beside it.
+        rest = sorted(_REPAIR_COUNT_RE.findall(text)) + sorted(
+            re.sub(r"\s+", " ", match.group()).strip()
+            for match in re.finditer(_REPAIR_NODE_ID_RE.pattern + r"\s+-\s+[^\n;,]*", summary)
+        )
+    else:
+        rest = sorted(
+            part for part in (re.sub(r"\s+", " ", raw).strip() for raw in re.split(r"[\n;,]", text)) if part
+        )
+    return {
+        "node_ids": node_ids,
+        "exit_codes": sorted(int(code) for code in _REPAIR_EXIT_CODE_RE.findall(summary)),
+        "exceptions": exceptions,
+        "text": rest,
+    }
+
+
+def _repair_stage_identity(diagnostic: Mapping[str, object]) -> dict[str, object]:
+    """One failing verification stage as its test IDs and error lines. A redacted stage has
+    no output, so its content-free metadata identifies it."""
+    identity: dict[str, object] = {
+        key: diagnostic.get(key)
+        for key in ("role", "index", "exit_code", "failure_kind", "diagnostic_status")
+    }
+    if diagnostic.get("diagnostic_status") == "redacted":
+        for key in ("redaction_reason", "raw_tail_bytes", "truncated", "argv_len"):
+            identity[key] = diagnostic.get(key)
+        return identity
+    argv = diagnostic.get("argv")
+    identity["argv"] = [_scrub_repair_text(part) for part in argv] if isinstance(argv, (list, tuple)) else None
+    lines = _scrub_repair_text(diagnostic.get("raw_tail")).splitlines()
+    if diagnostic.get("truncated") and len(lines) > 1:
+        lines = lines[1:]  # the cut falls anywhere in the first line
+    lines = [line.strip() for line in lines if line.strip()]
+    node_ids = {
+        node_id
+        for line in lines
+        if re.search(r"\b(?:FAILED|ERROR)\b", line)
+        for node_id in _REPAIR_NODE_ID_RE.findall(line)
+    }
+    if node_ids:
+        lines = [
+            line for line in lines
+            if _REPAIR_FAILURE_LINE_RE.search(line) or _REPAIR_COUNT_RE.search(line)
+        ]
+    else:
+        lines = [line for line in lines if not _REPAIR_PROGRESS_LINE_RE.match(line)]
+    identity["node_ids"] = sorted(node_ids)
+    # pytest pads its count line with ``=`` to the terminal width.
+    identity["lines"] = sorted({re.sub(r"^=+ | =+$", "", re.sub(r"\s+", " ", line)) for line in lines})
+    return identity
+
+
+def _repair_event_diagnostics(event: Mapping[str, object]) -> list[Mapping[str, object]] | None:
+    """The failed verification stages behind an event's own blocker, or ``None``. A failure
+    recorded beside some OTHER blocker is not that blocker's evidence."""
+    blocker = event.get("blocker")
+    metadata = event.get("metadata")
+    if not isinstance(blocker, dict) or not isinstance(metadata, dict):
+        return None
+    child = metadata.get("child_automation")
+    for holder in (metadata, child if isinstance(child, dict) else {}):
+        verification = holder.get("runner_verification")
+        if not isinstance(verification, dict) or verification.get("ok") is not False:
+            continue
+        if _normalized_repair_summary(verification.get("blocker_summary")) != _normalized_repair_summary(
+            blocker.get("blocker_summary")
+        ):
+            continue
+        validation = verification.get("validation")
+        diagnostics = validation.get("diagnostics") if isinstance(validation, dict) else None
+        if isinstance(diagnostics, (list, tuple)):
+            stages = [item for item in diagnostics if isinstance(item, dict)]
+            if stages:
+                return stages
+    return None
+
+
+def _latest_repair_diagnostics(
+    events: Sequence[Mapping[str, object]],
+    provenance: Mapping[str, object],
+    phase: str,
+    blocker_class: object,
+    blocker_summary: object,
+) -> list[Mapping[str, object]] | None:
+    """Evidence for a blocker from the phase's latest blocked event, when it is that blocker."""
+    for event in reversed(events):
+        if str(event.get("phase", "")).upper() != phase.upper():
+            continue
+        if any(event.get(key) != provenance[key] for key in ("roadmap_sha256", "phase_sha256")):
+            continue
+        blocker = event.get("blocker")
+        if not isinstance(blocker, dict) or not (
+            blocker.get("blocker_class") or blocker.get("blocker_summary")
+        ):
+            continue
+        if blocker.get("blocker_class") != blocker_class or _normalized_repair_summary(
+            blocker.get("blocker_summary")
+        ) != _normalized_repair_summary(blocker_summary):
+            return None
+        return _repair_event_diagnostics(event)
+    return None
+
+
+def _current_repair_failure_fingerprint(
+    events: Sequence[Mapping[str, object]],
+    roadmap: Path,
+    phase: str,
+    snapshot: StateSnapshot,
+) -> str | None:
+    """The fingerprint of the failure the snapshot is blocked on, with its recorded evidence."""
+    return _repair_failure_fingerprint(
+        snapshot.blocker_class,
+        snapshot.blocker_summary,
+        _latest_repair_diagnostics(
+            events,
+            event_provenance(roadmap, phase),
+            phase,
+            snapshot.blocker_class,
+            snapshot.blocker_summary,
+        ),
+    )
+
+
+def _normalized_repair_summary(blocker_summary: object) -> str:
+    return re.sub(r"\s+", " ", str(blocker_summary or "")).strip().lower()
+
+
+def _repair_failure_fingerprint(
+    blocker_class: object,
+    blocker_summary: object,
+    diagnostics: Sequence[Mapping[str, object]] | None = None,
+) -> str | None:
+    """Identify a repair failure so the loop guard can tell "same again" from "different now".
+
+    With verification ``diagnostics``, or a summary naming tests or an exit code, the key is a
+    digest of the failing tests, exit codes and scrubbed error text. Otherwise it is the
+    scrubbed summary itself. The key is persisted, so it never holds captured output."""
     if not blocker_class and not blocker_summary:
         return None
-    summary = re.sub(r"\s+", " ", str(blocker_summary or "")).strip().lower()
-    return f"{blocker_class or 'none'}:{summary}"
+    summary = _scrub_repair_text(blocker_summary)
+    identity = _repair_summary_identity(summary)
+    if not diagnostics and not identity["node_ids"] and not identity["exit_codes"]:
+        return f"{blocker_class or 'none'}:{_normalized_repair_summary(summary)}"
+    record = {
+        "summary": identity,
+        "stages": [_repair_stage_identity(item) for item in diagnostics or ()],
+    }
+    canonical = json.dumps(record, sort_keys=True, separators=(",", ":"), default=str)
+    digest = hashlib.sha256(canonical.encode("utf-8", errors="surrogatepass")).hexdigest()
+    return f"{blocker_class or 'none'}:v2:{digest}"
 
 
 def _repair_fallback_candidate(

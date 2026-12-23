@@ -1,0 +1,287 @@
+"""A president-tier board with no eligible seat is blocked and no president is asked
+(Consiliency/agent-harness#1223).
+
+Every seat result survives the block: a dissent, a failure detail and a native fill request.
+"""
+from __future__ import annotations
+
+import json
+import subprocess
+from types import SimpleNamespace
+
+import pytest
+
+from harden_tdd_guard import harden_require, invoke_sanctioned_board_control
+from phase_loop_runtime import agy_qualification, cli, legible_evidence, panel_invoker, runner
+from phase_loop_runtime import seat_preflight as sp
+from phase_loop_runtime.advisor_board import backing as backing_mod
+from phase_loop_runtime.advisor_board.fixtures import DEFAULT_SEATS
+from phase_loop_runtime.advisor_board.presets import CODE_REVIEW_BOARD
+from phase_loop_runtime.advisor_board.schema import Board, Seat
+from phase_loop_runtime.panel_invoker import PanelLegResult, PanelResult, ReviewLandingTier
+from president_fakes import ScriptedPresident, deferring_president, ruling_text
+from test_native_claude_seat_fill import _bound_fill
+from test_president_wiring import _runner_fixture
+from test_presroute_cli import _artifact, _stub_mint
+
+BLOCK = "no_usable_review"
+
+
+def _board() -> Board:
+    return Board(name="full", purpose="premerge-review", seats=DEFAULT_SEATS)
+
+
+def _run(spawn, president, **extra):
+    return invoke_sanctioned_board_control(
+        _board(), "artifact", spawn=spawn, landing_tier=ReviewLandingTier.PRODUCTION_CODE,
+        president_invoke=president, **extra,
+    )
+
+
+def _all_degraded(leg: str, artifact: str) -> tuple[str, str]:
+    return "DEGRADED", ""
+
+
+# --- the board -------------------------------------------------------------------------
+
+
+def test_no_usable_seat_blocks_without_asking_a_president(tmp_path):
+    stream = tmp_path / "stream"
+    stream.mkdir(mode=0o700)
+    for name in ("president.ruling.json", "president.pending.json"):
+        (stream / name).write_text("{}", encoding="utf-8")
+    president = ScriptedPresident([])
+    result = _run(_all_degraded, president, stream_dir=stream)
+    assert president.calls == []
+    assert result.president is None
+    assert result.president_block_reason == BLOCK
+    assert [leg.status for leg in result.legs] == ["DEGRADED"] * len(DEFAULT_SEATS)
+    assert not any("president_ruling_missing" in str(leg.detail) for leg in result.legs)
+    keys = ",".join(seat.seat_key for seat in DEFAULT_SEATS)
+    assert result.president_findings == (f"F001: [{keys}] unusable (DEGRADED)",)
+    # an earlier run's record may not stand beside the block
+    assert not (stream / "president.ruling.json").exists()
+    assert not (stream / "president.pending.json").exists()
+
+
+def test_one_eligible_seat_still_asks_the_president():
+    def spawn(leg: str, artifact: str) -> tuple[str, str]:
+        return ("OK", "one concern\nAGREE") if leg == "codex" else ("DEGRADED", "")
+
+    president = ScriptedPresident([deferring_president])
+    result = _run(spawn, president)
+    assert len(president.calls) == 1
+    assert result.president is not None
+    assert result.president_block_reason is None
+
+
+def test_a_dissenting_seat_is_eligible_and_reaches_the_president():
+    def spawn(leg: str, artifact: str) -> tuple[str, str]:
+        return ("OK", "the lock leaks\nDISAGREE") if leg == "grok" else ("DEGRADED", "")
+
+    president = ScriptedPresident([deferring_president])
+    result = _run(spawn, president)
+    assert "the lock leaks" in president.calls[0][1]
+    assert result.president is not None
+
+
+def test_uncounted_seats_alone_block_and_their_dissent_is_kept(monkeypatch):
+    monkeypatch.setattr(agy_qualification, "counts_toward_landing", lambda leg: False)
+    president = ScriptedPresident([])
+    result = _run(lambda leg, artifact: ("OK", f"{leg} objects\nDISAGREE"), president)
+    assert president.calls == []
+    assert result.president_block_reason == BLOCK
+    assert all(leg.usable and leg.text.endswith("DISAGREE") for leg in result.legs)
+    assert any("codex objects" in finding for finding in result.president_findings)
+
+
+def test_an_ungrounded_seat_is_not_eligible_but_its_dissent_is_kept():
+    seats = DEFAULT_SEATS[:2]
+    legs = [
+        PanelLegResult(leg=seat.harness, status="OK", text=text, seat_key=seat.seat_key)
+        for seat, text in zip(seats, ("a real objection\nDISAGREE", "fine\nAGREE"), strict=True)
+    ]
+    panel_invoker.attach_seat_preflight_notices(
+        legs,
+        [
+            sp.SeatPreflightNotice(sp.POINTER_BRIEF_UNREADABLE, leg.seat_key, leg.leg, position)
+            for position, leg in enumerate(legs)
+        ],
+    )
+    assert panel_invoker._no_eligible_review(legs)
+    findings = panel_invoker.president_findings_from_legs(seats, legs)
+    result = panel_invoker._no_usable_review_result(legs, findings, None)
+    assert result.legs == tuple(legs)
+    assert any("a real objection" in finding for finding in result.president_findings)
+
+
+def test_a_board_without_a_president_tier_is_unchanged():
+    result = invoke_sanctioned_board_control(
+        Board(name="grounded", purpose="premerge-review",
+              seats=(Seat(model="gpt-5.6-sol", effort="max", harness="codex"),)),
+        "artifact", spawn=_all_degraded, landing_tier=ReviewLandingTier.TESTS_ONLY,
+    )
+    assert result.president_block_reason is None
+    assert result.president_findings == ()
+
+
+# --- the early all-Claude tail ----------------------------------------------------------
+
+
+@pytest.fixture
+def early_tail(tmp_path, monkeypatch):
+    """An all-Claude board under Claude Code: every seat defers before the seat matrix."""
+    harden_require("review-leg-isolation")
+    seat = next(seat for seat in DEFAULT_SEATS if seat.harness == "claude")
+    board = Board(name="all-claude-president", purpose="premerge-review", seats=(seat,))
+    policy = panel_invoker.ReviewLandingPolicy(required_seats=("fable",), requires_president=True)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for args in (
+        ("init", "-q"), ("config", "user.email", "t@example.com"), ("config", "user.name", "Test"),
+    ):
+        subprocess.run(["git", "-C", str(repo), *args], check=True)
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir(mode=0o700)
+    text = "review bundle body\n"
+    (scratch / "bundle.md").write_text(text, encoding="utf-8")
+    monkeypatch.setenv("CLAUDECODE", "1")
+    monkeypatch.setattr(
+        panel_invoker, "_claude_code_support_status", lambda *_a, **_k: (True, "supported")
+    )
+    brief = panel_invoker._resolve_brief("review", None)
+
+    def dispatch(**extra):
+        token = backing_mod.set_review_instruction_digest(brief)
+        try:
+            authorization = backing_mod.prepare_review_isolation_authorization(
+                board, text, mode="review", canonical_repo_authority=repo
+            )
+            return panel_invoker.invoke_board(
+                board, "", spawn=None, artifact_ref=str(scratch / "bundle.md"),
+                repo_dir=str(scratch), review_authorization=authorization,
+                canonical_repo_authority=repo, landing_tier=ReviewLandingTier.PRODUCTION_CODE,
+                review_policy=policy, base_env={"CLAUDECODE": "1"},
+                stream_dir=tmp_path / "stream", **extra,
+            )
+        finally:
+            backing_mod.reset_review_instruction_digest(token)
+
+    return SimpleNamespace(
+        dispatch=dispatch,
+        fill=lambda reply: _bound_fill(panel_invoker.NativeLegFill, board, seat, text, text=reply),
+    )
+
+
+def test_early_tail_with_no_fill_blocks_and_keeps_the_native_request(early_tail):
+    result = early_tail.dispatch()
+    assert result.president_block_reason == BLOCK
+    assert result.needs_native_president is None
+    assert [leg.needs_native_agent is not None for leg in result.legs] == [True]
+
+
+def test_early_tail_with_a_nonconforming_fill_blocks(early_tail):
+    result = early_tail.dispatch(native_leg_fills=[early_tail.fill("no verdict was given")])
+    assert not any(leg.usable for leg in result.legs)
+    assert result.president_block_reason == BLOCK
+    assert result.needs_native_president is None
+
+
+def test_early_tail_with_a_usable_fill_still_asks_the_president(early_tail):
+    result = early_tail.dispatch(native_leg_fills=[early_tail.fill("one concern\nAGREE")])
+    assert result.president_block_reason is None
+    assert result.needs_native_president is not None
+
+
+# --- native resume ----------------------------------------------------------------------
+
+
+def test_an_older_pending_request_with_no_eligible_seat_resumes_to_the_block(tmp_path, monkeypatch):
+    board = Board(
+        name="fable-president", purpose="premerge-review",
+        seats=tuple(seat for seat in DEFAULT_SEATS if seat.harness != "codex"),
+    )
+    policy = panel_invoker.ReviewLandingPolicy(
+        required_seats=("fable", "gemini", "grok"), requires_president=True
+    )
+
+    def dispatch(**extra):
+        return invoke_sanctioned_board_control(
+            board, "artifact", spawn=_all_degraded, landing_tier=ReviewLandingTier.PRODUCTION_CODE,
+            review_policy=policy, base_env={"CLAUDECODE": "1"}, stream_dir=tmp_path / "s", **extra,
+        )
+
+    with monkeypatch.context() as before_the_rule:
+        before_the_rule.setattr(panel_invoker, "_no_eligible_review", lambda legs: False)
+        pending = dispatch().needs_native_president
+    assert pending is not None
+    resumed = dispatch(native_president_fill={
+        "rung": pending["rung"], "brief_digest": pending["brief_digest"],
+        "findings_digest": pending["findings_digest"], "text": ruling_text(pending["prompt"]),
+    })
+    assert resumed.president is None
+    assert resumed.president_block_reason == BLOCK
+    assert not (tmp_path / "s" / "president.ruling.json").exists()
+
+
+# --- callers ----------------------------------------------------------------------------
+
+
+def test_runner_refuses_the_landing_and_records_the_reason(tmp_path, monkeypatch):
+    repo, run_dir, bundle = _runner_fixture(tmp_path)
+
+    def blocked(*_a, **_k):
+        return SimpleNamespace(
+            legs=tuple(
+                SimpleNamespace(leg=seat.harness, seat_key=seat.seat_key, status="TIMEOUT",
+                                usable=False, text="", detail=None)
+                for seat in CODE_REVIEW_BOARD.seats
+            ),
+            president=None, president_findings=("F001: [x] unusable (TIMEOUT)",),
+            president_block_reason=BLOCK,
+        )
+
+    monkeypatch.setattr(panel_invoker, "invoke_board", blocked)
+    with pytest.raises(legible_evidence.LegibleProcessBootstrapError, match=BLOCK):
+        runner._run_legible_panel(repo, run_dir, "1" * 40, bundle)
+    assert not (run_dir / "implementation-panel.json").exists()
+    record = json.loads((run_dir / "implementation-panel-president.json").read_text(encoding="utf-8"))
+    assert record["refusal"] == BLOCK
+    assert record["model"] is None and record["rulings"] == []
+    assert record["findings"] == ["F001: [x] unusable (TIMEOUT)"]
+
+
+def _cli_run(tmp_path, monkeypatch, capsys, result):
+    _stub_mint(monkeypatch, tmp_path)
+    monkeypatch.setattr(panel_invoker, "invoke_board", lambda *a, **k: result)
+    code = cli.main([
+        "advisor-board", str(_artifact(tmp_path)), "--landing-tier", "production_code",
+        "--native-fill-dir", str(tmp_path), "--json",
+    ])
+    captured = capsys.readouterr()
+    return code, json.loads(captured.out), captured.err
+
+
+def test_cli_reports_the_block_and_exits_nonzero(tmp_path, monkeypatch, capsys):
+    legs = tuple(
+        PanelLegResult(leg=seat.harness, status="TIMEOUT", text="", seat_key=seat.seat_key)
+        for seat in DEFAULT_SEATS
+    )
+    result = panel_invoker._no_usable_review_result(legs, (), None)
+    code, payload, err = _cli_run(tmp_path, monkeypatch, capsys, result)
+    assert code == 1
+    assert payload["usable"] is False
+    assert payload["president_block_reason"] == BLOCK
+    assert BLOCK in err
+
+
+def test_cli_payload_omits_the_field_when_nothing_is_blocked(tmp_path, monkeypatch, capsys):
+    legs = tuple(
+        PanelLegResult(leg=seat.harness, status="OK", text="fine\nAGREE", seat_key=seat.seat_key)
+        for seat in DEFAULT_SEATS
+    )
+    _code, payload, _err = _cli_run(tmp_path, monkeypatch, capsys, PanelResult(legs=legs))
+    assert "president_block_reason" not in payload
