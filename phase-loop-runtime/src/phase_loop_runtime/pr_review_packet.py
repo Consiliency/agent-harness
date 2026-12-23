@@ -17,10 +17,12 @@ import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 from . import __version__
 from .train_review_packet import (
+    _env,
     _fail,
     _GitReader,
     _json,
@@ -39,7 +41,6 @@ from .train_review_packet import (
 
 _METADATA_FIELDS = ("url", "state", "headRefOid", "baseRefName", "baseRefOid")
 _REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*/[A-Za-z0-9._-]+")
-_NO_CONTENT_MODES = frozenset({"000000", "160000"})  # absent side; submodule commit
 
 
 @dataclass(frozen=True)
@@ -75,7 +76,7 @@ def _requested_pr(pr, workspace):
     from .convergence.broker.credsep import resolve_broker_repo_identity
 
     try:
-        slug = resolve_broker_repo_identity(workspace)
+        slug = resolve_broker_repo_identity(workspace, run=partial(subprocess.run, env=_env()))
     except (OSError, ValueError, subprocess.SubprocessError):
         _fail("repository_identity_unavailable",
               f"no github.com origin in {workspace}; pass the full PR URL instead of a number")
@@ -126,24 +127,18 @@ def _merge_bases(reader, left, right):
 
 
 def _blob_identities(reader, rows):
-    """Raw-byte SHA-256 and size of every blob in ``rows``, read in one Git process."""
-    oids = sorted({row[side + "_oid"] for row in rows for side in ("old", "new")
-                   if row[side + "_mode"] not in _NO_CONTENT_MODES})
-    if not oids:
-        return {}
-    raw = reader.run("cat-file", "--batch", input=("\n".join(oids) + "\n").encode())
-    result, offset = {}, 0
-    for oid in oids:
-        end = raw.find(b"\n", offset)
-        header = raw[offset:end].split()
-        if end < 0 or len(header) != 3 or header[0] != oid.encode() or header[1] != b"blob":
-            _fail("missing_git_object", f"{oid}; make objects available explicitly before retrying")
-        size = int(header[2])
-        body = raw[end + 1:end + 1 + size]
-        if len(body) != size:
-            _fail("missing_git_object", f"{oid}: short read")
-        result[oid] = {"sha256": _sha(body), "bytes": size}
-        offset = end + 1 + size + 1
+    """Validate both inventories, reading one distinct blob at a time."""
+    result = {}
+    for row in rows:
+        for side in ("old", "new"):
+            mode, oid = row[side + "_mode"], row[side + "_oid"]
+            if mode == "160000":
+                _fail("submodule_change", row["path"])
+            if mode == "000000" or oid in result:
+                continue
+            body = reader.run("cat-file", "blob", oid)
+            checked = _text(body, row["path"])
+            result[oid] = {"sha256": checked["raw_sha256"], "bytes": len(body)}
     return result
 
 
@@ -190,10 +185,15 @@ def _render(identity, commit_count, merges, full, delta, patch):
 
 def build_pr_review_packet(pr, since, repo=".", *, metadata_path=None, _pr_metadata_fn=None):
     """Build the packet in memory. Nothing is fetched and nothing is written to the repository."""
-    from .discovery import resolve_repo
     from .run_scratch import run_tmp_dir_str
 
-    workspace = resolve_repo(repo)
+    root = subprocess.run(
+        ["git", "-C", str(Path(repo).expanduser().resolve()), "rev-parse", "--show-toplevel"],
+        capture_output=True, env=_env(),
+    )
+    if root.returncode or not root.stdout:
+        _fail("git_object_store_unavailable", str(repo))
+    workspace = Path(os.fsdecode(root.stdout.removesuffix(b"\n"))).resolve()
     repository, number, url = _requested_pr(str(pr), workspace)
     source_path = None
     if metadata_path is not None:

@@ -209,6 +209,23 @@ def test_malformed_saved_metadata_is_refused(pr, raw, reason):
     assert_refused(pr, "evidence_unavailable", metadata_path=saved)
 
 
+def test_explicit_checkout_ignores_ambient_git_repository(pr, monkeypatch):
+    other = pr["tmp"] / "other"
+    other.mkdir()
+    git(other, "init", "-q", "-b", "main")
+    git(other, "remote", "add", "origin", "https://github.com/org/other.git")
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(other))
+    saved = pr["tmp"] / "saved.json"
+    saved.write_text(json.dumps({**pr["live"], "url": "https://github.com/org/other/pull/7"}))
+    assert_refused(pr, "pr_identity_mismatch", metadata_path=saved)
+    saved.write_text(json.dumps(pr["live"]))
+    assert_refused(pr, "preview_output_forbidden", metadata_path=saved, output=pr["repo"] / "packet")
+    receipt = pr["write"](metadata_path=saved)
+    assert receipt["provenance"]["repository_path"] == str(pr["repo"].resolve())
+    assert receipt["pr_url"] == URL
+
+
 def test_number_needs_a_github_origin(pr):
     git(pr["repo"], "remote", "remove", "origin")
     assert_refused(pr, "repository_identity_unavailable")
@@ -273,24 +290,25 @@ def test_ambiguous_merge_base_is_refused(pr):
 
 @pytest.mark.parametrize("content,reason", [
     (b"a\0b", "binary_source: asset.bin"), (b"\xff\xfe", "invalid_utf8: asset.bin")])
-def test_unreadable_delta_is_refused_by_path_but_only_hashed_outside_it(pr, content, reason):
+def test_unreadable_blob_in_either_inventory_is_refused_by_path(pr, content, reason):
     (pr["repo"] / "asset.bin").write_bytes(content)
     advance(pr)
     assert_refused(pr, reason)
     pr["reviewed"] = pr["head"]
     (pr["repo"] / "added.py").write_text("added = 2\n")
     advance(pr)
-    manifest = json.loads(stored(pr["write"]())[1])
-    rows = {row["path"]: row for row in manifest["full_inventory"]["rows"]}
-    assert rows["asset.bin"]["new_sha256"] == sha(content)
-    assert [row["path"] for row in manifest["delta_inventory"]["rows"]] == ["added.py"]
+    assert_refused(pr, reason)
 
 
-def test_submodule_delta_is_refused_by_path(pr):
+def test_submodule_in_either_inventory_is_refused_by_path(pr):
     repo = pr["repo"]
     git(repo, "update-index", "--add", "--cacheinfo", f"160000,{pr['root']},vendored")
     git(repo, *IDENTITY, "commit", "-qm", "add submodule")
     pr["live"]["headRefOid"] = git(repo, "rev-parse", "HEAD")
+    assert_refused(pr, "submodule_change: vendored")
+    pr["reviewed"] = pr["live"]["headRefOid"]
+    (repo / "added.py").write_text("added = 2\n")
+    advance(pr)
     assert_refused(pr, "submodule_change: vendored")
 
 
