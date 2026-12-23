@@ -915,8 +915,6 @@ def run_tier3_runner_audit(
         return Tier3RunnerAudit(tier3_budget, budget.tier3_calls_made, (), (), ())
     for finding in result.loose_uniform:
         sample_path = _tier3_sample_path(finding)
-        if not sample_path.is_file():
-            continue
         if not budget.consume():
             markers.append(
                 {
@@ -1034,8 +1032,11 @@ def evaluate_suspected_fake_evidence(
     ``BamlWorkerError``). A failure of a request that was sent is an ``uncertain``
     judgment.
     """
+    path = Path(sample_path)
+    if not path.is_file():
+        raise Tier3NotEvaluated("the evidence sample could not be read")
     try:
-        sample = _read_sample_artifact(Path(sample_path), max_sample_bytes)
+        sample = _read_sample_artifact(path, max_sample_bytes)
     except OSError as exc:
         raise Tier3NotEvaluated("the evidence sample could not be read") from exc
     try:
@@ -1152,8 +1153,6 @@ def run_evidence_audit(
     if enable_tier_3 and not result.duplicate_content and not result.uniform_numeric and not result.missing_references:
         for finding in result.loose_uniform:
             sample_path = _tier3_sample_path(finding)
-            if not sample_path.is_file():
-                continue
             try:
                 judgment = evaluate_suspected_fake_evidence(
                     finding,

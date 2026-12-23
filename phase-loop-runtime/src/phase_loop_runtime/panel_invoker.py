@@ -2575,7 +2575,7 @@ _PRESIDENT_LOOSE_LEAD = r"^[\W_]*(?:\d+[.)][\W_]*)?"
 _PRESIDENT_LOOSE_FINDING_RE = re.compile(
     _PRESIDENT_LOOSE_LEAD
     + r"(?i:FINDING)[\W_]+(?P<id>[A-Za-z0-9][A-Za-z0-9.\-]*)[\W_]+"
-    r"(?P<disp>BLOCKING|DEFERRED)(?![A-Za-z0-9])"
+    r"(?i:BLOCKING|DEFERRED)(?![A-Za-z0-9])"
 )
 _PRESIDENT_LOOSE_DECISION_RE = re.compile(
     _PRESIDENT_LOOSE_LEAD + r"(?i:FORCING[\W_]+DECISION)[*_`\s]*:(?P<payload>.*)$"
@@ -2672,7 +2672,7 @@ def _read_president_line(raw: str) -> _PresidentLine:
             )
     loose = _PRESIDENT_LOOSE_FINDING_RE.match(line)
     if loose is not None:
-        return _PresidentLine("suspect", line, loose.group("id"), loose.group("disp"))
+        return _PresidentLine("suspect", line, loose.group("id"))
     loose_decision = _PRESIDENT_LOOSE_DECISION_RE.match(line)
     if loose_decision is not None and loose_decision.group("payload").strip(" \t*_`"):
         return _PresidentLine(
@@ -2702,8 +2702,8 @@ def _president_rulings_conflict(lines: Sequence[_PresidentLine]) -> bool:
             if item.reason not in decisions:
                 return True
         elif item.kind == "suspect" and item.finding_id:
-            if item.disposition not in {d for d, _ in rulings.get(item.finding_id, set())}:
-                return True
+            # The loose detector cannot establish agreement on the reason.
+            return True
         elif item.kind == "suspect" and item.reason not in {
             decision.strip(" \t*_`") for decision in decisions
         }:
@@ -4347,6 +4347,10 @@ def _unmerged_president_finding_paragraphs(text: str) -> list[str]:
     return _president_finding_paragraphs(text, merge_headings=False)
 
 
+class _TypedPresidentFinding(str):
+    """Rendered typed fields need exact equality even when they resemble prose."""
+
+
 def _president_finding_items(text: str) -> list[str]:
     """A usable seat's findings: its typed ``FINDINGS:`` block when the whole reply is that
     block and a bare ``AGREE``, else every paragraph of the reply."""
@@ -4360,11 +4364,11 @@ def _president_finding_items(text: str) -> list[str]:
     # One JSON object per line keeps every typed field. JSON leaves these three line
     # separators unescaped, and a raw one would split the positional finding list.
     return [
-        re.sub(
+        _TypedPresidentFinding(re.sub(
             "[\x85\u2028\u2029]",
             lambda match: f"\\u{ord(match.group()):04x}",
             json.dumps(finding.model_dump(), ensure_ascii=False),
-        )
+        ))
         for finding in typed
     ]
 
@@ -4789,9 +4793,9 @@ def _derive_president_findings_from_legs(
 ) -> tuple[str, ...]:
     if len(seats) != len(legs):
         raise ValueError("seats and legs must correspond positionally")
-    order: list[str] = []
-    texts: dict[str, str] = {}
-    holders: dict[str, list[str]] = {}
+    order: list[tuple[bool, str]] = []
+    texts: dict[tuple[bool, str], str] = {}
+    holders: dict[tuple[bool, str], list[str]] = {}
     for seat, leg in zip(seats, legs, strict=True):
         label = str(leg.seat_key or seat.seat_key)
         from .agy_qualification import president_input_items  # agent-harness#1076 D1
@@ -4809,7 +4813,8 @@ def _derive_president_findings_from_legs(
         else:
             items = [f"unusable ({leg.status})"]
         for item in items:
-            key = _PRESIDENT_WS_RE.sub(" ", item).strip().casefold()
+            typed = isinstance(item, _TypedPresidentFinding)
+            key = (typed, item if typed else _PRESIDENT_WS_RE.sub(" ", item).strip().casefold())
             if key not in texts:
                 order.append(key)
                 texts[key] = item
@@ -4836,6 +4841,7 @@ def president_findings_from_legs(
     ``unusable (<status>)`` finding so the hole is ruled on rather than hidden.
     Paragraphs whose whitespace-collapsed, casefolded text is identical are merged
     into the first occurrence, with the later seat appended to its holder list.
+    Typed findings merge only with other typed findings having identical fields.
     IDs are ``F001``, ``F002``, … and every finding is ``F<n>: [<seats>] <text>``.
     """
     return _derive_president_findings_from_legs(

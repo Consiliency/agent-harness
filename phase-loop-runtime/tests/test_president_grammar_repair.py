@@ -117,6 +117,8 @@ def test_a_non_string_reply_keeps_its_reason():
     [
         "**FINDING F002: BLOCKING — it breaks callers**",
         "**FINDING F002: DEFERRED — a different reason**",
+        "**FINDING F002: Blocking — it breaks callers**",
+        "- FINDING F002: DEFERRED — another reason",
         "- FINDING F002: BLOCKING — it breaks callers",
         "**FINDING F009: BLOCKING — not in the list**",
         "**FORCING DECISION: LAND**",
@@ -166,6 +168,18 @@ def test_a_contradiction_uses_the_reask_then_fails_closed():
     conflicted = f"**FINDING F002: BLOCKING — it breaks callers**\n{CLEAN}"
     with pytest.raises(PresidentPolicyError) as excinfo:
         _invoke(conflicted, conflicted)
+    assert excinfo.value.code == "president_ruling_format_missing"
+
+
+@pytest.mark.parametrize("dash", ["—", "–"])
+def test_a_mixed_case_blocker_prevents_landing_even_with_dash_repair(dash):
+    text = (
+        "**FINDING F001: Blocking — unsafe**\n"
+        f"FINDING F001: DEFERRED {dash} revisit later\n{TWO}\nFORCING DECISION: LAND"
+    )
+    assert _accept(text).text is None
+    with pytest.raises(PresidentPolicyError) as excinfo:
+        _invoke(text, text)
     assert excinfo.value.code == "president_ruling_format_missing"
 
 

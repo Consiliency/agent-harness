@@ -128,6 +128,35 @@ def test_a_failure_of_a_sent_request_stays_uncertain(tmp_path, monkeypatch):
 # --- the runner audit -------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("mode", ["runner", "cli", "zero-budget"])
+def test_sample_disappears_after_tier_two(tmp_path, monkeypatch, no_network, mode):
+    _samples(tmp_path)
+
+    def disappear(finding):
+        path = Path(finding.json_artifact)
+        path.unlink()
+        return path
+
+    monkeypatch.setattr(evidence_audit, "_tier3_sample_path", disappear)
+    if mode == "cli":
+        result = run_evidence_audit(tmp_path, dirty_only=False, enable_tier_3=True)
+        assert not result.is_clean()
+        assert result.tier3_judgments == []
+    else:
+        budget = 0 if mode == "zero-budget" else 1
+        result = run_tier3_runner_audit(tmp_path, tier3_budget=budget, dirty_only=False)
+        assert result.tier3_calls_made == 0 and result.invocations == ()
+        if not budget:
+            assert result.blocker is None and result.tier3_status is None
+            assert len(result.operator_review_markers) == 1
+            assert no_network == []
+            return
+        assert result.blocker["blocker_class"] == "unretryable_external_outage"
+    assert result.tier3_status == "not_evaluated"
+    assert "could not be read" in result.tier3_status_reason
+    assert no_network == []
+
+
 def test_the_shipped_placeholder_client_blocks_without_a_call(tmp_path, no_network):
     """Uses the real request builder: the shipped judge client has no live endpoint."""
     _samples(tmp_path)

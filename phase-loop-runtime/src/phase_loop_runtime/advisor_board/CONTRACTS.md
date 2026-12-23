@@ -1035,7 +1035,9 @@ a landing decision. `tests/test_president_wiring.py`.
   AGREE
   ````
 
-  The fence is optional and `[]` means no findings. The array uses the strict JSON rules
+  Only identical typed values share a finding ID. Case and whitespace inside fields
+  are significant. The fence is optional and `[]` means no findings.
+  The array uses the strict JSON rules
   and limits of `panel_reply` (no duplicate keys or non-finite numbers, at most 200
   items). The complete reply is read as prose instead when it holds any other text, any
   other verdict (a reason after `AGREE` included), a malformed or oversized block, or a

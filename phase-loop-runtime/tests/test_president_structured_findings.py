@@ -39,6 +39,21 @@ def test_typed_block_accepts_an_inline_empty_array_and_surrounding_blank_lines()
     assert pi._president_finding_items("FINDINGS: []\nAGREE") == ["usable seat reported no findings"]
 
 
+@pytest.mark.parametrize("difference", [{"location": "src/A.py:12"}, {"body": "It reads  every file."}])
+def test_typed_findings_merge_only_on_exact_field_equality(difference):
+    seats = DEFAULT_SEATS[:2]
+    other = {**ITEM, **difference}
+    legs = [
+        PanelLegResult(leg=seat.harness, status="OK", text=_reply(items), seat_key=seat.seat_key)
+        for seat, items in zip(seats, ([ITEM], [dict(reversed(list(ITEM.items()))), other]), strict=True)
+    ]
+    first, second = pi.president_findings_from_legs(seats, legs)
+    assert first.startswith(f"F001: [{seats[0].seat_key},{seats[1].seat_key}] ")
+    assert second.startswith(f"F002: [{seats[1].seat_key}] ")
+    assert json.loads(first.split("] ", 1)[1]) == ITEM
+    assert json.loads(second.split("] ", 1)[1]) == other
+
+
 def test_empty_blocks_from_two_seats_share_one_finding():
     seats = DEFAULT_SEATS[:2]
     legs = [PanelLegResult(leg=seat.harness, status="OK", text="FINDINGS: []\nAGREE",
