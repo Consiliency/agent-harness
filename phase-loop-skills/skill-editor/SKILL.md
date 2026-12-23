@@ -77,7 +77,7 @@ If no plan path is explicit, first check the current repo and branch handoff fro
 
 1. Write `unresolved-<plan-file-stem>.md` in `$(phase-loop skill-paths bundle-root --harness=<harness>)/<harness>-skill-improvement-planner/plans/`. That name keeps it out of the default `plan-v*.md` lookup. Never overwrite an existing file; add a numeric suffix.
 2. Copy only the unresolved recommendations, with their IDs, text, targets and supporting reflections, plus why each is unresolved. For a cross-cutting one, name only the targets that still need it.
-3. Keep the source plan's `from`, `corpus_manifest` and `reflections_consumed`, set a new `timestamp`, and list under `preserve_reflections:` every reflection this run excluded from archiving that no unresolved recommendation cites.
+3. Keep the source plan's `from`, `corpus_manifest` and `reflections_consumed`, set a new `timestamp`, and list under `preserve_reflections:` every reflection with an independent reason to stay, even if an unresolved recommendation also cites it. Keep prior exclusions, failed edits, failed gates and solely deferred feedback. Omit only paths excluded solely because of the unresolved items being retried.
 4. Report the exact follow-up command. Do not run it yourself:
 
    ```bash

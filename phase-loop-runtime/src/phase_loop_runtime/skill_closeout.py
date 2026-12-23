@@ -31,7 +31,7 @@ from typing import Sequence
 from . import reflection_corpus
 from .discovery import RepoIdentity, repo_identity
 from .handoff_path import resolve_handoff_path
-from .skill_paths import current_harness, resolve_reflection_root
+from .skill_paths import current_harness, resolve_reflection_root, resolve_skill_bundle_root
 
 SCHEMA = "phase-loop-skill-closeout.v1"
 
@@ -131,7 +131,7 @@ def write_closeout(
         latest=latest,
     )
     # A harness may install its skill root as a symlink, so only paths below it are checked.
-    _check_target(result.reflection, reflection_root, must_be_new=True)
+    _check_target(result.reflection, resolve_skill_bundle_root(harness), must_be_new=True)
     _check_target(result.handoff, identity.root, must_be_new=True)
     _check_target(result.latest, identity.root, must_be_new=False)
     _publish(result, reflection=reflection.encode("utf-8"), handoff=handoff.encode("utf-8"))
@@ -232,6 +232,8 @@ def _scalar(value: str) -> str:
 
 
 def _check_target(target: Path, trusted_root: Path, *, must_be_new: bool) -> None:
+    if trusted_root not in target.parents:
+        raise CloseoutRefused("a closeout target is outside its root")
     parent = target.parent
     while parent != trusted_root:
         if parent.is_symlink() or (parent.exists() and not parent.is_dir()):

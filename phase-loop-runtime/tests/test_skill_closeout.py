@@ -225,11 +225,23 @@ def test_a_symlinked_handoff_target_is_refused(env, tmp_path, target):
     assert list(elsewhere.iterdir()) == []
 
 
-def test_a_symlinked_reflection_directory_is_refused(env, tmp_path):
+def test_configured_bundle_root_may_be_a_symlink(env, tmp_path, monkeypatch):
+    alias = tmp_path / "bundle-link"
+    alias.symlink_to(env.bundle, target_is_directory=True)
+    monkeypatch.setenv("PHASE_LOOP_SKILL_BUNDLE", str(alias))
+    assert env.write().reflection.resolve().is_relative_to(env.bundle)
+
+
+@pytest.mark.parametrize("directory", ["skill", "reflections", "repo"])
+def test_a_symlinked_reflection_directory_is_refused(env, tmp_path, directory):
     elsewhere = tmp_path.resolve() / "elsewhere"
     elsewhere.mkdir()
-    link = env.bundle / SKILL / "reflections" / env.identity.repo_hash
-    link.parent.mkdir(parents=True)
+    link = env.bundle / SKILL
+    if directory != "skill":
+        link /= "reflections"
+    if directory == "repo":
+        link /= env.identity.repo_hash
+    link.parent.mkdir(parents=True, exist_ok=True)
     link.symlink_to(elsewhere)
     with pytest.raises(CloseoutRefused):
         env.write()
@@ -380,6 +392,17 @@ def test_the_three_skills_close_out_inline(tree, bare, text):
     # A refusal must not turn into a hand-written file; the fallback is for a missing command only.
     assert "Never write these files by hand after a refusal or a failure" in text
     assert "Use the fallback only when the runtime predates the helper" in text
+    assert "O_CREAT | O_EXCL" in text and "os.replace" in text
+    assert "keep the previous `latest.md`" in text
+    assert skill_closeout._RUN_ID_RE.pattern in text
+    assert "symlink below" in text
+
+
+def test_editor_keeps_independent_archive_exclusions_on_escalation():
+    editor = packaged_skills_bundle_root() / "codex-skill-editor" / "SKILL.md"
+    text = editor.read_text(encoding="utf-8")
+    assert "preserve_reflections:" in text
+    assert "even if an unresolved recommendation also cites it" in text
 
 
 @pytest.mark.skipif(not is_source_checkout(), reason="reads skills-src/")

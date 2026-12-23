@@ -132,7 +132,7 @@ Follow-on executor for `/<harness>-plan-phase`. Consumes the plan doc + TaskCrea
 
 ## Model tiers (edit on Anthropic releases)
 
-Resolve `CLAUDE_REGULAR_MODEL` from `phase_loop_runtime.capability_registry` before launching; this avoids copying a stale regular-tier ID. The legacy `claude-sonnet-5` remains an explicit accepted model, not the current regular default. All model-routing logic below references the tier name.
+Resolve `CLAUDE_REGULAR_MODEL` from `phase_loop_runtime.capability_registry` before launching; this avoids copying a stale regular-tier ID. For explicit selections, the registry still accepts `claude-sonnet-5` and the dated fast model `claude-haiku-4-5-20251001`. All model-routing logic below references the tier name.
 
 | Tier      | Model              | Use for                                                       |
 |-----------|--------------------|---------------------------------------------------------------|
