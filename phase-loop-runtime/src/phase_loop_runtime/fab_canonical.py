@@ -297,6 +297,8 @@ class _RawDiffEntry:
     new_mode: str
     new_oid: bytes  # ascii hex, kept as bytes (used only as a cat-file key)
     path: bytes  # raw `-z` path bytes — never decoded/re-encoded (design §3.3)
+    # Read by the review tier only. Digest construction never reads it.
+    old_mode: str = ""
 
 
 def _git_diff_raw_bytes(repo: Path, base_sha: str, head_sha: str) -> bytes:
@@ -364,6 +366,7 @@ def _iter_raw_diff_entries(raw: bytes) -> list[_RawDiffEntry]:
         try:
             status = status_b.decode("ascii")
             new_mode = new_mode_b.decode("ascii")
+            old_mode = old_mode_b[1:].decode("ascii")
         except UnicodeDecodeError as exc:
             raise PatchDigestInvalid(f"non-ASCII raw-diff metadata field (fail-closed): {meta!r}") from exc
         if status not in _VALID_STATUSES:
@@ -373,7 +376,9 @@ def _iter_raw_diff_entries(raw: bytes) -> list[_RawDiffEntry]:
             )
         if not _OID_RE.match(new_oid_b):
             raise PatchDigestInvalid(f"malformed raw-diff new-oid field (fail-closed): {new_oid_b!r}")
-        entries.append(_RawDiffEntry(status=status, new_mode=new_mode, new_oid=new_oid_b, path=path))
+        entries.append(_RawDiffEntry(
+            status=status, new_mode=new_mode, new_oid=new_oid_b, path=path, old_mode=old_mode,
+        ))
     return entries
 
 

@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from phase_loop_runtime import runner
+from phase_loop_runtime import governed_review, runner
 from phase_loop_runtime.governed_review import AuthorVendors, GateResult
 from phase_loop_runtime.governed_premerge import next_escalation
 from phase_loop_runtime.panel_invoker import PanelLegResult, PanelResult
@@ -42,8 +42,7 @@ class PlanningGateHelperTest(unittest.TestCase):
         self._td.cleanup()
 
     def _run(self, gate_result):
-        with patch.object(runner, "governed_planning_gate", return_value=gate_result), \
-             patch.object(runner, "available_panel_legs", return_value=("codex", "gemini")):
+        with patch.object(runner, "run_review_round", return_value=gate_result):
             return runner._governed_planning_gate(
                 self.repo, self.roadmap, "P1", self.plan, self.snap, _sel(), "run"
             )
@@ -115,15 +114,15 @@ class PlanStageFloorScopeProductionPathTest(unittest.TestCase):
             PanelLegResult(leg="codex", status="ok", text="AGREE"),
             PanelLegResult(leg="gemini", status="unavailable", text=""),
         ))
-        real_gate = runner.governed_planning_gate  # unpatched below; mutation flows through it
+        real_gate = governed_review.governed_planning_gate  # mutation flows through it
 
-        def gate_running_real_with_injected_panel(**kw):
-            kw.setdefault("invoke", lambda art, pool, **_ignored: panel)
-            return real_gate(**kw)
+        def gate_running_real_with_injected_panel(request, **kw):
+            self.assertEqual(request.plan, self.plan)
+            return real_gate(**kw, available_legs=("codex", "gemini"),
+                             invoke=lambda art, pool, **_ignored: panel)
 
-        with patch.object(runner, "governed_planning_gate",
+        with patch.object(runner, "run_review_round",
                           side_effect=gate_running_real_with_injected_panel), \
-                patch.object(runner, "available_panel_legs", return_value=("codex", "gemini")), \
                 patch.object(runner, "_phase_author_vendors", return_value=frozenset({"claude"})):
             result = runner._governed_planning_gate(
                 self.repo, self.roadmap, "P1", self.plan, self.snap, _sel(), "run"

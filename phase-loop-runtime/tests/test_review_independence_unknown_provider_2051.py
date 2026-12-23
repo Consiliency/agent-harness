@@ -723,12 +723,11 @@ def test_a_passing_planning_gate_carries_the_overlap_on_its_result(tmp_path):
     results: list = []
     real_gate = gr.governed_planning_gate
 
-    def gate(**kw):
-        results.append(real_gate(**kw, invoke=_agree_invoke([])))
+    def gate(_request, **kw):
+        results.append(real_gate(**kw, available_legs=NATIVE_LEGS, invoke=_agree_invoke([])))
         return results[-1]
 
-    with patch.object(runner, "available_panel_legs", return_value=NATIVE_LEGS), \
-            patch.object(runner, "governed_planning_gate", gate):
+    with patch.object(runner, "run_review_round", gate):
         selection = ModelSelection(profile="plan", model="m", effort="medium", source="test")
         assert runner._governed_planning_gate(repo, roadmap, "RUNNER", plan, None, selection, "plan") is None
     (result,) = results
@@ -1739,7 +1738,7 @@ def test_a_host_backed_first_execution_reviews_the_plan_only_after_preparation_i
 
     _forbid_side_effects(monkeypatch, allow=("prepare_host_request", "write_tui_handoff"))
     monkeypatch.setattr(runner, "_governed_planning_gate", gate)
-    runner.run_loop(repo, roadmap, phase="RUNNER", executor="codex", dry_run=True, run_mode="governed",
+    runner.run_loop(repo, roadmap, phase="RUNNER", executor="codex", dry_run=False, run_mode="governed",
                     jevdrill_adapter=integration)
     assert order == ["prepare", "review"], "review after preparation, and the request builder never ran"
 
@@ -1910,10 +1909,24 @@ def test_a_preflighting_host_is_reviewed_before_its_preparation_starts(tmp_path,
     order = []
     monkeypatch.setattr(runner, "_governed_planning_gate", _reviewing_gate(order, held=held))
     monkeypatch.setattr(runner, "launch_with_spec", lambda spec, **_k: order.append("launch") or LaunchResult(
-        command=list(spec.command), returncode=0, executor=spec.executor, dry_run=True))
-    runner.run_loop(repo, roadmap, phase="RUNNER", executor="codex", dry_run=True, run_mode="governed",
+        command=list(spec.command), returncode=0, executor=spec.executor, output=""))
+    runner.run_loop(repo, roadmap, phase="RUNNER", executor="codex", dry_run=False, run_mode="governed",
                     jevdrill_adapter=_PreflightingAdapter(order))
     assert order == (["preflight", "review"] if held else ["preflight", "review", "prepare", "launch"])
+
+
+@pytest.mark.parametrize("hosted", [False, True])
+def test_a_governed_dry_run_starts_no_planning_review(tmp_path, monkeypatch, hosted):
+    from phase_loop_runtime.launcher import LaunchResult
+
+    repo, roadmap, _plan = _host_phase(tmp_path, monkeypatch)
+    order = []
+    monkeypatch.setattr(runner, "_governed_planning_gate", _reviewing_gate(order, held=True))
+    monkeypatch.setattr(runner, "launch_with_spec", lambda spec, **_k: order.append("dry launch") or LaunchResult(
+        command=list(spec.command), returncode=0, executor=spec.executor, dry_run=True))
+    host = {"jevdrill_adapter": _ExecutorReplacer("codex")} if hosted else {}
+    runner.run_loop(repo, roadmap, phase="RUNNER", executor="codex", dry_run=True, run_mode="governed", **host)
+    assert order == ["dry launch"]
 
 
 def test_a_host_without_a_preflight_keeps_prepare_then_review(tmp_path, monkeypatch):
@@ -1923,7 +1936,7 @@ def test_a_host_without_a_preflight_keeps_prepare_then_review(tmp_path, monkeypa
     real_prepare = integration.prepare
     integration.prepare = lambda **kw: order.append("prepare") or real_prepare(**kw)
     monkeypatch.setattr(runner, "_governed_planning_gate", _reviewing_gate(order, held=True))
-    runner.run_loop(repo, roadmap, phase="RUNNER", executor="codex", dry_run=True, run_mode="governed",
+    runner.run_loop(repo, roadmap, phase="RUNNER", executor="codex", dry_run=False, run_mode="governed",
                     jevdrill_adapter=integration)
     assert order == ["prepare", "review"]
 

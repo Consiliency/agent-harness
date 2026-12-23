@@ -7,7 +7,6 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from phase_loop_runtime import panel_invoker as pi
 from phase_loop_runtime import runner as R
 from phase_loop_runtime.convergence.broker.admission import AdmissionRequest
 from phase_loop_runtime.git_identity import (
@@ -18,6 +17,7 @@ from phase_loop_runtime.models import StateSnapshot, utc_now
 from phase_loop_runtime.profiles import resolve_profile
 from phase_loop_runtime.provenance import snapshot_provenance
 from phase_loop_runtime.publishing import publish_from_worktree
+from governed_round_fixtures import synthetic_round_patches
 from phase_loop_test_utils import make_repo, write_phase_plan
 
 
@@ -394,6 +394,7 @@ class PublishableGitIdentityTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             repo, roadmap = _setup_closeout_repo(Path(td), name="Alice Operator", email="alice@consiliency.ai")
             env = _clean_git_env({"PHASE_LOOP_FAB": "1", "PHASE_LOOP_TARGET_PUSH_REF": "refs/heads/main"})
+            isolation_patch, round_patch = synthetic_round_patches()
             orig_producer = R._fab_closeout_producer
 
             def patched_producer(r, **kw):
@@ -402,7 +403,8 @@ class PublishableGitIdentityTest(unittest.TestCase):
 
             with (
                 patch.dict(os.environ, env, clear=True),
-                patch.object(pi, "_default_spawn_via_provider", lambda leg, artifact, **kw: ("OK", "Reviewed.\n\nAGREE")),
+                patch.object(*isolation_patch),
+                patch.object(*round_patch),
                 patch.object(R, "available_panel_legs", lambda *a, **k: ("codex", "gemini")),
                 patch.object(R, "_phase_author_vendors", lambda *a, **k: ("claude",)),
                 patch.object(R, "_fab_closeout_producer", patched_producer),

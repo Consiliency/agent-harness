@@ -18,7 +18,7 @@ except ImportError:  # Windows has neither; the scratch checks below still impor
     grp = pwd = None
 
 
-OperatorStateKind = Literal["seat_uid_leases", "native_fill", "scratch"]
+OperatorStateKind = Literal["seat_uid_leases", "native_fill", "scratch", "governed_rounds"]
 
 SUBUID_FILE = Path("/etc/subuid")
 SUBGID_FILE = Path("/etc/subgid")
@@ -27,6 +27,7 @@ _LEAFS: dict[OperatorStateKind, tuple[str, ...]] = {
     "seat_uid_leases": ("phase-loop", "seat-uid"),
     "native_fill": (),
     "scratch": ("scratch",),
+    "governed_rounds": (),
 }
 
 ISSUE_1108_DISPOSITIONS = {
@@ -49,12 +50,16 @@ def operator_private_dir(kind: OperatorStateKind, *, base: Path | None = None) -
     ``native_fill`` takes ``base`` as the exact request directory below an operator-chosen
     root: only the two runtime-named components are checked, with the rule
     :func:`write_private_atomic` applies.
+    ``governed_rounds`` takes ``base`` as the exact record directory below the user's state
+    home. It uses the same ancestor checks and owner-only mode as scratch.
     """
 
     if kind not in _LEAFS:
         raise ValueError("unknown operator state kind")
     if kind == "native_fill" and base is None:
         raise ValueError("native_fill needs its request directory")
+    if kind == "governed_rounds" and base is None:
+        raise ValueError("governed_rounds needs its record directory")
     start = Path(base) if base is not None else _default_private_base()
     if not start.is_absolute():
         _refuse("private directory must be absolute")
