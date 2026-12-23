@@ -1012,6 +1012,7 @@ def _delta_review_refusal(review) -> dict:
 def _default_delta_review(
     workspace: Path, diff_text: str, author_vendors=frozenset(),
     *, base_sha: Optional[str] = None, head_sha: Optional[str] = None,
+    train: Optional[str] = None, node_id: Optional[str] = None,
 ):
     """The production committed-range delta review — renders a governed bundle over
     the delta diff and runs the real cross-vendor panel (`governed_premerge_for_
@@ -1026,7 +1027,10 @@ def _default_delta_review(
     The train binds ``base_sha`` (admitted) and ``head_sha`` (live). The review is over
     exactly that pair, from a private snapshot of the live commit: the workspace's own
     checkout is neither consulted nor changed. Without both, the authorized gate holds
-    before any launch."""
+    before any launch.
+
+    ``train`` and ``node_id`` name the review's record and round count, so two trains, or two
+    nodes that share a workspace, never share either."""
     from .governed_bundle import render_governed_bundle
     from .panel_invoker import available_panel_legs
     from .runner import governed_premerge_for_run
@@ -1039,6 +1043,7 @@ def _default_delta_review(
     if base_sha and head_sha:
         review_round = DeltaReview(
             workspace=Path(workspace), base=base_sha, head=head_sha, diff_text=diff_text,
+            **({"roadmap": train} if train else {}), **({"phase": node_id} if node_id else {}),
         )
     return governed_premerge_for_run(
         artifact=bundle,
@@ -3955,6 +3960,8 @@ def _run_train_unfenced(
                             delta_review_fn=_delta_review_fn or functools.partial(
                                 _default_delta_review,
                                 base_sha=rec.head_sha, head_sha=proposed_heads[nid],
+                                # The ledger is one train's identity across resumes.
+                                train=str(Path(ledger_path).resolve()), node_id=nid,
                             ),
                             owned_paths=owned,
                             fab_fetch_origin=fab_fetch_origin, coordinator_runtime=coordinator_runtime,
@@ -4394,7 +4401,16 @@ def _heartbeat_review_refusal(policy: str, *, run_mode: str, native_route: bool)
 
 
 def run_train(*args, **kwargs):
-    """Generation-fenced public boundary for every CLI and direct train run."""
+    """Public boundary for every CLI and direct train run. Each run counts its own governed
+    review rounds."""
+    from .review_rounds import review_round_scope
+
+    with review_round_scope():
+        return _run_train_fenced(*args, **kwargs)
+
+
+def _run_train_fenced(*args, **kwargs):
+    """The generation fence around one train run."""
     # Before the fence: its generation leases are an effect a refused review must not take.
     refused = _heartbeat_review_refusal(
         kwargs.get("review_monitoring_policy", "bounded"),

@@ -2413,12 +2413,12 @@ call is unchanged.
 | `CloseoutReview` | the pinned `HEAD` | the staged tree object | the repository |
 | `DeltaReview` | the admitted head | the live head | a private snapshot of the live head |
 
-The diff shown must be the complete change between the pair, so a binary or suppressed change
-holds. `candidate_tree_manifest` recomputes the review tree digest from the candidate's git
-objects. The working tree (or snapshot) must match it before launch, the minted authorization
-must carry the same digest, and an approval is withdrawn if either moved during the review. An
-unrelated dirty or untracked file therefore holds a closeout; an ignored one does not. A
-train's own checkout is neither read as the candidate nor changed.
+Review and FAB finalization use the same completeness checks. A binary or suppressed change
+holds, as does a diff that quotes an elision marker. `candidate_tree_manifest` computes the
+review tree digest from the candidate's Git objects. The working tree or snapshot must match
+it before launch, and the authorization must carry the same digest. If the candidate changes
+during review, approval is withdrawn. Unrelated dirty and untracked files hold a closeout.
+Ignored files are excluded. Train reviews use a private snapshot and leave the checkout intact.
 
 **Which executions need a planning review.** The first real execution of a phase, on every
 route that executes. A later attempt needs one unless the record contains a matching
@@ -2448,12 +2448,15 @@ about. After a hold, a middle round asks only the seats without a standing `AGRE
 the delta from its own candidate. `governed_board_gate(middle_seats=...)` never promotes and
 returns no panel. When nothing dissents, a fresh full board reviews the exact candidate, and
 only that board can approve. A seat that failed, timed out or was refused has no standing
-verdict. Asking again about an unchanged candidate returns the stored hold and launches
-nothing.
+verdict. An unresolved objection survives lost votes, interrupted rounds and changes to the
+board. Only a usable, non-blocking agreement resolves it. If the dissenting seat has no
+independent successor, the review holds. A repeated request for the same candidate under
+the same review conditions returns its standing dissent without launching a reviewer.
 
 **Cap.** Three rounds per run, phase and stage, counted before the first launch and never
-refunded. A middle round and its final board are one round. The count lives in the process, so
-a new run starts a new count: this limits a loop, not spending.
+refunded. A middle round and its final board are one round. Each train run starts a fresh
+count. Train ledgers and node IDs distinguish review histories even when nodes share a
+checkout. These counts do not limit spending across runs.
 
 **Record.** `<state home>/phase-loop/governed-rounds/<sha256 of the scope>.json`, in a 0700
 directory outside every checkout, locked for the round. It holds reviewer text and plan

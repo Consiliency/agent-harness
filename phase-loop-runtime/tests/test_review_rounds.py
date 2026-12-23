@@ -13,10 +13,11 @@ from types import SimpleNamespace
 import pytest
 from governed_round_fixtures import AGREE, ALL_VENDORS, board_of, git, isolation_mint, leg
 
+from phase_loop_runtime import fab_producer, runner, seat_jail
 from phase_loop_runtime import governed_review as gr
 from phase_loop_runtime import panel_invoker as pi
 from phase_loop_runtime import review_rounds as rr
-from phase_loop_runtime import seat_jail
+from phase_loop_runtime import train_runner as tr
 from phase_loop_runtime.advisor_board import backing, config
 from phase_loop_runtime.governed_bundle import committed_range_diff, staged_index_diff
 from phase_loop_runtime.governed_premerge import DEFAULT_MAX_REVIEW_ROUNDS
@@ -381,6 +382,152 @@ def test_a_dissenter_that_then_times_out_is_not_overruled(repo, plan):
     assert gate.reason == "governed_board_not_unanimous" and seats.boards == [("grok",)]
 
 
+def _refused(board):
+    """What the invoker returns when no valid president ruling exists: every leg replaced."""
+    return pi.PanelResult(legs=tuple(
+        pi.PanelLegResult(leg=seat.harness, status="DEGRADED", seat_key=seat.seat_key,
+                          detail="president_ruling_missing:president_unavailable")
+        for seat in board.seats))
+
+
+@pytest.mark.parametrize("third_text", ["VALUE = 2\n", "VALUE = 3\n"], ids=["unchanged", "changed"])
+def test_a_silent_dissenter_is_asked_until_it_resolves_its_dissent(repo, plan, monkeypatch, third_text):
+    first = _stage(repo, plan, "VALUE = 1\n")
+    _run(first, Seats({"grok": DISAGREE}))
+    _run(_stage(repo, plan, "VALUE = 2\n"), Seats({"grok": TIMEOUT}))
+    seat = _seat(_record(repo), "grok")
+    assert (seat.verdict, seat.agrees) == (None, False), "a lost vote is not an agreement"
+    assert (seat.dissent.verdict, seat.dissent.candidate) == ("DISAGREE", first.tree)
+
+    monkeypatch.setattr(rr, "_PROCESS_ROUNDS", {})  # a restarted process
+    third = _stage(repo, plan, third_text)
+    seats = Seats({"grok": TIMEOUT})
+    gate = _run(third, seats)
+    assert (gate.promoted, gate.reason) == (False, "governed_board_not_unanimous")
+    assert seats.boards == [("grok",)], "a second timeout does not open the final board"
+    assert committed_range_diff(repo, first.tree, third.tree) in seats.calls[0].artifact
+    assert "> The bound is off by one." in seats.calls[0].artifact
+
+    seats = Seats()
+    assert _run(third, seats).promoted
+    assert seats.boards == [("grok",), ALL_VENDORS]
+    assert committed_range_diff(repo, first.tree, third.tree) in seats.calls[0].artifact
+    assert _seat(_record(repo), "grok").dissent is None
+
+
+def test_a_dissent_survives_a_crash_in_its_middle_round(repo, plan):
+    def crashing(*_args, **_kwargs):
+        raise RuntimeError("synthetic invoker fault")
+
+    first = _stage(repo, plan, "VALUE = 1\n")
+    _run(first, Seats(dict.fromkeys(ALL_VENDORS, DISAGREE)))
+    second = _stage(repo, plan, "VALUE = 2\n")
+    with pytest.raises(RuntimeError, match="synthetic invoker fault"):
+        _run(second, crashing)
+    record = _record(repo)
+    assert set(_verdicts(record).values()) == {None}
+    assert {seat.dissent.candidate for seat in record.seats} == {first.tree}
+    seats = Seats({"grok": TIMEOUT})
+    assert _run(second, seats).reason == "governed_board_not_unanimous"
+    assert seats.boards == [ALL_VENDORS], "an empty vote table is not a clean start"
+
+
+def test_returning_to_the_dissented_candidate_launches_nothing(repo, plan):
+    _run(_stage(repo, plan, "VALUE = 1\n"), Seats({"grok": DISAGREE}))
+    _run(_stage(repo, plan, "VALUE = 2\n"), Seats({"grok": TIMEOUT}))
+    gate = _run(_stage(repo, plan, "VALUE = 1\n"))
+    assert gate.reason == "governed_dissent_standing"
+    assert any("off by one" in (item.body or "") for item in gate.findings)
+
+
+def test_a_dissent_follows_its_seat_onto_a_new_key(repo, plan):
+    first = _stage(repo, plan, "VALUE = 1\n")
+    _run(first, Seats({"grok": DISAGREE}))
+    git(repo, "commit", "-q", "--allow-empty", "-m", "moved")
+    second = _stage(repo, plan, "VALUE = 2\n")
+    seats = Seats({"grok": TIMEOUT})
+    gate = _run(second, seats)
+    assert (gate.promoted, gate.reason) == (False, "governed_board_not_unanimous")
+    assert seats.boards == [ALL_VENDORS] and not _record(repo).closed
+    seats = Seats()
+    assert _run(second, seats).promoted
+    assert seats.boards == [("grok",), ALL_VENDORS]
+    assert committed_range_diff(repo, first.tree, second.tree) in seats.calls[0].artifact
+
+
+def test_the_same_candidate_under_a_new_key_is_asked_with_the_earlier_findings(repo, plan):
+    _run(_stage(repo, plan, "VALUE = 1\n"), Seats({"grok": DISAGREE}))
+    moved = git(repo, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "moved")
+    git(repo, "update-ref", "HEAD", moved)
+    request = _stage(repo, plan, "VALUE = 1\n")
+    assert _run(request, Seats({"grok": TIMEOUT})).reason == "governed_board_not_unanimous"
+    seats = Seats()
+    assert _run(request, seats).promoted
+    assert seats.boards == [("grok",), ALL_VENDORS]
+    middle = seats.calls[0].artifact
+    assert "No complete delta" in middle and request.diff_text in middle
+    assert "> The bound is off by one." in middle
+
+
+def test_a_dissenter_missing_from_the_board_is_not_overruled(repo, plan):
+    _run(_stage(repo, plan, "VALUE = 1\n"), Seats({"grok": DISAGREE}))
+    request = _stage(repo, plan, "VALUE = 2\n")
+    gate = _run(request, vendors=("claude", "codex", "gemini"))
+    assert gate.reason == "governed_dissent_standing"
+    seats = Seats()
+    assert _run(request, seats).promoted
+    assert seats.boards == [("grok",), ALL_VENDORS], "the refused board changed no record"
+
+
+def test_an_author_cannot_resolve_its_own_earlier_dissent(repo, plan):
+    first = _stage(repo, plan, "VALUE = 1\n")
+    _run(first, Seats({"grok": DISAGREE}))
+    request = _stage(repo, plan, "VALUE = 2\n")
+    gate = _run(request, authors=frozenset({"grok"}))
+    assert not gate.promoted and gate.reason == "governed_dissent_standing"
+    assert _seat(_record(repo), "grok").dissent.candidate == first.tree
+
+
+def test_a_newer_model_on_the_same_lane_answers_for_the_older_one(repo, plan):
+    _run(_stage(repo, plan, "VALUE = 1\n"), Seats({"grok": DISAGREE}))
+    record = _record(repo)
+    old = _seat(record, "grok")
+    old.seat_key = "grok:an-older-model:high"
+    record.key["seats"] = [seat.seat_key for seat in record.seats]
+    _save(repo, record)
+    request = _stage(repo, plan, "VALUE = 2\n")
+    assert _run(request, Seats({"grok": TIMEOUT})).reason == "governed_board_not_unanimous"
+    seats = Seats()
+    assert _run(request, seats).promoted
+    assert seats.boards == [("grok",), ALL_VENDORS]
+
+
+def test_a_plan_revision_is_kept_while_its_dissent_is_open(repo, plan):
+    plan.write_text("# plan\n\n- revision 1\n")
+    first = rr.plan_sha256(plan)
+    _run(_plan_review(repo, plan), Seats({"grok": DISAGREE}))
+    for number in (2, 3):
+        plan.write_text(f"# plan\n\n- revision {number}\n")
+        seats = Seats({"grok": TIMEOUT})
+        assert not _run(_plan_review(repo, plan), seats).promoted
+        assert seats.boards == [("grok",)] and "-- revision 1" in seats.calls[0].artifact
+        assert first in _record(repo, rr.STAGE_PLAN).revisions
+
+
+@pytest.mark.parametrize("dissent", [
+    "DISAGREE", [], {}, {"verdict": "DISAGREE", "text": "x", "candidate": None, "rekeyed": False},
+    {"verdict": "DISAGREE", "text": "x", "candidate": "y", "rekeyed": 1},
+])
+def test_a_malformed_dissent_holds(repo, plan, dissent):
+    request = _stage(repo, plan, "VALUE = 1\n")
+    _run(request, Seats({"grok": DISAGREE}))
+    (path,) = _records().glob("*.json")
+    payload = json.loads(path.read_text())
+    payload["seats"][0]["dissent"] = dissent
+    path.write_text(json.dumps(payload))
+    assert _run(request, compose=_never).reason == "governed_review_record_unavailable"
+
+
 def test_asking_again_about_the_same_candidate_launches_and_counts_nothing(repo, plan):
     request = _stage(repo, plan, "VALUE = 1\n")
     _run(request, Seats({"grok": DISAGREE}))
@@ -615,8 +762,7 @@ def test_an_approval_of_moved_bytes_is_withdrawn(repo, plan, move, reason):
 @pytest.mark.parametrize("changes, artifact", [
     ({"base": ""}, None),
     ({"tree": "HEAD"}, None),
-    ({"diff_text": "(staged diff unavailable)"}, None),
-    ({"diff_text": "(empty staged diff)"}, None),
+    *(({"diff_text": marker}, None) for marker in fab_producer._DIFF_ELISION_SENTINELS),
     ({"diff_text": "diff --git a/src/app.py b/src/app.py\n+forged"}, None),
     ({"paths": ("README.md",)}, None),
     ({"paths": ("src/ap",)}, None),
@@ -633,9 +779,55 @@ def test_a_binary_change_holds(repo, plan):
     _held_before_launch(request, "governed_review_evidence_incomplete")
 
 
-def test_a_diff_that_only_mentions_an_elision_sentinel_is_complete(repo, plan):
-    request = _stage(repo, plan, "TEXT = '(staged diff unavailable)'\n")
-    assert _run(request, Seats()).promoted
+ELISION_MARKERS = fab_producer._DIFF_ELISION_SENTINELS
+
+
+def test_quoting_a_rendered_binary_marker_also_holds(repo, plan):
+    binary = _stage(repo, plan, b"\0binary")
+    marker = binary.diff_text.splitlines()[-1]
+    assert fab_producer._diff_text_elision(marker) is not None
+    request = _stage(repo, plan, f"TEXT = {marker!r}\n")
+    _held_before_launch(request, "governed_review_evidence_incomplete")
+
+
+@pytest.mark.parametrize("marker", ELISION_MARKERS)
+def test_a_diff_that_carries_an_elision_marker_holds_before_review(repo, plan, marker):
+    request = _stage(repo, plan, f"TEXT = '{marker}'\n")
+    _held_before_launch(request, "governed_review_evidence_incomplete")
+
+
+@pytest.mark.parametrize("marker", [None, *ELISION_MARKERS])
+def test_review_capture_and_finalization_agree_on_a_complete_diff(repo, plan, marker):
+    request = _stage(repo, plan, f"TEXT = {marker!r}\n")
+    reviewable = rr._complete_diff(repo, request.base, request.tree) is not None
+    panel = Seats()(board_of(*ALL_VENDORS), request.diff_text)
+    fab_producer.capture_review_at_invocation(
+        repo, "fab-run", panel, epoch=1, reviewed_bundle_text=request.diff_text,
+        reviewed_diff_text=request.diff_text, closeout_dirty_paths=request.paths,
+    )
+    git(repo, "commit", "-q", "-m", "candidate")
+    refusal = fab_producer._bind_reviewed_to_committed_representation(
+        repo, "fab-run", request.base, git(repo, "rev-parse", "HEAD"), request.paths,
+    )
+    assert reviewable is (marker is None) and (refusal is None) is reviewable
+
+
+def test_a_middle_delta_that_carries_a_marker_shows_the_full_candidate(repo, plan):
+    _run(_stage(repo, plan, "TEXT = 'a'\n"), Seats({"grok": DISAGREE}))
+    record = _record(repo)
+    # An older candidate whose removal would put the marker into the delta only.
+    marker = staged_index_diff(repo, ())
+    marked = _stage(repo, plan, f"TEXT = {marker!r}\n")
+    grok = _seat(record, "grok")
+    grok.candidate = marked.tree
+    _save(repo, record)
+    request = _stage(repo, plan, "TEXT = 'b'\n")
+    seats = Seats()
+    assert _run(request, seats).promoted
+    assert seats.boards == [("grok",), ALL_VENDORS]
+    middle = seats.calls[0].artifact
+    assert marker not in middle and request.diff_text in middle
+    assert "> The bound is off by one." in middle
 
 
 def test_a_directory_may_own_the_changed_path(repo, plan):
@@ -797,18 +989,26 @@ def test_a_blocking_ruling_stands_until_the_candidate_changes(switched, plan):
 
 
 def test_a_president_refusal_clears_every_vote(switched, plan):
-    def refused(board):
-        return pi.PanelResult(legs=tuple(
-            pi.PanelLegResult(leg=seat.harness, status="DEGRADED", seat_key=seat.seat_key,
-                              detail="president_ruling_missing:president_unavailable")
-            for seat in board.seats))
-
-    gate = _run(_stage(switched, plan, "VALUE = 1\n"), Seats(refused))
+    gate = _run(_stage(switched, plan, "VALUE = 1\n"), Seats(_refused))
     assert not gate.promoted
     assert set(_verdicts(_record(switched)).values()) == {None}
     seats = Seats()
     assert _run(_stage(switched, plan, "VALUE = 1\n"), seats).promoted
     assert seats.boards == [ALL_VENDORS], "no vote was carried, so there is no middle round"
+
+
+def test_a_president_refusal_keeps_an_open_dissent(switched, plan):
+    first = _stage(switched, plan, "VALUE = 1\n")
+    _run(first, Seats({"codex": DISAGREE}))
+    git(switched, "commit", "-q", "--allow-empty", "-m", "moved")
+    second = _stage(switched, plan, "VALUE = 2\n")
+    assert not _run(second, Seats(_refused)).promoted
+    record = _record(switched)
+    assert set(_verdicts(record).values()) == {None}
+    assert _seat(record, "codex").dissent.candidate == first.tree
+    seats = Seats()
+    assert _run(second, seats).promoted
+    assert seats.boards == [("codex",), ALL_VENDORS], "only the open dissent needs a middle round"
 
 
 def test_a_tier_middle_round_states_its_exact_seats_and_no_president(switched, plan):
@@ -908,7 +1108,8 @@ def test_a_train_delta_is_reviewed_from_the_live_commit_only(train, monkeypatch)
 
 
 @pytest.mark.parametrize("changes", [
-    {"base": "no-such-revision"}, {"head": "--upload-pack=x"}, {"diff_text": "(committed range diff unavailable)"},
+    {"base": "no-such-revision"}, {"head": "--upload-pack=x"},
+    *({"diff_text": marker} for marker in fab_producer._DIFF_ELISION_SENTINELS),
 ])
 def test_an_unbound_train_delta_holds(train, changes):
     gate = _run(_delta(train, **changes), compose=_never)
@@ -923,3 +1124,56 @@ def test_a_train_delta_with_a_native_author_cannot_meet_the_tier_policy(switched
     train = SimpleNamespace(repo=switched, base=base, head=git(switched, "rev-parse", "HEAD"))
     gate = _run(_delta(train), authors=frozenset({"claude"}))
     assert gate.reason == "governed_tier_lineup_unavailable"
+
+
+def test_two_nodes_that_share_a_workspace_share_no_history_or_count(train):
+    one, two, other_train = (
+        _delta(train, roadmap=roadmap, phase=node) for roadmap, node in (
+            ("/ledgers/a.jsonl", "repo/specs/one.md"), ("/ledgers/a.jsonl", "repo/specs/two.md"),
+            ("/ledgers/b.jsonl", "repo/specs/one.md"),
+        )
+    )
+    assert _run(one, Seats({"grok": DISAGREE})).promoted is False
+    assert _run(one).reason == "governed_dissent_standing"
+    for request in (two, other_train):
+        seats = Seats()
+        assert _run(request, seats).promoted
+        assert seats.boards == [ALL_VENDORS], "another node's dissent is not this node's"
+    assert list(rr._PROCESS_ROUNDS.values()) == [1, 1, 1]
+
+
+def test_the_default_delta_review_names_its_train_and_node(tmp_path, monkeypatch):
+    bound = []
+    monkeypatch.setattr(runner, "governed_premerge_for_run", lambda **kw: bound.append(kw["review_round"]))
+    monkeypatch.setattr(pi, "available_panel_legs", lambda *_a, **_k: ())
+    pair = dict(base_sha="a" * 40, head_sha="b" * 40)
+    tr._default_delta_review(tmp_path, "DIFF", frozenset({"codex"}), **pair,
+                             train="/ledgers/a.jsonl", node_id="repo/specs/one.md")
+    tr._default_delta_review(tmp_path, "DIFF", frozenset({"codex"}), **pair)
+    assert [(item.roadmap, item.phase) for item in bound] == [
+        ("/ledgers/a.jsonl", "repo/specs/one.md"), ("train", "fab-delta")]
+
+
+def test_each_train_run_in_a_process_has_its_own_count(train, monkeypatch):
+    def reviews(*_args, **_kwargs):
+        for _ in range(DEFAULT_MAX_REVIEW_ROUNDS):
+            for path in _records().glob("*.json"):
+                path.unlink()
+            assert _run(_delta(train), Seats({"grok": DISAGREE})).reason != "governed_review_round_cap"
+        for path in _records().glob("*.json"):
+            path.unlink()
+        return _run(_delta(train)).reason
+
+    # A roadmap that does not validate takes the earliest route past the fence.
+    monkeypatch.setattr(tr, "_run_train_unfenced", reviews)
+    for _run_number in range(2):
+        assert tr.run_train(object(), None, resolve_workspace=_never) == "governed_review_round_cap"
+    assert rr._PROCESS_ROUNDS == {} and rr._ROUND_SCOPE.get() is None
+
+
+def test_a_train_refused_before_its_fence_is_already_in_its_scope(monkeypatch):
+    seen = []
+    monkeypatch.setattr(tr, "_heartbeat_review_refusal",
+                        lambda *_a, **_k: seen.append(rr._ROUND_SCOPE.get()) or {"status": "review_halted"})
+    assert tr.run_train(object(), None)["status"] == "review_halted"
+    assert seen == [{}] and rr._ROUND_SCOPE.get() is None

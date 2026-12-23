@@ -399,7 +399,10 @@ def test_the_train_binds_the_admitted_and_live_heads(tmp_path, monkeypatch):
             tr, fixture, seeded, live_head_sha=seeded["delta_head"], captured={})
         assert result["status"] == "merged"
         assert bound == [(fixture.repo, {
-            "base_sha": seeded["candidate_head"], "head_sha": seeded["delta_head"]})]
+            "base_sha": seeded["candidate_head"], "head_sha": seeded["delta_head"],
+            "train": str(Path(seeded["ledger_path"]).resolve()),
+            "node_id": "repo-a/specs/plan-a.md",
+        })]
     finally:
         fixture.tearDown()
         fixture.doCleanups()
