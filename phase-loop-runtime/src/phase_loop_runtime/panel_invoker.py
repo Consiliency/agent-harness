@@ -2574,8 +2574,8 @@ _PRESIDENT_MARKED_DECISION_RE = re.compile(
 _PRESIDENT_LOOSE_LEAD = r"^[\W_]*(?:\d+[.)][\W_]*)?"
 _PRESIDENT_LOOSE_FINDING_RE = re.compile(
     _PRESIDENT_LOOSE_LEAD
-    + r"(?i:FINDING)[\W_]+(?P<id>[A-Za-z0-9][A-Za-z0-9.\-]*)[\W_]+"
-    r"(?i:BLOCKING|DEFERRED)(?![A-Za-z0-9])"
+    + r"(?i:FINDING)[\W_]+(?P<id>[A-Za-z0-9][A-Za-z0-9.\-]*)(?P<sep>[\W_]+)"
+    r"(?P<disp>(?i:BLOCKING|DEFERRED))(?![A-Za-z0-9])"
 )
 _PRESIDENT_LOOSE_DECISION_RE = re.compile(
     _PRESIDENT_LOOSE_LEAD + r"(?i:FORCING[\W_]+DECISION)[*_`\s]*:(?P<payload>.*)$"
@@ -2672,7 +2672,10 @@ def _read_president_line(raw: str) -> _PresidentLine:
             )
     loose = _PRESIDENT_LOOSE_FINDING_RE.match(line)
     if loose is not None:
-        return _PresidentLine("suspect", line, loose.group("id"))
+        # Ordinary prose such as "Finding no blocking defects" has no ruling marker.
+        finding_id, separator, disposition = loose.group("id", "sep", "disp")
+        if disposition.isupper() or ":" in separator or any(c.isdigit() for c in finding_id):
+            return _PresidentLine("suspect", line, finding_id)
     loose_decision = _PRESIDENT_LOOSE_DECISION_RE.match(line)
     if loose_decision is not None and loose_decision.group("payload").strip(" \t*_`"):
         return _PresidentLine(

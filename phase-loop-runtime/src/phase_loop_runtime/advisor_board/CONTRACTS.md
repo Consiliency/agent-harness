@@ -1137,9 +1137,10 @@ never through — the review operation `public_board_review.v1`. Frozen falsifie
   label, an ID, a disposition or the whole line; `–`, `−` or `--` as the separator; exact
   duplicate lines; and lines out of order, when no prose follows the first grammar line.
   It never changes a disposition, an ID, a reason or letter case, never adds or drops a
-  finding, and never chooses between two different statements. A formatted line that
-  contradicts the plain lines fails the reply with `conflicting_ruling_lines`, even when
-  the plain lines are complete on their own. A repair is logged and is not a re-ask
+  finding, and never chooses between two different statements. An otherwise complete
+  ruling fails with `conflicting_ruling_lines` if a formatted line contradicts it or a
+  finding-like line is too ambiguous to confirm the same disposition and reason.
+  A repair is logged and is not a re-ask
   (`format_reasks` is unchanged). The brokered Claude TUI session still waits for a plain
   final `FORCING DECISION:` line.
 - **Authorization.** `backing.prepare_president_isolation_authorization(board, brief)`

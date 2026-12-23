@@ -1033,9 +1033,9 @@ def evaluate_suspected_fake_evidence(
     judgment.
     """
     path = Path(sample_path)
-    if not path.is_file():
-        raise Tier3NotEvaluated("the evidence sample could not be read")
     try:
+        if not path.is_file():
+            raise Tier3NotEvaluated("the evidence sample could not be read")
         sample = _read_sample_artifact(path, max_sample_bytes)
     except OSError as exc:
         raise Tier3NotEvaluated("the evidence sample could not be read") from exc

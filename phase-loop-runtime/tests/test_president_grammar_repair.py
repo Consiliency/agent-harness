@@ -21,6 +21,13 @@ def _accept(text: object):
     return pi._accept_president_grammar(text, FINDINGS)
 
 
+@pytest.mark.parametrize("dash", ["—", "–"])
+def test_finding_no_blocking_defects_is_ordinary_prose(dash):
+    prose = "Finding no blocking defects, I defer the rest."
+    ruling = f"FINDING F001: DEFERRED {dash} later\n{TWO}\nFORCING DECISION: LAND"
+    assert _accept(f"{prose}\n{ruling}").text == f"{prose}\n{ruling.replace('–', '—')}"
+
+
 def test_a_clean_ruling_is_returned_byte_for_byte():
     text = f"Some reasoning.\n\n{CLEAN}\n"
     outcome = _accept(text)
@@ -118,6 +125,9 @@ def test_a_non_string_reply_keeps_its_reason():
         "**FINDING F002: BLOCKING — it breaks callers**",
         "**FINDING F002: DEFERRED — a different reason**",
         "**FINDING F002: Blocking — it breaks callers**",
+        "Finding F002 blocking — it breaks callers",
+        "Finding API: Blocking — it breaks callers",
+        "Finding API BLOCKING — it breaks callers",
         "- FINDING F002: DEFERRED — another reason",
         "- FINDING F002: BLOCKING — it breaks callers",
         "**FINDING F009: BLOCKING — not in the list**",

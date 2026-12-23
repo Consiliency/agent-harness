@@ -129,15 +129,25 @@ def test_a_failure_of_a_sent_request_stays_uncertain(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["runner", "cli", "zero-budget"])
-def test_sample_disappears_after_tier_two(tmp_path, monkeypatch, no_network, mode):
+@pytest.mark.parametrize("failure", ["missing", "permission"])
+def test_sample_unavailable_after_tier_two(tmp_path, monkeypatch, no_network, mode, failure):
     _samples(tmp_path)
+    is_file = Path.is_file
 
-    def disappear(finding):
+    def make_unavailable(finding):
         path = Path(finding.json_artifact)
-        path.unlink()
+        if failure == "missing":
+            path.unlink()
+        else:
+            def denied(candidate):
+                if candidate == path:
+                    raise PermissionError("cannot stat sample")
+                return is_file(candidate)
+
+            monkeypatch.setattr(Path, "is_file", denied)
         return path
 
-    monkeypatch.setattr(evidence_audit, "_tier3_sample_path", disappear)
+    monkeypatch.setattr(evidence_audit, "_tier3_sample_path", make_unavailable)
     if mode == "cli":
         result = run_evidence_audit(tmp_path, dirty_only=False, enable_tier_3=True)
         assert not result.is_clean()
