@@ -65,7 +65,10 @@ DEFAULT_PROFILES = {
     "execute": (OPENAI_HEAVY_MODEL, "medium"),
     "repair": (OPENAI_HEAVY_MODEL, "medium"),
     "review": (OPENAI_HEAVY_MODEL, "high"),
+    # maintain-skills planning (judgment over the reflection corpus).
     "skill-maintenance": (OPENAI_HEAVY_MODEL, "high"),
+    # maintain-skills --apply-skill-edits (edits an approved plan already decided).
+    "skill-edit": (OPENAI_IMPLEMENTER_MODEL, "medium"),
 }
 
 ACTION_WORK_UNITS = {
@@ -165,8 +168,9 @@ EXECUTOR_EFFORT_OVERRIDES["claude"].update({"roadmap": "max", "plan": "max", "re
 # literal) so the two can never drift (CR nit F) — kept as a named symbol only
 # because panel_invoker imports it. The old CLAUDE_WORKER_MODEL (undated
 # `claude-haiku-4-5`) is RETIRED — the worker class now derives to the lite tier's
-# DATED pin (CLAUDE_LITE_MODEL); an undated id is the floating-alias shape the
-# pin-only rule rejects (design-model-tier-taxonomy.md).
+# snapshot pin (CLAUDE_LITE_MODEL). For Haiku 4.5 the undated id is the floating alias
+# the pin-only rule rejects (design-model-tier-taxonomy.md); `claude-haiku-5-5` is itself
+# the fixed snapshot id and has no dated form.
 CLAUDE_IMPLEMENTER_MODEL = CLAUDE_REGULAR_MODEL
 # OPENAI_IMPLEMENTER_MODEL is defined near OPENAI_HEAVY_MODEL at the top of this
 # module (hoisted so EXECUTOR_MODEL_OVERRIDES can reference it).
@@ -407,10 +411,12 @@ def supervise_selection(vendor: str = "claude") -> TierResolution:
 #     selected_model while binding nothing, with no unbound stamp — operator-authored, not a
 #     production default; stamping it is tracked as agent-harness#307.
 #   • MAINTENANCE seam (CR round-5 finding 1) — `maintain-skills` runs via
-#     maintenance.py:run_maintenance, which calls resolve_profile("skill-maintenance")
-#     → DEFAULT_PROFILES = (gpt-6.3-astra, high) → build_codex_command, bypassing BOTH the
-#     class path and the executor path (no resolve_profile_for_executor, no policy layer).
-#     It hardwires codex on the HEAVY model. ACCEPTED: maintain-skills is not execute/repair,
+#     maintenance.py:run_maintenance, which calls resolve_profile() on a DEFAULT_PROFILES
+#     entry → build_codex_command, bypassing BOTH the class path and the executor path (no
+#     resolve_profile_for_executor, no policy layer). Planning uses "skill-maintenance" =
+#     (gpt-6.3-astra, high). `--apply-skill-edits` uses "skill-edit" = (gpt-6.2-sol, medium),
+#     because the approved plan already made the decisions. An explicit --model-profile,
+#     --model or --effort wins in both modes. ACCEPTED: maintain-skills is not execute/repair,
 #     ROLE_TIERS defines no tier for it, and it is seam-consistent (fixed codex). Latent
 #     note: resolve_profile_for_executor("maintain-skills", executor≠codex) would return
 #     gpt-6.3-astra via DEFAULT_PROFILES — unreachable today (maintain-skills is codex-fixed)

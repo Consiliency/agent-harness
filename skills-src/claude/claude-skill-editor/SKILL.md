@@ -66,7 +66,9 @@ Read the plan file. Extract:
 - **Speculative / low-confidence notes** — record but do not act on.
 - **Contradictions surfaced** — record and print to user; do not auto-resolve. If contradictions exist, surface before applying and offer to skip affected recommendations.
 
-Build a per-skill work list. Each entry: `(skill_name, change_text, rationale, supporting_reflection_versions)`.
+Give every recommendation an ID in plan order: `REC-001`, `REC-002` and so on, per-skill recommendations first, then cross-cutting ones. The same plan always yields the same IDs. A cross-cutting recommendation has one ID, shared by every skill it targets.
+
+Build a per-skill work list in ID order. Each entry: `(id, skill_name, change_text, rationale, supporting_reflection_versions, user_decision)`. `user_decision` holds the user's answer when the plan surfaced a contradiction about it. A recommendation whose contradiction the user has not resolved is not dispatched; mark it failed.
 
 ### Step 2 — Validate
 
@@ -76,28 +78,38 @@ Build a per-skill work list. Each entry: `(skill_name, change_text, rationale, s
 
 On `--dry-run`, skip to Step 7 (print the worklist and exit).
 
-### Step 3 — Apply recommendations (per-recommendation frontier-tier Agent)
+### Step 3 — Apply recommendations (one implementer pass per skill)
 
-For each recommendation, spawn an Agent to apply it. Use the active runtime executor/model policy for `<frontier>`; verify any copied tier table against `phase_loop_runtime.capability_registry` and `profiles` before use.
+The plan already made the decisions, so its edits run on the implementer tier. Resolve `CLAUDE_REGULAR_MODEL` from `phase_loop_runtime.capability_registry`; do not copy a model ID from this file. A model or effort the user names wins.
+
+Launch one Agent per target skill, with that skill's whole ordered list:
 
 ```
 Agent(
   subagent_type: "general-purpose",
-  model: "<frontier-model-id>",
-  name: "claude-skill-editor-<skill>-<seq>",
+  model: "<CLAUDE_REGULAR_MODEL>",
+  name: "claude-skill-editor-<skill>",
   prompt: <contents of assets/editor_prompt.md>
+        + "\n\n# Effort\nMedium. The changes are already decided; apply them, do not redesign them."
         + "\n\n# Target skill\n<skill-name>"
         + "\n\n# Target SKILL.md path\n<absolute path>"
-        + "\n\n# Change to apply\n<change text>"
-        + "\n\n# Rationale\n<rationale text>"
+        + "\n\n# Recommendations, in order\n<for each: ID, change text, rationale, user decision or none>"
 )
 ```
 
-The Agent has Read/Edit/Write tools. It reads the target SKILL.md, applies the specified change in directive-only style (preserving house style), and reports outcome JSON: `{applied: bool, files_modified: [path], diff_summary: "...", error: "..."}`.
+If the Agent tool offers an effort setting, set it to `medium`. Otherwise the effort line is guidance, not an enforced setting.
 
-Track per-recommendation outcomes. Don't stop on individual failures — collect them all for the final report.
+Passes for different skills may run in parallel. Never run two passes on the same skill at once.
 
-Dispatch in parallel where safe: multiple recommendations targeting different skills can run concurrently. Multiple recommendations targeting the **same** skill must serialize (sequential Edit calls to the same file can conflict).
+Each pass returns a JSON array with one outcome per ID: `{id, applied, needs_decision, files_modified, diff_summary, error}`. Check that every ID you sent came back exactly once. Compare a missing, repeated or malformed outcome with the file's diff, and mark it failed unless the change is plainly there. Don't stop on individual failures; collect them all for the final report.
+
+**Escalate at most once per skill per run**, to one Agent on the `frontier` tier (use the active runtime executor/model policy; verify any copied tier table against `phase_loop_runtime.capability_registry` and `profiles`). Use it when an outcome has `needs_decision: true`, or when a gate still fails in Step 4 after one local fix. Reuse the launch above with only the unresolved IDs and their errors. Add the outcomes already applied, which it must not redo or revert, and this permission: it may choose between readings that all carry out the recommendation, and names its choice in `diff_summary`.
+
+- A frontier pass may settle how to apply a change. It may not make a policy choice the user has not made. When a recommendation conflicts with an existing instruction and the plan does not acknowledge it, ask via `AskUserQuestion` first. Without an answer, mark the recommendation failed.
+- Do not escalate a missing skill, a missing anchor, a vague change, repo-specific text or a target outside `skills-src/`. Those are recorded failures.
+- Whatever the frontier pass leaves unresolved is failed.
+
+**Reconcile cross-cutting recommendations** after all passes return. One counts as applied only when every target skill applied it. Otherwise it is failed as a whole: keep the edits that landed, and report which targets have it and which do not.
 
 ### Step 4 — Regenerate and gate
 
@@ -113,7 +125,9 @@ timeout 180 uv run --project phase-loop-runtime --locked python -m pytest \
 Use the locked runtime environment (`uv sync --locked` in `phase-loop-runtime`)
 and run serially with no `-n`; check shared-host headroom before this narrow check.
 
-If either gate fails, treat every recommendation applied this run as failed for archival purposes.
+If either gate fails, make one local fix in `skills-src/`, regenerate and rerun both gates. If a gate still fails, use the frontier pass for the skill at fault, unless that skill already had one. After every corrective pass, including a frontier pass from Step 3, regenerate and rerun **both** gates.
+
+If either gate still fails at the end, treat every recommendation applied this run as failed for archival purposes, not only those of the skill at fault.
 
 ### Step 5 — Archive consumed reflections
 
@@ -155,77 +169,84 @@ Append the plan's timestamp + path to `$(phase-loop skill-paths bundle-root --ha
 
 ### Step 7 — Close-out (standard pattern)
 
-Resolve paths:
+Write both bodies yourself in this session, from the templates below. Do not launch an agent for close-out.
 
-Resolve `REPO_HASH` and `BRANCH_SLUG` from `phase_loop_runtime.discovery.repo_identity(repo_root)` (`repo_hash` and `branch_slug`). Use the active runner's `RUN_ID`, or allocate one unique ID for this manual run; `repo_identity` does not generate run IDs.
+1. Use the active runner's `RUN_ID`, or allocate one unique ID for this manual run. Write the two bodies as `reflection.md` and `handoff.md` in a new private directory (`BODY_DIR`) from `mktemp -d`, outside the repo.
+2. Run the helper, substituting literal values when shell variables do not carry over between commands. It resolves the paths, stamps the handoff frontmatter, checks the inputs (the artifact may live outside the repo) and writes the run's reflection, its handoff and `latest.md`:
+
+   ```bash
+   phase-loop skill-closeout --harness=claude --skill claude-skill-editor --repo . \
+     --run-id "$RUN_ID" --artifact <plan-path> \
+     --reflection-body "$BODY_DIR/reflection.md" --handoff-body "$BODY_DIR/handoff.md"
+   ```
+
+3. Act on the exit code:
+   - `0`: report the paths it printed, then delete the private directory.
+   - `2`: it refused and wrote nothing. Fix the input it names and rerun. If you cannot, report the refusal and stop. A runtime without this command also exits `2`; only the check in the fallback below tells them apart.
+   - `1`: the write failed and was rolled back. Report it; retry only after the cause is fixed.
+
+   Never write these files by hand after a refusal or a failure.
+
+Reflection body, repo-agnostic. Do NOT reference this project or the specific plan applied:
+
+```markdown
+# claude-skill-editor reflection — <ISO>
+
+## Run context
+- Skill: claude-skill-editor
+- Timestamp: <ISO>
+- Skills read this run: <comma-separated skills whose SKILL.md was actually opened this run, or none>
+
+## What worked
+- <bullet about the SKILL's instructions>
+
+## What didn't
+- <friction the SKILL's instructions caused or failed to prevent>
+
+## Improvements to SKILL.md
+- <specific, actionable change, or "None.">
+```
+
+Handoff body, repo-specific. The helper adds the frontmatter above it (`from: claude-skill-editor`, `timestamp`, `artifact` and the repo, branch and run fields):
+
+```markdown
+# Handoff
+
+## Summary
+<applied N of M recommendations from the plan; archived K reflections.>
+
+## Key decisions made this run
+- <which recommendation IDs were skipped, failed or escalated and why, e.g.,
+   contradictions surfaced, target skill missing, agent error>
+
+## Files changed this run
+- <SKILL.md paths + commit SHAs>
+
+## Next skill
+- Usually no immediate next skill — the pipeline has closed the loop.
+  A new `/claude-phase-roadmap-builder` run will pick up the improved
+  instructions naturally.
+```
+
+Use the fallback only when the runtime predates the helper: `phase-loop skill-closeout --help` fails while `phase-loop skill-paths handoff-root --repo .` succeeds. If both fail, restore the runtime and stop.
+
+Resolve `REPO_HASH` and `BRANCH_SLUG` from `phase_loop_runtime.discovery.repo_identity(repo_root)` (`repo_hash` and `branch_slug`); `repo_identity` does not generate run IDs.
 
 ```bash
 SKILL_ROOT=$(phase-loop skill-paths bundle-root --harness=claude) && [ -n "$SKILL_ROOT" ] || exit 1
 HANDOFF_ROOT=$(phase-loop skill-paths handoff-root --repo .) && [ -n "$HANDOFF_ROOT" ] || exit 1
 : "${REPO_HASH:?set REPO_HASH}" "${BRANCH_SLUG:?set BRANCH_SLUG}" "${RUN_ID:?set RUN_ID}"
 REFLECTION_PATH="$SKILL_ROOT/claude-skill-editor/reflections/$REPO_HASH/$BRANCH_SLUG/$RUN_ID.md"
+RUN_HANDOFF="$HANDOFF_ROOT/claude-skill-editor/$RUN_ID.md"
 REPO_LOCAL_HANDOFF="$HANDOFF_ROOT/claude-skill-editor/latest.md"
-SKILL_MD="$SKILL_ROOT/claude-skill-editor/SKILL.md"
 ```
 
-Spawn ONE close-out agent on the `frontier` tier. It writes both files via the Write tool:
+Keep the helper's contract:
 
-```
-Agent(
-  subagent_type: "general-purpose",
-  model: "<frontier-model-id>",
-  name: "claude-skill-editor-closeout",
-  prompt: """
-    Review the skill at <SKILL_MD> and the current execution transcript.
-    Produce TWO files via the Write tool.
-
-    FILE 1 — REPO-AGNOSTIC reflection → write to <REFLECTION_PATH>
-
-      # claude-skill-editor reflection — <ISO>
-
-      ## Run context
-      - Skill: claude-skill-editor
-      - Timestamp: <ISO>
-      - Skills read this run: <comma-separated skills whose SKILL.md was actually opened this run, or none>
-
-      ## What worked
-      - <bullet about the SKILL's instructions>
-
-      ## What didn't
-      - <friction the SKILL's instructions caused or failed to prevent>
-
-      ## Improvements to SKILL.md
-      - <specific, actionable change, or "None.">
-
-      Do NOT reference this project or the specific plan applied.
-
-    FILE 2 — REPO-SPECIFIC handoff → write to <REPO_LOCAL_HANDOFF>
-
-      ---
-      from: claude-skill-editor
-      timestamp: <ISO>
-      artifact: <plan path that was applied>
-      ---
-
-      # Handoff
-
-      ## Summary
-      <applied N of M recommendations from the plan; archived K reflections.>
-
-      ## Key decisions made this run
-      - <which recommendations were skipped and why, e.g., contradictions
-         surfaced, target skill missing, agent error>
-
-      ## Files changed this run
-      - <SKILL.md paths + commit SHAs>
-
-      ## Next skill
-      - Usually no immediate next skill — the pipeline has closed the loop.
-        A new `/claude-phase-roadmap-builder` run will pick up the improved
-        instructions naturally.
-  """
-)
-```
+- Check that the artifact exists.
+- Stop if the reflection or run handoff already exists, or if a target is a symlink.
+- Start the handoff with its frontmatter at the first byte: `from`, `timestamp`, `repo` (the `REPO_HASH`), `repo_root`, `branch`, `branch_slug`, `commit`, `run_id` and `artifact`; then the body.
+- Write the reflection and the run handoff first. Write `latest.md` last, with the same bytes as the run handoff.
 
 Exit message to user:
 
@@ -239,7 +260,10 @@ Exit message to user:
 
 ## Failure policy
 
+- **An edit needs a decision** → one frontier pass for that skill's unresolved IDs (Step 3); an open policy choice goes to the user instead.
 - **Agent can't apply an edit** → mark recommendation failed, preserve its supporting reflections, continue with others.
+- **A cross-cutting recommendation lands in only some targets** → mark it failed, preserve its supporting reflections, report the targets.
+- **A gate still fails after the corrective passes** → preserve the supporting reflections of every recommendation applied this run.
 - **Target skill missing** → mark failed, preserve its reflections, continue.
 - **Plan file malformed** → surface to user via `AskUserQuestion`, offer abort.
 - **Contradictions in plan** → print both sides, ask user which (or neither) to apply, continue with the rest.
@@ -247,7 +271,7 @@ Exit message to user:
 
 ## Reference files
 
-- `assets/editor_prompt.md` — the full prompt given to each edit Agent.
+- `assets/editor_prompt.md` — the full prompt given to each per-skill edit Agent.
 
 
 Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for harness skill roots, handoff roots, helper roots, and reflection roots.

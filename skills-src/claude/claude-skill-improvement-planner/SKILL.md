@@ -132,77 +132,83 @@ Write the plan using the template in `## Plan file format` below. Copy the manif
 
 The default plan is operational state under the installed skill root, outside this checkout. Compare starting and ending `git status`; preserve unrelated dirty files. If `--output` targets the repo, classify that artifact explicitly rather than assuming `plans/` is ignored.
 
-Resolve close-out paths:
+Write both bodies yourself in this session, from the templates below. Do not launch an agent for close-out.
 
-Resolve `REPO_HASH` and `BRANCH_SLUG` from `phase_loop_runtime.discovery.repo_identity(repo_root)` (`repo_hash` and `branch_slug`). Use the active runner's `RUN_ID`, or allocate one unique ID for this manual run; `repo_identity` does not generate run IDs.
+1. Use the active runner's `RUN_ID`, or allocate one unique ID for this manual run. Write the two bodies as `reflection.md` and `handoff.md` in a new private directory (`BODY_DIR`) from `mktemp -d`, outside the repo.
+2. Run the helper, substituting literal values when shell variables do not carry over between commands. It resolves the paths, stamps the handoff frontmatter, checks the inputs (the artifact may live outside the repo) and writes the run's reflection, its handoff and `latest.md`:
+
+   ```bash
+   phase-loop skill-closeout --harness=claude --skill claude-skill-improvement-planner --repo . \
+     --run-id "$RUN_ID" --artifact "$PLAN_PATH" \
+     --reflection-body "$BODY_DIR/reflection.md" --handoff-body "$BODY_DIR/handoff.md"
+   ```
+
+3. Act on the exit code:
+   - `0`: report the paths it printed, then delete the private directory.
+   - `2`: it refused and wrote nothing. Fix the input it names and rerun. If you cannot, report the refusal and stop. A runtime without this command also exits `2`; only the check in the fallback below tells them apart.
+   - `1`: the write failed and was rolled back. Report it; retry only after the cause is fixed.
+
+   Never write these files by hand after a refusal or a failure.
+
+Reflection body, repo-agnostic. Do NOT reference this project or the specific reflections aggregated this run:
+
+```markdown
+# claude-skill-improvement-planner reflection — <ISO>
+
+## Run context
+- Skill: claude-skill-improvement-planner
+- Timestamp: <ISO>
+- Skills read this run: <comma-separated skills whose SKILL.md was actually opened this run, or none>
+
+## What worked
+- <bullet about the SKILL's instructions>
+
+## What didn't
+- <friction the SKILL's instructions caused or failed to prevent>
+
+## Improvements to SKILL.md
+- <specific, actionable change, or "None.">
+```
+
+Handoff body, repo-specific. The helper adds the frontmatter above it (`from: claude-skill-improvement-planner`, `timestamp`, `artifact` and the repo, branch and run fields):
+
+```markdown
+# Handoff for claude-skill-editor
+
+## Summary
+<1–2 sentences: plan path, how many reflections aggregated,
+ how many recommendations produced>
+
+## Key decisions made this run
+- <what themes were promoted vs deferred>
+
+## Open items for claude-skill-editor
+- <read the plan at <path>; apply recommendations in order;
+   archive consumed reflections per the plan's directive>
+
+## Files to watch for claude-skill-editor
+- <target SKILL.md files named in the plan>
+```
+
+Use the fallback only when the runtime predates the helper: `phase-loop skill-closeout --help` fails while `phase-loop skill-paths handoff-root --repo .` succeeds. If both fail, restore the runtime and stop.
+
+Resolve `REPO_HASH` and `BRANCH_SLUG` from `phase_loop_runtime.discovery.repo_identity(repo_root)` (`repo_hash` and `branch_slug`); `repo_identity` does not generate run IDs.
 
 ```bash
 SKILL_ROOT=$(phase-loop skill-paths bundle-root --harness=claude) && [ -n "$SKILL_ROOT" ] || exit 1
 HANDOFF_ROOT=$(phase-loop skill-paths handoff-root --repo .) && [ -n "$HANDOFF_ROOT" ] || exit 1
 : "${REPO_HASH:?set REPO_HASH}" "${BRANCH_SLUG:?set BRANCH_SLUG}" "${RUN_ID:?set RUN_ID}"
 REFLECTION_PATH="$SKILL_ROOT/claude-skill-improvement-planner/reflections/$REPO_HASH/$BRANCH_SLUG/$RUN_ID.md"
+RUN_HANDOFF="$HANDOFF_ROOT/claude-skill-improvement-planner/$RUN_ID.md"
 REPO_LOCAL_HANDOFF="$HANDOFF_ROOT/claude-skill-improvement-planner/latest.md"
-SKILL_MD="$SKILL_ROOT/claude-skill-improvement-planner/SKILL.md"
 ```
 
-Spawn ONE close-out agent on the `frontier` tier. It writes both files directly via the Write tool:
+Keep the helper's contract:
 
-```
-Agent(
-  subagent_type: "general-purpose",
-  model: "<frontier-model-id>",
-  name: "claude-skill-improvement-planner-closeout",
-  prompt: """
-    Review the skill at <SKILL_MD> and the current execution transcript.
-    Produce TWO files via the Write tool.
-
-    FILE 1 — REPO-AGNOSTIC reflection → write to <REFLECTION_PATH>
-
-      # claude-skill-improvement-planner reflection — <ISO>
-
-      ## Run context
-      - Skill: claude-skill-improvement-planner
-      - Timestamp: <ISO>
-      - Skills read this run: <comma-separated skills whose SKILL.md was actually opened this run, or none>
-
-      ## What worked
-      - <bullet about the SKILL's instructions>
-
-      ## What didn't
-      - <friction the SKILL's instructions caused or failed to prevent>
-
-      ## Improvements to SKILL.md
-      - <specific, actionable change, or "None.">
-
-      Do NOT reference this project or the specific reflections aggregated
-      this run.
-
-    FILE 2 — REPO-SPECIFIC handoff → write to <REPO_LOCAL_HANDOFF>
-
-      ---
-      from: claude-skill-improvement-planner
-      timestamp: <ISO>
-      artifact: <absolute path to plan file>
-      ---
-
-      # Handoff for claude-skill-editor
-
-      ## Summary
-      <1–2 sentences: plan path, how many reflections aggregated,
-       how many recommendations produced>
-
-      ## Key decisions made this run
-      - <what themes were promoted vs deferred>
-
-      ## Open items for claude-skill-editor
-      - <read the plan at <path>; apply recommendations in order;
-         archive consumed reflections per the plan's directive>
-
-      ## Files to watch for claude-skill-editor
-      - <target SKILL.md files named in the plan>
-  """
-)
-```
+- Check that the artifact exists.
+- Stop if the reflection or run handoff already exists, or if a target is a symlink.
+- Start the handoff with its frontmatter at the first byte: `from`, `timestamp`, `repo` (the `REPO_HASH`), `repo_root`, `branch`, `branch_slug`, `commit`, `run_id` and `artifact`; then the body.
+- Write the reflection and the run handoff first. Write `latest.md` last, with the same bytes as the run handoff.
 
 Exit message to user:
 

@@ -138,7 +138,7 @@ Resolve `CLAUDE_REGULAR_MODEL` from `phase_loop_runtime.capability_registry` bef
 |-----------|--------------------|---------------------------------------------------------------|
 | frontier  | claude-opus-5-6    | retry escalation ceiling, highest-stakes lanes                |
 | strong    | `CLAUDE_REGULAR_MODEL` | contract-authoring (IF-freeze), schema/migration, algorithmic |
-| fast      | claude-haiku-4-5-20251001 | mechanical wiring, small components against frozen types |
+| fast      | claude-haiku-5-5   | mechanical wiring, small components against frozen types |
 
 When supervising Opus 5.6, verify critical claims against source or tests. Check proposed work against the agreed scope before treating it as required.
 

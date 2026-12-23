@@ -674,7 +674,8 @@ def build_parser() -> argparse.ArgumentParser:
             sub.description = "Skill Maintenance: planner-only by default; edits require --apply-skill-edits and --allow-skill."
             sub.add_argument("--min-reflections", type=int, default=2)
             sub.add_argument("--apply-skill-edits", action="store_true")
-            sub.add_argument("--allow-skill", action="append", default=())
+            # A list default: argparse copies it and appends, which a tuple does not support.
+            sub.add_argument("--allow-skill", action="append", default=[])
             sub.add_argument("--improvement-plan")
         if name == "validate-roadmap":
             sub.description = "Mechanically lint a phase-plan roadmap spec (headings, aliases, IF-gates, DAG, lane hints).  Pass --train for cross-repo release-train roadmaps."
@@ -1333,6 +1334,49 @@ def build_parser() -> argparse.ArgumentParser:
         default=argparse.SUPPRESS,
         help="Emit structured JSON instead of a single path line.",
     )
+    # skill-closeout: write a skill run's reflection and handoff from bodies the session wrote.
+    skill_closeout_sub = subparsers.add_parser(
+        "skill-closeout",
+        description=(
+            "Write one skill run's reflection, handoff and latest.md from two body files the "
+            "running session already wrote. Validates everything before writing, stamps the "
+            "handoff frontmatter, and starts no agent or provider. Exit 2 means refused and "
+            "nothing was written; exit 1 means the write failed and was rolled back."
+        ),
+        help="Validate and write a skill run's reflection and handoff files (provider-free).",
+    )
+    skill_closeout_sub.add_argument(
+        "--harness", dest="skill_closeout_harness", required=True,
+        help="Harness that ran the skill (claude, codex, gemini, opencode).",
+    )
+    skill_closeout_sub.add_argument(
+        "--skill", dest="skill_closeout_skill", required=True,
+        help="Full skill name, including its harness prefix.",
+    )
+    skill_closeout_sub.add_argument(
+        "--repo", default=argparse.SUPPRESS,
+        help="Repository the handoff belongs to (defaults to the current directory).",
+    )
+    skill_closeout_sub.add_argument(
+        "--run-id", dest="skill_closeout_run_id", required=True,
+        help="Unique run ID. An ID that already has a reflection or handoff is refused.",
+    )
+    skill_closeout_sub.add_argument(
+        "--artifact", dest="skill_closeout_artifacts", action="append", required=True,
+        help="Artifact path; repeatable. The first is the primary artifact.",
+    )
+    skill_closeout_sub.add_argument(
+        "--reflection-body", dest="skill_closeout_reflection", required=True,
+        help="Path to the finished reflection Markdown.",
+    )
+    skill_closeout_sub.add_argument(
+        "--handoff-body", dest="skill_closeout_handoff", required=True,
+        help="Path to the handoff Markdown, without frontmatter.",
+    )
+    skill_closeout_sub.add_argument(
+        "--json", action="store_true", default=argparse.SUPPRESS,
+        help="Emit structured JSON instead of one line per written file.",
+    )
     # validate-plan-hints (agent-harness#449): expose validate_plan_dispatch_hints through
     # the installed phase-loop CLI without requiring default python3 to import the runtime.
     validate_plan_hints_sub = subparsers.add_parser(
@@ -1983,6 +2027,19 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
             skill=getattr(args, "skill_path_name", None),
             as_json=bool(getattr(args, "json", False)),
         )
+    if command == "skill-closeout":
+        from . import skill_closeout as _skill_closeout
+
+        return _skill_closeout.cli_main(
+            harness=args.skill_closeout_harness,
+            skill=args.skill_closeout_skill,
+            repo=getattr(args, "repo", None),
+            run_id=args.skill_closeout_run_id,
+            artifacts=tuple(args.skill_closeout_artifacts),
+            reflection_body=args.skill_closeout_reflection,
+            handoff_body=args.skill_closeout_handoff,
+            as_json=bool(getattr(args, "json", False)),
+        )
     if command == "validate-plan-hints":
         from . import planner_validation as _planner_validation
 
@@ -2302,7 +2359,7 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
         return _reopen_command(repo=repo, roadmap=roadmap, args=args, as_json=as_json)
 
     dry_run = command == "dry-run" or bool(args.dry_run)
-    model_profile = args.model_profile or ("skill-maintenance" if command == "maintain-skills" else None)
+    model_profile = args.model_profile
 
     # Use local variables for parameters that might come from the 'execute' shim
     effective_phase = getattr(args, "phase_arg", None) or args.phase
@@ -2344,8 +2401,11 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
     # DECOUPLE SL-1: lazy import keeps the maintenance module out of
     # `import phase_loop_runtime.cli` (used here only to carry skill-maintenance
     # options through to the run loop).
-    from .maintenance import MaintenanceOptions
+    from .maintenance import MaintenanceOptions, default_maintenance_profile
     from .governed_review import resolve_run_mode
+
+    if command == "maintain-skills" and not model_profile:
+        model_profile = default_maintenance_profile(bool(getattr(args, "apply_skill_edits", False)))
 
     # model-routing-v2 P1: operator surfacing of run_mode. Only `--governed` opts
     # `run`, `resume` and `dry-run` into governed mode; the CLI does not read

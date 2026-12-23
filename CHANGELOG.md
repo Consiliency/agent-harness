@@ -6,6 +6,20 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+- Add `phase-loop skill-closeout`, which checks and writes a skill run's reflection,
+  handoff and `latest.md` from text the session already wrote. The Claude detailed
+  planner, skill editor and skill improvement planner use it instead of launching a
+  frontier agent for close-out. Their handoffs now start with frontmatter and carry
+  the repo, branch and run fields. A failed write keeps the previous `latest.md`.
+- Apply already-decided skill edits on the implementer tier. The Claude skill editor
+  makes one pass per target skill and escalates unresolved edits at most once per
+  skill. `maintain-skills --apply-skill-edits` defaults to `gpt-6.2-sol` at medium
+  effort through the new `skill-edit` profile. Skill planning stays on
+  `gpt-6.3-astra` at high effort, and explicit model options still win.
+- Fix `maintain-skills --allow-skill`, which crashed during argument parsing.
+- Default the Claude lite tier to Haiku 5.5 (`claude-haiku-5-5`). The dated Haiku 4.5
+  model remains available as an explicit selection.
+
 - Claude roadmap, planning and review now default to Opus 5.6
   (`claude-opus-5-6`), including the Anthropic review and president seats.
   Routine implementation and repair use Sonnet 5.6 at medium effort. Existing `fable`

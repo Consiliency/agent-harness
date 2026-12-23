@@ -125,6 +125,7 @@ _CLI_PROVIDER_FREE_COMMANDS = frozenset({
     "repo-validate",
     "review-packet",
     "seat-egress",
+    "skill-closeout",
     "state",
     "status",
     "task-message-broker-serve",
