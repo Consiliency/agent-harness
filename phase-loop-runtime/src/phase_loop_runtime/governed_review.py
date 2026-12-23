@@ -1100,6 +1100,15 @@ class GovernedComposition:
     hold: GateResult | None = None
 
 
+def _independent_review_seat(seat: object, authors: frozenset[str]) -> bool:
+    # agent-harness#2051 requires positive evidence for the lane and its model family.
+    harness = getattr(seat, "harness", None)
+    if str(harness or "").lower() in authors:
+        return False
+    families = reviewer_vendor_families(harness, getattr(seat, "model", ""))
+    return bool(families) and not families.intersection(authors)
+
+
 def compose_governed_board(
     evidence: AuthorVendors,
     compose_fn: Callable[[], object],
@@ -1118,19 +1127,8 @@ def compose_governed_board(
     finally:
         _backing.clear_review_composition_authorization()
 
-    # agent-harness#2051: a seat is independent only on positive evidence. It is dropped
-    # when its lane OR its model-first vendor family is an author (the same vendor
-    # reached through another route), and when it sits on a routed lane whose model
-    # does not name a vendor (unknown reviewer provider).
-    def _seat_not_independent(seat: object) -> bool:
-        harness = getattr(seat, "harness", None)
-        if str(harness or "").lower() in authors:
-            return True
-        families = reviewer_vendor_families(harness, getattr(seat, "model", ""))
-        return not families or bool(families & authors)
-
-    seats = tuple(s for s in board.seats if not _seat_not_independent(s))
-    dropped = tuple(s for s in board.seats if _seat_not_independent(s))
+    seats = tuple(s for s in board.seats if _independent_review_seat(s, authors))
+    dropped = tuple(s for s in board.seats if not _independent_review_seat(s, authors))
     dropped_keys = {getattr(s, "seat_key", None) for s in dropped}
     # agent-harness#1431 / agent-harness#1523: a seat composition left out is never silent.
     # Filter author-vendor seats before rendering exclusions so a hold or finding never
@@ -1404,7 +1402,7 @@ def governed_board_gate(
         )
     from . import panel_invoker as _pi
     from .advisor_board import backing as _backing
-    from .advisor_board.composition import compose_review_board
+    from .advisor_board.composition import FLOOR_SEATS, compose_review_board
     from .advisor_board.fixtures import DEFAULT_BOARD
 
     if landing_tier is not None and (tier_hold := landing_tier_hold(landing_tier)) is not None:
@@ -1427,6 +1425,20 @@ def governed_board_gate(
         return composition.hold
     board = composition.board
     composition_findings = composition.findings
+    # Recheck the full lineup before selecting middle-round positions. Dropping a
+    # seat here would silently change which reviewer each persisted position names.
+    if len(board.seats) < FLOOR_SEATS:
+        return _block_result(
+            "below_reviewer_floor", "governed_board_below_floor",
+            f"the prepared review board has fewer than {FLOOR_SEATS} seats",
+            extra_findings=composition_findings,
+        )
+    if any(not _independent_review_seat(seat, evidence.vendors) for seat in board.seats):
+        return governed_hold(
+            "governed_review_policy_refused",
+            "the prepared review board is not independent of the current authors",
+            extra_findings=composition_findings,
+        )
     if heartbeat_only:
         if board != DEFAULT_BOARD:
             # Frozen composition, whatever produced it: an injected composer or author
@@ -1597,8 +1609,7 @@ def governed_board_gate(
             **policy_kwargs,
         )
         staged_manifest = getattr(authorization, "staged_tree_sha256", None)
-        if (expected_tree_manifest is not None and staged_manifest is not None
-                and staged_manifest != expected_tree_manifest):
+        if expected_tree_manifest is not None and staged_manifest != expected_tree_manifest:
             _backing.close_review_isolation_authorization(authorization)
             return governed_hold(
                 "governed_candidate_tree_mismatch",

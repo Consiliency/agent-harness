@@ -596,6 +596,49 @@ _NATIVE_SEATS = (
 )
 
 
+def test_bound_board_holds_before_invocation_when_no_tree_was_authorized(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from phase_loop_runtime.advisor_board import backing
+
+    monkeypatch.setattr(backing, "prepare_review_isolation_authorization",
+                        lambda *a, **kw: SimpleNamespace(staged_tree_sha256=None))
+    gate = gr.governed_board_gate(
+        artifact="Review this change", author_vendors=frozenset({"manual"}), run_mode="governed",
+        canonical_repo_authority=tmp_path, expected_tree_manifest="a" * 64,
+        compose=lambda: Board(name="prepared", purpose="code-review", seats=_NATIVE_SEATS),
+        invoke=_never_invoke,
+    )
+    assert not gate.promoted and gate.reason == "governed_candidate_tree_mismatch"
+
+
+@pytest.mark.parametrize("middle", [None, (0,)])
+@pytest.mark.parametrize("case,reason", [
+    ("undersized", "below_reviewer_floor"),
+    ("changed_author", "governed_review_policy_refused"),
+])
+def test_prepared_composition_is_checked_before_mint(tmp_path, monkeypatch, case, reason, middle):
+    from phase_loop_runtime.advisor_board import backing
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("a stale or undersized board cannot mint or invoke")
+
+    monkeypatch.setattr(backing, "prepare_review_isolation_authorization", unexpected)
+    board = Board(name="prepared", purpose="code-review", seats=_NATIVE_SEATS)
+    if case == "undersized":
+        small = Board(name="small", purpose="code-review", seats=_NATIVE_SEATS[:2])
+        prepared = gr.GovernedComposition(small, (), ())
+    else:
+        prepared = gr.compose_governed_board(gr.AuthorVendors(frozenset({"manual"})), lambda: board)
+        assert prepared.hold is None
+    gate = gr.governed_board_gate(
+        artifact="Review this change", author_vendors=frozenset({"codex"}), run_mode="governed",
+        canonical_repo_authority=tmp_path, composition=prepared, middle_seats=middle,
+        compose=unexpected, invoke=unexpected,
+    )
+    assert not gate.promoted and gate.reason == reason
+
+
 @pytest.mark.parametrize("provider,seat_model,legacy_family", [
     ("openai", "openai/claude-sonnet-5", "claude"),
     ("deepseek", "openrouter/deepseek/deepseek-v4", "codex"),

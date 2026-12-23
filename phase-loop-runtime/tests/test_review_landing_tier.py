@@ -64,6 +64,12 @@ def test_test_modules(path):
     # Governance files, wherever they are.
     ("AGENTS.md", "protected_path"),
     ("docs/research/AGENTS.md", "protected_path"),
+    ("docs/research/plan.md", "protected_path"),
+    ("docs/research/spec.md", "protected_path"),
+    ("docs/research/schema.md", "protected_path"),
+    ("docs/research/phase-PLAN-v2.md", "protected_path"),
+    ("docs/research/api_contract.rst", "protected_path"),
+    ("docs/research/release.workflow.md", "protected_path"),
     ("docs/research/claude.md", "protected_path"),
     ("tests/SKILL.md", "protected_path"),
     ("plans/phase.md", "protected_path"),

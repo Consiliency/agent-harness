@@ -2426,9 +2426,9 @@ approval for the plan. The digest is checked again immediately before launch, on
 A missing, empty or unreadable plan holds.
 
 **Tier.** `derive_review_landing_tier` maps raw diff entries to `docs_only`, `tests_only` or
-`production_code`; anything unproven is `production_code`. A plan is always `plan`. The tier
-is enforced only where the target repository has switched to the tier policy, and the policy is
-never changed to fit the board:
+`production_code`. Unproven changes and protected documents such as `docs/research/spec.md`
+receive `production_code`. A planning review always uses `plan`. Where the repository has
+switched to the tier policy, the board must satisfy that policy.
 
 - `docs_only` and `tests_only` need one seat, below the governed floor of three:
   `governed_tier_floor_conflict`, before composition.
@@ -2438,6 +2438,10 @@ never changed to fit the board:
   ruling with no BLOCKING finding.
 - A repository that has not switched gets the same tierless board as the train-level review.
   A plan there may pass on one usable reviewer; a closeout or delta needs two.
+
+The gate rechecks author independence and the minimum seat count on the full board before
+selecting any subset of seats for a middle round. A missing or mismatched authorization
+digest blocks a bound review before invocation.
 
 **Rounds.** The record keeps each seat's own latest usable verdict and the candidate it was
 about. After a hold, a middle round asks only the seats without a standing `AGREE`, each over

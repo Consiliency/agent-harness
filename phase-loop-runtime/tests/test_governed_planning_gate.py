@@ -11,10 +11,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from phase_loop_runtime import governed_review, runner
+from phase_loop_runtime import runner
 from phase_loop_runtime.governed_review import AuthorVendors, GateResult
 from phase_loop_runtime.governed_premerge import next_escalation
-from phase_loop_runtime.panel_invoker import PanelLegResult, PanelResult
+from phase_loop_runtime.panel_invoker import PanelResult
 
 
 def _sel():
@@ -65,31 +65,10 @@ class PlanningGateHelperTest(unittest.TestCase):
 
 
 class PlanStageFloorScopeProductionPathTest(unittest.TestCase):
-    """Consiliency/agent-harness#358 — the usable-reviewer floor is PRE-MERGE ONLY.
+    """Consiliency/agent-harness#358 confines the two-usable-reviewer floor to pre-merge.
 
-    This drives the PRODUCTION plan-stage wrapper ``runner._governed_planning_gate``
-    (runner.py:9812) with the REAL gate and a SINGLE usable reviewer, asserting the
-    plan still PROMOTES (proceeds — ``None``). It exists because board #384 r1 found
-    the exact blind spot it closes: the rejected shared-gate design (parent commit
-    ``fd6f6b7``) applied the pre-merge floor inside ``governed_planning_gate`` and so
-    HELD a 1-reviewer PLAN, contradicting the autonomy-first plan-ratification
-    posture (``proceed_degraded`` — a plan is not held hostage to reviewer
-    availability, ratification_policy.py:96-100). Six earlier guard tests all passed
-    under that regression because none exercised THIS production surface; a
-    direct-gate test (``test_planning_gate_does_not_enforce_floor`` in the 358 file)
-    sits one level below the wrapper the next widener actually runs.
-
-    Non-vacuity is proven by the ACTUAL rejected design, not a synthetic floor:
-    ``git checkout rejected/ah-358-shared-gate-fd6f6b7 -- .../governed_review.py`` turns
-    this test RED (the real gate returns a ``below_reviewer_floor`` block, the wrapper
-    returns ``("blocked", event)``, and the ``assertIsNone`` fails); it is GREEN at HEAD.
-    The rejected commit ``fd6f6b7`` was squashed out of this branch's history, so it is
-    reachable ONLY via that pushed tag (``rejected/ah-358-shared-gate-fd6f6b7`` on
-    origin) — a bare-SHA checkout would break once the unreferenced commit is GC'd. The
-    floor's own
-    ``_MIN_USABLE_REVIEWERS`` lives in ``governed_premerge`` and the plan gate never
-    reads it, so this test is invariant under the ``2 -> 0`` pre-merge falsifier —
-    that is the decoupling control.
+    Exercise the actual planning wrapper, round and authorization. Only board selection,
+    authorship evidence and the provider invocation are supplied by the fixture.
     """
 
     def setUp(self):
@@ -106,32 +85,41 @@ class PlanStageFloorScopeProductionPathTest(unittest.TestCase):
         self._td.cleanup()
 
     def test_single_usable_reviewer_plan_promotes_via_production_wrapper(self):
-        # One usable reviewer (codex AGREE) + one unavailable (gemini) => the
-        # PRE-MERGE loop would HOLD (below the floor of 2), but the PLAN-stage gate
-        # must PROMOTE. Author vendor `claude` is disjoint from the codex/gemini
-        # pool, so the real gate selects a live reviewer and reaches a verdict.
-        panel = PanelResult(legs=(
-            PanelLegResult(leg="codex", status="ok", text="AGREE"),
-            PanelLegResult(leg="gemini", status="unavailable", text=""),
-        ))
-        real_gate = governed_review.governed_planning_gate  # mutation flows through it
+        from governed_round_fixtures import ALL_VENDORS, board_of, git, leg
 
-        def gate_running_real_with_injected_panel(request, **kw):
-            self.assertEqual(request.plan, self.plan)
-            return real_gate(**kw, available_legs=("codex", "gemini"),
-                             invoke=lambda art, pool, **_ignored: panel)
+        from phase_loop_runtime import panel_invoker, review_rounds
+        from phase_loop_runtime.advisor_board import backing, composition
 
-        with patch.object(runner, "run_review_round",
-                          side_effect=gate_running_real_with_injected_panel), \
-                patch.object(runner, "_phase_author_vendors", return_value=frozenset({"claude"})):
+        git(self.repo, "init", "-q", "-b", "main")
+        git(self.repo, "add", ".")
+        git(self.repo, "-c", "user.name=Test", "-c", "user.email=test@example.org",
+            "-c", "commit.gpgsign=false", "commit", "-qm", "base")
+
+        def invoke(board, artifact, **kwargs):
+            self.assertEqual(artifact, self.plan.read_text(encoding="utf-8"))
+            self.assertEqual({s.harness for s in board.seats}, {"grok", "codex", "gemini"})
+            authorization = kwargs["review_authorization"]
+            try:
+                backing.revalidate_review_isolation_authorization(
+                    authorization, board, artifact, mode="review", canonical_repo_authority=self.repo,
+                )
+                self.assertIsNotNone(authorization.staged_tree_sha256)
+                return PanelResult(legs=tuple(
+                    leg(s, status="OK" if s.harness == "codex" else "TIMEOUT") for s in board.seats
+                ))
+            finally:
+                backing.close_review_isolation_authorization(authorization)
+
+        with (
+            review_rounds.review_round_scope(),
+            patch.object(runner, "_phase_author_vendors", return_value=frozenset({"claude"})),
+            patch.object(composition, "compose_review_board", return_value=board_of(*ALL_VENDORS)),
+            patch.object(panel_invoker, "invoke_board", side_effect=invoke) as invoked,
+        ):
             result = runner._governed_planning_gate(
                 self.repo, self.roadmap, "P1", self.plan, self.snap, _sel(), "run"
             )
-
-        # None => proceed to execute (promoted). A floor re-added to
-        # governed_planning_gate makes the real gate block => wrapper returns a
-        # ("blocked", event) tuple => this fails. That is the RED under the rejected
-        # shared-gate design (the surface the change actually touches).
+        invoked.assert_called_once()
         self.assertIsNone(result)
 
 

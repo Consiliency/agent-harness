@@ -142,7 +142,7 @@ _ABSENT_FILE_MODE = "000000"
 _PLAIN_REVIEW_PATH = re.compile(rb"[A-Za-z0-9._/-]+")
 # A directory is protected when any word of its name is one of these, so variants such
 # as `skills-src` or `review_policies` are covered. Tests beneath one are protected too.
-_PROTECTED_DIRECTORY_WORDS = frozenset(
+_PROTECTED_REVIEW_WORDS = frozenset(
     {
         "plan", "plans", "spec", "specs", "contract", "contracts", "schema", "schemas",
         "policy", "policies", "protocol", "protocols", "workflow", "workflows",
@@ -207,9 +207,12 @@ def derive_review_landing_tier(entries: Iterable[object]) -> ReviewLandingTier:
             return production("mode_not_regular_file")
     lowered = [tuple(path.lower().split("/")) for path in paths]
     for path, parts in zip(paths, lowered):
+        # A protected document can sit directly in the docs allowlist. Keep
+        # executable test suffixes such as app.spec.ts outside the document rule.
+        components = parts if parts[-1].endswith((".md", ".rst")) else parts[:-1]
         if parts[-1] in _PROTECTED_FILE_NAMES or any(
-            word in _PROTECTED_DIRECTORY_WORDS
-            for part in parts[:-1]
+            word in _PROTECTED_REVIEW_WORDS
+            for part in components
             for word in re.split(r"[._-]+", part)
         ):
             return production("protected_path")
