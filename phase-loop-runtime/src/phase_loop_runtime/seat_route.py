@@ -518,6 +518,7 @@ def resolve(
     remote: RemoteRung,
     native: NativeFillRung,
     capacity: SeatCapacity,
+    boundary_preflight=None,
 ) -> RouteDecision:
     """Walk L0-L9 once, then only the explicitly admitted later rungs."""
     from . import sandbox_egress, seat_egress_proxy, seat_isolation_pass
@@ -636,7 +637,9 @@ def resolve(
 
     try:
         consume = seat_isolation_pass.preflight
-        if request.qualification_deadline_at is not None:
+        if boundary_preflight is not None:
+            consume = boundary_preflight
+        elif request.qualification_deadline_at is not None:
             consume = partial(consume, deadline_at=request.qualification_deadline_at)
         qualified = _projection_for_launch(
             profile, request.env, boundary_variant=variant, consume=consume,
