@@ -8059,6 +8059,20 @@
   },
   {
     "count": 1,
+    "function": "_requested_pr",
+    "module": "pr_review_packet",
+    "primitive": "subprocess.run",
+    "role": "operator-out-of-scope"
+  },
+  {
+    "count": 1,
+    "function": "build_pr_review_packet",
+    "module": "pr_review_packet",
+    "primitive": "subprocess.run",
+    "role": "operator-out-of-scope"
+  },
+  {
+    "count": 1,
     "function": "_injected_president_seam",
     "module": "president_adapter",
     "primitive": "launch_provider",
@@ -11843,6 +11857,20 @@
     "module": "seat_window_supply_codex",
     "primitive": "import.ctypes",
     "role": "qualification"
+  },
+  {
+    "count": 1,
+    "function": "_publish",
+    "module": "skill_closeout",
+    "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_read_body",
+    "module": "skill_closeout",
+    "primitive": "io.read_bytes",
+    "role": "host-io"
   },
   {
     "count": 1,
