@@ -12920,7 +12920,7 @@ _REPAIR_TEMP_PATHS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"/tmp/pytest-of-[^/\s]+/pytest-\d+(?:/popen-gw\d+)?"), "<tmp>"),
     (re.compile(r"/tmp/tmp[A-Za-z0-9_]{6,}"), "<tmp>"),
 )
-# Never part of a value under test, so removed everywhere outside a test ID.
+# Normalize runner noise only outside test IDs and compared values.
 _REPAIR_VOLATILE_TEXT: tuple[tuple[re.Pattern[str], str], ...] = (
     # Elapsed time, only where pytest, unittest or go test prints it.
     (
@@ -12958,7 +12958,7 @@ _REPAIR_VALUE_RE = re.compile(
 )
 _REPAIR_DIFF_LINE_RE = re.compile(r"^[-+] ")
 _REPAIR_NODE_ID_RE = re.compile(
-    r"(?<![\w./-])[\w./-]+\.py(?:::[^\s\[\],;:()]+)+(?:\[[^\n]*?\](?=[\s,;:.)]|$))?"
+    r"""(?<![\w./-])[\w./-]+\.py(?:::[^\s\[\],;:()'"`]+)+(?:\[[^\n]*?\](?=[\s,;:.)'"`]|$))?"""
 )
 # The line that opens one test's failure report: pytest, unittest, go test, jest.
 _REPAIR_TEST_HEADER_RE = re.compile(
@@ -13016,14 +13016,14 @@ def _slot_repair_text(value: object, *, report: bool = False) -> tuple[str, list
             line = line[:start] + hold(line[start:end]) + line[end:]
         else:
             line = _REPAIR_NODE_ID_RE.sub(hold_node, line)
-        for pattern, replacement in _REPAIR_VOLATILE_TEXT:
-            line = pattern.sub(replacement, line)
         value_at = _REPAIR_VALUE_RE.search(line)
         split = value_at.start() if value_at is not None else len(line)
-        if report and _REPAIR_DIFF_LINE_RE.match(line):
-            split = 0
+        if (report and _REPAIR_DIFF_LINE_RE.match(line.lstrip())) or (
+            value_at is not None and value_at.group() in {"==", "!="}
+        ):
+            split = 0  # The left operand is also a value.
         context = line[:split]
-        for pattern, replacement in _REPAIR_CONTEXT_TEXT:
+        for pattern, replacement in (*_REPAIR_VOLATILE_TEXT, *_REPAIR_CONTEXT_TEXT):
             context = pattern.sub(replacement, context)
         lines.append(context + line[split:])
     return "\n".join(lines), names
@@ -13051,7 +13051,10 @@ def _repair_clause_failures(clause: str, names: Sequence[str]) -> list[list[list
     after = [re.sub(r"[\s,]*(?:\band\b)?\s*$", "", text) for text in rest[1::2]]
     stated = [re.match(r"\s*[-:]\s+(\S.*)", text) for text in after]
     raised = [_REPAIR_EXCEPTION_RE.findall(text) for text in after]
-    if any(stated) or (len(tests) > 1 and all(raised)):
+    for i, text in enumerate(after):
+        if not raised[i] and (comparison := _REPAIR_VALUE_RE.search(text)):
+            raised[i] = [text[comparison.start():]]
+    if any(stated) or (raised and all(raised)):
         return [
             [[test], [_tidy_repair_text(own.group(1))] if own else sorted(map(_tidy_repair_text, errors))]
             for test, own, errors in zip(tests, stated, raised, strict=True)
@@ -13166,7 +13169,7 @@ def _repair_stage_identity(diagnostic: Mapping[str, object]) -> dict[str, object
             line for line in lines
             if _REPAIR_FAILURE_LINE_RE.search(line) or _REPAIR_COUNT_RE.search(line)
             or _REPAIR_TEST_HEADER_RE.match(line) or _REPAIR_CAPTURED_RE.match(line)
-            or line.startswith("===")
+            or _REPAIR_DIFF_LINE_RE.match(line) or line.startswith("===")
         ]
     else:
         lines = [line for line in lines if not _REPAIR_PROGRESS_LINE_RE.match(line)]

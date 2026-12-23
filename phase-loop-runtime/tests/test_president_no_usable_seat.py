@@ -335,6 +335,25 @@ def test_a_sole_uncounted_dissent_resumes_to_the_block(native, admission_class):
     assert any("the lock leaks" in finding for finding in resumed.president_findings)
 
 
+def test_legacy_profile_only_dissent_on_a_renamed_route_is_refused(native):
+    deferred = native.defer(gemini=FAILS, claude=FAILS, grok=_heartbeat_gemini(DISSENT, None),
+                            before_the_rule=True)
+    assert not agy_qualification.counts_toward_landing(_by_leg(deferred)["grok"])
+
+    def legacy_alias(legs):
+        _drop_seat_state(legs)
+        legs["grok"]["leg"] = "antigravity"
+
+    native.rewrite(legacy_alias)
+    assert "run the board again" in native.refused()
+
+
+def test_legacy_custom_harness_cannot_establish_admission_from_its_name():
+    seat = Seat(model="custom", effort="high", harness="antigravity")
+    leg = PanelLegResult(leg=seat.harness, status="OK", text=DISSENT, seat_key=seat.seat_key)
+    assert panel_invoker._legacy_seat_may_be_uncounted(seat, leg)
+
+
 def test_an_older_record_of_a_sole_dissent_is_refused(native):
     native.defer(gemini=_heartbeat_gemini(DISSENT, None), claude=FAILS, grok=FAILS,
                  before_the_rule=True)

@@ -47,8 +47,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   pending native request is kept.
 - Resuming a native president request restores each seat's admission, monitoring and
   pending native request, so a Gemini review that did not count toward landing cannot
-  become a vote. A request written by an earlier version is refused when it holds a Gemini
-  `DISAGREE`, because it does not record whether that review counted. Run the board again.
+  become a vote. Run the board again if an older request cannot establish whether a
+  Gemini or custom seat's dissent counted.
 - President findings keep a heading with the text it introduces, and a review that is only
   a typed `FINDINGS:` block and a bare `AGREE` is read item by item.
 - President rulings with formatting slips that cannot change their meaning are repaired

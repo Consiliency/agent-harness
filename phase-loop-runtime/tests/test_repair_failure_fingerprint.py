@@ -168,6 +168,35 @@ def test_a_different_failure_changes_the_key(first, second):
     assert _key(first) != _key(second)
 
 
+@pytest.mark.parametrize("quote", ["`", "'", '"'])
+def test_quoted_test_parameters_are_literal(quote):
+    first = f"FAILED {quote}tests/a.py::t[{ONE}]{quote}"
+    second = first.replace(ONE, TWO)
+    assert _key(first) != _key(second)
+    assert _key(GENERIC, [_stage(first)]) != _key(GENERIC, [_stage(second)])
+
+
+def test_prose_comparisons_stay_with_the_named_test():
+    first = "a.py::test_a expected 1 got 2"
+    second = "b.py::test_b expected 1 got 3"
+    combined = _key(f"{first}; {second}")
+    assert combined == _key(f"{second}; {first}")
+    assert combined != _key("a.py::test_a expected 1 got 3; b.py::test_b expected 1 got 2")
+
+
+@pytest.mark.parametrize("left,right", [("/tmp/tmpabcdef", "/tmp/tmpghijkl"), ("[gw1]", "[gw2]")])
+def test_compared_operands_survive_context_scrubbing(left, right):
+    def summary(value):
+        return _key(f"FAILED tests/a.py::t - assert '{value}' == 'x'")
+
+    def report(value):
+        tail = _long_reports([("test_a", f"assert a == b\nE         - {value}")])
+        return _key(GENERIC, [_stage(tail)])
+
+    assert summary(left) != summary(right)
+    assert report(left) != report(right)
+
+
 def test_the_blocker_class_is_part_of_the_key():
     assert _key("exit code 1") != _key("exit code 1", blocker_class="contract_bug")
 

@@ -3101,9 +3101,16 @@ def _legacy_seat_may_be_uncounted(seat: Seat, leg: PanelLegResult) -> bool:
     other verdict, because an uncounted seat contributes "not counted" instead of its text.
     A ``DISAGREE`` keeps its text either way, and a review may itself quote that phrase.
     """
+    from .advisor_board.registries import DEFAULT_HARNESS_REGISTRY
     from .agy_qualification import counts_toward_landing
 
-    if "gemini" not in {leg.leg.lower(), str(seat.harness or "").lower()}:
+    # An old record has no provider profile. Only a matching, known non-agy
+    # route can rule out a differently named heartbeat leg by identity alone.
+    harness = str(seat.harness or "").lower()
+    if leg.leg.lower() == harness and seat.vendor_family != "gemini" and any(
+        spec.name == harness and spec.cli != "agy"
+        for spec in DEFAULT_HARNESS_REGISTRY.list_harnesses()
+    ):
         return False
     if not _seat_preflight.counts_as_grounded_vote(leg, counts_toward_landing):
         return False
@@ -3428,7 +3435,7 @@ def _resume_native_president(
         for seat, leg in zip(board.seats, legs, strict=True)
     ):
         raise refuse(
-            "the pending request does not record whether its Gemini review counts toward "
+            "the pending request does not record whether its possible agy review counts toward "
             "landing; run the board again without the native president fill"
         )
     # A request persisted before the no-eligible-seat rule may still be pending. No seat

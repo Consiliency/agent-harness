@@ -1225,8 +1225,9 @@ never through — the review operation `public_board_review.v1`. Frozen falsifie
   Each is `null` when it does not apply. A resume restores all three, so a seat that did not
   count stays uncounted, a dissent included, and an unfilled seat returns its complete
   request with the resuming call's artifact and brief paths. A record without `seat_state`
-  resumes unless it holds a usable Gemini review whose eligibility its findings do not
-  settle (a `DISAGREE`, or text quoting "not counted (admission"); that is refused with
+  resumes unless it holds a usable review on Gemini or an ambiguous custom route whose
+  eligibility its findings cannot establish. A `DISAGREE` or text quoting
+  "not counted (admission" on such a route is refused with
   `president_fill_digest_mismatch`, and the board must be run again. The fill is accepted only when that binding matches, the
   stored verdicts are this board's seats in order and re-derive the stored findings, the
   pending rung is this board's natively filled (Claude) rung, the persisted digests
