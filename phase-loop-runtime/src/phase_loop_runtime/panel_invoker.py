@@ -3009,13 +3009,116 @@ def _persist_president_ruling(
     (Path(stream_dir) / PRESIDENT_PENDING_FILENAME).unlink(missing_ok=True)
 
 
+#: What a pending record keeps of a seat besides its verdict. Metadata only: enough to decide
+#: again whether the seat counts, repeat its notices and ask again for a seat still to be
+#: filled. The rest of a seat's run evidence stays with its run.
+_PENDING_SEAT_STATE = "seat_state"
+_PENDING_MONITORING_FIELDS = (
+    "schema", "invocation", "seat_position", "requested_policy", "effective_policy",
+    "model_deadline_s", "terminal_reason", "stall_notice_s", "progress_notice_count",
+)
+_PENDING_ADMISSION_FIELDS = (
+    "provider_isolation_profile", "provider_admission_class", "provider_image_sha256",
+)
+_PENDING_NATIVE_REQUEST_FIELDS = ("model", "effort", "lens", "reason")
+
+
+def _pending_seat_state(leg: PanelLegResult) -> dict[str, object]:
+    """The seat's monitoring, its admission when that decides whether it counts, and its
+    open native request. Every key is always present, so an absent fact is a recorded one."""
+    from .agy_qualification import _gemini_heartbeat_leg
+
+    monitoring = leg.review_monitoring
+    evidence = leg.harden_isolation_evidence or {}
+    request = leg.needs_native_agent
+    return {
+        "monitoring": None if monitoring is None else {
+            key: monitoring[key] for key in _PENDING_MONITORING_FIELDS if key in monitoring
+        },
+        "admission": {
+            key: evidence[key] for key in _PENDING_ADMISSION_FIELDS
+            if isinstance(evidence.get(key), str)
+        } if _gemini_heartbeat_leg(leg) else None,
+        "native_request": None if request is None else {
+            key: getattr(request, key) for key in _PENDING_NATIVE_REQUEST_FIELDS
+        },
+    }
+
+
+def _restore_pending_seat_state(
+    leg: PanelLegResult,
+    seat: Seat,
+    state: object,
+    native_request: Callable[[Seat, str], NativeAgentLegRequest] | None,
+) -> None:
+    """Put a recorded seat state back on its rebuilt leg. ``ValueError`` when it is malformed
+    or its native request can no longer be asked for exactly as recorded."""
+    from .agy_qualification import _gemini_heartbeat_leg
+
+    if not isinstance(state, dict) or set(state) != {"monitoring", "admission", "native_request"}:
+        raise ValueError("malformed seat state in the pending seat verdicts")
+    monitoring, admission, wanted = (
+        state["monitoring"], state["admission"], state["native_request"]
+    )
+    if monitoring is not None:
+        if (
+            not isinstance(monitoring, dict)
+            or not set(monitoring) <= set(_PENDING_MONITORING_FIELDS)
+            or not all(value is None or isinstance(value, (str, int, float))
+                       for value in monitoring.values())
+            or monitoring.get("effective_policy", "") not in (None, "bounded", "heartbeat_only")
+        ):
+            raise ValueError("malformed seat monitoring in the pending seat verdicts")
+        object.__setattr__(leg, "_review_monitoring", dict(monitoring))
+    if admission is not None:
+        if (
+            not isinstance(admission, dict)
+            or not set(admission) <= set(_PENDING_ADMISSION_FIELDS)
+            or not all(isinstance(value, str) for value in admission.values())
+        ):
+            raise ValueError("malformed seat admission in the pending seat verdicts")
+        attach_harden_isolation_evidence(leg, admission)
+    # Admission is recorded for exactly the seats it decides.
+    if _gemini_heartbeat_leg(leg) is not (admission is not None):
+        raise ValueError("a pending seat's admission does not match its monitoring")
+    if wanted is None:
+        return
+    if (
+        not isinstance(wanted, dict) or set(wanted) != set(_PENDING_NATIVE_REQUEST_FIELDS)
+        or leg.status != "UNAVAILABLE" or leg.text.strip() or native_request is None
+    ):
+        raise ValueError("malformed native seat request in the pending seat verdicts")
+    request = native_request(seat, str(wanted["reason"]))
+    if any(getattr(request, key) != wanted[key] for key in _PENDING_NATIVE_REQUEST_FIELDS):
+        raise ValueError("a pending native seat request does not match this board's seat")
+    attach_native_agent_request(leg, request)
+
+
+def _legacy_seat_may_be_uncounted(seat: Seat, leg: PanelLegResult) -> bool:
+    """True when a record without seat state cannot show that this seat's review counted.
+
+    Only a heartbeat Gemini seat can be usable and uncounted. Its findings settle it for any
+    other verdict, because an uncounted seat contributes "not counted" instead of its text.
+    A ``DISAGREE`` keeps its text either way, and a review may itself quote that phrase.
+    """
+    from .agy_qualification import counts_toward_landing
+
+    if "gemini" not in {leg.leg.lower(), str(seat.harness or "").lower()}:
+        return False
+    if not _seat_preflight.counts_as_grounded_vote(leg, counts_toward_landing):
+        return False
+    text = _PRESIDENT_WS_RE.sub(" ", leg.text).casefold()
+    return terminal_verdict(leg.text) == "DISAGREE" or "not counted (admission" in text
+
+
 def _president_legs_record(legs: Sequence[PanelLegResult]) -> list[dict[str, object]]:
     # agent-harness#1204: a leg's pointer-brief marks ride inside the digest-covered record,
-    # so a resume restores them (an unmarked leg's record is byte-identical to before).
+    # and so does its seat state, so a resume restores both and an edit to either is refused.
     return [
         {"leg": leg.leg, "status": leg.status, "text": leg.text,
          "detail": leg.detail, "seat_key": leg.seat_key,
-         **_seat_preflight.leg_record_marks(leg)}
+         **_seat_preflight.leg_record_marks(leg),
+         _PENDING_SEAT_STATE: _pending_seat_state(leg)}
         for leg in legs
     ]
 
@@ -3182,6 +3285,7 @@ def _resume_native_president(
     binding: Mapping[str, object] | None = None,
     ladder: Sequence[str] | None = None,
     seat_aliases: Mapping[str, str] | None = None,
+    native_request: Callable[[Seat, str], NativeAgentLegRequest] | None = None,
 ) -> "PanelResult":
     """RESUME a deferred native president rung against the persisted pending request.
 
@@ -3193,6 +3297,12 @@ def _resume_native_president(
     its text passes the ruling grammar for those findings; otherwise it is refused
     (``president_fill_digest_mismatch`` / ``president_ruling_format_missing``) and
     nothing is persisted.
+
+    Each seat gets back the monitoring and admission the deferral recorded, so a seat that
+    did not count then does not count now. ``native_request`` builds the request of a seat
+    still to be filled from THIS call's artifact and brief paths, whose content the binding
+    has already matched. A record written before seat state was kept is refused when it
+    cannot show that a usable seat counted.
     """
     from .president_operation import PRESIDENT_FILL_DIGEST_MISMATCH, brief_digest, findings_digest
 
@@ -3280,6 +3390,25 @@ def _resume_native_president(
     except ValueError as exc:
         raise refuse(str(exc)) from exc
     attach_seat_preflight_notices(legs, restored)
+    # Also before the findings re-derive: an uncounted seat's input is "not counted".
+    recorded = [_PENDING_SEAT_STATE in item for item in legs_raw]
+    if any(recorded) and not all(recorded):
+        raise refuse("only some of the pending seat verdicts carry their seat state")
+    try:
+        for seat, leg, item in zip(board.seats, legs, legs_raw, strict=True):
+            if _PENDING_SEAT_STATE in item:
+                _restore_pending_seat_state(leg, seat, item[_PENDING_SEAT_STATE], native_request)
+            elif (
+                native_request is not None and leg.status == "UNAVAILABLE"
+                and not leg.text.strip()
+                and leg.detail == _CLAUDE_LEG_DEFERRED_UNDER_CLAUDE_CODE
+            ):
+                # An older record kept only the typed deferral, which always had a request.
+                attach_native_agent_request(
+                    leg, native_request(seat, _CLAUDE_LEG_DEFERRED_UNDER_CLAUDE_CODE)
+                )
+    except (OSError, ValueError) as exc:
+        raise refuse(str(exc)) from exc
     # Consiliency/agent-harness#1227: accept pending records persisted by the current
     # extractor or by either earlier one (before headings were merged and typed findings
     # read, and before #1227), so in-flight `president.pending.v1` deferrals still resume
@@ -3294,6 +3423,14 @@ def _resume_native_president(
         )
     ):
         raise refuse("the pending findings do not derive from the pending seat verdicts")
+    if not any(recorded) and any(
+        _legacy_seat_may_be_uncounted(seat, leg)
+        for seat, leg in zip(board.seats, legs, strict=True)
+    ):
+        raise refuse(
+            "the pending request does not record whether its Gemini review counts toward "
+            "landing; run the board again without the native president fill"
+        )
     # A request persisted before the no-eligible-seat rule may still be pending. No seat
     # verdict in it counts, so its ruling is not recorded and the board is blocked.
     if _no_eligible_review(legs):
@@ -29499,6 +29636,17 @@ def invoke_board(
                         ),
                         ladder=effective_president_ladder(president_invoke),
                         seat_aliases=review_seat_aliases,
+                        native_request=lambda seat, reason: native_agent_leg_request(
+                            leg=(seat.harness or "").lower(), mode=mode,
+                            # The recorded deferral reason, not this host's environment.
+                            env=({"CLAUDECODE": "1"}
+                                 if reason == _CLAUDE_LEG_DEFERRED_UNDER_CLAUDE_CODE else {}),
+                            model=seat.model, seat_key=seat.seat_key, effort=seat.effort,
+                            lens=seat.lens,
+                            artifact_ref=str(artifact_ref) if isinstance(artifact_ref, str) else None,
+                            brief_ref=str(brief_ref) if isinstance(brief_ref, str) else None,
+                            instructions=_resolve_brief(mode, brief_ref),
+                        ),
                     )
                 )
             # Native-host deferral is a typed data result, never a path to host

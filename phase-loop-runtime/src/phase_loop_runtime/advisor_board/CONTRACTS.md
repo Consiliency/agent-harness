@@ -1054,7 +1054,8 @@ a landing decision. `tests/test_president_wiring.py`.
   `PanelResult.president=None` and `PanelResult.president_block_reason="no_usable_review"`.
   An earlier `president.ruling.json` or `president.pending.json` is removed from the
   stream. The CLI reports `usable: false` with `president_block_reason` and exits 1. A
-  native president request persisted before this rule resumes to the same block.
+  native president request persisted before this rule resumes to the same block when its
+  record shows that no seat counted, and is refused when it cannot show that.
 - **No ruling → refusal.** Every ladder outcome that yields no valid ruling
   (`president_unavailable`, `president_invocation_failed`,
   `president_ruling_format_missing`, `degraded_president_validation_deferred`)
@@ -1216,7 +1217,17 @@ never through — the review operation `public_board_review.v1`. Frozen falsifie
   refuses any difference. A new deferral removes any `president.ruling.json` an earlier
   run left in the stream (after its pending request is written); every persisted ruling
   removes any pending request (so an older request cannot later resume over it). The
-  resume and the ruling record resolve the rung through the run's `review_seat_aliases`. The fill is accepted only when that binding matches, the
+  resume and the ruling record resolve the rung through the run's `review_seat_aliases`.
+  Inside the digest-covered seat verdicts, every seat also carries `seat_state`:
+  `monitoring` (its policy, terminal reason and stall notice), `admission` (profile,
+  admission class and image digest; only for a heartbeat Gemini seat, whose vote depends on
+  them) and `native_request` (model, effort, lens and reason of a seat still to be filled).
+  Each is `null` when it does not apply. A resume restores all three, so a seat that did not
+  count stays uncounted, a dissent included, and an unfilled seat returns its complete
+  request with the resuming call's artifact and brief paths. A record without `seat_state`
+  resumes unless it holds a usable Gemini review whose eligibility its findings do not
+  settle (a `DISAGREE`, or text quoting "not counted (admission"); that is refused with
+  `president_fill_digest_mismatch`, and the board must be run again. The fill is accepted only when that binding matches, the
   stored verdicts are this board's seats in order and re-derive the stored findings, the
   pending rung is this board's natively filled (Claude) rung, the persisted digests
   recompute from the stored findings, the fill's rung and BOTH digests equal them, and the

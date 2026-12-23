@@ -12912,17 +12912,16 @@ def _latest_applied_repair_model_class(
 #
 # Two repair attempts "failed the same way" when the same tests failed with the same errors,
 # whatever the clock, the temp directory or the test order was. Only volatile text is removed:
-# counts, exit codes, line numbers, commits and expected/actual values all stay in the key.
+# test IDs, counts, exit codes, line numbers, commits and expected/actual values all stay in
+# the key, and each error stays with the test that raised it.
+_REPAIR_ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_REPAIR_TEMP_PATHS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?:/private)?/var/folders/[^/\s]+/[^/\s]+/T(?=/|\b)"), "/tmp"),
+    (re.compile(r"/tmp/pytest-of-[^/\s]+/pytest-\d+(?:/popen-gw\d+)?"), "<tmp>"),
+    (re.compile(r"/tmp/tmp[A-Za-z0-9_]{6,}"), "<tmp>"),
+)
+# Never part of a value under test, so removed everywhere outside a test ID.
 _REPAIR_VOLATILE_TEXT: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]"), ""),
-    # A clock reading that prefixes a line or follows a word that introduces one.
-    (
-        re.compile(
-            r"(?im)(^\s*\[?|\b(?:at|on|since|started|finished|time)[ :=]+)"
-            r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d(?:[.,]\d+)?)?(?:Z|[+-]\d\d:?\d\d)?"
-        ),
-        r"\1<time>",
-    ),
     # Elapsed time, only where pytest, unittest or go test prints it.
     (
         re.compile(
@@ -12931,68 +12930,212 @@ _REPAIR_VOLATILE_TEXT: tuple[tuple[re.Pattern[str], str], ...] = (
         ),
         r"\1<elapsed>",
     ),
-    (re.compile(r"(?m)^(\s*--- (?:FAIL|PASS|SKIP): \S+) \(\d+(?:\.\d+)?s\)"), r"\1"),
-    (re.compile(r"(?m)^((?:FAIL|ok)[ \t]+\S+)[ \t]+\d+(?:\.\d+)?s$"), r"\1"),
+    (re.compile(r"^(\s*--- (?:FAIL|PASS|SKIP): \S+) \(\d+(?:\.\d+)?s\)"), r"\1"),
+    (re.compile(r"^((?:FAIL|ok)[ \t]+\S+)[ \t]+\d+(?:\.\d+)?s$"), r"\1"),
     (re.compile(r"\bat 0x[0-9a-fA-F]+"), "at <address>"),
+    *_REPAIR_TEMP_PATHS,
+    (re.compile(r"\[gw\d+\](?: \[ *\d{1,3}%\])?"), "[gw]"),
+    (re.compile(r"[ \t]*\[ *\d{1,3}%\][ \t]*$"), ""),
+)
+# Incidental in a log line, but the very thing under test inside an assertion.
+_REPAIR_CONTEXT_TEXT: tuple[tuple[re.Pattern[str], str], ...] = (
+    # A clock reading that prefixes a line or follows a word that introduces one.
+    (
+        re.compile(
+            r"(?i)(^\s*\[?|\b(?:at|on|since|started|finished|time)[ :=]+)"
+            r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d(?:[.,]\d+)?)?(?:Z|[+-]\d\d:?\d\d)?"
+        ),
+        r"\1<time>",
+    ),
     (re.compile(r"\b[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\b"), "<uuid>"),
     (re.compile(r"(?i)\b(pid[ :=]+)\d+"), r"\1<pid>"),
     (re.compile(r"(?i)(randomly[-_ ]seed[ :=]+)\d+"), r"\1<seed>"),
-    (re.compile(r"(?:/private)?/var/folders/[^/\s]+/[^/\s]+/T(?=/|\b)"), "/tmp"),
-    (re.compile(r"/tmp/pytest-of-[^/\s]+/pytest-\d+(?:/popen-gw\d+)?"), "<tmp>"),
-    (re.compile(r"/tmp/tmp[A-Za-z0-9_]{6,}"), "<tmp>"),
-    (re.compile(r"\[gw\d+\]"), "[gw]"),
-    (re.compile(r"(?m)[ \t]*\[ *\d{1,3}%\][ \t]*$"), ""),
 )
+# Where a line starts to state expected or actual values. They run to the end of the line.
+_REPAIR_VALUE_RE = re.compile(
+    r"(?i)\bassert(?:ion\w*)?\b|\b(?:expected|actual|received|got|want(?:ed)?)\b"
+    r"|(?<![=!<>])[=!]=(?!=)|^\s*E\s+[-+]\s"
+)
+_REPAIR_DIFF_LINE_RE = re.compile(r"^[-+] ")
 _REPAIR_NODE_ID_RE = re.compile(
     r"(?<![\w./-])[\w./-]+\.py(?:::[^\s\[\],;:()]+)+(?:\[[^\n]*?\](?=[\s,;:.)]|$))?"
 )
+# The line that opens one test's failure report: pytest, unittest, go test, jest.
+_REPAIR_TEST_HEADER_RE = re.compile(
+    r"^(?:_+ (?=.*[^_\s])(.+?) _+|(?:FAIL|ERROR): (\w+ \(.+\).*)|\s*--- FAIL: (\S+).*|\s*● (\S.*?))\s*$"
+)
+_REPAIR_REPORT_END_RE = re.compile(
+    r"^(?:={3}|Ran \d+ tests?\b|\d+ (?:failed|passed|errors?)\b|(?:FAILED|ERROR)\s+[\w./-]+\.py(?:::|\s|$)"
+    r"|--- (?:PASS|SKIP):|(?:FAIL|ok)(?:\s|$)|PASS$)"
+)
+_REPAIR_CAPTURED_RE = re.compile(r"^-+ Captured .+ -+$")
+_REPAIR_RULE_RE = re.compile(r"^[-=_ ]{3,}$")
+#: A protected test name while the text around it is scrubbed.
+_REPAIR_SLOT_RE = re.compile("\x00(\\d+)\x00")
 _REPAIR_EXIT_CODE_RE = re.compile(
     r"(?i)\bexit(?:ed)?(?:[ _-](?:with|code|status))*\s*[=:]?\s*(-?\d+)\b"
 )
 _REPAIR_EXCEPTION_RE = re.compile(
-    r"\b[A-Z]\w*(?:Error|Exception|Failure|Failed|Timeout|Interrupt|Exit)\b(?::[^\n;]*)?"
+    r"\b[A-Z]\w*(?:Error|Exception|Failure|Failed|Timeout|Interrupt|Exit)\b(?::[^\n]*)?"
 )
 _REPAIR_COUNT_RE = re.compile(r"\b\d+ (?:failed|passed|errors?)\b")
 _REPAIR_FAILURE_LINE_RE = re.compile(
     r"\b(?:FAILED|ERROR)\b|^E\s|^\S+:\d+:|^[\w.]*(?:Error|Exception|Failure|Interrupt|Exit)\b(?::|$)"
 )
 _REPAIR_PROGRESS_LINE_RE = re.compile(r"^(?:\S+\.py )?[.FEsxX]+$")
+# One statement of a summary: up to a ``;`` outside quotes, or the end of the line.
+_REPAIR_CLAUSE_RE = re.compile(r"""(?:(?<!\w)'[^'\n]*'|"[^"\n]*"|[^;\n])+""")
+_REPAIR_CLAUSE_COMMA_RE = re.compile(
+    r",\s*(?=(?:FAILED|ERROR)\s+\x00|\d+ (?:failed|passed|errors?)\b)"
+)
 
 
-def _scrub_repair_text(value: object) -> str:
-    text = str(value or "")
-    for pattern, replacement in _REPAIR_VOLATILE_TEXT:
-        text = pattern.sub(replacement, text)
-    return text
+def _slot_repair_text(value: object, *, report: bool = False) -> tuple[str, list[str]]:
+    """Scrub volatile text, with each literal test ID held in a numbered slot.
+
+    ``report`` marks captured test output, where report headings also name tests and
+    ``-``/``+`` lines are a diff rather than a list."""
+    names: list[str] = []
+
+    def hold(name: str) -> str:
+        names.append(name)
+        return f"\x00{len(names) - 1}\x00"
+
+    def hold_node(match: re.Match[str]) -> str:
+        # Exact, except that a test file written to a temp directory moves every run.
+        path, separator, test = match.group().partition("::")
+        for pattern, replacement in _REPAIR_TEMP_PATHS:
+            path = pattern.sub(replacement, path)
+        return hold(path + separator + test)
+
+    lines = []
+    for line in _REPAIR_ANSI_RE.sub("", str(value or "")).replace("\x00", "").split("\n"):
+        header = _REPAIR_TEST_HEADER_RE.match(line) if report else None
+        if header is not None:
+            start, end = header.span(header.lastindex)
+            line = line[:start] + hold(line[start:end]) + line[end:]
+        else:
+            line = _REPAIR_NODE_ID_RE.sub(hold_node, line)
+        for pattern, replacement in _REPAIR_VOLATILE_TEXT:
+            line = pattern.sub(replacement, line)
+        value_at = _REPAIR_VALUE_RE.search(line)
+        split = value_at.start() if value_at is not None else len(line)
+        if report and _REPAIR_DIFF_LINE_RE.match(line):
+            split = 0
+        context = line[:split]
+        for pattern, replacement in _REPAIR_CONTEXT_TEXT:
+            context = pattern.sub(replacement, context)
+        lines.append(context + line[split:])
+    return "\n".join(lines), names
 
 
-def _repair_summary_identity(summary: str) -> dict[str, object]:
-    """The parts of a scrubbed blocker summary that identify the failure. Prose around named
+def _fill_repair_slots(text: str, names: Sequence[str]) -> str:
+    return _REPAIR_SLOT_RE.sub(lambda match: names[int(match.group(1))], text)
+
+
+def _scrub_repair_text(value: object, *, report: bool = False) -> str:
+    return _fill_repair_slots(*_slot_repair_text(value, report=report))
+
+
+def _tidy_repair_text(text: str) -> str:
+    """Collapse whitespace in prose. Whitespace inside a compared value is part of it."""
+    text = text.strip()
+    return text if _REPAIR_VALUE_RE.search(text) else re.sub(r"\s+", " ", text)
+
+
+def _repair_clause_failures(clause: str, names: Sequence[str]) -> list[list[list[str]]]:
+    """The ``[tests, errors]`` pairs one clause states. Tests that share an error, or whose
+    errors cannot be told apart, stay together in one pair."""
+    lead, *rest = _REPAIR_SLOT_RE.split(clause)
+    tests = [names[int(index)] for index in rest[::2]]
+    after = [re.sub(r"[\s,]*(?:\band\b)?\s*$", "", text) for text in rest[1::2]]
+    stated = [re.match(r"\s*[-:]\s+(\S.*)", text) for text in after]
+    raised = [_REPAIR_EXCEPTION_RE.findall(text) for text in after]
+    if any(stated) or (len(tests) > 1 and all(raised)):
+        return [
+            [[test], [_tidy_repair_text(own.group(1))] if own else sorted(map(_tidy_repair_text, errors))]
+            for test, own, errors in zip(tests, stated, raised, strict=True)
+        ]
+    errors = {_tidy_repair_text(item) for text in (lead, *after) for item in _REPAIR_EXCEPTION_RE.findall(text)}
+    return [[sorted(tests), sorted(errors)]] if tests or errors else []
+
+
+def _repair_summary_identity(text: str, names: Sequence[str]) -> dict[str, object]:
+    """The parts of a slotted blocker summary that identify the failure. Prose around named
     tests is ignored only when the summary also carries their exception."""
-    node_ids = sorted(set(_REPAIR_NODE_ID_RE.findall(summary)))
-    text = _REPAIR_NODE_ID_RE.sub("<test>", summary)
-    exceptions = sorted(re.sub(r"\s+", " ", item).strip() for item in _REPAIR_EXCEPTION_RE.findall(text))
-    if node_ids and exceptions:
-        # Which test raised which error matters too, so each test keeps the text beside it.
-        rest = sorted(_REPAIR_COUNT_RE.findall(text)) + sorted(
-            re.sub(r"\s+", " ", match.group()).strip()
-            for match in re.finditer(_REPAIR_NODE_ID_RE.pattern + r"\s+-\s+[^\n;,]*", summary)
-        )
-    else:
-        rest = sorted(
-            part for part in (re.sub(r"\s+", " ", raw).strip() for raw in re.split(r"[\n;,]", text)) if part
-        )
+    failures: list[list[list[str]]] = []
+    prose: list[str] = []
+    for statement in _REPAIR_CLAUSE_RE.findall(text):
+        for clause in _REPAIR_CLAUSE_COMMA_RE.split(statement):
+            stated = _repair_clause_failures(clause, names)
+            failures.extend(stated)
+            if not any(tests and errors for tests, errors in stated):
+                prose.append(_tidy_repair_text(_REPAIR_SLOT_RE.sub("<test>", clause)))
+    if names and _REPAIR_EXCEPTION_RE.search(text):
+        prose = _REPAIR_COUNT_RE.findall(text)
     return {
-        "node_ids": node_ids,
-        "exit_codes": sorted(int(code) for code in _REPAIR_EXIT_CODE_RE.findall(summary)),
-        "exceptions": exceptions,
-        "text": rest,
+        "node_ids": sorted(set(names)),
+        "exit_codes": sorted(int(code) for code in _REPAIR_EXIT_CODE_RE.findall(text)),
+        "failures": sorted(failures),
+        "text": sorted(part for part in prose if part),
+    }
+
+
+def _repair_report_identity(lines: Sequence[str]) -> dict[str, object]:
+    """Test output as one entry per failure report, plus the lines outside any report.
+
+    A report keeps its test's name and its error lines in order, so moving an error to
+    another test changes the identity while running the tests in another order does not."""
+    reports: list[dict] = []
+    loose: set[str] = set()
+    errors: list[str] | None = None  # the open report's error lines
+    captured: set[str] | None = None  # the open report's captured output, once it starts
+    unnamed: list[str] | None = None  # a traceback printed without a heading
+    for line in lines:
+        header = _REPAIR_TEST_HEADER_RE.match(line)
+        if header is not None:
+            errors, captured, unnamed = [], None, None
+            reports.append({"test": header.group(header.lastindex), "errors": errors})
+        elif _REPAIR_REPORT_END_RE.match(line):
+            errors = unnamed = None
+            loose.add(line)
+        elif errors is not None:
+            if _REPAIR_CAPTURED_RE.match(line):
+                if captured is None:
+                    captured = reports[-1]["captured"] = set()
+            elif captured is not None:
+                captured.add(line)
+            else:
+                errors.append(line)
+        elif re.match(r"E\s", line):
+            if unnamed is None:
+                unnamed = []
+                reports.append({"test": None, "errors": unnamed})
+            unnamed.append(line)
+        elif re.match(r"\S+:\d+: in ", line):
+            # A frame after an error line belongs to the next traceback.
+            if unnamed is None or re.match(r"E\s", unnamed[-1]):
+                unnamed = []
+                reports.append({"test": None, "errors": unnamed})
+            unnamed.append(line)
+        elif unnamed is not None and re.match(r"\S+:\d+:", line):
+            unnamed.append(line)  # pytest's closing ``file:line: Error``
+            unnamed = None
+        else:
+            unnamed = None
+            loose.add(line)
+    for report in reports:
+        if "captured" in report:
+            report["captured"] = sorted(report["captured"])
+    return {
+        "reports": sorted(reports, key=lambda report: json.dumps(report, sort_keys=True)),
+        "lines": sorted(loose),
     }
 
 
 def _repair_stage_identity(diagnostic: Mapping[str, object]) -> dict[str, object]:
-    """One failing verification stage as its test IDs and error lines. A redacted stage has
-    no output, so its content-free metadata identifies it."""
+    """One failing verification stage as its test IDs and each test's errors. A redacted stage
+    has no output, so its content-free metadata identifies it."""
     identity: dict[str, object] = {
         key: diagnostic.get(key)
         for key in ("role", "index", "exit_code", "failure_kind", "diagnostic_status")
@@ -13003,10 +13146,15 @@ def _repair_stage_identity(diagnostic: Mapping[str, object]) -> dict[str, object
         return identity
     argv = diagnostic.get("argv")
     identity["argv"] = [_scrub_repair_text(part) for part in argv] if isinstance(argv, (list, tuple)) else None
-    lines = _scrub_repair_text(diagnostic.get("raw_tail")).splitlines()
+    lines = _scrub_repair_text(diagnostic.get("raw_tail"), report=True).splitlines()
     if diagnostic.get("truncated") and len(lines) > 1:
         lines = lines[1:]  # the cut falls anywhere in the first line
-    lines = [line.strip() for line in lines if line.strip()]
+    lines = [line.strip() for line in lines]
+    # pytest pads its headings and its count line with ``=`` to the terminal width.
+    lines = [
+        re.sub(r"^=+ (.*?)(?: =+)?$", r"=== \1", line)
+        for line in lines if line and not _REPAIR_RULE_RE.match(line)
+    ]
     node_ids = {
         node_id
         for line in lines
@@ -13017,12 +13165,13 @@ def _repair_stage_identity(diagnostic: Mapping[str, object]) -> dict[str, object
         lines = [
             line for line in lines
             if _REPAIR_FAILURE_LINE_RE.search(line) or _REPAIR_COUNT_RE.search(line)
+            or _REPAIR_TEST_HEADER_RE.match(line) or _REPAIR_CAPTURED_RE.match(line)
+            or line.startswith("===")
         ]
     else:
         lines = [line for line in lines if not _REPAIR_PROGRESS_LINE_RE.match(line)]
     identity["node_ids"] = sorted(node_ids)
-    # pytest pads its count line with ``=`` to the terminal width.
-    identity["lines"] = sorted({re.sub(r"^=+ | =+$", "", re.sub(r"\s+", " ", line)) for line in lines})
+    identity.update(_repair_report_identity(lines))
     return identity
 
 
@@ -13109,13 +13258,13 @@ def _repair_failure_fingerprint(
     """Identify a repair failure so the loop guard can tell "same again" from "different now".
 
     With verification ``diagnostics``, or a summary naming tests or an exit code, the key is a
-    digest of the failing tests, exit codes and scrubbed error text. Otherwise it is the
+    digest of the failing tests, their errors and the exit codes. Otherwise it is the
     scrubbed summary itself. The key is persisted, so it never holds captured output."""
     if not blocker_class and not blocker_summary:
         return None
-    summary = _scrub_repair_text(blocker_summary)
-    identity = _repair_summary_identity(summary)
-    if not diagnostics and not identity["node_ids"] and not identity["exit_codes"]:
+    summary, names = _slot_repair_text(blocker_summary)
+    identity = _repair_summary_identity(summary, names)
+    if not diagnostics and not names and not identity["exit_codes"]:
         return f"{blocker_class or 'none'}:{_normalized_repair_summary(summary)}"
     record = {
         "summary": identity,

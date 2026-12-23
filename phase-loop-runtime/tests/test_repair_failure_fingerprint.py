@@ -33,12 +33,66 @@ def _stage(tail: str, **over) -> dict:
             "diagnostic_status": "present", **over}
 
 
+ONE = "0b6f0f1e-5b7c-4f7e-9a55-0123456789ab"
+TWO = "1c7f0f1e-5b7c-4f7e-9a55-ba9876543210"
+
+
 def _pytest_tail(*, tests=("test_a", "test_b"), error="AssertionError: assert 1 == 2",
                  elapsed="0.12s", tmp="/tmp/pytest-of-ci/pytest-4", failed=2) -> str:
-    body = "\n".join(f"tests/test_x.py:12: in {name}\nE   {error}" for name in tests)
+    body = "\n".join(
+        f"_____________ {name} _____________\ntests/test_x.py:12: in {name}\nE   {error}\n"
+        f"E   at {tmp}/test_a0/out" for name in tests
+    )
     summary = "\n".join(f"FAILED tests/test_x.py::{name} - {error}" for name in tests)
-    return (f"..F.F [100%]\n{body}\nE   at {tmp}/test_a0/out\n{summary}\n"
+    return (f"..F.F [100%]\n===== FAILURES =====\n{body}\n"
+            f"===== short test summary info =====\n{summary}\n"
             f"===== {failed} failed, 3 passed in {elapsed} =====\n")
+
+
+# One runner's output for ``(test, error)`` failures. Except in the test's own report, no
+# line says which test raised which error, as when pytest's summary lists only node IDs.
+
+
+def _short_reports(failures) -> str:
+    return "=== FAILURES ===\n" + "".join(
+        f"_____ {name} _____\ntests/test_x.py:12: in check\nE   {error}\n" for name, error in failures
+    ) + _ids_only(failures)
+
+
+def _long_reports(failures) -> str:
+    return "=== FAILURES ===\n" + "".join(
+        f"_____ {name} _____\n\n    def check():\n>       run()\nE       {error}\n\n"
+        "tests/test_x.py:12: AssertionError\n" for name, error in failures
+    ) + _ids_only(failures)
+
+
+def _reports_without_headings(failures) -> str:
+    return "".join(
+        f"tests/test_x.py:12: in {name}\nE   {error}\n" for name, error in failures
+    ) + _ids_only(failures)
+
+
+def _ids_only(failures) -> str:
+    return "=== short test summary info ===\n" + "".join(
+        f"FAILED tests/test_x.py::{name}\n" for name, _error in failures
+    ) + f"=== {len(failures)} failed in 0.10s ===\n"
+
+
+def _unittest_output(failures) -> str:
+    return "FF\n" + "".join(
+        f"{'=' * 70}\nFAIL: {name} (tests.test_x.Case.{name})\n{'-' * 70}\n"
+        f'Traceback (most recent call last):\n  File "t.py", line 9, in check\n{error}\n\n'
+        for name, error in failures
+    ) + f"{'-' * 70}\nRan {len(failures)} tests in 0.10s\n\nFAILED (failures={len(failures)})\n"
+
+
+def _go_output(failures) -> str:
+    return "".join(
+        f"--- FAIL: {name} (0.01s)\n    x_test.go:12: {error}\n" for name, error in failures
+    ) + "FAIL\nexit status 1\nFAIL\texample.com/x\t0.10s\n"
+
+
+OUTPUTS = [_short_reports, _long_reports, _reports_without_headings, _unittest_output, _go_output]
 
 
 # --- summary only -----------------------------------------------------------------------
@@ -69,6 +123,13 @@ def test_an_unstructured_summary_keeps_its_plain_key(blocker_class, summary, exp
         ("1 failed in 0.12s", "1 failed in 61.30s (0:01:01)"),
         ("FAILED tests/a.py::t, FAILED tests/b.py::u; exit code 1",
          "FAILED tests/b.py::u, FAILED tests/a.py::t; exit code 1"),
+        ("FAILED tests/a.py::t - KeyError: 'x', FAILED tests/b.py::u - ValueError: y, 2 failed in 0.1s",
+         "FAILED tests/b.py::u - ValueError: y, FAILED tests/a.py::t - KeyError: 'x', 2 failed in 0.9s"),
+        ("tests/a.py::t and tests/b.py::u failed with ValueError: x",
+         "tests/b.py::u and tests/a.py::t failed with ValueError: x"),
+        ("FAILED /tmp/pytest-of-ci/pytest-1/test_x.py::t", "FAILED /tmp/pytest-of-ci/pytest-2/test_x.py::t"),
+        (f"FAILED tests/a.py::t - KeyError: 'x'; run {ONE} lost",
+         f"FAILED tests/a.py::t - KeyError: 'x'; run {TWO} lost"),
     ],
 )
 def test_volatile_text_and_order_do_not_change_the_key(first, second):
@@ -90,6 +151,17 @@ def test_volatile_text_and_order_do_not_change_the_key(first, second):
         ("no answer within 5s", "no answer within 10s"),
         ("expected commit abc1234", "expected commit def5678"),
         ("bad cutoff 2026-01-02T00:00:00Z", "bad cutoff 2026-01-03T00:00:00Z"),
+        (f"FAILED tests/a.py::t[{ONE}]", f"FAILED tests/a.py::t[{TWO}]"),
+        (f"FAILED tests/a.py::t - AssertionError: assert '{ONE}' == 'x'",
+         f"FAILED tests/a.py::t - AssertionError: assert '{TWO}' == 'x'"),
+        ("FAILED tests/a.py::t - assert 'a  b' == 'c'", "FAILED tests/a.py::t - assert 'a b' == 'c'"),
+        # The same tests and the same errors, exchanged between the tests.
+        ("FAILED tests/a.py::t - assert 1 == 2, FAILED tests/b.py::u - assert 1 == 3",
+         "FAILED tests/a.py::t - assert 1 == 3, FAILED tests/b.py::u - assert 1 == 2"),
+        ("FAILED tests/a.py::t - assert [1, 2] == [1, 3]; FAILED tests/b.py::u - assert [1, 2] == [1, 4]",
+         "FAILED tests/a.py::t - assert [1, 2] == [1, 4]; FAILED tests/b.py::u - assert [1, 2] == [1, 3]"),
+        ("tests/a.py::t raised KeyError: 'x'; tests/b.py::u raised ValueError: y",
+         "tests/a.py::t raised ValueError: y; tests/b.py::u raised KeyError: 'x'"),
     ],
 )
 def test_a_different_failure_changes_the_key(first, second):
@@ -125,6 +197,41 @@ def test_reruns_of_the_same_failure_share_a_key():
 )
 def test_a_generic_summary_does_not_hide_a_different_failure(other):
     assert _key(GENERIC, [other]) != _key(GENERIC, [_stage(_pytest_tail())])
+
+
+@pytest.mark.parametrize("output", OUTPUTS)
+def test_an_error_stays_with_the_test_that_raised_it(output):
+    one, two = "AssertionError: 1 != 2", "AssertionError: 1 != 3"
+    key = _key(GENERIC, [_stage(output([("test_a", one), ("test_b", two)]))])
+    assert key == _key(GENERIC, [_stage(output([("test_b", two), ("test_a", one)]))])
+    assert key != _key(GENERIC, [_stage(output([("test_a", two), ("test_b", one)]))])
+
+
+@pytest.mark.parametrize("output", OUTPUTS[:3])
+def test_a_uuid_in_a_test_id_or_a_compared_value_is_kept(output):
+    def key(test, value):
+        error = f"AssertionError: assert '{value}' == 'x'"
+        return _key(GENERIC, [_stage(output([(f"test_a[{test}]", error)]))])
+
+    assert len({key(ONE, ONE), key(TWO, ONE), key(ONE, TWO)}) == 3
+
+
+def test_diff_lines_keep_their_values():
+    def key(value):
+        return _key(GENERIC, [_stage(_long_reports([("test_a", f"assert a == b\nE         - {value}")]))])
+
+    assert key(ONE) != key(TWO)
+
+
+def test_noise_in_a_failing_tests_captured_output_is_ignored():
+    def key(run, pid, order=1):
+        captured = [f"ERROR    app:app.py:3 run {run} lost\n", f"ERROR    app:app.py:9 pid {pid} died\n"]
+        tail = _short_reports([("test_a", "assert 1 == 2")]).replace(
+            "=== short", "----- Captured log call -----\n" + "".join(captured[::order]) + "=== short"
+        )
+        return _key(GENERIC, [_stage(tail)])
+
+    assert key(ONE, 12) == key(TWO, 3456, order=-1)
 
 
 def test_passing_tests_in_verbose_output_do_not_matter():
@@ -212,6 +319,24 @@ def test_progress_to_a_different_failure_is_not_a_repeat(ledger):
     repo, roadmap, add, snapshot = ledger
     add(_pytest_tail())
     add(_pytest_tail(tests=("test_c",), failed=1))
+    assert _repeats(repo, roadmap, snapshot()) == 1
+
+
+@pytest.mark.parametrize("output", OUTPUTS)
+def test_errors_exchanged_between_tests_are_not_a_repeat(ledger, output):
+    repo, roadmap, add, snapshot = ledger
+    one, two = "AssertionError: 1 != 2", "AssertionError: 1 != 3"
+    add(output([("test_a", one), ("test_b", two)]))
+    add(output([("test_b", two), ("test_a", one)]))
+    assert _repeats(repo, roadmap, snapshot()) == 2
+    add(output([("test_a", two), ("test_b", one)]))
+    assert _repeats(repo, roadmap, snapshot()) == 1
+
+
+def test_another_uuid_parameter_is_not_a_repeat(ledger):
+    repo, roadmap, add, snapshot = ledger
+    for value in (ONE, TWO):
+        add(_short_reports([(f"test_a[{value}]", "AssertionError: assert 1 == 2")]))
     assert _repeats(repo, roadmap, snapshot()) == 1
 
 

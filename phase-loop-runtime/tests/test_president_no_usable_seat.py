@@ -11,7 +11,9 @@ from types import SimpleNamespace
 import pytest
 
 from harden_tdd_guard import harden_require, invoke_sanctioned_board_control
-from phase_loop_runtime import agy_qualification, cli, legible_evidence, panel_invoker, runner
+from phase_loop_runtime import (
+    agy_qualification, cli, gemini_heartbeat, legible_evidence, panel_invoker, runner,
+)
 from phase_loop_runtime import seat_preflight as sp
 from phase_loop_runtime.advisor_board import backing as backing_mod
 from phase_loop_runtime.advisor_board.fixtures import DEFAULT_SEATS
@@ -224,6 +226,206 @@ def test_an_older_pending_request_with_no_eligible_seat_resumes_to_the_block(tmp
     assert resumed.president is None
     assert resumed.president_block_reason == BLOCK
     assert not (tmp_path / "s" / "president.ruling.json").exists()
+
+
+class _Spawned(tuple):
+    """A spawn result with the coordinator's broker evidence, as a live launch returns it."""
+
+    harden_isolation_evidence: dict[str, object]
+
+
+def _heartbeat_gemini(text: str, admission_class: str | None) -> _Spawned:
+    spawned = _Spawned(("OK", text))
+    spawned.harden_isolation_evidence = {
+        "provider_isolation_profile": gemini_heartbeat.PROFILE_ID,
+        "provider_image_sha256": "d" * 64,
+        "provider_model": "evidence that stays with the run",
+    }
+    if admission_class is not None:
+        spawned.harden_isolation_evidence["provider_admission_class"] = admission_class
+    return spawned
+
+
+AGREES = ("OK", "one concern\nAGREE")
+FAILS = ("DEGRADED", "")
+DEFERS = ("UNAVAILABLE", "under_claude_code")
+DISSENT = "the lock leaks\nDISAGREE"
+
+
+@pytest.fixture
+def native(tmp_path, monkeypatch):
+    """A board whose president defers to a native fill, and its persisted request."""
+    board = Board(
+        name="fable-president", purpose="premerge-review",
+        seats=tuple(seat for seat in DEFAULT_SEATS if seat.harness != "codex"),
+    )
+    policy = panel_invoker.ReviewLandingPolicy(
+        required_seats=("fable", "gemini", "grok"), requires_president=True
+    )
+    stream = tmp_path / "s"
+    path = stream / "president.pending.json"
+    launched: list[str] = []
+
+    def dispatch(replies, **extra):
+        def spawn(leg, artifact):
+            launched.append(leg)
+            return replies[leg]
+
+        return invoke_sanctioned_board_control(
+            board, "artifact", spawn=spawn, landing_tier=ReviewLandingTier.PRODUCTION_CODE,
+            review_policy=policy, base_env={"CLAUDECODE": "1"}, stream_dir=stream, **extra,
+        )
+
+    def defer(*, gemini, claude=AGREES, grok=AGREES, before_the_rule=False):
+        with monkeypatch.context() as patched:
+            if before_the_rule:
+                patched.setattr(panel_invoker, "_no_eligible_review", lambda legs: False)
+            deferred = dispatch({"gemini": gemini, "claude": claude, "grok": grok})
+        assert deferred.needs_native_president is not None
+        launched.clear()
+        return deferred
+
+    def rewrite(change):
+        """Edit the persisted seat verdicts and make the record consistent again."""
+        pending = json.loads(path.read_text(encoding="utf-8"))
+        change({leg["leg"]: leg for leg in pending["legs"]})
+        pending["legs_digest"] = panel_invoker._president_legs_digest(pending["legs"])
+        path.write_text(json.dumps(pending), encoding="utf-8")
+
+    def resume():
+        pending = json.loads(path.read_text(encoding="utf-8"))
+        resumed = dispatch({}, native_president_fill={
+            "rung": pending["rung"], "brief_digest": pending["brief_digest"],
+            "findings_digest": pending["findings_digest"], "text": ruling_text(pending["prompt"]),
+        })
+        assert launched == []
+        return resumed
+
+    def refused():
+        before = path.read_bytes()
+        with pytest.raises(panel_invoker.PresidentPolicyError) as excinfo:
+            resume()
+        assert excinfo.value.code == "president_fill_digest_mismatch"
+        assert path.read_bytes() == before
+        assert not (stream / "president.ruling.json").exists()
+        return str(excinfo.value)
+
+    return SimpleNamespace(
+        board=board, path=path, defer=defer, rewrite=rewrite, resume=resume, refused=refused,
+    )
+
+
+def _drop_seat_state(legs):
+    """The record as a runtime that did not keep seat state wrote it."""
+    for leg in legs.values():
+        del leg["seat_state"]
+
+
+def _by_leg(result):
+    return {leg.leg: leg for leg in result.legs}
+
+
+@pytest.mark.parametrize("admission_class", [None, "qualification_candidate"])
+def test_a_sole_uncounted_dissent_resumes_to_the_block(native, admission_class):
+    native.defer(gemini=_heartbeat_gemini(DISSENT, admission_class), claude=FAILS, grok=FAILS,
+                 before_the_rule=True)
+    resumed = native.resume()
+    assert resumed.president is None and resumed.president_block_reason == BLOCK
+    assert _by_leg(resumed)["gemini"].text == DISSENT
+    assert any("the lock leaks" in finding for finding in resumed.president_findings)
+
+
+def test_an_older_record_of_a_sole_dissent_is_refused(native):
+    native.defer(gemini=_heartbeat_gemini(DISSENT, None), claude=FAILS, grok=FAILS,
+                 before_the_rule=True)
+    native.rewrite(_drop_seat_state)
+    assert "run the board again" in native.refused()
+
+
+@pytest.mark.parametrize(("admission_class", "counts"), [
+    ("release_qualified", True), ("qualification_candidate", False), (None, False),
+])
+def test_a_resumed_dissent_counts_only_if_it_did_before(native, admission_class, counts):
+    native.defer(gemini=_heartbeat_gemini(DISSENT, admission_class))
+    # only what decides the vote is copied out of the run's evidence
+    assert "evidence that stays with the run" not in native.path.read_text(encoding="utf-8")
+    resumed = native.resume()
+    assert resumed.president is not None
+    legs = _by_leg(resumed)
+    assert legs["gemini"].text == DISSENT
+    assert agy_qualification.counts_toward_landing(legs["gemini"]) is counts
+    assert agy_qualification.counts_toward_landing(legs["grok"]) is True
+
+
+@pytest.mark.parametrize("gemini", [
+    ("OK", DISSENT),
+    ("OK", "not counted (admission missing)\nAGREE"),
+])
+def test_an_older_record_that_cannot_show_its_gemini_vote_is_refused(native, gemini):
+    native.defer(gemini=gemini)
+    native.rewrite(_drop_seat_state)
+    native.refused()
+
+
+@pytest.mark.parametrize("gemini", [AGREES, FAILS])
+def test_an_older_record_with_no_open_question_still_resumes(native, gemini):
+    deferred = native.defer(gemini=gemini, grok=("OK", DISSENT))
+    native.rewrite(_drop_seat_state)
+    resumed = native.resume()
+    assert resumed.president is not None
+    assert resumed.president_findings == deferred.president_findings
+
+
+@pytest.mark.parametrize("older", [False, True])
+def test_a_resumed_board_can_still_have_its_deferred_seat_filled(native, older):
+    deferred = native.defer(gemini=AGREES, claude=DEFERS)
+    if older:
+        native.rewrite(_drop_seat_state)
+    resumed = native.resume()
+    assert resumed.president is not None
+    request, = resumed.native_fill_requests
+    assert request.to_dict() == _by_leg(deferred)["claude"].needs_native_agent.to_dict()
+    assert request.instructions and request.verdict_contract
+    seat = next(seat for seat in native.board.seats if seat.harness == "claude")
+    fill = _bound_fill(panel_invoker.NativeLegFill, native.board, seat, "artifact", text=DISSENT)
+    filled = panel_invoker.apply_native_leg_fills(resumed.legs, [fill])
+    assert [leg.usable for leg in filled if leg.leg == "claude"] == [True]
+
+
+def test_the_block_after_a_resume_keeps_the_deferred_seats_request(native):
+    native.defer(gemini=_heartbeat_gemini(DISSENT, None), claude=DEFERS, grok=FAILS,
+                 before_the_rule=True)
+    resumed = native.resume()
+    assert resumed.president_block_reason == BLOCK
+    request, = resumed.native_fill_requests
+    assert request.seat_key == _by_leg(resumed)["claude"].seat_key
+
+
+def test_an_edited_admission_breaks_the_seat_digest(native):
+    native.defer(gemini=_heartbeat_gemini(DISSENT, None))
+    pending = json.loads(native.path.read_text(encoding="utf-8"))
+    gemini, = (leg for leg in pending["legs"] if leg["leg"] == "gemini")
+    gemini["seat_state"]["admission"]["provider_admission_class"] = "release_qualified"
+    native.path.write_text(json.dumps(pending), encoding="utf-8")
+    assert "do not match their digest" in native.refused()
+
+
+@pytest.mark.parametrize("change", [
+    lambda legs: legs["gemini"].pop("seat_state"),
+    lambda legs: legs["gemini"].update(seat_state=None),
+    lambda legs: legs["gemini"]["seat_state"].pop("admission"),
+    lambda legs: legs["gemini"]["seat_state"]["admission"].update(provider_model="other"),
+    lambda legs: legs["gemini"]["seat_state"].update(monitoring={"effective_policy": "none"}),
+    lambda legs: legs["grok"]["seat_state"].update(admission={}),
+    lambda legs: legs["claude"]["seat_state"]["native_request"].update(model="another-model"),
+    lambda legs: legs["claude"]["seat_state"]["native_request"].update(reason="other"),
+    lambda legs: legs["grok"]["seat_state"].update(
+        native_request=legs["claude"]["seat_state"]["native_request"]),
+])
+def test_a_malformed_seat_state_is_refused(native, change):
+    native.defer(gemini=_heartbeat_gemini(DISSENT, None), claude=DEFERS)
+    native.rewrite(change)
+    native.refused()
 
 
 # --- callers ----------------------------------------------------------------------------
