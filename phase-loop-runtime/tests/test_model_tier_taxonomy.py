@@ -24,9 +24,9 @@ class TierMatrixTest(unittest.TestCase):
         # (tier, vendor) -> (model_id, effort, volatile). Non-claude ultra is the
         # heavy model @ max (no separate ultra catalog id for codex/gemini/grok).
         expected = {
-            ("ultra", "claude"): ("claude-opus-5-5", "max", False),
-            ("heavy", "claude"): ("claude-opus-5", "xhigh", False),
-            ("regular", "claude"): ("claude-sonnet-5-5", "medium", False),
+            ("ultra", "claude"): ("claude-opus-5-6", "max", False),
+            ("heavy", "claude"): ("claude-opus-5-6", "xhigh", False),
+            ("regular", "claude"): ("claude-sonnet-5-6", "medium", False),
             ("lite", "claude"): ("claude-haiku-4-5-20251001", "low", False),
             ("ultra", "codex"): ("gpt-6.3-astra", "max", False),
             ("heavy", "codex"): ("gpt-6.3-astra", "xhigh", False),
@@ -60,11 +60,13 @@ class TierMatrixTest(unittest.TestCase):
             self.assertEqual(ultra.model_id, heavy.model_id)
             self.assertEqual(ultra.effort, "max")
 
-    def test_only_claude_has_a_distinct_ultra_model(self):
+    def test_claude_planning_and_review_share_a_model_but_keep_tier_efforts(self):
         self.assertIn("ultra", TIER_MODELS["claude"])
-        self.assertNotEqual(
-            resolve("ultra", "claude").model_id, resolve("heavy", "claude").model_id
-        )
+        plan = resolve("plan", "claude")
+        review = resolve("review", "claude")
+        self.assertEqual(plan.model_id, review.model_id)
+        self.assertEqual((plan.tier, plan.effort), ("heavy", "xhigh"))
+        self.assertEqual((review.tier, review.effort), ("ultra", "max"))
 
     def test_gemini_heavy_carries_preview_volatile_marker(self):
         self.assertTrue(resolve("heavy", "gemini").volatile)
@@ -91,22 +93,19 @@ class RoleToTierTest(unittest.TestCase):
         self.assertEqual(SUPERVISOR_TIER, "heavy")
         self.assertEqual(tier_for_role("supervise"), "heavy")
         self.assertEqual(ROLE_TIERS["supervise"], "heavy")
-        # supervise on claude → the heavy model (opus-5).
-        self.assertEqual(resolve("supervise", "claude").model_id, "claude-opus-5")
+        self.assertEqual(resolve("supervise", "claude").model_id, "claude-opus-5-6")
 
     def test_bare_tier_name_passes_through_as_role(self):
         for tier in MODEL_TIERS:
             self.assertEqual(tier_for_role(tier), tier)
 
-    def test_authoring_and_review_resolve_separately_on_claude(self):
-        for role in ("roadmap", "plan"):
-            self.assertEqual(resolve(role, "claude").model_id, "claude-opus-5")
-        for role in ("review", "advise", "security"):
-            self.assertEqual(resolve(role, "claude").model_id, "claude-opus-5-5")
+    def test_authoring_and_review_use_opus_5_6_on_claude(self):
+        for role in ("roadmap", "plan", "review", "advise", "security"):
+            self.assertEqual(resolve(role, "claude").model_id, "claude-opus-5-6")
 
     def test_execute_target_is_regular_sonnet_on_claude(self):
         # resolve() encodes the taxonomy target end-state for implementation.
-        self.assertEqual(resolve("execute", "claude").model_id, "claude-sonnet-5-5")
+        self.assertEqual(resolve("execute", "claude").model_id, "claude-sonnet-5-6")
 
     def test_unknown_role_and_vendor_raise(self):
         with self.assertRaises(ValueError):
@@ -302,7 +301,7 @@ class SupervisorProvenanceTest(unittest.TestCase):
 
         sel = supervise_selection("claude")
         self.assertEqual(sel.tier, "heavy")
-        self.assertEqual(sel.model_id, "claude-opus-5")
+        self.assertEqual(sel.model_id, "claude-opus-5-6")
         # Non-claude supervise = that vendor's heavy model.
         self.assertEqual(supervise_selection("codex").model_id, "gpt-6.3-astra")
 
@@ -321,7 +320,7 @@ class SupervisorProvenanceTest(unittest.TestCase):
             material.write_text(json.dumps({"schema_version": 1, "nodes": {}}))
             bundle = build_review_packet(roadmap, {}, lambda _: None, material).artifact
         self.assertIn("Coordinator supervise tier", bundle)
-        self.assertIn("claude-opus-5", bundle)
+        self.assertIn("claude-opus-5-6", bundle)
 
 
 class ChannelRouteModelBindingTest(unittest.TestCase):
@@ -366,7 +365,7 @@ class ChannelRouteModelBindingTest(unittest.TestCase):
         self.assertNotIn("--effort", spec.command)
         # Provenance: selected_model and recorded effort fields are INTENDED tier settings,
         # explicitly stamped unbound (agent-harness#1710).
-        self.assertEqual(spec.selected_model, "claude-sonnet-5-5")
+        self.assertEqual(spec.selected_model, "claude-sonnet-5-6")
         self.assertEqual(spec.selected_effort, "medium")
         self.assertIn(_CHANNEL_SESSION_MODEL_UNBOUND_WARNING, spec.claude_route_warnings)
         self.assertTrue(_CHANNEL_SESSION_MODEL_UNBOUND_WARNING.startswith("session_model_unbound:"))
@@ -390,7 +389,7 @@ class ChannelRouteModelBindingTest(unittest.TestCase):
         base = LaunchResult(command=spec.command, returncode=0, executor="claude", claude_route_result={})
         result = _result_with_spec(base, spec)
         md = result.event_metadata()
-        self.assertEqual(md.get("selected_model"), "claude-sonnet-5-5")
+        self.assertEqual(md.get("selected_model"), "claude-sonnet-5-6")
         self.assertEqual(md.get("requested_effort"), "medium")
         self.assertEqual(md.get("policy_effort"), "medium")
         self.assertEqual(md.get("effective_effort"), "medium")
@@ -439,7 +438,7 @@ class ChannelRouteModelBindingTest(unittest.TestCase):
                     os.environ[k] = v
 
         # The persisted artifact records selected_model and selected_effort AND the route + unbound caveat.
-        self.assertEqual(launch_json.get("selected_model"), "claude-sonnet-5-5")
+        self.assertEqual(launch_json.get("selected_model"), "claude-sonnet-5-6")
         self.assertEqual(launch_json.get("selected_effort"), "medium")
         self.assertEqual(launch_json.get("claude_route"), "claude_channel")
         self.assertIn(_CHANNEL_SESSION_MODEL_UNBOUND_WARNING, launch_json.get("claude_route_warnings", []))

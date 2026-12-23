@@ -226,7 +226,7 @@ class GoldenWholeBoardBehaviorTests(unittest.TestCase):
             [r.seat_key for r in board.legs],
             ["codex:gpt-6.3-astra:high:red-team",
              "gemini:gemini-4-neon:high:alternative-approach",
-             "claude:claude-opus-5-5:high:correctness",
+             "claude:claude-opus-5-6:high:correctness",
              "grok:grok-4.7:high:adversarial"],
         )
         for p, b in zip(panel.legs, board.legs):

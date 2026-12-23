@@ -126,18 +126,13 @@ class PopulatedRegistryTests(unittest.TestCase):
         self.assertEqual(spec.runnable_by, ("grok",))  # grok-family runs only on the grok lane
 
     def test_current_default_board_models_resolve_to_their_lanes(self) -> None:
-        # The fleet defaults: claude-opus-5-5 (claude lane; claude-fable-5-1 is the
-        # retained explicit option) and gemini-3.8-flash (gemini lane) alongside
-        # gpt-5.6-sol above. grok's default is grok-4.7
-        # (ah#971); grok-4.6 above is the retained legacy seat, not a default.
         from phase_loop_runtime.advisor_board import DEFAULT_MODEL_REGISTRY
+        from phase_loop_runtime.panel_invoker import DEFAULT_REVIEW_SEAT_ALIASES
 
-        opus = DEFAULT_MODEL_REGISTRY.get("claude-opus-5-5")
-        self.assertEqual(opus.default_lane, "claude")
-        self.assertEqual(opus.vendor_family, "claude")
-        fable = DEFAULT_MODEL_REGISTRY.get("claude-fable-5-1")
-        self.assertEqual(fable.default_lane, "claude")
-        self.assertEqual(fable.vendor_family, "claude")
+        for model in ("claude-opus-5-6", "claude-opus-5-5", "claude-fable-5-1"):
+            spec = DEFAULT_MODEL_REGISTRY.get(model)
+            self.assertEqual((spec.default_lane, spec.vendor_family), ("claude", "claude"))
+            self.assertEqual(DEFAULT_REVIEW_SEAT_ALIASES[model], "fable")
         flash = DEFAULT_MODEL_REGISTRY.get("gemini-3.8-flash")
         self.assertEqual(flash.default_lane, "gemini")
         self.assertEqual(flash.effort_ceiling, "high")
@@ -187,7 +182,6 @@ class PopulatedRegistryTests(unittest.TestCase):
 
     def test_claude_sonnet_5_5_is_an_explicit_claude_seat_not_a_default(self) -> None:
         # A board config may seat claude-sonnet-5-5; no board default or preset names it.
-        # Since the 0.7.27 implementer roster it IS the Claude regular (implementer) tier.
         from phase_loop_runtime import capability_registry
         from phase_loop_runtime.advisor_board import DEFAULT_MODEL_REGISTRY
         from phase_loop_runtime.advisor_board.backing import HARDEN_SUPPORTED_SUBSCRIPTION_ROUTES
@@ -201,10 +195,13 @@ class PopulatedRegistryTests(unittest.TestCase):
         self.assertEqual(DEFAULT_REVIEW_SEAT_ALIASES["claude-sonnet-5-5"], "fable")
         inv = render_seat_invocation("claude", "claude-sonnet-5-5", "max")
         self.assertEqual((inv.model, inv.effort_args), ("claude-sonnet-5-5", ("--effort", "max")))
-        self.assertEqual(DEFAULT_LEG_MODELS["claude"], "claude-opus-5-5")
-        self.assertEqual(HARDEN_SUPPORTED_SUBSCRIPTION_ROUTES["claude"], "claude-opus-5-5")
+        self.assertEqual(DEFAULT_LEG_MODELS["claude"], "claude-opus-5-6")
+        self.assertEqual(HARDEN_SUPPORTED_SUBSCRIPTION_ROUTES["claude"], "claude-opus-5-6")
         self.assertNotIn("claude-sonnet-5-5", {s.model for board in PRESETS.values() for s in board.seats})
-        self.assertEqual(capability_registry.CLAUDE_REGULAR_MODEL, "claude-sonnet-5-5")
+        self.assertEqual(capability_registry.CLAUDE_REGULAR_MODEL, "claude-sonnet-5-6")
+        self.assertEqual(DEFAULT_MODEL_REGISTRY.get("claude-sonnet-5-6").default_lane, "claude")
+        self.assertNotIn("claude-sonnet-5-6", DEFAULT_REVIEW_SEAT_ALIASES)
+        self.assertNotIn("claude-sonnet-5-6", {s.model for board in PRESETS.values() for s in board.seats})
         self.assertNotIn(
             "claude-sonnet-5-5",
             {

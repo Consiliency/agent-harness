@@ -174,7 +174,8 @@ class SkillsCanonParityTest(unittest.TestCase):
                 self.assertIn("phase_loop_runtime.panel_invoker", text)
                 self.assertNotIn("run_cli_panels.sh", text)
                 for literal in (
-                    "Claude Opus 5.5",
+                    "Claude Opus 5.6",
+                    "claude-opus-5-6",
                     "claude-opus-5-5",
                     "GPT-6.3 Astra",
                     "gpt-6.3-astra",
