@@ -219,6 +219,8 @@ def test_an_older_pending_request_with_no_eligible_seat_resumes_to_the_block(tmp
         before_the_rule.setattr(panel_invoker, "_no_eligible_review", lambda legs: False)
         pending = dispatch().needs_native_president
     assert pending is not None
+    for path in (tmp_path / "s").glob("leg-*.verdict.json"):
+        path.unlink()
     resumed = dispatch(native_president_fill={
         "rung": pending["rung"], "brief_digest": pending["brief_digest"],
         "findings_digest": pending["findings_digest"], "text": ruling_text(pending["prompt"]),
@@ -226,6 +228,12 @@ def test_an_older_pending_request_with_no_eligible_seat_resumes_to_the_block(tmp
     assert resumed.president is None
     assert resumed.president_block_reason == BLOCK
     assert not (tmp_path / "s" / "president.ruling.json").exists()
+    assert not (tmp_path / "s" / "president.pending.json").exists()
+    files = sorted((tmp_path / "s").glob("leg-*.verdict.json"))
+    verdicts = [json.loads(path.read_text(encoding="utf-8")) for path in files]
+    assert [(v["seat_key"], v["status"], v["text"]) for v in verdicts] == [
+        (leg.seat_key, leg.status, leg.text) for leg in resumed.legs
+    ]
 
 
 class _Spawned(tuple):

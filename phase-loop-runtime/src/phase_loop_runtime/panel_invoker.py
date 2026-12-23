@@ -3441,15 +3441,16 @@ def _resume_native_president(
     # A request persisted before the no-eligible-seat rule may still be pending. No seat
     # verdict in it counts, so its ruling is not recorded and the board is blocked.
     if _no_eligible_review(legs):
-        return _no_usable_review_result(legs, findings, stream_dir)
-    ruling = PresidentRuling(model=rung, text=text, substantive_rounds=1, format_reasks=0)
-    # Persisting the ruling also consumes the pending request: it answers exactly once.
-    _persist_president_ruling(stream_dir, board, ruling, findings, ladder, seat_aliases)
-    # The resumed board's seat verdicts ARE the deferred board's: republish them to the
-    # stream through the same per-seat publisher the live pool uses.
+        result = _no_usable_review_result(legs, findings, stream_dir)
+    else:
+        ruling = PresidentRuling(model=rung, text=text, substantive_rounds=1, format_reasks=0)
+        # Persisting the ruling also consumes the pending request: it answers exactly once.
+        _persist_president_ruling(stream_dir, board, ruling, findings, ladder, seat_aliases)
+        result = PanelResult(legs=legs, president=ruling, president_findings=findings)
+    # Both a ruling and a block must republish the deferred board's seat verdicts.
     for index, leg in enumerate(legs):
         _write_incremental_verdict(Path(stream_dir), index, leg)
-    return PanelResult(legs=legs, president=ruling, president_findings=findings)
+    return result
 
 _PRESIDENT_VERDICT_LINES = frozenset({"AGREE", "PARTIALLY AGREE", "DISAGREE"})
 _PRESIDENT_WS_RE = re.compile(r"\s+")
