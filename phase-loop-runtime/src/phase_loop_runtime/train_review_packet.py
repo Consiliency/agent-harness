@@ -507,30 +507,8 @@ def _live_identity(node, record, workspace, pr_fn, *, merged=False, proposed_hea
     return live, repo
 
 
-def _node_snapshot(node, record, workspace, material, raw, material_root, pr_fn, check_fn, scratch, proposed_head=None):
-    live, repo = _live_identity(node, record, workspace, pr_fn, proposed_head=proposed_head)
-    reader = _GitReader(workspace, scratch)
-    head = _oid(proposed_head or record.head_sha, reader.length, "review head")
-    base = _oid(live.get("baseRefOid"), reader.length, "base tip")
-    for oid in (base, head):
-        reader.run("cat-file", "-e", oid + "^{commit}")
-    merge_bases = reader.run("merge-base", "--all", base, head).decode().split()
-    if len(merge_bases) != 1:
-        _fail("ambiguous_merge_base", node.node_id)
-    merge_base = merge_bases[0]
-    identity = dict(node_id=node.node_id, pr_url=record.pr_url, repository=repo,
-                    base_ref=live["baseRefName"], base_tip_sha=base, merge_base_sha=merge_base, head_sha=head,
-                    base_tree_oid=reader.resolve(base + "^{tree}"),
-                    comparison_tree_oid=reader.resolve(merge_base + "^{tree}"), head_tree_oid=reader.resolve(head + "^{tree}"),
-                    object_format=reader.object_format,
-                    admission={**admission_binding(record), "head_sha": head})
-    if material is None:
-        material = _material_snapshot(raw, material_root, head, reader.length, workspace, repo, check_fn)
-    if material["head_sha"] != head:
-        _fail("stale_material_head", node.node_id)
-    inventory = reader.inventory(merge_base, head)
-    certified, certificates, sidecar = _certificates(reader, identity, inventory, material["generated_removals"])
-    visible = [row for row in inventory if row["path"] not in certified]
+def _verified_patches(reader, base, head, inventory, visible):
+    """One patch block per visible row, each checked against its inventory row."""
     inventory_headers = {b"diff --git " + _git_quote_path("a/" + row["path"]) + b" " +
                          _git_quote_path("b/" + row["path"]): row["path"] for row in inventory}
     patches = []
@@ -540,7 +518,7 @@ def _node_snapshot(node, record, workspace, material, raw, material_root, pr_fn,
                 _fail("submodule_change", row["path"])
             if mode != "000000":
                 _text(reader.run("cat-file", "blob", oid), row["path"])
-        patch = reader.patch(merge_base, head, [row["path"]])
+        patch = reader.patch(base, head, [row["path"]])
         expected_header = b"diff --git " + _git_quote_path("a/" + row["path"]) + b" " + _git_quote_path("b/" + row["path"])
         selected = []
         for block in filter(None, re.split(rb"(?m)(?=^diff --git )", patch)):
@@ -568,6 +546,34 @@ def _node_snapshot(node, record, workspace, material, raw, material_root, pr_fn,
         if any(re.search(rb"(?m)^(Binary files .* differ|GIT binary patch)$", block) for block in selected):
             _fail("binary_patch_summary", row["path"])
         patches.extend(selected)
+    return patches
+
+
+def _node_snapshot(node, record, workspace, material, raw, material_root, pr_fn, check_fn, scratch, proposed_head=None):
+    live, repo = _live_identity(node, record, workspace, pr_fn, proposed_head=proposed_head)
+    reader = _GitReader(workspace, scratch)
+    head = _oid(proposed_head or record.head_sha, reader.length, "review head")
+    base = _oid(live.get("baseRefOid"), reader.length, "base tip")
+    for oid in (base, head):
+        reader.run("cat-file", "-e", oid + "^{commit}")
+    merge_bases = reader.run("merge-base", "--all", base, head).decode().split()
+    if len(merge_bases) != 1:
+        _fail("ambiguous_merge_base", node.node_id)
+    merge_base = merge_bases[0]
+    identity = dict(node_id=node.node_id, pr_url=record.pr_url, repository=repo,
+                    base_ref=live["baseRefName"], base_tip_sha=base, merge_base_sha=merge_base, head_sha=head,
+                    base_tree_oid=reader.resolve(base + "^{tree}"),
+                    comparison_tree_oid=reader.resolve(merge_base + "^{tree}"), head_tree_oid=reader.resolve(head + "^{tree}"),
+                    object_format=reader.object_format,
+                    admission={**admission_binding(record), "head_sha": head})
+    if material is None:
+        material = _material_snapshot(raw, material_root, head, reader.length, workspace, repo, check_fn)
+    if material["head_sha"] != head:
+        _fail("stale_material_head", node.node_id)
+    inventory = reader.inventory(merge_base, head)
+    certified, certificates, sidecar = _certificates(reader, identity, inventory, material["generated_removals"])
+    visible = [row for row in inventory if row["path"] not in certified]
+    patches = _verified_patches(reader, merge_base, head, inventory, visible)
     context = []
     for path in material["context"]:
         oid = reader.resolve(head + ":" + path, optional=True)
@@ -840,7 +846,7 @@ def load_review_packet(root, digest):
         _fail("stored_packet_unavailable", f"{digest}: {exc}")
 
 
-def _output_directory(output, forbidden):
+def _output_directory(output, forbidden, *, reuse=False):
     output = Path(output).absolute()
     if ".phase-loop" in output.parts:
         _fail("preview_output_forbidden", str(output))
@@ -852,7 +858,7 @@ def _output_directory(output, forbidden):
         root = Path(root).resolve()
         if output == root or root in output.parents:
             _fail("preview_output_forbidden", str(output))
-    if output.exists() and (not output.is_dir() or any(output.iterdir())):
+    if output.exists() and (not output.is_dir() or (not reuse and any(output.iterdir()))):
         _fail("preview_output_nonempty", str(output))
     output.mkdir(parents=True, exist_ok=True)
     return output

@@ -1233,6 +1233,63 @@ def build_parser() -> argparse.ArgumentParser:
               "not publish."),
     )
     publication_mode_sub.add_argument("--repo", default=argparse.SUPPRESS)
+    # review-packet: hash-bound delta material for one PR. No roadmap, ledger, seat or approval.
+    review_packet_sub = subparsers.add_parser(
+        "review-packet",
+        description=(
+            "Build a reproducible packet of what changed in one PR since a reviewed commit. "
+            "Review material only: it records no verdict or approval and does not replace a "
+            "required exact-head final board. Git objects must already be local; nothing is "
+            "fetched. Without --pr-metadata it makes one read-only `gh pr view` call."
+        ),
+        help=(
+            "Build a hash-bound review packet for a PR's changes since a reviewed commit "
+            "(review material only; records no approval)."
+        ),
+    )
+    review_packet_sub.add_argument(
+        "review_packet_pr",
+        metavar="PR",
+        help="PR number in the checkout's github.com origin, or a full https://github.com/OWNER/REPO/pull/N URL.",
+    )
+    review_packet_sub.add_argument(
+        "--since",
+        dest="review_packet_since",
+        metavar="SHA",
+        required=True,
+        help="Commit the previous review round covered (full SHA, or a unique prefix of at least 7 digits).",
+    )
+    review_packet_sub.add_argument(
+        "--output",
+        dest="review_packet_output",
+        metavar="DIR",
+        default=None,
+        help=(
+            "New or empty directory outside the repository. Default: a digest-named directory under "
+            "$XDG_STATE_HOME/phase-loop/pr-review-packets (or ~/.local/state/...)."
+        ),
+    )
+    review_packet_sub.add_argument(
+        "--pr-metadata",
+        dest="review_packet_metadata",
+        metavar="FILE",
+        default=None,
+        help=(
+            "Saved `gh pr view --json url,state,headRefOid,baseRefName,baseRefOid` output. "
+            "With it the command makes no network call."
+        ),
+    )
+    review_packet_sub.add_argument(
+        "--repo",
+        default=argparse.SUPPRESS,
+        help="Checkout holding the PR's Git objects (defaults to the current working directory).",
+    )
+    review_packet_sub.add_argument(
+        "--json",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Emit the receipt as JSON.",
+    )
     # skill-paths (agent-harness#1692): expose phase_loop_runtime.skill_paths resolvers
     # through the installed phase-loop CLI so callers do not require the shell's default
     # python3 to import phase_loop_runtime.
@@ -1905,6 +1962,17 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
         from . import publication_mode
 
         return publication_mode.main(repo=args.repo)
+    if command == "review-packet":
+        from . import pr_review_packet as _pr_review_packet
+
+        return _pr_review_packet.cli_main(
+            args.review_packet_pr,
+            since=args.review_packet_since,
+            output=args.review_packet_output,
+            repo=args.repo or ".",
+            pr_metadata=args.review_packet_metadata,
+            as_json=bool(getattr(args, "json", False)),
+        )
     if command == "skill-paths":
         from . import skill_paths as _skill_paths
 

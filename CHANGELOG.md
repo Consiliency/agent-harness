@@ -11,6 +11,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   Routine implementation and repair use Sonnet 5.6 at medium effort. Existing `fable`
   policies and explicit model selections remain supported.
 
+- Add `phase-loop review-packet <PR> --since <sha>` to prepare a review of
+  changes since a previous commit. It checks the PR identity and records the
+  full PR inventory separately from the delta. Use `--pr-metadata FILE` offline.
+  The packet grants no approval.
+
 - While offline Pi plan publication is pending, the `phase-loop` commands
   `status`, `state`, `handoff` and `monitor` exit 2 with inspection guidance.
   JSON callers receive `pi_plan_publication_pending` and no provisional phase

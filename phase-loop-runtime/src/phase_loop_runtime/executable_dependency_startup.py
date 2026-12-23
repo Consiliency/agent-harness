@@ -123,6 +123,7 @@ _CLI_PROVIDER_FREE_COMMANDS = frozenset({
     "reconcile",
     "reopen",
     "repo-validate",
+    "review-packet",
     "seat-egress",
     "state",
     "status",
