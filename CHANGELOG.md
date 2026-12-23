@@ -44,21 +44,18 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 - A president-tier review board with no seat that counts toward landing is now blocked
   with `no_usable_review` and no president is asked. Every seat result, dissent and
-  pending native request is kept (Consiliency/agent-harness#1223).
+  pending native request is kept.
 - President findings keep a heading with the text it introduces, and a review that is only
-  a typed `FINDINGS:` block and a bare `AGREE` is read item by item
-  (Consiliency/agent-harness#1223).
+  a typed `FINDINGS:` block and a bare `AGREE` is read item by item.
 - President rulings with formatting slips that cannot change their meaning are repaired
   locally instead of using the one re-ask. A formatted line that contradicts the plain
-  ruling lines is refused (Consiliency/agent-harness#1223).
+  ruling lines is refused.
 - The repeated-repair guard identifies a failure by its failing tests, exit codes and
-  error text, ignoring timestamps, durations, temp paths and test order
-  (Consiliency/agent-harness#1223).
+  error text, ignoring timestamps, durations, temp paths and test order.
 - An enabled Tier 3 evidence audit that cannot send its judgment request now records
   `tier3_status: not_evaluated` and blocks the closeout instead of reporting an uncertain
   judgment. To close out without Tier 3, omit `--enable-tier-3`, set
-  `tier3_enabled: false`, or list the phase in `phase_aliases_exclude_tier3`
-  (Consiliency/agent-harness#1223).
+  `tier3_enabled: false`, or list the phase in `phase_aliases_exclude_tier3`.
 - Owned seat launches share typed preflight outcomes while measuring identity on
   each launch. Registered jails retain their boundary passes and can be warmed
   with `phase-loop seat-sandbox qualify` (Consiliency/agent-harness#2622).

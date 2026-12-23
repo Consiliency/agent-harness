@@ -1,5 +1,4 @@
-"""The repeated-repair guard identifies a failure by its tests, exit codes and error text
-(Consiliency/agent-harness#1223)."""
+"""The repeated-repair guard identifies a failure by its tests, exit codes and error text."""
 from __future__ import annotations
 
 import json

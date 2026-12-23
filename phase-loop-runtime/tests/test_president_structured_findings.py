@@ -1,5 +1,4 @@
-"""President findings: joined headings and the optional typed ``FINDINGS:`` block
-(Consiliency/agent-harness#1223)."""
+"""President findings: joined headings and the optional typed ``FINDINGS:`` block."""
 from __future__ import annotations
 
 import json

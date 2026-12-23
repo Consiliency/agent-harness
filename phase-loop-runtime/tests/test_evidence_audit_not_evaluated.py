@@ -1,5 +1,5 @@
 """A Tier 3 judgment that was never requested is reported as not evaluated, never as an
-uncertain judgment (Consiliency/agent-harness#1223)."""
+uncertain judgment."""
 from __future__ import annotations
 
 import json

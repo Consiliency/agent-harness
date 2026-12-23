@@ -1,5 +1,4 @@
-"""A president-tier board with no eligible seat is blocked and no president is asked
-(Consiliency/agent-harness#1223).
+"""A president-tier board with no eligible seat is blocked and no president is asked.
 
 Every seat result survives the block: a dissent, a failure detail and a native fill request.
 """

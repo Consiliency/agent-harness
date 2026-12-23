@@ -1,5 +1,4 @@
-"""Local repair of president ruling format slips that cannot change a ruling
-(Consiliency/agent-harness#1223)."""
+"""Local repair of president ruling format slips that cannot change a ruling."""
 from __future__ import annotations
 
 import pytest
