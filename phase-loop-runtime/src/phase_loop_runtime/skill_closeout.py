@@ -114,6 +114,12 @@ def write_closeout(
         raise CloseoutRefused("the repository directory does not exist")
 
     identity = repo_identity(repository, git_env=host_git_env(offline=True))
+    selected = repository.resolve()
+    for parent in (selected, *selected.parents):
+        if os.path.lexists(parent / ".git"):
+            if identity.root != parent or not identity.branch:
+                raise CloseoutRefused("the repository identity could not be verified")
+            break
     bare_skill = skill.removeprefix(f"{harness}-")
     artifact_paths = _validated_artifacts(
         artifacts, identity.root, allow_external=bare_skill in EXTERNAL_ARTIFACT_SKILLS

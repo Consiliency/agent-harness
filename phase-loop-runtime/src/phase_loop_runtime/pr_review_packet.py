@@ -49,7 +49,7 @@ class PrReviewPacket:
     manifest: bytes
     identity: dict
     provenance: dict
-    #: Roots the output must stay out of: the checkout and its shared Git directory.
+    #: Keep output outside the selected checkout, all listed worktrees and the shared Git directory.
     repository_roots: tuple[Path, ...]
 
     @property

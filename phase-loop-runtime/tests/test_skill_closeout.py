@@ -104,6 +104,25 @@ def test_closeout_uses_only_the_selected_repository(env, tmp_path, monkeypatch):
     assert not (other / ".dev-skills").exists()
 
 
+def test_detached_checkout_publishes_at_the_root_from_a_subdirectory(env):
+    subprocess.run(["git", "checkout", "-q", "--detach"], cwd=env.repo, check=True)
+    result = env.write(repo=env.plan.parent)
+    assert result.latest == env.handoff_dir() / "latest.md"
+    assert result.reflection.parent.name == env.identity.commit
+
+
+@pytest.mark.parametrize("subdirectory", [False, True])
+def test_failed_git_discovery_does_not_publish_a_handoff(env, monkeypatch, subdirectory):
+    def refuse(*args, **kwargs):
+        raise subprocess.CalledProcessError(128, "git")
+
+    monkeypatch.setattr(subprocess, "check_output", refuse)
+    with pytest.raises(CloseoutRefused, match="repository identity"):
+        env.write(repo=env.plan.parent if subdirectory else env.repo, skill=PLANNER)
+    assert not (env.plan.parent / ".dev-skills").exists()
+    assert env.written() == {}
+
+
 def test_frontmatter_starts_at_byte_zero_and_both_readers_agree(env):
     text = env.write().latest.read_text(encoding="utf-8")
     expected = {

@@ -853,10 +853,11 @@ def _output_directory(output, forbidden, *, reuse=False):
     for part in (output, *output.parents):
         if part.is_symlink():
             _fail("preview_output_symlink", str(part))
-    output = Path(os.path.normpath(output))
+    output = output.resolve()
+    existing = [part for part in (output, *output.parents) if part.exists()]
     for root in forbidden:
         root = Path(root).resolve()
-        if output == root or root in output.parents:
+        if output.is_relative_to(root) or (root.exists() and any(part.samefile(root) for part in existing)):
             _fail("preview_output_forbidden", str(output))
     if output.exists() and (not output.is_dir() or (not reuse and any(output.iterdir()))):
         _fail("preview_output_nonempty", str(output))

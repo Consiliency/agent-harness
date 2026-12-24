@@ -351,6 +351,16 @@ def test_packet_output_excludes_other_worktrees(pr):
         assert not (target / "packet").exists()
 
 
+def test_equivalent_absolute_output_is_refused(pr):
+    root = pr["repo"].resolve()
+    alias = Path("/" + str(root))
+    if not alias.exists() or not alias.samefile(root):
+        pytest.skip("double slash does not denote the same root on this platform")
+    for target in (alias, alias / ".git"):
+        assert_refused(pr, "preview_output_forbidden", output=target / "packet")
+        assert not (target / "packet").exists()
+
+
 def test_unsafe_output_is_refused(pr):
     occupied = pr["tmp"] / "occupied"
     occupied.mkdir()

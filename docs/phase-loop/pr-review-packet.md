@@ -49,7 +49,8 @@ new input. Git may format a patch differently after an upgrade, so the receipt r
 Without `--output`, the packet goes to a directory named by its digest under
 `$XDG_STATE_HOME/phase-loop/pr-review-packets/` (or `~/.local/state/...`). A rerun checks the stored
 packet and manifest, then replaces only the receipt. An explicit `--output` must be a new or empty
-directory outside the repository.
+directory. Keep both default and explicit output outside the selected checkout, all worktrees
+listed by Git and the shared Git directory.
 
 ## Refusals
 
@@ -60,6 +61,7 @@ A refusal prints a reason, exits 1 and stores no packet. The main cases:
 | `since_not_ancestor` | The branch was rebased or force-pushed. Request a full review. |
 | `empty_range` | `--since` is the PR head; there is nothing new to review. |
 | `missing_git_object`, `since_unavailable` | Fetch the PR head and base, then retry. |
+| `preview_output_forbidden` | Choose a directory outside the repository's worktrees, shared Git directory and any `.phase-loop` directory. |
 | `pr_identity_mismatch` | The metadata is for another PR or repository. |
 | `ambiguous_merge_base` | The branches have no single merge base. Request a full review. |
 | `binary_source`, `invalid_utf8`, `submodule_change` | The named path cannot be shown as text. Review it separately. |
