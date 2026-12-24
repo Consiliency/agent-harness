@@ -494,8 +494,9 @@ def _cli_run(tmp_path, monkeypatch, capsys, result):
 
 
 def test_cli_reports_the_block_and_exits_nonzero(tmp_path, monkeypatch, capsys):
+    # Usable text from every seat meets the seat floor, so only the block makes this fail.
     legs = tuple(
-        PanelLegResult(leg=seat.harness, status="TIMEOUT", text="", seat_key=seat.seat_key)
+        PanelLegResult(leg=seat.harness, status="OK", text="objects\nDISAGREE", seat_key=seat.seat_key)
         for seat in DEFAULT_SEATS
     )
     result = panel_invoker._no_usable_review_result(legs, (), None)

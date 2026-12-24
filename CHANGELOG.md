@@ -54,10 +54,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 - President rulings with formatting slips that cannot change their meaning are repaired
   locally instead of using the one re-ask. A formatted line that contradicts the plain
   ruling lines is refused.
-- An enabled Tier 3 evidence audit that cannot send its judgment request now records
-  `tier3_status: not_evaluated` and blocks the closeout instead of reporting an uncertain
-  judgment. To close out without Tier 3, omit `--enable-tier-3`, set
-  `tier3_enabled: false`, or list the phase in `phase_aliases_exclude_tier3`.
+- An enabled Tier 3 evidence audit that never sends its judgment request, for example
+  because the endpoint is invalid or a placeholder, now records
+  `tier3_status: not_evaluated` and blocks the closeout. A connection failure counts as a
+  sent request: it uses the budget and stays `uncertain`. To close out without Tier 3,
+  omit `--enable-tier-3`, set `tier3_enabled: false`, or list the phase in
+  `phase_aliases_exclude_tier3`.
 - Owned seat launches share typed preflight outcomes while measuring identity on
   each launch. Registered jails retain their boundary passes and can be warmed
   with `phase-loop seat-sandbox qualify` (Consiliency/agent-harness#2622).
