@@ -49,14 +49,20 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 - Governed planning, closeout and train-delta reviews now run on the authorized
   review board instead of a route whose seats were refused at launch. **Governed
   runs in a repository without the tier policy start real reviewer sessions for
-  these gates**, up to three rounds per run, phase and stage. Autonomous runs are
+  these gates**, up to three rounds per run, phase and stage. One round can use the
+  board twice: the seats asked again, then the full board. Autonomous runs are
   unchanged, and a governed dry run no longer starts a planning review.
 - Each of those reviews is bound to one exact base and candidate. A governed
   closeout now holds on a binary change, an unrelated dirty or untracked file, or
   a missing plan, and a plan edited after its approval is not executed.
+- In governed mode, direct lanes, delegated children and resumed work units launch only
+  a plan with a recorded approval. An approved plan is not reviewed again when a run
+  stops before launch.
+- Review diffs and patch digests include submodule pointer changes whatever the
+  repository's submodule display settings are.
 - Where the tier policy is in force, these gates hold before launch when the
-  policy cannot be met: a docs-only or tests-only change, or an author from one of
-  the four required vendors. Holds report a typed reason such as
+  policy cannot be met: a docs-only or tests-only change, or a phase authored by
+  codex, claude, gemini or grok. Holds report a typed reason such as
   `governed_tier_lineup_unavailable`. See GOVROUND in
   `advisor_board/CONTRACTS.md`.
 
