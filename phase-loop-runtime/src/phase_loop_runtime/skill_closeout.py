@@ -31,6 +31,7 @@ from typing import Sequence
 from . import reflection_corpus
 from .discovery import RepoIdentity, repo_identity
 from .handoff_path import resolve_handoff_path
+from .review_stage import host_git_env
 from .skill_paths import current_harness, resolve_reflection_root, resolve_skill_bundle_root
 
 SCHEMA = "phase-loop-skill-closeout.v1"
@@ -104,10 +105,15 @@ def write_closeout(
         raise CloseoutRefused("the skill name must be a plain name with the harness prefix")
     if not _RUN_ID_RE.fullmatch(run_id) or run_id.lower() in _RESERVED_RUN_IDS:
         raise CloseoutRefused("the run ID must be a plain file name and not a reserved word")
-    if not Path(repo).expanduser().is_dir():
+    try:
+        repository = Path(repo).expanduser()
+        bundle = resolve_skill_bundle_root(harness)
+    except RuntimeError:
+        raise CloseoutRefused("a home directory could not be resolved") from None
+    if not repository.is_dir():
         raise CloseoutRefused("the repository directory does not exist")
 
-    identity = repo_identity(repo)
+    identity = repo_identity(repository, git_env=host_git_env(offline=True))
     bare_skill = skill.removeprefix(f"{harness}-")
     artifact_paths = _validated_artifacts(
         artifacts, identity.root, allow_external=bare_skill in EXTERNAL_ARTIFACT_SKILLS
@@ -131,7 +137,7 @@ def write_closeout(
         latest=latest,
     )
     # A harness may install its skill root as a symlink, so only paths below it are checked.
-    _check_target(result.reflection, resolve_skill_bundle_root(harness), must_be_new=True)
+    _check_target(result.reflection, bundle, must_be_new=True)
     _check_target(result.handoff, identity.root, must_be_new=True)
     _check_target(result.latest, identity.root, must_be_new=False)
     _publish(result, reflection=reflection.encode("utf-8"), handoff=handoff.encode("utf-8"))

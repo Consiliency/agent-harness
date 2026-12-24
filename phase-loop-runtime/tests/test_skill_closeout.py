@@ -93,6 +93,17 @@ def test_writes_the_three_files_at_the_canonical_paths(env):
     assert set(env.written()) == {str(result.reflection), str(result.handoff), str(result.latest)}
 
 
+def test_closeout_uses_only_the_selected_repository(env, tmp_path, monkeypatch):
+    other = tmp_path / "other"
+    subprocess.run(["git", "init", "-q", "-b", "other", str(other)], check=True)
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(other))
+    result = env.write(skill=PLANNER)
+    assert result.latest == env.handoff_dir(PLANNER) / "latest.md"
+    assert result.reflection.parent == env.bundle / PLANNER / "reflections" / env.identity.repo_hash / "feat-close-out"
+    assert not (other / ".dev-skills").exists()
+
+
 def test_frontmatter_starts_at_byte_zero_and_both_readers_agree(env):
     text = env.write().latest.read_text(encoding="utf-8")
     expected = {
@@ -342,6 +353,7 @@ def test_cli_writes_and_reports_the_paths(env, tmp_path, capsys):
     {"--run-id": "../secret-id"},
     {"--artifact": "/nonexistent/secret-artifact"},
     {"--reflection-body": "/nonexistent/secret-body"},
+    {"--repo": "~no-such-closeout-user-918572/secret-repo"},
 ])
 def test_cli_refusal_exits_2_without_echoing_input(env, tmp_path, capsys, overrides):
     assert cli.main(_argv(env, tmp_path, **overrides)) == 2
@@ -349,6 +361,13 @@ def test_cli_refusal_exits_2_without_echoing_input(env, tmp_path, capsys, overri
     assert captured.out == ""
     assert "refused" in captured.err and "Nothing was written" in captured.err
     assert "secret" not in captured.err and str(tmp_path) not in captured.err
+    assert env.written() == {}
+
+
+def test_unresolvable_bundle_home_is_refused(env, tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("PHASE_LOOP_SKILL_BUNDLE", "~no-such-closeout-user-918572/secret-root")
+    assert cli.main(_argv(env, tmp_path)) == 2
+    assert capsys.readouterr().err == "skill-closeout refused: a home directory could not be resolved. Nothing was written.\n"
     assert env.written() == {}
 
 

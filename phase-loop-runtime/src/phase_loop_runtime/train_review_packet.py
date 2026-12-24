@@ -244,10 +244,10 @@ class _GitReader:
         self.env = dict(env, GIT_OBJECT_DIRECTORY=str(common / "objects"))
         self.version = self.run("--version").decode().strip()
 
-    def run(self, *args, input=None, optional=False):
+    def run(self, *args, input=None, optional=False, absent_exit=None):
         proc = subprocess.run(["git", "--git-dir=" + str(self.root), *_CONFIG, *args],
                               env=self.env, input=input, capture_output=True)
-        if proc.returncode and not optional:
+        if proc.returncode and not optional and proc.returncode != absent_exit:
             _fail("missing_git_object", f"{' '.join(args)}; make objects available explicitly before retrying")
         return None if proc.returncode else proc.stdout
 

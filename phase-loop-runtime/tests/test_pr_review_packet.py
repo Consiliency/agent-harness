@@ -327,6 +327,30 @@ def test_patch_is_checked_against_the_delta_inventory(pr, monkeypatch):
     assert_refused(pr, "patch_inventory_mismatch: second.py")
 
 
+def test_unknown_repository_home_is_refused(pr):
+    pr["repo"] = "~no-such-packet-user-918572/path"
+    assert_refused(pr, "git_object_store_unavailable")
+
+
+def test_shallow_history_is_not_reported_as_a_rebase(pr):
+    shallow = pr["tmp"] / "shallow"
+    git(pr["repo"], "clone", "-q", "--depth=2", pr["repo"].as_uri(), str(shallow))
+    pr["repo"] = shallow
+    pr["live"]["baseRefOid"] = pr["reviewed"]
+    assert_refused(pr, "missing_git_object", pr_argument=URL)
+
+
+def test_packet_output_excludes_other_worktrees(pr):
+    primary = pr["repo"]
+    linked, sibling = pr["tmp"] / "linked", pr["tmp"] / "with spaces"
+    for path in (linked, sibling):
+        git(primary, "worktree", "add", "-q", "--detach", str(path))
+    for source, target in ((primary, linked), (linked, primary), (linked, sibling)):
+        pr["repo"] = source
+        assert_refused(pr, "preview_output_forbidden", output=target / "packet")
+        assert not (target / "packet").exists()
+
+
 def test_unsafe_output_is_refused(pr):
     occupied = pr["tmp"] / "occupied"
     occupied.mkdir()

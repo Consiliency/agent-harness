@@ -122,7 +122,7 @@ def _since_commit(reader, since):
 
 
 def _merge_bases(reader, left, right):
-    raw = reader.run("merge-base", "--all", left, right, optional=True)
+    raw = reader.run("merge-base", "--all", left, right, absent_exit=1)
     return raw.decode().split() if raw is not None else []
 
 
@@ -187,13 +187,25 @@ def build_pr_review_packet(pr, since, repo=".", *, metadata_path=None, _pr_metad
     """Build the packet in memory. Nothing is fetched and nothing is written to the repository."""
     from .run_scratch import run_tmp_dir_str
 
+    try:
+        directory = Path(repo).expanduser().resolve()
+    except (RuntimeError, OSError):
+        _fail("git_object_store_unavailable")
     root = subprocess.run(
-        ["git", "-C", str(Path(repo).expanduser().resolve()), "rev-parse", "--show-toplevel"],
+        ["git", "-C", str(directory), "rev-parse", "--show-toplevel"],
         capture_output=True, env=_env(),
     )
     if root.returncode or not root.stdout:
         _fail("git_object_store_unavailable", str(repo))
     workspace = Path(os.fsdecode(root.stdout.removesuffix(b"\n"))).resolve()
+    listing = subprocess.run(
+        ["git", "-C", str(workspace), "worktree", "list", "--porcelain", "-z"],
+        capture_output=True, env=_env(),
+    )
+    worktrees = tuple(Path(os.fsdecode(field.removeprefix(b"worktree ")))
+                      for field in listing.stdout.split(b"\0") if field.startswith(b"worktree "))
+    if listing.returncode or not worktrees:
+        _fail("git_object_store_unavailable", str(workspace))
     repository, number, url = _requested_pr(str(pr), workspace)
     source_path = None
     if metadata_path is not None:
@@ -260,7 +272,7 @@ def build_pr_review_packet(pr, since, repo=".", *, metadata_path=None, _pr_metad
         "git_version": git_version, "runtime_version": __version__,
     }
     return PrReviewPacket(packet, (_json(manifest) + "\n").encode(), identity, provenance,
-                          (workspace, git_directory))
+                          (workspace, git_directory, *worktrees))
 
 
 def _default_output(packet):

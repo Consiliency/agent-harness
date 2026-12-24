@@ -8065,7 +8065,7 @@
     "role": "operator-out-of-scope"
   },
   {
-    "count": 1,
+    "count": 2,
     "function": "build_pr_review_packet",
     "module": "pr_review_packet",
     "primitive": "subprocess.run",
