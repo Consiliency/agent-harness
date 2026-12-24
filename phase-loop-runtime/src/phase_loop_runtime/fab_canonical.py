@@ -303,7 +303,8 @@ class _RawDiffEntry:
 
 def _git_diff_raw_bytes(repo: Path, base_sha: str, head_sha: str) -> bytes:
     """§3.2: `GIT_NO_REPLACE_OBJECTS=1 git -C <repo> --no-replace-objects diff
-    --no-renames --no-color -z --raw --abbrev=40 <base_sha> <head_sha>`.
+    --ignore-submodules=none --no-renames --no-color -z --raw --abbrev=40
+    <base_sha> <head_sha>`.
 
     Capture as BYTES (no `text=True`) — this is the SAME bytes-capture
     discipline as `train_runner._prebuilt_owned_paths` (agent-harness#250,
@@ -315,6 +316,7 @@ def _git_diff_raw_bytes(repo: Path, base_sha: str, head_sha: str) -> bytes:
     completed = _run_git(
         repo,
         "diff",
+        "--ignore-submodules=none",
         "--no-renames",
         "--no-color",
         "-z",

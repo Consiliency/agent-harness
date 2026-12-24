@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -863,6 +864,43 @@ def test_a_middle_delta_that_carries_a_marker_shows_the_full_candidate(repo, pla
     assert "> The bound is off by one." in middle
 
 
+def _submodule(repo, pointer: str) -> None:
+    git(repo, "update-index", "--add", "--cacheinfo", f"160000,{pointer * 40},mod")
+
+
+@pytest.fixture
+def with_submodule(repo):
+    (repo / ".gitmodules").write_text('[submodule "mod"]\n\tpath = mod\n\turl = ../mod\n\tignore = all\n')
+    (repo / "mod").mkdir()
+    git(repo, "add", ".gitmodules")
+    _submodule(repo, "1")
+    git(repo, "commit", "-q", "-m", "submodule")
+    return repo
+
+
+@pytest.mark.parametrize("paths", [("src/app.py", "mod"), ("mod",)], ids=["beside a file", "alone"])
+def test_a_submodule_pointer_change_is_part_of_the_closeout_diff(with_submodule, plan, paths):
+    repo = with_submodule
+    _submodule(repo, "2")
+    request = _stage(repo, plan, "VALUE = 1\n" if len(paths) == 2 else "VALUE = 0\n")
+    _held_before_launch(replace(request, paths=("src/app.py",)), "governed_review_evidence_incomplete")
+    request = replace(request, paths=paths, diff_text=staged_index_diff(repo, paths))
+    assert f"+Subproject commit {'2' * 40}" in request.diff_text
+    seats = Seats()
+    assert _run(request, seats).promoted
+    assert request.diff_text in seats.calls[0].artifact
+    # Finalization renders the committed range again and must reach the same diff.
+    fab_producer.capture_review_at_invocation(
+        repo, "fab-run", Seats()(board_of(*ALL_VENDORS), request.diff_text), epoch=1,
+        reviewed_bundle_text=request.diff_text, reviewed_diff_text=request.diff_text,
+        closeout_dirty_paths=paths,
+    )
+    git(repo, "commit", "-q", "-m", "candidate")
+    assert fab_producer._bind_reviewed_to_committed_representation(
+        repo, "fab-run", request.base, git(repo, "rev-parse", "HEAD"), paths,
+    ) is None
+
+
 def test_a_directory_may_own_the_changed_path(repo, plan):
     assert _run(_stage(repo, plan, "VALUE = 1\n", paths=("src/",)), Seats()).promoted
 
@@ -1147,6 +1185,20 @@ def test_a_train_delta_is_reviewed_from_the_live_commit_only(train, monkeypatch)
 def test_an_unbound_train_delta_holds(train, changes):
     gate = _run(_delta(train, **changes), compose=_never)
     assert gate.reason == "governed_review_evidence_incomplete"
+
+
+def test_a_submodule_pointer_change_is_part_of_the_train_delta(with_submodule):
+    repo = with_submodule
+    base = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-q", "-b", "node")
+    _submodule(repo, "2")
+    git(repo, "commit", "-q", "-m", "live")
+    train = SimpleNamespace(repo=repo, base=base, head=git(repo, "rev-parse", "HEAD"))
+    git(repo, "checkout", "-q", "main")
+    assert [entry.path for entry in rr._raw_entries(repo, base, train.head)] == [b"mod"], "tier and digest input"
+    seats = Seats()
+    assert _run(_delta(train), seats).promoted
+    assert f"+Subproject commit {'2' * 40}" in seats.calls[0].artifact
 
 
 def test_a_train_delta_with_a_native_author_cannot_meet_the_tier_policy(switched):
