@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -113,13 +114,14 @@ def write_closeout(
     if not repository.is_dir():
         raise CloseoutRefused("the repository directory does not exist")
 
-    identity = repo_identity(repository, git_env=host_git_env(offline=True))
     selected = repository.resolve()
-    for parent in (selected, *selected.parents):
-        if os.path.lexists(parent / ".git"):
-            if identity.root != parent or not identity.branch:
-                raise CloseoutRefused("the repository identity could not be verified")
-            break
+    checkout = next((p for p in (selected, *selected.parents) if os.path.lexists(p / ".git")), None)
+    try:
+        identity = repo_identity(selected, git_env=host_git_env(offline=True), strict=checkout is not None)
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        raise CloseoutRefused("the repository identity could not be verified") from None
+    if checkout is not None and (identity.root != checkout or not identity.branch):
+        raise CloseoutRefused("the repository identity could not be verified")
     bare_skill = skill.removeprefix(f"{harness}-")
     artifact_paths = _validated_artifacts(
         artifacts, identity.root, allow_external=bare_skill in EXTERNAL_ARTIFACT_SKILLS

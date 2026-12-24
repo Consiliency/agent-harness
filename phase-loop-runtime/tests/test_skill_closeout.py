@@ -104,6 +104,13 @@ def test_closeout_uses_only_the_selected_repository(env, tmp_path, monkeypatch):
     assert not (other / ".dev-skills").exists()
 
 
+def test_unborn_branch_keeps_its_name(env, tmp_path):
+    unborn = tmp_path / "unborn"
+    subprocess.run(["git", "init", "-q", "-b", "new-branch", str(unborn)], check=True)
+    result = env.write(repo=unborn, skill=PLANNER)
+    assert result.reflection.parent.name == "new-branch"
+
+
 def test_detached_checkout_publishes_at_the_root_from_a_subdirectory(env):
     subprocess.run(["git", "checkout", "-q", "--detach"], cwd=env.repo, check=True)
     result = env.write(repo=env.plan.parent)
@@ -121,6 +128,23 @@ def test_failed_git_discovery_does_not_publish_a_handoff(env, monkeypatch, subdi
         env.write(repo=env.plan.parent if subdirectory else env.repo, skill=PLANNER)
     assert not (env.plan.parent / ".dev-skills").exists()
     assert env.written() == {}
+
+
+@pytest.mark.parametrize("lookup", ["--show-toplevel", "--short", "--show-current"])
+def test_one_failed_git_lookup_preserves_the_previous_handoff(env, monkeypatch, lookup):
+    env.write()
+    before = env.written()
+    check_output = subprocess.check_output
+
+    def fail_one(command, **kwargs):
+        if lookup in command:
+            raise subprocess.CalledProcessError(128, command)
+        return check_output(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "check_output", fail_one)
+    with pytest.raises(CloseoutRefused, match="repository identity"):
+        env.write(run_id="run-2")
+    assert env.written() == before
 
 
 def test_frontmatter_starts_at_byte_zero_and_both_readers_agree(env):

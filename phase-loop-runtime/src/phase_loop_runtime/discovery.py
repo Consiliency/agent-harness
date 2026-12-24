@@ -460,7 +460,7 @@ def _append_literal_error(
         )
 
 
-def resolve_repo(repo: str | Path | None = None, *, git_env=None) -> Path:
+def resolve_repo(repo: str | Path | None = None, *, git_env=None, strict=False) -> Path:
     raw = Path(repo or os.getcwd()).expanduser()
     try:
         base = raw.resolve()
@@ -473,8 +473,10 @@ def resolve_repo(repo: str | Path | None = None, *, git_env=None) -> Path:
             text=True,
             stderr=subprocess.DEVNULL,
         )
-        return Path(out.strip()).resolve()
+        return Path(out.removesuffix("\n") if strict else out.strip()).resolve()
     except Exception:
+        if strict:
+            raise
         return base
 
 
@@ -484,20 +486,28 @@ def slug_branch(branch: str) -> str:
     return slug or "unknown"
 
 
-def repo_identity(repo: str | Path | None = None, *, git_env=None) -> RepoIdentity:
-    root = resolve_repo(repo, git_env=git_env)
+def repo_identity(repo: str | Path | None = None, *, git_env=None, strict=False) -> RepoIdentity:
+    root = resolve_repo(repo, git_env=git_env, strict=strict)
     repo_hash = hashlib.sha256(str(root).encode()).hexdigest()[:8]
-    revision = _git(root, "rev-parse", "--short", "HEAD", env=git_env)
-    branch = _git(root, "branch", "--show-current", env=git_env) or revision
+    flags = ("--verify", "--quiet") if strict else ()
+    try:
+        revision = _git(root, "rev-parse", *flags, "--short", "HEAD", env=git_env, strict=strict)
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode != 1:
+            raise
+        revision = ""  # An unborn branch has no HEAD commit.
+    branch = _git(root, "branch", "--show-current", env=git_env, strict=strict) or revision
     commit = revision or "unknown"
     branch_slug = slug_branch(branch if branch else f"detached-{commit}")
     return RepoIdentity(root=root, repo_hash=repo_hash, branch=branch, branch_slug=branch_slug, commit=commit)
 
 
-def _git(root: Path, *args: str, env=None) -> str:
+def _git(root: Path, *args: str, env=None, strict=False) -> str:
     try:
         return subprocess.check_output(["git", "-C", str(root), *args], text=True, stderr=subprocess.DEVNULL, env=env).strip()
     except Exception:
+        if strict:
+            raise
         return ""
 
 
