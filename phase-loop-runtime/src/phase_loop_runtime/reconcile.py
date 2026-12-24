@@ -20,6 +20,7 @@ from .discovery import (
     roadmap_repo_relative_path,
 )
 from .events import read_events
+from .pi_plan_publication import PendingPublication, Publication, require_settled
 from .models import (
     BLOCKER_CLASSES,
     EPOCH_UTC_ISO,
@@ -747,9 +748,12 @@ def _reconcile_timestamp(repo: Path, roadmap: Path, *, read_only: bool) -> str:
     return datetime.fromtimestamp(newest, timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-def reconcile(repo: Path, roadmap: Path, *, read_only: bool = False) -> StateSnapshot:
+def reconcile(
+    repo: Path, roadmap: Path, *, read_only: bool = False, _publication: Publication | None = None,
+) -> StateSnapshot:
     observed_timestamp = _reconcile_timestamp(repo, roadmap, read_only=read_only)
     phases = classify_all(repo, roadmap)
+    require_settled(repo, roadmap, owner=_publication if read_only else None)
     current_roadmap_sha = roadmap_sha256(roadmap)
     current_phase_sha = phase_provenance_map(roadmap)
     snapshot = load_state(repo)
@@ -1315,6 +1319,16 @@ def _reconcile_plan_manifest(repo: Path, roadmap: Path, phases: dict[str, str], 
             known_slugs.add(entry.slug)
             known_file_phase.add(_manifest_file_phase_key(entry))
             continue
+        # The scan is repo-wide. Another roadmap can share a phase alias,
+        # and its writer may have linked the plan since our initial check.
+        if entry.roadmap_ref and entry.roadmap_ref.file:
+            source = repo / entry.roadmap_ref.file
+            try:
+                require_settled(repo, source)
+            except PendingPublication:
+                if source.resolve() == roadmap.resolve():
+                    raise
+                continue
         try:
             append_entry(repo, entry)
             known_slugs.add(entry.slug)
