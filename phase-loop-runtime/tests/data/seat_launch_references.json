@@ -6889,13 +6889,6 @@
     "role": "host-io"
   },
   {
-    "count": 1,
-    "function": "_compatibility_subject.identity",
-    "module": "panel_invoker",
-    "primitive": "io.stat",
-    "role": "host-io"
-  },
-  {
     "count": 2,
     "function": "_complete_bwrap_witness",
     "module": "panel_invoker",
@@ -10812,6 +10805,20 @@
     "count": 3,
     "function": "write_mask_sources",
     "module": "seat_profile_grok",
+    "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "PathSubject._identify",
+    "module": "seat_provider_compatibility",
+    "primitive": "io.stat",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "PathSubject.sealed_copy",
+    "module": "seat_provider_compatibility",
     "primitive": "io.open",
     "role": "host-io"
   },

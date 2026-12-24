@@ -50,7 +50,8 @@ needs_seat_uid_switch = pytest.mark.usefixtures("seat_uid_switch")
 
 
 @contextlib.contextmanager
-def live_seat(tmp_path: Path, name: str = "a", *, extra_owner: list[str] | None = None):
+def live_seat(tmp_path: Path, name: str = "a", *, extra_owner: list[str] | None = None,
+              provider: Path = Path("/usr/bin/true")):
     """One jailed seat on the real D8 chain. Yields (jail, prefix, holder pid, dirs)."""
     base = Path(tempfile.mkdtemp(prefix=f"pl-live-{name}-", dir=tmp_path))
     review = base / "review"
@@ -66,7 +67,7 @@ def live_seat(tmp_path: Path, name: str = "a", *, extra_owner: list[str] | None 
         token = pi._EGRESS_LAUNCH_PREFIX.set(tuple(egress))
         holder = seat_uid.holder_pid_from_prefix(egress)
         jail = seat_jail.build_seat_jail(
-            "claude", seat_dir, Path("/usr/bin/true"), tree=tree,
+            "claude", seat_dir, provider, tree=tree,
             bundle_memfd=seat_jail.memfd_with("b", b"BUNDLE"),
             instructions_memfd=seat_jail.memfd_with("i", b"INSTRUCTIONS"),
             token_fd=seat_jail.token_pipe(b"SEAT-JAIL-SENTINEL-live"), seat_ids=(n, n))
@@ -99,6 +100,44 @@ def _run(prefix, jail, script, *args, timeout=60):
 def test_j6_live_identity_probe_passes_through_the_production_prefix(tmp_path):
     with live_seat(tmp_path) as (jail, prefix, _holder, _dirs):
         pi._require_jailed_seat_identity(prefix, jail, jail.pass_fds)
+
+
+@needs_seat_uid_switch
+@pytest.mark.parametrize("change", ["none", "renamed", "replaced", "rewritten"])
+def test_live_jail_never_opens_a_later_build(tmp_path, change):
+    """An update after the last check: the jail still runs the checked executable."""
+    from phase_loop_runtime.seat_provider_compatibility import PathSubject, held_subject
+
+    def build(path, name):
+        path.write_text(f"#!/bin/sh\necho {name}\n")
+        path.chmod(0o755)
+
+    provider = tmp_path / "claude"
+    build(provider, "checked")
+    with live_seat(tmp_path, provider=provider) as (jail, prefix, _holder, _dirs), \
+            held_subject(prefix, [f"{seat_jail.SEAT_BIN}/claude"], jail.pass_fds,
+                         PathSubject(jail.provider_path)) as (held, pass_fds):
+        if change == "renamed":
+            provider.rename(tmp_path / "previous")
+        if change == "rewritten":
+            build(provider, "unchecked")
+        elif change != "none":
+            build(tmp_path / "next", "unchecked")
+            (tmp_path / "next").replace(provider)
+        done = subprocess.run([*held, f"{seat_jail.SEAT_BIN}/claude"], capture_output=True, text=True,
+                              timeout=60, pass_fds=pass_fds, env=seat_uid._pythonpath_env())
+    assert (done.returncode, done.stdout.strip()) == (0, "checked"), done.stderr
+
+
+@needs_seat_uid_switch
+def test_live_jail_keeps_its_mount_layout_with_a_held_system_provider(tmp_path):
+    from phase_loop_runtime.seat_provider_compatibility import PathSubject, held_subject
+
+    with live_seat(tmp_path) as (jail, prefix, _holder, _dirs), \
+            held_subject(prefix, [f"{seat_jail.SEAT_BIN}/claude"], jail.pass_fds,
+                         PathSubject(jail.provider_path)) as (held, pass_fds):
+        assert held != prefix
+        pi._require_jailed_seat_identity(held, jail, pass_fds)
 
 
 @needs_seat_uid_switch

@@ -73,6 +73,11 @@ budgeted Codex admission and agy first-use checks still run.
 Version strings are diagnostic. Existing login and image admission checks
 still apply.
 
+A checked Claude, vendored Codex or jailed Gemini executable starts from a
+sealed in-memory copy, so a CLI update during startup cannot replace it. Allow
+memory for one copy of the CLI, about 330 MB for current builds, in each such
+seat.
+
 A compatibility failure affects that seat. Check the selected transport when
 the CLI does not declare its framing or returns malformed help. Report missing
 capabilities for the current channel build. Retry a timed-out check or retry

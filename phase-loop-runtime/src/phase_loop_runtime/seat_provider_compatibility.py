@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import selectors
+import stat
 import subprocess
 import time
 from dataclasses import dataclass
@@ -149,33 +151,42 @@ def require_stream_options(observation: Observation, options: dict[str, str | No
             raise CompatibilityUnavailable("transport")
 
 
-def _route_options(argv) -> dict[str, str | None]:
-    """The long options ``argv`` passes. Each must be declared in the CLI's help."""
-    options = {}
-    for index, arg in enumerate(argv):
+def route_options(argv) -> list[tuple[str, str | None]]:
+    """The options ``argv`` passes, in order, with their values. After ``--`` there are none."""
+    argv = list(argv)
+    if "--" in argv:
+        argv = argv[:argv.index("--")]
+    options = []
+    for arg, following in zip(argv, [*argv[1:], None]):
         flag, equals, value = arg.partition("=")
-        if re.fullmatch(r"--[\w-]+", flag):
-            options[flag] = value if equals else next(iter(argv[index + 1:index + 2]), None)
+        if re.fullmatch(r"--[\w-]+|-[A-Za-z]", flag):
+            options.append((flag, value if equals else following))
     return options
+
+
+def _declared(options) -> dict[str, None]:
+    """Every long option a command passes must be declared in the CLI's help."""
+    return dict.fromkeys(flag for flag, _ in options if flag.startswith("--"))
 
 
 def require_agy(observation: Observation, argv) -> None:
     framing = {"--input-format": "stream-json", "--output-format": "stream-json"}
-    require_stream_options(observation, {**dict.fromkeys(_route_options(argv)), **framing})
+    require_stream_options(observation, {**_declared(route_options(argv)), **framing})
 
 
 def require_claude(observation: Observation, argv) -> None:
-    used = _route_options(argv)
-    required = dict.fromkeys(used)
+    options = route_options(argv)
+    used = dict(options)
+    required = _declared(options)
     for option in ("--input-format", "--output-format"):
         if option in used:
             value = used[option]
             if value not in {"text", "json", "stream-json"}:
                 raise CompatibilityUnavailable("transport")
             required[option] = value
-    if "-p" in argv:
+    if "-p" in used:
         required["--print"] = None
-    require_stream_options(observation, required, alias=("--print", "-p") if "-p" in argv else None)
+    require_stream_options(observation, required, alias=("--print", "-p") if "-p" in used else None)
 
 
 ACTIONS = {
@@ -191,17 +202,112 @@ ACTIONS = {
 def require_owned_codex(exec_help: Observation, features: Observation, argv) -> None:
     from .seat_codex_cli_shape import _features
 
-    required = dict.fromkeys(_route_options(argv))
+    options = route_options(argv)
+    used = dict(options)
+    required = _declared(options)
     # A top-level option, which ``codex exec --help`` does not list.
     required.pop("--ask-for-approval", None)
-    if "-c" in argv:
+    if "-c" in used:
         required["--config"] = None
-    if "--sandbox" in argv:
-        required["--sandbox"] = argv[argv.index("--sandbox") + 1]
-    require_stream_options(exec_help, required, alias=("--config", "-c") if "-c" in argv else None)
-    disabled = {value for flag, value in zip(argv, argv[1:]) if flag == "--disable"}
+    if "--sandbox" in used:
+        required["--sandbox"] = used["--sandbox"]
+    require_stream_options(exec_help, required, alias=("--config", "-c") if "-c" in used else None)
+    disabled = {value for flag, value in options if flag == "--disable"}
     if not disabled.issubset(_features(features.text)):
         raise CompatibilityUnavailable("capability")
+
+
+_BINDS = frozenset({"--ro-bind", "--ro-bind-try", "--bind", "--bind-try"})
+# Linux values; some Python builds do not name them. Seal, shrink, grow and write.
+_F_ADD_SEALS, _F_SEAL_ALL = 1033, 0b1111
+
+
+class PathSubject:
+    """An executable a launch binds by path. Calling it checks the path still names that file
+    and the launch may continue: ``interrupted`` raises when it was cancelled or its deadline
+    has passed."""
+
+    def __init__(self, path, interrupted=lambda: None):
+        self.path = path
+        self.interrupted = interrupted
+        self._identity = self._identify()
+
+    def _identify(self, fd=None):
+        try:
+            if not os.path.isabs(self.path):
+                raise CompatibilityUnavailable("subject_changed")
+            info = os.fstat(fd) if fd is not None else os.stat(self.path, follow_symlinks=False)
+        except OSError as exc:
+            raise CompatibilityUnavailable("subject_changed") from exc
+        if not stat.S_ISREG(info.st_mode):
+            raise CompatibilityUnavailable("subject_changed")
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    def __call__(self, fd=None):
+        if self._identify(fd) != self._identity:
+            raise CompatibilityUnavailable("subject_changed")
+        self.interrupted()
+
+    def sealed_copy(self) -> int:
+        """A sealed memfd of the checked file. The caller closes it."""
+        import fcntl
+
+        try:
+            source = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        except OSError as exc:
+            raise CompatibilityUnavailable("subject_changed") from exc
+        try:
+            self(source)
+            image = os.memfd_create("seat-provider", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+            try:
+                while os.sendfile(image, source, None, 1 << 26):
+                    self.interrupted()
+                os.lseek(image, 0, os.SEEK_SET)
+                fcntl.fcntl(image, _F_ADD_SEALS, _F_SEAL_ALL)
+                self(source)  # Unchanged since the check, so this copy is the checked file.
+            except BaseException:
+                os.close(image)
+                raise
+            return image
+        finally:
+            os.close(source)
+
+
+def _execution_mount(prefix, command, subject):
+    """The mount ``command`` runs ``subject`` from: the slice of ``prefix`` a held copy
+    replaces, and its destination. Other mounts of the same file are inputs, not the program."""
+    real = os.path.realpath(subject.path)
+    for word in command:
+        for index in range(len(prefix) - 3, -1, -1):  # the last mount over a path is the visible one
+            flag, source, destination = prefix[index:index + 3]
+            if flag not in _BINDS or not (word + "/").startswith(destination.rstrip("/") + "/"):
+                continue
+            if os.path.realpath(source + word[len(destination.rstrip("/")):]) == real:
+                return (index if word == destination else index + 3), index + 3, word
+            break
+    if _BINDS.isdisjoint(prefix):
+        return None  # No sandbox mounts to hold it in.
+    raise CompatibilityUnavailable("subject_changed")
+
+
+@contextlib.contextmanager
+def held_subject(prefix, command, pass_fds, subject):
+    """``prefix`` and ``pass_fds`` with a :class:`PathSubject` mounted from a sealed copy.
+
+    Bubblewrap opens its bind sources after the spawn, when an update could already have
+    changed the file. The copy is taken from the checked file and cannot change. A subject
+    with its own held projection passes through unchanged."""
+    mount = _execution_mount(prefix, command, subject) if isinstance(subject, PathSubject) else None
+    if mount is None:
+        yield prefix, pass_fds
+        return
+    start, end, destination = mount
+    image = subject.sealed_copy()
+    try:
+        held = ["--perms", "0555", "--ro-bind-data", str(image), destination]
+        yield [*prefix[:start], *held, *prefix[end:]], (*pass_fds, image)
+    finally:
+        os.close(image)
 
 
 CODEX_COMMANDS = (("exec", "--help"), ("features", "list"))

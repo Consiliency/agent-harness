@@ -1,4 +1,6 @@
 import contextlib
+import json
+import os
 import subprocess
 import sys
 import threading
@@ -495,6 +497,57 @@ def test_cancel_ends_the_identity_check_before_a_review(tmp_path, monkeypatch, s
     assert time.monotonic() - start < 3
 
 
+def test_cancelled_identity_check_starts_nothing(monkeypatch):
+    cancel = threading.Event()
+    cancel.set()
+    monkeypatch.setattr(panel.subprocess, "Popen", lambda *a, **kw: pytest.fail("started"))
+    with pytest.raises(panel._ReviewOperationCancelled):
+        panel._run_identity_probe(["/fixture"], timeout=1, cancel=cancel)
+
+
+def test_arguments_after_the_separator_are_not_options():
+    help_text = compatibility.observed_help(0, "  --model <model>\n")
+    compatibility.require_claude(help_text, ["claude", "--model", "m", "--", "-p", "--prompt-text"])
+    with pytest.raises(compatibility.CompatibilityUnavailable, match="capability"):
+        compatibility.require_claude(help_text, ["claude", "--prompt-text", "--", "x"])
+    codex = [compatibility.observed_help(0, text) for text in (EXEC_HELP_0_167_0, FEATURES_0_167_0)]
+    compatibility.require_owned_codex(*codex, ["codex", "exec", "--json", "--", "-c", "--sandbox"])
+
+
+@pytest.mark.parametrize(("option", "value", "reason"), [
+    ("--sandbox", "made-up", "transport"), ("--disable", "missing_feature", "capability"),
+])
+@pytest.mark.parametrize("joined", [True, False])
+def test_codex_option_values_are_checked_in_both_spellings(option, value, reason, joined):
+    codex = [compatibility.observed_help(0, text) for text in (EXEC_HELP_0_167_0, FEATURES_0_167_0)]
+    argv = ["codex", "exec", *([f"{option}={value}"] if joined else [option, value])]
+    with pytest.raises(compatibility.CompatibilityUnavailable, match=reason):
+        compatibility.require_owned_codex(*codex, argv)
+
+
+@pytest.mark.parametrize(("harness", "args", "selected"), [
+    ("claude", ["-p", "text"], True), ("claude", ["--print", "text"], True),
+    ("claude", ["auth", "status"], False), ("claude", ["--", "-p"], False),
+    ("gemini", ["--input-format", "stream-json"], True),
+    ("gemini", ["--input-format=stream-json"], True), ("gemini", ["models"], False),
+])
+def test_every_review_transport_spelling_selects_discovery(tmp_path, monkeypatch, harness, args, selected):
+    provider = tmp_path / {"claude": "claude", "gemini": "agy"}[harness]
+    provider.write_text("#!/bin/sh\n")
+    provider.chmod(0o700)
+    chosen = []
+
+    @contextlib.contextmanager
+    def seat_profile(*, agy_stream_argv=None, **kwargs):
+        chosen.append(agy_stream_argv is not None)
+        yield "/fixture", panel.SeatProfile(env={})
+
+    monkeypatch.setattr(panel, "seat_profile", seat_profile)
+    with panel._seat_command_profile([str(provider), *args], env={"HOME": str(tmp_path)},
+                                     cwd=tmp_path) as (_, profile):
+        assert (profile.compatibility_check is not None or chosen == [True]) is selected
+
+
 def test_direct_gemini_discovery_never_builds_a_namespace(tmp_path, monkeypatch):
     monkeypatch.setattr(panel._sandbox_egress, "isolated_network",
                         lambda **kw: pytest.fail("discovery built a namespace"))
@@ -613,6 +666,209 @@ def test_held_subject_rejects_replacement(tmp_path, replacement):
         provider.write_bytes(b"replacement")
     with pytest.raises(compatibility.CompatibilityUnavailable, match="subject_changed"):
         revalidate()
+
+
+@pytest.mark.parametrize("replaced", [True, False])
+@pytest.mark.parametrize("route", ["owned", "supervised", "jailed_gemini"])
+def test_executable_replaced_after_discovery_never_starts(tmp_path, monkeypatch, route, replaced):
+    """The last step before a spawn checks that the discovered executable is still there."""
+    from phase_loop_runtime import gemini_heartbeat, seat_jail, seat_resource_caps
+
+    class Spawned(Exception):
+        pass
+
+    provider = tmp_path / "provider"
+    provider.write_bytes(b"checked build")
+
+    def update(*args, **kwargs):
+        if replaced:
+            (tmp_path / "next").write_bytes(b"unchecked build")
+            (tmp_path / "next").replace(provider)
+
+    def spawn(*args, before_spawn=None, **kwargs):
+        if before_spawn is not None:
+            before_spawn()
+        raise Spawned
+
+    if route == "jailed_gemini":
+        image = gemini_heartbeat.VerifiedImage.from_bytes(provider.read_bytes())
+        jail = seat_jail.SeatJail(
+            leg="gemini", process_owner=(), path_map={}, env={}, pass_fds=(), seccomp_fd=-1,
+            profile_id="", profile_digest="", filter_digest="", provider_path=str(provider))
+        seat = panel._JailedGeminiSeat(
+            jail, jail, 1, b"", tmp_path, tmp_path, image_sha256=image.sha256,
+            compatibility_image=image, private_proxy_token=b"proxy fixture")
+        monkeypatch.setattr(panel, "_require_agy_compatibility", lambda *a, **kw: None)
+        monkeypatch.setattr(panel, "_require_qualified_jail", lambda *a, **kw: None)
+        monkeypatch.setattr(panel, "_compose_seat_jail_prefix", lambda *a: [])
+        monkeypatch.setattr(panel, "_require_jailed_seat_identity", update)
+        monkeypatch.setattr(panel, "_cleanup_jailed_seat", lambda *a, **kw: None)
+        monkeypatch.setattr(seat_resource_caps, "live_seat_key", lambda: "fixture")
+        monkeypatch.setattr(seat_resource_caps, "capped_popen", spawn)
+
+        def launch():
+            panel._exec_jailed_gemini_leg(
+                seat, deadline_s=10, model="fixture", prompt="fixture", broker_evidence=None)
+    else:
+        argv = [str(provider), "--tools", "Read"]
+
+        def discover(**kwargs):
+            return panel._discover_review_cli(
+                "claude", str(provider), argv, {},
+                invoke=lambda *a: subprocess.CompletedProcess([], 0, b"  --tools <tools>\n"))
+
+        def supervisor(command, fds):
+            update()
+            return command
+
+        monkeypatch.setattr(panel, "_filtered_holder_namespace", lambda: 1)
+        monkeypatch.setattr(panel, "_seat_owner", lambda *a, **kw: [])
+        monkeypatch.setattr(panel, "_probes_seat", lambda *a: False)
+        monkeypatch.setattr(panel, "_compose_launch_prefix", lambda *a, **kw: [])
+        monkeypatch.setattr(panel.subprocess, "Popen", spawn)
+
+        def launch():
+            panel.launch_owned(
+                argv, role=panel.SeatLaunchRole.PROVIDER_REVIEW, cwd=str(tmp_path),
+                profile=panel.SeatProfile(env={}, compatibility_check=discover),
+                **({"supervisor": supervisor} if route == "supervised" else {"spawn_hook": update}))
+
+    with pytest.raises(compatibility.CompatibilityUnavailable if replaced else Spawned,
+                       match="subject_changed" if replaced else None):
+        launch()
+
+
+@pytest.mark.parametrize("vendor,supervised,change,also_input", [
+    *((vendor, supervised, change, None) for vendor in ("claude", "codex")
+      for supervised in (False, True) for change in ("none", "renamed", "replaced", "rewritten")),
+    *(("claude", supervised, change, also_input) for supervised in (False, True)
+      for change in ("replaced", "rewritten") for also_input in ("option", "file", "folder")),
+    ("codex", False, "replaced", "file"), ("codex", False, "rewritten", "folder"),
+])
+def test_sandbox_never_opens_a_later_build(tmp_path, monkeypatch, vendor, supervised, change, also_input):
+    """Bubblewrap opens its bind sources after the spawn. An update that lands in between
+    must not start: the sandbox runs the checked build, also when the same file is an input."""
+    runtime = tmp_path / "vendor/x86_64-unknown-linux-musl"
+    provider = runtime / "bin/codex" if vendor == "codex" else tmp_path / "claude"
+    (runtime / "codex-path").mkdir(parents=True)
+    provider.parent.mkdir(exist_ok=True)
+
+    def build(path, name):
+        path.write_text(f"#!/bin/sh\necho {name}\n")
+        path.chmod(0o755)
+
+    build(provider, "checked")
+    home = tmp_path / "home"
+    (home / ".codex").mkdir(parents=True)
+    (home / ".codex/auth.json").write_text("{}")
+    login = home / ".claude/.credentials.json"
+    login.parent.mkdir()
+    login.write_text(json.dumps({"claudeAiOauth": {
+        "accessToken": "fixture", "expiresAt": int((time.time() + 86400) * 1000),
+        "scopes": ["user:inference"], "subscriptionType": "max"}}))
+    login.chmod(0o600)
+    env = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
+    popen = subprocess.Popen
+    updates = []
+
+    def update_then_start(command, *args, **kwargs):
+        updates.append(change)
+        if change == "renamed":
+            provider.rename(tmp_path / "previous")
+        if change == "rewritten":
+            build(provider, "unchecked")
+        elif change != "none":
+            build(tmp_path / "next", "unchecked")
+            (tmp_path / "next").replace(provider)
+        return popen(command, *args, **kwargs)
+
+    monkeypatch.setattr(panel, "_discover_review_cli", lambda harness, executable, *a, **kw:
+                        panel._compatibility_subject(executable, None))
+    with contextlib.ExitStack() as stack:
+        prefix = stack.enter_context(panel._sandbox_egress.isolated_network(timeout_s=60, required=True))
+        stack.callback(panel._EGRESS_LAUNCH_PREFIX.reset, panel._EGRESS_LAUNCH_PREFIX.set(tuple(prefix)))
+        command, profile = stack.enter_context(panel._seat_command_profile(
+            [str(provider), "exec", "--tools", "Read",
+             *(["--append-system-prompt-file", str(provider)] if also_input == "option" else [])],
+            env=env, cwd=tmp_path, readonly_paths={
+                "file": (provider,), "folder": (provider.parent,)}.get(also_input, ())))
+        monkeypatch.setattr(panel, "_require_seat_identity", lambda *a, **kw: None)
+        monkeypatch.setattr(panel.subprocess, "Popen", update_then_start)
+        process = panel.launch_owned(
+            command, role=panel.SeatLaunchRole.PROVIDER_REVIEW, profile=profile, cwd=str(tmp_path),
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+            **({"supervisor": lambda command, fds: command} if supervised else {}))
+        stdout, stderr = process.communicate(timeout=30)
+    assert updates == [change]
+    assert (process.returncode, stdout.strip()) == (0, "checked"), stderr
+
+
+def test_only_the_mount_the_program_runs_from_is_held(tmp_path):
+    provider = tmp_path / "bin/claude"
+    provider.parent.mkdir()
+    provider.write_bytes(b"checked build")
+    subject, folder = compatibility.PathSubject(str(provider)), str(provider.parent)
+
+    def held(prefix, *command):
+        with compatibility.held_subject(prefix, command, (), subject) as (mounts, fds):
+            return ["FD" if fds and item == str(fds[0]) else item for item in mounts]
+
+    copy = ["--perms", "0555", "--ro-bind-data", "FD"]
+    program, given = ["--ro-bind", str(provider), "/cli"], ["--ro-bind", str(provider), "/input"]
+    around = ["--ro-bind", folder, "/run"]
+    assert held([*given, *program], "env", "/cli", "/input") == [*given, *copy, "/cli"]
+    assert held([*program, *given], "/cli", "/input") == [*copy, "/cli", *given]
+    assert held([*program, *program], "/cli") == [*program, *copy, "/cli"]
+    assert held([*around, *given], "/run/claude") == [*around, *copy, "/run/claude", *given]
+    assert held(["--ro-bind", "/", "/"], str(provider)) == ["--ro-bind", "/", "/", *copy, str(provider)]
+    assert held(["env"], str(provider)) == ["env"]
+    with pytest.raises(compatibility.CompatibilityUnavailable, match="subject_changed"):
+        held(given, "/cli")
+
+
+@pytest.mark.parametrize("moment,ended_by", [
+    *((moment, ended_by) for moment in ("copying", "copied", "spawning")
+      for ended_by in ("cancel", "deadline")),
+    ("copying", "directory"), ("copying", "fifo"), ("spawning", "directory"),
+])
+def test_copying_the_checked_executable_ends_typed(tmp_path, monkeypatch, moment, ended_by):
+    provider = tmp_path / "claude"
+    provider.write_bytes(b"checked build")
+    cancel, now = threading.Event(), time.monotonic()
+    subject = panel._compatibility_subject(str(provider), None, deadline_at=now + 60, cancel=cancel)
+    sendfile = os.sendfile
+
+    def interrupt():
+        if ended_by == "cancel":
+            cancel.set()
+        elif ended_by == "deadline":
+            monkeypatch.setattr(panel.time, "monotonic", lambda: now + 61)
+        else:
+            provider.unlink()
+            provider.mkdir() if ended_by == "directory" else os.mkfifo(provider)
+
+    def copy(*args):
+        count = sendfile(*args)
+        if bool(count) is (moment == "copying") and moment != "spawning":
+            interrupt()
+        return count
+
+    if ended_by in {"directory", "fifo"} and moment != "spawning":
+        interrupt()
+    else:
+        monkeypatch.setattr(os, "sendfile", copy)
+    before = set(os.listdir("/proc/self/fd"))
+    expected, reason = {
+        "cancel": (panel._ReviewOperationCancelled, "review_operation_cancelled"),
+        "deadline": (compatibility.CompatibilityTimedOut, "timed_out"),
+    }.get(ended_by, (compatibility.CompatibilityUnavailable, "subject_changed"))
+    with pytest.raises(expected, match=reason):
+        with compatibility.held_subject(["--ro-bind", str(provider), "/cli"], ["/cli"], (), subject):
+            assert moment == "spawning"
+            interrupt()
+            subject()  # What every route runs just before its spawn.
+            pytest.fail("the launch continued")
+    assert set(os.listdir("/proc/self/fd")) == before
 
 
 def test_updated_codex_discovers_fresh_surface_and_reuses_boundary(tmp_path, monkeypatch, host):  # noqa: F811 - pytest fixture
@@ -821,7 +1077,12 @@ def test_registered_claude_keeps_qualified_mount_and_preflight(tmp_path, monkeyp
     def final_launch(command, *, before_spawn=None, **kwargs):
         if before_spawn is not None:
             before_spawn()
-        assert command == [*prefix, destination, "--tools", "Read"]
+        if outcome == "window":
+            assert command == [*prefix, destination, "--tools", "Read"]
+        else:  # A sealed copy of the checked file replaces its bind.
+            assert command[:3] == ["--perms", "0555", "--ro-bind-data"]
+            assert os.pread(int(command[3]), 100, 0) == provider.read_bytes()
+            assert command[4:] == [*prefix[2:], destination, "--tools", "Read"]
         calls.append("review")
         return object()
 
