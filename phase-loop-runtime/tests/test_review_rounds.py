@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -91,6 +92,14 @@ def _init(root: Path, *, switched: bool = False, branch: str = "main") -> Path:
     return root.resolve()
 
 
+def _switch(repo, content=None):
+    """Commit the tier policy switch (or ``content``) to the repository's main branch."""
+    (repo / "plans").mkdir()
+    (repo / "plans/manifest.json").write_text(json.dumps(SWITCH) if content is None else content)
+    git(repo, "add", "plans")
+    git(repo, "commit", "-q", "-m", "governance", "--", "plans")
+
+
 @pytest.fixture
 def plan(tmp_path):
     path = tmp_path / "plan.md"
@@ -147,6 +156,14 @@ def _record(repo, stage=rr.STAGE_CLOSEOUT) -> rr._Record:
 
 def _save(repo, record, stage=rr.STAGE_CLOSEOUT) -> None:
     rr._Store((str(repo), "specs/roadmap.md", "P1", stage)).save(record)
+
+
+def _approved(repo):
+    return rr.approved_plan_sha256(repo, "specs/roadmap.md", "P1")
+
+
+def _crashing(*_args, **_kwargs):
+    raise RuntimeError("synthetic invoker fault")
 
 
 def _seat(record, vendor):
@@ -376,6 +393,16 @@ def test_a_seat_that_never_answered_does_not_block_an_unswitched_final(repo, pla
     assert seats.boards == [("grok",), ("gemini",), ALL_VENDORS]
 
 
+def test_a_passing_partial_vote_in_the_middle_round_opens_no_dissent(repo, plan):
+    _run(_stage(repo, plan, "VALUE = 1\n"), Seats({"grok": DISAGREE, "gemini": TIMEOUT}))
+    second = _stage(repo, plan, "VALUE = 2\n")
+    gate = _run(second, Seats({"grok": TIMEOUT}, {"gemini": PARTIAL}))
+    assert gate.reason == "governed_board_not_unanimous"
+    assert "1 seat(s) gave no usable verdict" in gate.findings[0].reason, "only grok was silent"
+    seats = Seats({}, {"gemini": PARTIAL})
+    assert _run(second, seats).promoted and seats.boards == [("grok",), ALL_VENDORS]
+
+
 def test_a_dissenter_that_then_times_out_is_not_overruled(repo, plan):
     _run(_stage(repo, plan, "VALUE = 1\n"), Seats({"grok": DISAGREE}))
     seats = Seats({"grok": TIMEOUT})
@@ -471,6 +498,57 @@ def test_a_fresh_partial_vote_keeps_tierless_policy(repo, plan):
     assert _run(_stage(repo, plan, "VALUE = 1\n"), Seats({"grok": PARTIAL})).promoted
 
 
+def test_a_passing_partial_vote_does_not_hold_the_unchanged_candidate(repo, plan):
+    request = _stage(repo, plan, "VALUE = 1\n")
+    lost = dict.fromkeys(("claude", "codex", "gemini"), TIMEOUT)
+    _run(request, Seats({"grok": PARTIAL, **lost}))
+    record = _record(repo)
+    assert not record.closed and _seat(record, "grok").dissent is None
+    seats = Seats({}, {"grok": PARTIAL})
+    assert _run(request, seats).promoted
+    assert seats.boards == [("claude", "codex", "gemini"), ALL_VENDORS], "grok is asked only on the full board"
+    assert _record(repo).closed
+
+
+def test_a_passing_partial_vote_is_not_asked_again_beside_a_dissent(repo, plan):
+    _run(_stage(repo, plan, "VALUE = 1\n"), Seats({"codex": DISAGREE, "grok": PARTIAL}))
+    seats = Seats({}, {"grok": PARTIAL})
+    assert _run(_stage(repo, plan, "VALUE = 2\n"), seats).promoted
+    assert seats.boards == [("codex",), ALL_VENDORS]
+    record = _record(repo)
+    assert record.closed and _seat(record, "grok").verdict == "PARTIALLY AGREE"
+
+
+def test_a_partial_vote_after_a_dissent_still_holds(repo, plan):
+    _run(_stage(repo, plan, "VALUE = 1\n"), Seats({"grok": DISAGREE}))
+    second = _stage(repo, plan, "VALUE = 2\n")
+    seats = Seats({"grok": PARTIAL})
+    assert _run(second, seats).reason == "governed_dissent_standing" and seats.boards == [("grok",)]
+    dissent = _seat(_record(repo), "grok").dissent
+    assert (dissent.verdict, dissent.candidate) == ("PARTIALLY AGREE", second.tree)
+    assert _run(second).reason == "governed_dissent_standing", "unchanged, it launches nothing"
+
+
+def test_a_partial_vote_under_the_tier_policy_stays_a_dissent(switched, plan):
+    request = _stage(switched, plan, "VALUE = 1\n")
+    assert not _run(request, Seats({"grok": PARTIAL})).promoted
+    assert _run(request).reason == "governed_dissent_standing"
+    seats = Seats({"grok": PARTIAL})
+    assert _run(_stage(switched, plan, "VALUE = 2\n"), seats).reason == "governed_dissent_standing"
+    assert seats.boards == [("grok",)]
+
+
+def test_a_partial_vote_from_before_the_tier_switch_is_judged_afresh(repo, plan):
+    request = _stage(repo, plan, "VALUE = 1\n")
+    lost = dict.fromkeys(("claude", "codex", "gemini"), TIMEOUT)
+    _run(request, Seats({"grok": PARTIAL, **lost}))
+    _switch(repo)
+    seats = Seats({"grok": PARTIAL})
+    gate = _run(_stage(repo, plan, "VALUE = 1\n"), seats)
+    assert (gate.reason, seats.boards) == ("governed_board_not_unanimous", [ALL_VENDORS])
+    assert _seat(_record(repo), "grok").dissent is not None
+
+
 def test_the_same_candidate_under_a_new_key_is_asked_with_the_earlier_findings(repo, plan):
     _run(_stage(repo, plan, "VALUE = 1\n"), Seats({"grok": DISAGREE}))
     moved = git(repo, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "moved")
@@ -493,6 +571,20 @@ def test_a_dissenter_missing_from_the_board_is_not_overruled(repo, plan):
     seats = Seats()
     assert _run(request, seats).promoted
     assert seats.boards == [("grok",), ALL_VENDORS], "the refused board changed no record"
+
+
+def test_the_missing_seat_hold_names_the_record_an_operator_may_delete(repo, plan):
+    _run(_stage(repo, plan, "VALUE = 1\n"), Seats({"grok": DISAGREE}))
+    request = _stage(repo, plan, "VALUE = 2\n")
+    left = ("claude", "codex", "gemini")
+    gate = _run(request, vendors=left)
+    (path,) = _records().glob("*.json")
+    text = " ".join(item.reason for item in gate.findings)
+    assert gate.reason == "governed_dissent_standing"
+    assert f"may delete {path};" in text and "A new run cannot clear this" in text
+    path.unlink()
+    seats = Seats()
+    assert _run(request, seats, vendors=left).promoted and seats.boards == [left]
 
 
 def test_an_author_cannot_resolve_its_own_earlier_dissent(repo, plan):
@@ -627,13 +719,29 @@ def test_a_record_inside_a_checkout_holds(repo, plan, monkeypatch):
     assert not (repo / "state").exists()
 
 
-def test_a_writable_record_parent_blocks_approval_reuse_and_review(repo, plan):
+@pytest.mark.parametrize("mode, private, usable", [
+    (0o775, True, True), (0o775, False, False), (0o777, True, False), (0o777, False, False),
+])
+def test_a_writable_record_parent_blocks_approval_reuse_and_review(
+    repo, plan, monkeypatch, mode, private, usable,
+):
+    """Only a directory that is group-writable by the operator's own private group is safe."""
     request = _plan_review(repo, plan)
     assert _run(request, Seats()).promoted
-    _records().parent.chmod(0o775)
-    with pytest.raises(rr.ReviewHold):
-        rr.approved_plan_sha256(repo, "specs/roadmap.md", "P1")
-    assert _run(request, compose=_never).reason == "governed_review_record_unavailable"
+    monkeypatch.setattr(seat_jail, "_operator_private_group", lambda _gid: private)
+    parent = _records().parent
+    parent.chmod(mode)
+    if usable:
+        assert _approved(repo) == rr.plan_sha256(plan)
+        assert _run(request, Seats()).promoted
+        return
+    with pytest.raises(rr.ReviewHold) as held:
+        _approved(repo)
+    gate = _run(request, compose=_never)
+    for result in (held.value.result, gate):
+        assert result.reason == "governed_review_record_unavailable"
+        text = result.findings[0].reason
+        assert str(_records()) in text and f"run: chmod go-w {shlex.quote(str(parent))};" in text
 
 
 def test_a_shared_record_directory_holds(repo, plan):
@@ -961,6 +1069,44 @@ def test_an_approval_outlives_a_key_change_as_a_digest_only(repo, plan):
     plan.write_text("# plan\n\n- revised\n")
     assert not _run(_plan_review(repo, plan), Seats({"grok": DISAGREE})).promoted
     assert rr.approved_plan_sha256(repo, "specs/roadmap.md", "P1") == approved
+
+
+@pytest.mark.parametrize("outcome", ["dissent", "crash"])
+def test_asking_again_about_an_approved_plan_withdraws_its_approval(repo, plan, outcome):
+    request, digest = _plan_review(repo, plan), rr.plan_sha256(plan)
+    assert _run(request, Seats()).promoted and _approved(repo) == digest
+    if outcome == "dissent":
+        assert not _run(request, Seats({"grok": DISAGREE})).promoted
+        assert _approved(repo) is None
+        assert _run(request).reason == "governed_dissent_standing"
+        assert _approved(repo) is None
+    else:
+        # The withdrawal is stored before the launch, so no vote is needed for it to hold.
+        with pytest.raises(RuntimeError, match="synthetic invoker fault"):
+            _run(request, _crashing)
+        assert set(_verdicts(_record(repo, rr.STAGE_PLAN)).values()) == {None}
+        assert _approved(repo) is None
+        assert _run(request, Seats()).promoted and _approved(repo) == digest
+
+
+def test_an_approval_from_before_the_tier_switch_does_not_count_after_it(repo, plan):
+    text, digest = plan.read_text(), rr.plan_sha256(plan)
+    assert _run(_plan_review(repo, plan), Seats()).promoted and _approved(repo) == digest
+    _switch(repo)
+    assert _approved(repo) is None
+    plan.write_text("# plan\n\n- another plan\n")
+    assert not _run(_plan_review(repo, plan), Seats({"grok": DISAGREE})).promoted
+    assert _record(repo, rr.STAGE_PLAN).key["switched"] is True
+    assert _approved(repo) is None, "the held review did not carry the old approval"
+    plan.write_text(text)
+    assert _run(_plan_review(repo, plan), Seats()).promoted
+    assert _approved(repo) == digest, "the tier policy's own approval counts"
+
+
+def test_an_approval_does_not_count_while_the_policy_state_is_unreadable(repo, plan):
+    assert _run(_plan_review(repo, plan), Seats()).promoted
+    _switch(repo, "not json")
+    assert _approved(repo) is None
 
 
 def test_every_plan_revision_a_seat_last_judged_is_kept_for_its_delta(repo, plan):

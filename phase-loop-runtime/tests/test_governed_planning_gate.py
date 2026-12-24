@@ -1,9 +1,8 @@
 """model-routing-v2 P3 — planning gate + escalation ladder.
 
-Tests the runner planning-gate helper + first-attempt guard (live wiring), and
-the next_escalation ladder the repair-pivot binding consults. The panel is
-injected (no live frontier calls); the gate's autonomous short-circuit is
-covered by governed_review's own tests.
+Tests the runner planning-gate helper (live wiring), and the next_escalation ladder
+the repair-pivot binding consults. The panel is injected (no live frontier calls); the
+gate's autonomous short-circuit is covered by governed_review's own tests.
 """
 import tempfile
 import types
@@ -121,20 +120,6 @@ class PlanStageFloorScopeProductionPathTest(unittest.TestCase):
             )
         invoked.assert_called_once()
         self.assertIsNone(result)
-
-
-class FirstAttemptGuardTest(unittest.TestCase):
-    def test_first_attempt_when_no_prior_dispatch(self):
-        with patch.object(runner, "read_events", return_value=[]):
-            self.assertFalse(runner._phase_already_dispatched(Path("/x"), "P1"))
-
-    def test_not_first_attempt_after_execute(self):
-        with patch.object(runner, "read_events", return_value=[{"phase": "P1", "action": "execute"}]):
-            self.assertTrue(runner._phase_already_dispatched(Path("/x"), "P1"))
-
-    def test_other_phase_dispatch_does_not_count(self):
-        with patch.object(runner, "read_events", return_value=[{"phase": "P2", "action": "repair"}]):
-            self.assertFalse(runner._phase_already_dispatched(Path("/x"), "P1"))
 
 
 class PhaseAuthorVendorsTest(unittest.TestCase):

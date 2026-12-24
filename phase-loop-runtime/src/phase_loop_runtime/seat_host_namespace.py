@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import secrets
+import shlex
 import stat
 import tempfile
 from typing import Literal
@@ -51,7 +52,8 @@ def operator_private_dir(kind: OperatorStateKind, *, base: Path | None = None) -
     root: only the two runtime-named components are checked, with the rule
     :func:`write_private_atomic` applies.
     ``governed_rounds`` takes ``base`` as the exact record directory below the user's state
-    home. It uses the same ancestor checks and owner-only mode as scratch.
+    home, owner-only like scratch. An ancestor may be group-writable when the operator owns
+    it and its group is the operator's user-private group, as for the seat pass store.
     """
 
     if kind not in _LEAFS:
@@ -67,7 +69,10 @@ def operator_private_dir(kind: OperatorStateKind, *, base: Path | None = None) -
         target, strict_from = start, len(start.parts) - 2
     else:
         target, strict_from = start.joinpath(*_LEAFS[kind]), len(start.parts) - 1
-    _ensure_private_path(target, strict_from, exact_mode=kind != "native_fill")
+    _ensure_private_path(
+        target, strict_from, exact_mode=kind != "native_fill",
+        allow_private_group=kind == "governed_rounds",
+    )
     return target
 
 
@@ -181,7 +186,9 @@ def _default_private_base() -> Path:
     return Path(tempfile.gettempdir()) / f"phase-loop-{_uid()}"
 
 
-def _ensure_private_path(target: Path, strict_from: int, *, exact_mode: bool) -> None:
+def _ensure_private_path(
+    target: Path, strict_from: int, *, exact_mode: bool, allow_private_group: bool = False,
+) -> None:
     parts = target.parts
     if not parts or parts[0] != "/" or any(part in {"", ".", ".."} for part in parts[1:]):
         _refuse("invalid private directory path")
@@ -215,9 +222,15 @@ def _ensure_private_path(target: Path, strict_from: int, *, exact_mode: bool) ->
                     _refuse("private directory owner or mode")
             elif exact_mode and info.st_mode & 0o022 and not (
                 info.st_uid == 0 and info.st_mode & stat.S_ISVTX
+            ) and not (
+                allow_private_group and not mode & 0o002 and info.st_uid == _euid()
+                and seat_jail._operator_private_group(info.st_gid)
             ):
                 os.close(child)
-                _refuse("writable private directory ancestor")
+                here = shlex.quote("/" + "/".join(parts[1:index + 1]))
+                _refuse("writable private directory ancestor" + (
+                    f"; run: chmod go-w {here}" if allow_private_group else ""
+                ))
             os.close(directory)
             directory = child
     except OSError as exc:

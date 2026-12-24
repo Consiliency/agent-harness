@@ -9,14 +9,15 @@ adds what one gate call cannot know:
 - **Tier.** Derived from the candidate's raw diff, enforced only where the repository's
   governance has switched to the tier policy.
 - **Per-seat history** (``docs/agent-phase-convergence.md`` section 8). A round after a hold
-  asks only the seats without a standing ``AGREE``, each over the delta from the candidate
-  it last reviewed. That middle round never approves; a fresh full board on the exact
-  candidate does. An open dissent outlives a failed run, a crash and a new review key: it
-  ends only when that seat agrees.
+  asks only the seats with an open dissent, each over the delta from the candidate it
+  dissented on, and the seats with no usable verdict. That middle round never approves; a
+  fresh full board on the exact candidate does. An open dissent outlives a failed run, a
+  crash and a new review key: it ends only when that seat agrees.
 - **A round cap** per run, phase and stage.
 
 The private record outside every checkout stores the last approved plan digest for later
-attempts. Missing records require fresh review. Only a full board can grant a new approval.
+attempts. Missing records require fresh review. Only a full board can grant a new approval,
+and asking about an approved candidate again withdraws its approval first.
 The round cap limits rounds within a run, not spending across runs.
 """
 from __future__ import annotations
@@ -547,12 +548,17 @@ class _Seat:
         """Forget the latest vote. An open dissent stays."""
         self.verdict, self.blocking, self.text, self.candidate = None, False, "", None
 
-    def settle(self) -> None:
-        """Let a usable latest vote open, replace or resolve this seat's dissent."""
-        if self.verdict is not None:
-            self.dissent = (
-                None if self.agrees else _Dissent(self.verdict, self.text, self.candidate)
-            )
+    def settle(self, *, unanimous: bool) -> None:
+        """Let a usable latest vote open, replace or resolve this seat's dissent. Without the
+        tier policy a non-blocking ``PARTIALLY AGREE`` passes a board, so it opens none. It
+        never resolves one that is already open."""
+        if self.verdict is None:
+            return
+        if self.agrees:
+            self.dissent = None
+        elif (unanimous or self.blocking or self.verdict != "PARTIALLY AGREE"
+                or self.dissent is not None):
+            self.dissent = _Dissent(self.verdict, self.text, self.candidate)
 
 
 @dataclass
@@ -607,7 +613,7 @@ class _Record:
                 )):
             raise ValueError("types")
         for seat in seats:
-            seat.settle()
+            seat.settle(unanimous=record.key.get("switched") is not False)
         return record
 
 
@@ -648,7 +654,11 @@ class _Store:
                 self.directory / f"{self.name}.lock",
                 os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
             )
-        except (OSError, ValueError, seat_jail.SeatSandboxRefused) as exc:
+        except seat_jail.SeatSandboxRefused as exc:
+            raise _record_unavailable(
+                f"the review record directory {self.directory} cannot be used: {exc}"
+            ) from exc
+        except (OSError, ValueError) as exc:
             raise _record_unavailable("the review record cannot be opened", exc) from exc
         try:
             try:
@@ -687,6 +697,18 @@ class _Store:
             raise _record_unavailable("the review record cannot be written", exc) from exc
 
 
+def _approval_still_applies(record: _Record, repo: Path) -> bool:
+    """An approval given before the repository switched to the tier policy ends with the switch."""
+    from .panel_invoker import PresidentPolicyError, _govlean_authority_switched
+
+    if record.key.get("switched") is True:
+        return True
+    try:
+        return not _govlean_authority_switched(repo)
+    except PresidentPolicyError:
+        return False
+
+
 def approved_plan_sha256(repo: Path, roadmap: object, phase: str) -> str | None:
     """Digest of the plan this phase's last planning approval covered, ``None`` without one.
     Raises ``ReviewHold`` when a record exists but cannot be read."""
@@ -697,7 +719,9 @@ def approved_plan_sha256(repo: Path, roadmap: object, phase: str) -> str | None:
     store = _Store((str(root), str(roadmap), str(phase), STAGE_PLAN))
     with store.locked():
         record = store.load()
-    return record.approved if record is not None else None
+    if record is None or not _approval_still_applies(record, root):
+        return None
+    return record.approved
 
 
 # --------------------------------------------------------------------------- #
@@ -705,7 +729,9 @@ def approved_plan_sha256(repo: Path, roadmap: object, phase: str) -> str | None:
 # --------------------------------------------------------------------------- #
 
 
-def _record_outcome(seat: _Seat, leg: object, *, candidate: str, round_number: int) -> None:
+def _record_outcome(
+    seat: _Seat, leg: object, *, candidate: str, round_number: int, unanimous: bool,
+) -> None:
     """Store one seat's own outcome. Anything but a usable, counted verdict clears it, so an
     earlier ``AGREE`` never stands in for a failed or dissenting seat. An earlier dissent
     stays open until the seat agrees."""
@@ -729,7 +755,7 @@ def _record_outcome(seat: _Seat, leg: object, *, candidate: str, round_number: i
     seat.blocking = blocking or any(item.severity == "block" for item in findings)
     seat.text = leg.text
     seat.candidate = candidate
-    seat.settle()
+    seat.settle(unanimous=unanimous)
 
 
 def _carry_dissent(previous: _Record, seats: Sequence[_Seat]) -> list[_Seat]:
@@ -936,7 +962,9 @@ def _run_bound_round(
             "tier": material.tier, "switched": switched,
             "policy_version": REVIEW_POLICY_VERSION, "plan": material.plan_digest,
         }
-        approved = previous.approved if previous is not None else None
+        approved = previous.approved if previous is not None and (
+            previous.key.get("switched") is True or not switched
+        ) else None
         same_key = (previous is not None and not previous.closed and previous.key == key
                     and len(previous.seats) == len(board.seats))
         voted = same_key and any(seat.verdict is not None for seat in previous.seats)
@@ -948,7 +976,7 @@ def _run_bound_round(
             # covers the other seats.
             ask_again = [
                 i for i, seat in enumerate(record.seats)
-                if (not seat.agrees if voted else seat.dissent is not None)
+                if seat.dissent is not None or (voted and seat.verdict is None)
             ]
         else:
             # Nothing to compare under this key: the full board reviews the exact candidate.
@@ -961,10 +989,16 @@ def _run_bound_round(
                 record.revisions = dict(previous.revisions)
                 if absent := _carry_dissent(previous, record.seats):
                     return _dissent_hold(
-                        absent, "with unresolved findings have no independent seat on this board",
+                        absent,
+                        "with unresolved findings have no independent seat on this board. A new run "
+                        "cannot clear this. An operator who has checked that the findings are "
+                        f"resolved may delete {store.directory / store.name}; the next run then "
+                        "asks a full board",
                     )
         _reserve_round(material.scope)
         record.round += 1
+        if record.approved == material.candidate:
+            record.approved = None  # asked again: only this round's full board can approve it
 
         def launch(
             text: str, positions: Sequence[int], *, middle: bool,
@@ -993,7 +1027,7 @@ def _run_bound_round(
                 for position, leg in zip(positions, panel.legs):
                     _record_outcome(
                         record.seats[position], leg, candidate=material.candidate,
-                        round_number=record.round,
+                        round_number=record.round, unanimous=switched,
                     )
             if not middle:
                 ruling = getattr(panel, "president", None)
@@ -1040,11 +1074,14 @@ def _run_bound_round(
             for positions, text in requests:
                 gate, _panel = launch(text, positions, middle=True)
                 middle_findings += gate.findings
-            dissenting = [record.seats[i] for i in ask_again if record.seats[i].dissents]
+            dissenting = [
+                record.seats[i] for i in ask_again
+                if record.seats[i].dissents and record.seats[i].dissent is not None
+            ]
             if dissenting:
                 held = _dissent_hold(dissenting, "still dissent after the middle round")
                 return replace(held, findings=(*held.findings, *middle_findings))
-            unanswered = [i for i in ask_again if not record.seats[i].agrees]
+            unanswered = [i for i in ask_again if record.seats[i].verdict is None]
             if unanswered and (
                 switched or any(record.seats[i].dissent is not None for i in unanswered)
             ):

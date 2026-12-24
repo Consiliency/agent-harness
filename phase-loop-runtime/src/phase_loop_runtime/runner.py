@@ -15815,99 +15815,15 @@ class _null_context:
 _DISPATCH_ACTIONS = frozenset({"execute", "repair"})
 # Work units that carry out the plan, whatever action their caller names.
 _PLAN_EXECUTING_UNITS = frozenset({"lane_execute", "phase_reducer", "repair"})
-# Journal states of a lane that was handed to its launcher. "prepared" and
-# "cancelled_before_launch" lanes never were.
-_LAUNCHED_LANE_STATUSES = frozenset({"running", "transport_intent", "complete", "blocked"})
-
-
-def _work_unit_launched(unit: object) -> bool:
-    """A recorded work unit that was not a preview. Legacy events list bare lane ids."""
-    if not isinstance(unit, Mapping):
-        return bool(unit)
-    policy = unit.get("policy")
-    previewed = isinstance(policy, Mapping) and policy.get("dry_run")
-    return bool(unit) and unit.get("status") != "preview" and not previewed
-
-
-def _lane_launched(record: object) -> bool:
-    """A settled lane journal record whose worker was launched. A placed lane also carries
-    its placement outcome: one refused before its worker started launched nothing."""
-    if not isinstance(record, Mapping) or record.get("status") not in _LAUNCHED_LANE_STATUSES:
-        return False
-    # Older journals predate the per-lane handoff flag.
-    if record.get("launch_attempted") is False:
-        return False
-    placement = record.get("placement")
-    return not (isinstance(placement, Mapping) and (
-        placement.get("status") in {"refused", "dry_run"}
-        or placement.get("reason") in {"dry_run", "failed_to_start"}
-    ))
-
-
-def _is_execution_dispatch(event: Mapping[str, Any]) -> bool:
-    """True when ``event`` records an execute or repair that really launched.
-
-    A live launch event carries the run's own verb at the top level (``action="run"``); the
-    launched verb is ``metadata.launch_request.action`` or
-    ``metadata.dispatch_decision.action``. A held plan, a blocked preflight and a dry run can
-    all carry a top-level ``execute`` without launching anything, so the top level counts only
-    for a legacy event with no metadata.
-
-    A concurrent lane wave writes one event per lane (``lane_id`` and ``attempt``) before its
-    last stop check. That is an intent: the wave may still be cancelled. The wave's settled
-    event carries the lane journal, whose per-lane states say what launched. A crash between
-    the two leaves only intents, which do not count, so the next run reviews again.
-    """
-    metadata = event.get("metadata")
-    if not isinstance(metadata, Mapping) or not metadata:
-        return str(event.get("action", "")) in _DISPATCH_ACTIONS
-
-    def mapping(value: object) -> Mapping[str, Any]:
-        return value if isinstance(value, Mapping) else {}
-
-    launch = mapping(metadata.get("launch"))
-    if launch:
-        if launch.get("dry_run") or launch.get("available") is False or metadata.get("dry_run_only"):
-            return False
-        verbs = {
-            str(mapping(metadata.get(name)).get("action", ""))
-            for name in ("launch_request", "dispatch_decision")
-        } - {""}
-        return bool((verbs or {str(event.get("action", ""))}) & _DISPATCH_ACTIONS)
-    if metadata.get("work_unit_mode") and (unit := mapping(metadata.get("latest_work_unit"))):
-        return _work_unit_launched(unit)
-    scheduler = mapping(metadata.get("lane_scheduler"))
-    if scheduler.get("dry_run"):
-        return False
-    units = scheduler.get("launched_work_units")
-    return (
-        any(_work_unit_launched(unit) for unit in (units if isinstance(units, (list, tuple)) else ()))
-        or any(_lane_launched(record) for record in mapping(scheduler.get("lanes")).values())
-    )
-
-
-def _phase_already_dispatched(repo, alias) -> bool:
-    """True if this phase has a prior execute/repair dispatch event — i.e. this is
-    a repair re-plan, not a first-attempt plan. The governed planning gate (P3)
-    reviews first-attempt plans only, to avoid re-reviewing on repair cycles."""
-    target = str(alias).upper()
-    return any(
-        isinstance(event, dict)
-        and str(event.get("phase", "")).upper() == target
-        and _is_execution_dispatch(event)
-        for event in reversed(read_events(repo))
-    )
 
 
 def _planning_review_needed(repo, roadmap, alias, plan) -> tuple[bool, str | None]:
     """Whether this execution needs the planning gate, and the plan digest it is about.
 
-    Only a matching approval can skip review on a later attempt. A dispatch alone
-    cannot establish which plan was approved.
+    Only a recorded approval of the exact plan skips the review. Earlier dispatches do not
+    matter: they cannot establish which plan was approved.
     """
     digest = plan_sha256(plan)
-    if not _phase_already_dispatched(repo, alias):
-        return True, digest
     try:
         approved = _read_approved_plan(repo, roadmap, alias)
     except ReviewHold:
@@ -16025,8 +15941,8 @@ def _phase_author_vendors(repo, alias) -> AuthorVendors:
 def _governed_planning_gate(
     repo, roadmap, alias, plan, snapshot, selection, action, expected_plan_sha256: str | None = None,
 ):
-    """Governed plan-stage gate (model-routing-v2 P3). Reviews the plan doc before
-    the first execute dispatch in governed mode, through the authorized board. Returns
+    """Governed plan-stage gate (model-routing-v2 P3). Reviews the plan doc before an
+    execute or repair dispatch that needs it, through the authorized board. Returns
     ``None`` to proceed to execute, or ``(status, LoopEvent)`` with a non-human
     ``review_gate_block`` when the plan is held. A plan that is missing, unreadable, empty or
     different from ``expected_plan_sha256`` is held, never waved through."""

@@ -63,15 +63,28 @@ def isolation_mint(_board, _artifact, *, mode, canonical_repo_authority, **_kwar
     )
 
 
-def approve_fixture_plan(repo, roadmap, plan, monkeypatch):
-    """Record an approval for the RUNNER phase through the real round with synthetic seats."""
+def dissenting_invoke(board, _artifact, **_kwargs) -> PanelResult:
+    """The first seat dissents and the others agree."""
+    return PanelResult(legs=tuple(
+        leg(seat, AGREE if number else "The bound is off by one.\n\nDISAGREE")
+        for number, seat in enumerate(board.seats)
+    ))
+
+
+def review_fixture_plan(repo, roadmap, plan, monkeypatch, *, invoke=agreeing_invoke):
+    """Review the RUNNER phase's plan through the real round with synthetic seats."""
     ignore_runtime_state(repo)
     monkeypatch.setattr(backing, "prepare_review_isolation_authorization", isolation_mint)
-    gate = review_rounds.run_review_round(
+    return review_rounds.run_review_round(
         review_rounds.PlanReview(repo=repo, roadmap=roadmap, phase="RUNNER", plan=plan),
         artifact=plan.read_bytes().decode(), author_vendors=frozenset({"manual"}),
-        run_mode="governed", compose=lambda: board_of(*ALL_VENDORS), invoke=agreeing_invoke,
+        run_mode="governed", compose=lambda: board_of(*ALL_VENDORS), invoke=invoke,
     )
+
+
+def approve_fixture_plan(repo, roadmap, plan, monkeypatch):
+    """Record an approval for the RUNNER phase."""
+    gate = review_fixture_plan(repo, roadmap, plan, monkeypatch)
     assert gate.promoted, gate
 
 

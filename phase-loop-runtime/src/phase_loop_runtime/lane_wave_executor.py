@@ -1000,7 +1000,6 @@ def execute_lane_waves(
                         ))
                     journal["lanes"][lane.lane_id] = {
                         "status": "prepared", "base": base, "generation": handle.generation,
-                        "launch_attempted": False,
                         "worktree": str(handle.worktree_path), "branch": handle.temp_branch,
                         "work_unit_kind": lane_assignment.work_unit_kind,
                         "route": (
@@ -1040,8 +1039,6 @@ def execute_lane_waves(
             launched = started = True
             workers = {}
             if placed_items:
-                for lane, *_ in placed_items:
-                    journal["lanes"][lane.lane_id]["launch_attempted"] = True
                 placed_workers, placed_outcomes, return_errors, lane_verifications = _run_placed_lane_workers(
                     repo,
                     roadmap,
@@ -1108,10 +1105,6 @@ def execute_lane_waves(
                     _write_journal(journal_path, journal)
                     return LaneExecutionResult("blocked", refused_reason, journal)
             if jobs:
-                for lane in lanes:
-                    record = journal["lanes"][lane.lane_id]
-                    if record["route"] == "interim_local":
-                        record["launch_attempted"] = True
                 pool_results = {worker.phase: worker for worker in pool(repo, roadmap, jobs, max_workers=max_workers)}
                 for job in jobs:
                     # Map back to lane_id via prefix/suffix match.

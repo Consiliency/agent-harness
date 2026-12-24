@@ -6,6 +6,7 @@ the provider entry points are replaced, so no reviewer or executor starts.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import threading
 from dataclasses import replace
@@ -17,8 +18,10 @@ import pytest
 from governed_round_fixtures import (
     ALL_VENDORS,
     approve_fixture_plan,
+    dissenting_invoke,
     git,
     ignore_runtime_state,
+    review_fixture_plan,
     synthetic_round_patches,
 )
 
@@ -131,7 +134,6 @@ def test_a_held_plan_never_launches(phase, monkeypatch, route):
     (event,) = _planning_holds(phase)
     assert event["metadata"]["governed_planning"]["reason"] == "governed_tier_lineup_unavailable"
     assert event["blocker"]["human_required"] is False
-    assert not runner._phase_already_dispatched(phase.repo, "RUNNER"), "a held plan never executed"
 
 
 def test_autonomous_mode_reviews_nothing(phase, monkeypatch):
@@ -141,22 +143,12 @@ def test_autonomous_mode_reviews_nothing(phase, monkeypatch):
     assert phase.launched == ["codex"]
 
 
-def test_a_governed_dry_run_reviews_nothing_and_is_no_dispatch(phase, monkeypatch):
+def test_a_governed_dry_run_reviews_nothing(phase, monkeypatch):
     _use(monkeypatch, _never)
     _loop(phase, dry_run=True)
-    assert not runner._phase_already_dispatched(phase.repo, "RUNNER")
     rounds = _use(monkeypatch, Rounds())
     _loop(phase)
     assert len(rounds.requests) == 1, "the first real execution is still reviewed"
-
-
-def test_a_real_launch_is_a_dispatch(phase, monkeypatch):
-    _use(monkeypatch, Rounds())
-    _loop(phase)
-    assert phase.launched == ["codex"]
-    launches = [e for e in read_events(phase.repo) if (e.get("metadata") or {}).get("launch")]
-    assert launches and {e["action"] for e in launches} == {"run"}, "the verb is not at the top level"
-    assert runner._phase_already_dispatched(phase.repo, "RUNNER")
 
 
 def test_a_work_unit_is_reviewed_before_it_launches(phase, monkeypatch):
@@ -181,6 +173,20 @@ def test_a_governed_repair_checks_the_plan_before_launch(phase, monkeypatch):
     assert _planning_holds(phase)[-1]["metadata"]["governed_planning"]["reason"] == "governed_dissent_standing"
 
 
+def test_a_dissent_on_an_approved_plan_holds_a_governed_resume(phase, monkeypatch):
+    from phase_loop_runtime.models import WorkUnitIdentity
+
+    repo, roadmap, plan = phase.repo, phase.roadmap, phase.plan
+    identity = WorkUnitIdentity(phase="RUNNER", kind="lane_execute", lane_id="SL-0", attempt=1)
+    first = runner.launch_work_unit_attempt(repo, roadmap, plan, identity, policy={"executor": "codex"}, artifacts={})
+    runner.write_work_unit_state(repo, replace(first, status="blocked"), roadmap=roadmap, plan=plan,
+                                 stamp_provenance=False)
+    _dissent_on_the_approved_plan(phase, monkeypatch)
+    with pytest.raises(rr.ReviewHold) as refused:
+        runner.resume_work_units(repo, roadmap, plan, "RUNNER", run_mode="governed")
+    assert refused.value.result.reason == "governed_review_record_unavailable"
+
+
 @pytest.mark.parametrize("kind", ["lane_execute", "repair"])
 def test_governed_resume_needs_approval_before_superseding(phase, monkeypatch, kind):
     from phase_loop_runtime.models import WorkUnitIdentity
@@ -201,74 +207,8 @@ def test_governed_resume_needs_approval_before_superseding(phase, monkeypatch, k
     assert retry.identity.attempt == 2
 
 
-def _settled(placement=None, **lanes):
-    """The metadata of a concurrent wave's settled event: its lane journal."""
-    placed = {"placement": placement} if placement is not None else {}
-    return {"lane_scheduler": {
-        "reason": "synthetic", "attempt": "a", "plan_identity": "p", "head": "h",
-        "lanes": {lane_id: {"status": status, **placed} for lane_id, status in lanes.items()},
-    }}
-
-
-@pytest.mark.parametrize("event, dispatched", [
-    # Live events: the run's verb is at the top level, the launched verb in the metadata.
-    ({"action": "run", "metadata": {"launch": {"returncode": 0},
-                                    "launch_request": {"action": "execute"}}}, True),
-    ({"action": "run", "metadata": {"launch": {"returncode": 0},
-                                    "dispatch_decision": {"action": "repair"}}}, True),
-    ({"action": "run", "metadata": {"launch": {"returncode": 0},
-                                    "launch_request": {"action": "plan"}}}, False),
-    ({"action": "execute", "metadata": {"launch": {"returncode": 0},
-                                        "launch_request": {"action": "plan"}}}, False),
-    ({"action": "run", "metadata": {"launch": {"dry_run": True},
-                                    "launch_request": {"action": "execute"}}}, False),
-    ({"action": "run", "metadata": {"launch": {"available": False},
-                                    "launch_request": {"action": "execute"}}}, False),
-    ({"action": "run", "metadata": {"launch": {"returncode": 0}, "dry_run_only": True,
-                                    "launch_request": {"action": "execute"}}}, False),
-    ({"action": "execute", "metadata": {"governed_planning": {"reason": "held"}}}, False),
-    ({"action": "execute", "metadata": {"dispatch_decision": {"action": "execute"}}}, False),
-    ({"action": "run", "metadata": {"work_unit_mode": True,
-                                    "latest_work_unit": {"status": "running"}}}, True),
-    ({"action": "run", "metadata": {"lane_scheduler": {"launched_work_units": ["SL-0"]}}}, True),
-    ({"action": "run", "metadata": {"lane_scheduler": {"launched_work_units": ["SL-0"],
-                                                       "dry_run": True}}}, False),
-    # A work unit records its own dry run in its policy.
-    ({"action": "run", "metadata": {"work_unit_mode": True, "latest_work_unit": {
-        "status": "running", "policy": {"source": "work_unit_mode", "dry_run": True}}}}, False),
-    ({"action": "run", "metadata": {"work_unit_mode": True, "latest_work_unit": {
-        "status": "running", "policy": {"source": "work_unit_mode", "dry_run": False}}}}, True),
-    ({"action": "run", "metadata": {"lane_scheduler": {"launched_work_units": [
-        {"identity": {"lane_id": "SL-0"}, "status": "preview"}]}}}, False),
-    ({"action": "run", "metadata": {"lane_scheduler": {"launched_work_units": [
-        {"status": "running", "policy": {"dry_run": False}}]}}}, True),
-    # A concurrent lane's own event is written before the wave's last stop check.
-    ({"action": "run", "metadata": {"lane_scheduler": {
-        "lane_id": "SL-0", "attempt": "a", "plan_identity": "p", "max_workers": 2}}}, False),
-    ({"action": "run", "metadata": {"lane_scheduler": {"reason": "capacity", "lane_id": None}}}, False),
-    # The wave's settled event says what became of each lane.
-    ({"action": "run", "metadata": _settled(SL0="cancelled_before_launch", SL1="cancelled_before_launch")}, False),
-    ({"action": "run", "metadata": _settled(SL0="prepared")}, False),
-    ({"action": "run", "metadata": _settled(SL0="complete", SL1="cancelled_before_launch")}, True),
-    ({"action": "run", "metadata": _settled(SL0="running")}, True),
-    ({"action": "run", "metadata": _settled(SL0="transport_intent")}, True),
-    ({"action": "run", "metadata": _settled(SL0="blocked")}, True),
-    ({"action": "run", "metadata": _settled({"status": "refused"}, SL0="blocked")}, False),
-    ({"action": "run", "metadata": _settled({"status": "failed", "reason": "failed_to_start"}, SL0="blocked")}, False),
-    ({"action": "run", "metadata": _settled({"status": "failed", "reason": "timed_out"}, SL0="blocked")}, True),
-    ({"action": "run", "metadata": _settled({"status": "uncertain"}, SL0="running")}, True),
-    # Legacy events carry no metadata.
-    ({"action": "execute"}, True),
-    ({"action": "repair", "metadata": {}}, True),
-    ({"action": "run"}, False),
-    ({"action": "plan", "metadata": None}, False),
-])
-def test_execution_dispatches_are_recognised_from_real_and_legacy_events(event, dispatched):
-    assert runner._is_execution_dispatch(event) is dispatched
-
-
 @pytest.mark.parametrize("dry_run", [True, False])
-def test_only_a_real_work_unit_run_is_a_dispatch(phase, monkeypatch, dry_run):
+def test_only_a_real_work_unit_run_is_reviewed(phase, monkeypatch, dry_run):
     from phase_loop_runtime.models import WorkUnitIdentity
 
     identity = WorkUnitIdentity(phase="RUNNER", kind="lane_execute", lane_id="SL-0", attempt=1)
@@ -280,7 +220,6 @@ def test_only_a_real_work_unit_run_is_a_dispatch(phase, monkeypatch, dry_run):
                if (e.get("metadata") or {}).get("latest_work_unit")]
     assert (unit["status"], unit["policy"]["dry_run"]) == ("running", dry_run)
     assert len(rounds.requests) == (0 if dry_run else 1)
-    assert runner._phase_already_dispatched(phase.repo, "RUNNER") is not dry_run
 
 
 def _lane_wave(tmp_path, monkeypatch, body, *, placement):
@@ -331,68 +270,6 @@ def test_a_plan_changed_during_wave_preparation_holds_without_serial_fallback(tm
     assert [hold["reason"] for hold in holds] == ["governed_plan_changed"]
 
 
-@pytest.mark.parametrize("failure", ["journal", "event"])
-def test_a_lane_wave_that_fails_to_record_intent_is_no_dispatch(tmp_path, monkeypatch, failure):
-    from phase_loop_runtime import lane_wave_executor
-    from test_phase_loop_wave_runner import _concurrent_wave_body
-
-    run = _lane_wave(tmp_path, monkeypatch, _concurrent_wave_body(), placement="disabled")
-    write = lane_wave_executor._write_journal
-
-    def fail_at_intent(path, journal):
-        if any(lane["status"] == "running" for lane in journal["lanes"].values()):
-            raise OSError("synthetic journal failure")
-        return write(path, journal)
-
-    def fail_at_event(repo, event):
-        if "lane_id" in (event.metadata or {}).get("lane_scheduler", {}):
-            raise OSError("synthetic event failure")
-        return append_event(repo, event)
-
-    if failure == "journal":
-        monkeypatch.setattr(lane_wave_executor, "_write_journal", fail_at_intent)
-    else:
-        monkeypatch.setattr(runner, "append_event", fail_at_event)
-    repo, events = run()
-    settled = events[-1]
-    assert settled["reason"] == "lane_recovery_required"
-    assert {lane["status"] for lane in settled["lanes"].values()} == {"running"}
-    assert all(lane["launch_attempted"] is False for lane in settled["lanes"].values())
-    assert not runner._phase_already_dispatched(repo, "RUNNER")
-
-
-def test_a_lane_wave_cancelled_after_its_lane_events_is_no_dispatch(tmp_path, monkeypatch):
-    from phase_loop_runtime import lane_wave_executor
-    from test_phase_loop_wave_runner import _concurrent_wave_body
-
-    run = _lane_wave(tmp_path, monkeypatch, _concurrent_wave_body(), placement="disabled")
-    checks = iter([False, True])  # clear before the lane events, stopped after them
-    monkeypatch.setattr(lane_wave_executor, "stop_requested", lambda _repo: next(checks))
-    repo, events = run()
-    assert [event["lane_id"] for event in events if "lane_id" in event] == ["SL-0", "SL-1"]
-    settled = events[-1]
-    assert settled["reason"] == "operator_halt"
-    assert {lane["status"] for lane in settled["lanes"].values()} == {"cancelled_before_launch"}
-    assert not runner._phase_already_dispatched(repo, "RUNNER")
-
-
-@pytest.mark.parametrize("status, dispatched", [("refused", False), ("uncertain", True)])
-def test_a_placed_lane_is_a_dispatch_once_its_worker_may_have_started(
-    tmp_path, monkeypatch, status, dispatched,
-):
-    from phase_loop_runtime import lane_launch
-    from test_lane_wave_placement import _single_writer_body
-
-    run = _lane_wave(tmp_path, monkeypatch, _single_writer_body(), placement="enabled")
-    monkeypatch.setattr(lane_launch, "place_lane", lambda _unit, executor, **_k: lane_launch.LaneLaunchOutcome(
-        status=status, route="laneexec", code="synthetic", reason="synthetic", executor=executor,
-        released=status == "refused"))
-    repo, events = run()
-    assert [event["lane_id"] for event in events if "lane_id" in event] == ["SL-0"]
-    assert events[-1]["lanes"]["SL-0"]["placement"]["status"] == status
-    assert runner._phase_already_dispatched(repo, "RUNNER") is dispatched
-
-
 # --- which plan is executed -----------------------------------------------------------------------
 
 
@@ -401,8 +278,7 @@ def _dispatched(phase):
 
 
 @pytest.mark.parametrize("approved, needed", [("same", False), ("other", True), (None, True)])
-def test_a_later_attempt_needs_a_matching_approval(phase, monkeypatch, approved, needed):
-    _dispatched(phase)
+def test_an_execution_needs_a_matching_approval(phase, monkeypatch, approved, needed):
     digest = _digest(phase.plan)
     recorded = {"same": digest, "other": "0" * 64, None: None}[approved]
     monkeypatch.setattr(runner, "approved_plan_sha256", lambda *_a: recorded)
@@ -410,8 +286,7 @@ def test_a_later_attempt_needs_a_matching_approval(phase, monkeypatch, approved,
     assert found == (needed, digest)
 
 
-def test_a_dispatch_without_a_plan_or_approval_cannot_skip_review(phase, monkeypatch):
-    _dispatched(phase)
+def test_a_missing_plan_and_approval_cannot_skip_review(phase, monkeypatch):
     monkeypatch.setattr(runner, "approved_plan_sha256", lambda *_a: None)
     assert runner._planning_review_needed(phase.repo, phase.roadmap, "RUNNER", None) == (True, None)
 
@@ -420,10 +295,65 @@ def test_an_unreadable_approval_record_is_reviewed_again(phase, monkeypatch):
     def unreadable(*_args):
         raise rr.ReviewHold(gr.governed_hold("governed_review_record_unavailable", "corrupt"))
 
-    _dispatched(phase)
     monkeypatch.setattr(runner, "approved_plan_sha256", unreadable)
     assert runner._planning_review_needed(phase.repo, phase.roadmap, "RUNNER", phase.plan) == (
         True, _digest(phase.plan))
+
+
+@pytest.mark.parametrize("route", ["first execution", "current plan", "explicit execute"])
+def test_an_approved_plan_that_was_never_launched_launches_without_another_review(phase, monkeypatch, route):
+    """A run can stop between the approval and the launch, for example on an expired login."""
+    approve_fixture_plan(phase.repo, phase.roadmap, phase.plan, monkeypatch)
+    _use(monkeypatch, _never)
+    options = {}
+    if route == "current plan":
+        _event(phase, "planned")
+    elif route == "explicit execute":
+        options["product_action_override"] = "execute"
+    _loop(phase, **options)
+    assert phase.launched == ["codex"] and _planning_holds(phase) == []
+
+
+def test_a_plan_edited_after_its_approval_is_reviewed_again(phase, monkeypatch):
+    approve_fixture_plan(phase.repo, phase.roadmap, phase.plan, monkeypatch)
+    phase.plan.write_text(phase.plan.read_text() + "\nunreviewed step\n")
+    rounds = _use(monkeypatch, Rounds("governed_dissent_standing"))
+    _loop(phase)
+    assert [request.expected_sha256 for request in rounds.requests] == [_digest(phase.plan)]
+    assert phase.launched == []
+
+
+def _dissent_on_the_approved_plan(phase, monkeypatch):
+    approve_fixture_plan(phase.repo, phase.roadmap, phase.plan, monkeypatch)
+    gate = review_fixture_plan(phase.repo, phase.roadmap, phase.plan, monkeypatch, invoke=dissenting_invoke)
+    assert not gate.promoted
+
+
+@pytest.mark.parametrize("route", ["execute", "repair", "work unit"])
+def test_a_dissent_on_an_approved_plan_holds_the_run_loop(phase, monkeypatch, route):
+    _dissent_on_the_approved_plan(phase, monkeypatch)
+    # The real round, under the same review conditions. A standing dissent asks no seat.
+    for patch_args in synthetic_round_patches(invoke=_never):
+        monkeypatch.setattr(*patch_args)
+    monkeypatch.setattr(runner, "_phase_author_vendors", lambda *_a: frozenset({"manual"}))
+    monkeypatch.setattr(runner, "launch_work_unit_attempt", _never)
+    options = {"product_action_override": "execute"}
+    if route == "repair":
+        monkeypatch.setattr(runner, "_recover_verified_dirty_closeout", lambda *_a, **_k: None)
+        monkeypatch.setattr(runner, "repair_precondition_for_snapshot", lambda *_a: {"status": "retry"})
+        monkeypatch.setattr(runner, "_build_repair_context", lambda *_a: ({"reason": "retry"}, []))
+        options = {"product_action_override": "repair"}
+    elif route == "work unit":
+        from phase_loop_runtime.models import WorkUnitIdentity
+
+        identity = WorkUnitIdentity(phase="RUNNER", kind="lane_execute", lane_id="SL-0", attempt=1)
+        monkeypatch.setattr(runner, "select_next_work_unit",
+                            lambda *_a, **_k: SimpleNamespace(identity=identity, policy={}))
+        options = {"work_unit_mode": True}
+    snapshot, _results = _loop(phase, **options)
+    assert phase.launched == [] and snapshot.phases["RUNNER"] == "blocked"
+    (event,) = _planning_holds(phase)
+    assert event["metadata"]["governed_planning"]["reason"] == "governed_dissent_standing"
 
 
 def test_a_plan_swapped_after_its_approval_is_not_executed(phase, monkeypatch):
@@ -483,7 +413,6 @@ def test_a_host_that_changes_only_the_plan_path_never_launches(phase, monkeypatc
     assert event["metadata"]["governed_planning"]["reason"] == "governed_plan_changed"
     # A host with a preflight is reviewed before it prepares; otherwise no review is spent.
     assert len(rounds.requests) == int(preflight)
-    assert not runner._phase_already_dispatched(phase.repo, "RUNNER")
 
 
 @pytest.mark.parametrize("field", ["repo", "action"])
@@ -596,6 +525,23 @@ def test_a_governed_direct_launch_of_the_approved_plan_runs_without_a_review(pha
     approve_fixture_plan(phase.repo, phase.roadmap, phase.plan, monkeypatch)
     out = direct(route)
     assert phase.launched == ["codex"] and "governed_planning" not in out
+
+
+@ROUTES
+def test_a_dissent_on_an_approved_plan_holds_every_direct_launch(phase, direct, monkeypatch, route):
+    _dissent_on_the_approved_plan(phase, monkeypatch)
+    _assert_held(phase, route, direct(route), "governed_review_record_unavailable")
+
+
+@ROUTES
+def test_an_approval_from_before_the_tier_switch_launches_nothing(phase, direct, monkeypatch, route):
+    approve_fixture_plan(phase.repo, phase.roadmap, phase.plan, monkeypatch)
+    manifest = phase.repo / "plans/manifest.json"
+    manifest.write_text(json.dumps({"plans": [
+        {"slug": "v10-GOVLEAN", "lifecycle": [{"transition": "authority_switch"}]}]}))
+    git(phase.repo, "add", "plans/manifest.json")
+    git(phase.repo, "commit", "-q", "-m", "switch", "--", "plans/manifest.json")
+    _assert_held(phase, route, direct(route), "governed_review_record_unavailable")
 
 
 @ROUTES

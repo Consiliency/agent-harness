@@ -357,6 +357,41 @@ def test_closeout_refuses_when_index_drifts_during_review(tmp_path, monkeypatch)
     assert event.metadata["closeout"]["commit_failure"]["stage"] == "index_drift_after_review"
 
 
+def test_closeout_refuses_when_the_base_moves_during_review(tmp_path, monkeypatch):
+    # The same tree on another base is a different change: no seat reviewed it.
+    import phase_loop_runtime.runner as runner_mod
+
+    repo = make_repo(tmp_path)
+    roadmap = repo / "specs" / "phase-plans-v1.md"
+    plan = write_phase_plan(repo, "CONTRACT", roadmap, owned_files=("owned_a.py",))
+    commit_fixture_paths(repo, "add CONTRACT plan", plan)
+    (repo / "owned_a.py").write_text("REVIEWED bytes\n", encoding="utf-8")
+    moved = []
+
+    def move_base_then_pass(*_args, **_kwargs):
+        moved.append(_git(repo, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "someone else").strip())
+        _git(repo, "update-ref", "HEAD", moved[0])
+        return None  # no governed block
+
+    monkeypatch.setattr(runner_mod, "_governed_premerge_review", move_base_then_pass)
+
+    snapshot = StateSnapshot(
+        timestamp=utc_now(), repo=str(repo), roadmap=str(roadmap),
+        phases={"CONTRACT": "awaiting_phase_closeout"}, current_phase="CONTRACT",
+        phase_owned_dirty=True, phase_owned_dirty_paths=("owned_a.py",),
+        dirty_paths=("owned_a.py",),
+        closeout_terminal_status="complete", **snapshot_provenance(roadmap),
+    )
+    status, event = _perform_phase_closeout(
+        repo, roadmap, "CONTRACT", snapshot, resolve_profile("execute"),
+        action="execute", closeout_mode="commit", run_mode="governed",
+    )
+
+    assert status != "complete"
+    assert event.metadata["closeout"]["commit_failure"]["stage"] == "base_drift_after_review"
+    assert _git(repo, "rev-parse", "HEAD").strip() == moved[0], "no closeout commit"
+
+
 def test_break_glass_reason_does_not_break_through_non_closeout_blocker(tmp_path):
     # A non-break-glassable human-required blocker (missing_secret) still short-circuits
     # even with a reason — break-through is scoped to closeout_scope_violation.
