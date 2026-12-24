@@ -877,7 +877,7 @@ def test_probe_runs_inside_sanitized_seat_environment(tmp_path, monkeypatch, own
 
     probe_launches = [(argv, penv) for argv, penv in launches if len(argv) >= 2 and argv[1] == "sandbox"]
     discovery = [(argv[1:], penv) for argv, penv in launches
-                 if argv[1:] in (["exec", "--help"], ["features", "list"])]
+                 if argv[1:] in (["--help"], ["exec", "--help"], ["features", "list"])]
     exec_launches = [(argv, penv) for argv, penv in launches
                      if argv[1:2] == ["exec"] and argv[1:] != ["exec", "--help"]]
     assert len(probe_launches) == 1, launches
@@ -885,7 +885,8 @@ def test_probe_runs_inside_sanitized_seat_environment(tmp_path, monkeypatch, own
     probe_env = probe_launches[0][1]
     exec_env = exec_launches[0][1]
     assert probe_env == exec_env
-    assert discovery == [(["exec", "--help"], exec_env), (["features", "list"], exec_env)]
+    assert discovery == [(["--help"], exec_env), (["exec", "--help"], exec_env),
+                         (["features", "list"], exec_env)]
     assert probe_env.get("HOME") == "/home/phase-loop-seat"
     for forbidden in (
         "OPENAI_API_KEY",

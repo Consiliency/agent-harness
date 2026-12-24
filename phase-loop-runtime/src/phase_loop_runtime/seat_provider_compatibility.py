@@ -8,10 +8,11 @@ import selectors
 import stat
 import subprocess
 import time
+import tomllib
 from dataclasses import dataclass
 from hashlib import sha256
 
-from .seat_codex_cli_shape import codex_cli_shape_problem, option_declarations
+from .seat_codex_cli_shape import _features, codex_cli_shape_problem, option_declarations
 
 
 class CompatibilityUnavailable(OSError):
@@ -106,48 +107,101 @@ def require_codex(exec_help: Observation, features: Observation) -> None:
 _OPTION_LINE = re.compile(r"^\s+(?:(-\w),?\s+)?(--[\w-]+(?:,\s*--[\w-]+)*)(?=\s|=|$)")
 
 
-def require_stream_options(observation: Observation, options: dict[str, str | None], *,
-                           alias: tuple[str, str] | None = None) -> None:
-    """Check declarations in CLI help and the framing choices listed for each option."""
-    declarations: dict[str, list[str]] = {}
-    alias_found = alias is None
+# Whether each option in a Claude or Codex review command is written with a value. agy's help
+# does not say which of its options take one, so its commands are not checked for this.
+_WITHOUT_VALUE = frozenset("""
+    --print --verbose --dangerously-skip-permissions --ax-screen-reader --safe-mode --no-chrome
+    --strict-mcp-config --disable-slash-commands --no-session-persistence
+    --json --ephemeral --ignore-user-config --ignore-rules --strict-config --skip-git-repo-check
+    --dangerously-bypass-approvals-and-sandbox
+""".split())
+_WITH_VALUE = frozenset("""
+    --input-format --output-format --plugin-dir --settings --setting-sources --agents --mcp-config
+    --tools --allowedTools --disallowedTools --permission-mode --permission-prompts --add-dir
+    --model --effort --json-schema --session-id --name
+    --cd --config --sandbox --output-schema --output-last-message --disable --enable
+    --ask-for-approval
+""".split())
+
+
+def _choices(lines: list[str]) -> set[str] | None:
+    """The values an option's help lists, or None when it lists none."""
+    block = " ".join(lines)
+    # Claude wraps labelled choices. Codex labels possible values, on one line or one per line.
+    if label := re.search(r"\(choices:|\[possible values:", block):
+        end = block.find(")" if label[0].startswith("(") else "]", label.end())
+        if end == -1:
+            raise CompatibilityUnavailable("transport")
+        return {item.strip(' "') for item in re.split(r"[,|]", block[label.end():end])}
+    if "Possible values:" in lines:
+        listed = lines[lines.index("Possible values:") + 1:]
+        return {item[1] for line in listed if (item := re.match(r"- ([\w-]+)(?::|$)", line))}
+    return None
+
+
+def _framing_choices(lines: list[str]) -> set[str]:
+    if (choices := _choices(lines)) is not None:
+        return choices
+    # agy lists formats inline.
+    declaration = re.sub(r"^<[^>]+>\s*", "", lines[0])
+    inline = re.match(
+        r"(?:(?:Input|Output) format(?: for print mode)?\s*)?"
+        r"\(([\w-]+(?:\s*[,|]\s*[\w-]+)*)\)", declaration,
+    )
+    if inline:
+        return set(re.split(r"\s*[,|]\s*", inline[1]))
+    if re.fullmatch(r"[\w-]+(?:\s*[,|]\s*[\w-]+)*", declaration):
+        return set(re.split(r"\s*[,|]\s*", declaration))
+    raise CompatibilityUnavailable("transport")
+
+
+def _control_choices(lines: list[str]) -> set[str] | None:
+    if (choices := _choices(lines)) is not None:
+        return choices
+    # agy ends the description with them.
+    inline = re.search(r"\(([\w-]+(?:\s*[,|]\s*[\w-]+)+)\)", " ".join(lines))
+    return set(re.split(r"\s*[,|]\s*", inline[1])) if inline else None
+
+
+def require_options(observation: Observation, options, *, framing=(), controls=(),
+                    values=True, alias: tuple[str, str] | None = None) -> None:
+    """Check the ``options`` a command passes against CLI help.
+
+    Every long option, and ``alias``, must be declared. Unless ``values`` is false, each must
+    take a value, or none, as the command writes it. The help must list the value of each
+    ``framing`` option, and of each ``controls`` option if it lists any for that option."""
+    declarations: dict[str, tuple[str, list[str]]] = {}
+    shorts: dict[str, str] = {}
     for match, lines in option_declarations(observation.text, _OPTION_LINE):
-        block = [lines[0][match.end():].strip(), *(line.strip() for line in lines[1:])]
+        rest = lines[0][match.end():]
         for name in re.split(r",\s*", match[2]):
-            declarations.setdefault(name, block)
-            if alias == (name, match[1]):
-                alias_found = True
+            declarations.setdefault(name, (rest, [rest.strip(), *(line.strip() for line in lines[1:])]))
+            if match[1]:
+                shorts.setdefault(match[1], name)
     if not declarations:
         raise CompatibilityUnavailable("malformed")
-    if not alias_found:
+    if alias and shorts.get(alias[1]) != alias[0]:
         raise CompatibilityUnavailable("capability")
-    for option, value in options.items():
-        if option not in declarations:
-            raise CompatibilityUnavailable("capability")
-        if value is None:
-            continue
-        block = " ".join(declarations[option])
-        # Claude wraps choices, Codex labels possible values, and agy lists formats inline.
-        choices = re.search(r"\(choices:|\[possible values:", block)
-        if choices:
-            end = block.find(")" if choices[0].startswith("(") else "]", choices.end())
-            if end == -1:
-                raise CompatibilityUnavailable("transport")
-            values = block[choices.end():end]
-        else:
-            declaration = re.sub(r"^<[^>]+>\s*", "", declarations[option][0])
-            inline = re.match(
-                r"(?:(?:Input|Output) format(?: for print mode)?\s*)?"
-                r"\(([\w-]+(?:\s*[,|]\s*[\w-]+)*)\)", declaration,
-            )
-            if inline:
-                values = inline[1]
-            elif re.fullmatch(r"[\w-]+(?:\s*[,|]\s*[\w-]+)*", declaration):
-                values = declaration
-            else:
-                raise CompatibilityUnavailable("transport")
-        if value not in {item.strip(' "') for item in re.split(r"[,|]", values)}:
+    options = [(shorts.get(option, option), value) for option, value in options]
+    if any(option.startswith("--") and option not in declarations for option, _ in options):
+        raise CompatibilityUnavailable("capability")
+    for option, value in options:
+        placeholder = re.match(r"[ =]?([<\[])", declarations[option][0]) if option in declarations else None
+        if values and option in _WITH_VALUE and not placeholder:
             raise CompatibilityUnavailable("transport")
+        # An optional value is harmless unless it would take the word that follows.
+        if values and option in _WITHOUT_VALUE and placeholder and (
+                placeholder[1] == "<" or value == "-" or (value and not value.startswith("-"))):
+            raise CompatibilityUnavailable("transport")
+        if option in framing and value not in _framing_choices(declarations[option][1]):
+            raise CompatibilityUnavailable("transport")
+        if option in controls and (choices := _control_choices(declarations[option][1])) is not None:
+            if "manual" in choices:  # Claude still accepts its older name, but no longer lists it.
+                choices.add("default")
+            if option == "--effort" and value:  # Claude ignores its case and spacing.
+                value = value.strip().lower()
+            if value not in choices:
+                raise CompatibilityUnavailable("transport")
 
 
 def route_options(argv) -> list[tuple[str, str | None]]:
@@ -160,32 +214,28 @@ def route_options(argv) -> list[tuple[str, str | None]]:
         flag, equals, value = arg.partition("=")
         if re.fullmatch(r"--[\w-]+|-[A-Za-z]", flag):
             options.append((flag, value if equals else following))
+        elif re.match(r"-[A-Za-z]", arg):  # A short option with its value attached.
+            options.append((arg[:2], arg[2:]))
     return options
 
 
-def _declared(options) -> dict[str, None]:
-    """Every long option a command passes must be declared in the CLI's help."""
-    return dict.fromkeys(flag for flag, _ in options if flag.startswith("--"))
-
-
 def require_agy(observation: Observation, argv) -> None:
-    framing = {"--input-format": "stream-json", "--output-format": "stream-json"}
-    require_stream_options(observation, {**_declared(route_options(argv)), **framing})
+    # agy's help does not say which options take a value.
+    framing = ("--input-format", "--output-format")
+    options = [(flag, value) for flag, value in route_options(argv)
+               if flag.startswith("--") and flag not in framing]
+    require_options(observation, [*options, *((flag, "stream-json") for flag in framing)],
+                    framing=framing, controls=("--mode",), values=False)
 
 
 def require_claude(observation: Observation, argv) -> None:
     options = route_options(argv)
-    used = dict(options)
-    required = _declared(options)
-    for option in ("--input-format", "--output-format"):
-        if option in used:
-            value = used[option]
-            if value not in {"text", "json", "stream-json"}:
-                raise CompatibilityUnavailable("transport")
-            required[option] = value
-    if "-p" in used:
-        required["--print"] = None
-    require_stream_options(observation, required, alias=("--print", "-p") if "-p" in used else None)
+    framing = ("--input-format", "--output-format")
+    if any(flag in framing and value not in {"text", "json", "stream-json"} for flag, value in options):
+        raise CompatibilityUnavailable("transport")
+    require_options(observation, options, framing=framing,
+                    controls=("--permission-mode", "--permission-prompts", "--effort"),
+                    alias=("--print", "-p") if "-p" in dict(options) else None)
 
 
 ACTIONS = {
@@ -200,21 +250,31 @@ ACTIONS = {
 }
 
 
-def require_owned_codex(exec_help: Observation, features: Observation, argv) -> None:
-    from .seat_codex_cli_shape import _features
+def _named_features(options) -> set[str]:
+    """The Codex features a command turns on or off. A name inside a feature's own table may
+    be one of its settings, so it is not one of these."""
+    named = {value for flag, value in options if flag in ("--enable", "--disable") and value}
+    for flag, value in options:
+        if flag in ("-c", "--config") and value:
+            try:
+                features = tomllib.loads(value).get("features")
+            except tomllib.TOMLDecodeError:  # Codex reads such a value as plain text.
+                continue
+            if isinstance(features, dict):
+                named.update(features)
+    return named
 
-    options = route_options(argv)
-    used = dict(options)
-    required = _declared(options)
-    # A top-level option, which ``codex exec --help`` does not list.
-    required.pop("--ask-for-approval", None)
-    if "-c" in used:
-        required["--config"] = None
-    if "--sandbox" in used:
-        required["--sandbox"] = used["--sandbox"]
-    require_stream_options(exec_help, required, alias=("--config", "-c") if "-c" in used else None)
-    disabled = {value for flag, value in options if flag == "--disable"}
-    if not disabled.issubset(_features(features.text)):
+
+def require_owned_codex(top_help: Observation, exec_help: Observation, features: Observation, argv) -> None:
+    # ``codex`` and ``codex exec`` each declare the options written after them.
+    argv = list(argv)
+    split = argv.index("exec") if "exec" in argv else 0
+    before, after = route_options(argv[:split]), route_options(argv[split:])
+    for observation, options in ([(top_help, before)] if before else []) + [(exec_help, after)]:
+        require_options(observation, options, framing=("--sandbox",), controls=("--ask-for-approval",),
+                        alias=("--config", "-c") if "-c" in dict(options) else None)
+    # Codex refuses a feature it does not list.
+    if not _named_features(before + after) <= _features(features.text):
         raise CompatibilityUnavailable("capability")
 
 
@@ -308,7 +368,9 @@ def held_prefix(prefix, command, subject):
     return [*prefix[:end], "--ro-bind", subject.copy(), word, *prefix[index + 3:]]
 
 
+# The jailed route keeps to these two: a qualification window allows it two starts.
 CODEX_COMMANDS = (("exec", "--help"), ("features", "list"))
+OWNED_CODEX_COMMANDS = (("--help",), *CODEX_COMMANDS)
 
 
 def observe_commands(commands, *, discovery, invoke, revalidate):

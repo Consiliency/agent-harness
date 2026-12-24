@@ -65,8 +65,11 @@ observational. Qualification measurements use their candidate image directly.
 For EC-JAILCORE-4, owned review seats discover the command surface of the
 selected executable before starting the review. Claude CLI help covers the
 TUI, print and SDK CLI transports. The SDK worker readiness handshake runs
-independently. Codex exec uses its help and feature listing. Gemini checks stream
-framing options from agy help. The probes use local commands without inference.
+independently. Codex exec uses its help, the top-level Codex help and the feature
+listing. A Gemini review with stream input checks its options and stream framing
+from agy help. A Gemini review without stream input is not checked. The checks
+read what the help states and do not cover every value a CLI may reject.
+The probes use local commands without inference.
 Qualification windows keep their existing launch limits. Claude, Codex and
 Gemini seats add no discovery commands to their approved launches. Separately
 budgeted Codex admission and agy first-use checks still run.

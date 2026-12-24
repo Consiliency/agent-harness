@@ -187,7 +187,37 @@ def _without_line(text: str, needle: str) -> str:
     return "\n".join(kept) + "\n"
 
 
+# The options of ``codex --help`` (0.180.0) that a command here writes before ``exec``.
+TOP_HELP_0_180_0 = """\
+Options:
+  -c, --config <key=value>
+          Override a configuration value that would otherwise be loaded from `~/.codex/config.toml`
+
+      --enable <FEATURE>
+          Enable a feature (repeatable)
+
+      --disable <FEATURE>
+          Disable a feature (repeatable)
+
+  -s, --sandbox <SANDBOX_MODE>
+          Select the sandbox policy to use when executing model-generated shell commands
+
+          [possible values: read-only, workspace-write, danger-full-access]
+
+  -a, --ask-for-approval <APPROVAL_POLICY>
+          Configure when the model requires human approval before executing a command
+
+          Possible values:
+          - on-request: The model decides when to ask the user for approval
+          - never:      Never ask for user approval Execution failures are immediately returned to
+            the model
+
+      --search
+          Enable live web search
+"""
+
 CODEX_DISCOVERY_SCRIPT = (
+    f"if sys.argv[1:] == ['--help']: print({TOP_HELP_0_180_0!r}); sys.exit(0)\n"
     f"if sys.argv[1:] == ['exec', '--help']: print({EXEC_HELP_0_167_0!r}); sys.exit(0)\n"
     f"if sys.argv[1:] == ['features', 'list']: print({FEATURES_0_167_0!r}); sys.exit(0)\n"
 )

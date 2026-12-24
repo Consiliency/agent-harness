@@ -297,3 +297,35 @@ def test_admission_measures_the_prepared_binary_without_resolving_or_closing_it(
         assert admit().code == "seat_jail_qualification_timeout"
         assert seen == [(str(executable), dependency)]
     assert len(revalidations) >= 2
+
+
+@pytest.mark.parametrize("window", ["claude", "gemini", "grok"])
+def test_admission_fits_another_providers_window(tmp_path, monkeypatch, window):
+    from pathlib import Path
+    from types import SimpleNamespace
+    from phase_loop_runtime import (
+        panel_invoker as pi, seat_codex_credential as credential, seat_window_supply as supply,
+    )
+    from phase_loop_runtime.seat_codex_runtime import CODEX_RUNTIME_DESTINATIONS
+    from test_seat_codex_cli_shape import EXEC_HELP_0_167_0, FEATURES_0_167_0
+
+    monkeypatch.setattr(credential, "read_auth", lambda env: b"fixture")
+    for name in ("subscription_login_problem", "token_margin_problem", "scope_problem"):
+        monkeypatch.setattr(credential, name, lambda *a, **k: None)
+    executable = Path("/prepared/runtime/bin/codex")
+    dependency = SimpleNamespace(
+        subject_source=str(executable), revalidate=lambda: None,
+        entries=[SimpleNamespace(kind="file", destination=p) for p in CODEX_RUNTIME_DESTINATIONS],
+        subject_destination=CODEX_RUNTIME_DESTINATIONS[0])
+
+    def run(cmd, **kwargs):
+        with supply.provider_start(cmd):
+            return SimpleNamespace(
+                returncode=0, stdout=EXEC_HELP_0_167_0 if "--help" in cmd else FEATURES_0_167_0)
+
+    monkeypatch.setattr(pi, "run_provider", run)
+    ledger = supply.WindowLedger(tmp_path / "ledger.jsonl", supply.required_envelope(window))
+    with supply.ledger_scope(ledger), supply.item_scope("codex_admission_gate"):
+        assert codex.codex_admission_gate(
+            "codex", {}, True, executable=executable, dependency=dependency) is None
+    assert ledger.counts()["codex_admission_gate"] == 2

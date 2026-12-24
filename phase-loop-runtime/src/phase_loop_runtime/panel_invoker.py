@@ -8529,7 +8529,7 @@ def _discover_review_cli(harness, executable, argv, env, *, dependency=None,
     from . import seat_provider_compatibility as compatibility
 
     discovery = compatibility.Discovery(deadline_at=deadline_at, cancel=cancel)
-    commands = compatibility.CODEX_COMMANDS if harness == "codex" else (("--help",),)
+    commands = compatibility.OWNED_CODEX_COMMANDS if harness == "codex" else (("--help",),)
 
     try:
         discovery.remaining()

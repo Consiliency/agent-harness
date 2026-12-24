@@ -17,7 +17,7 @@ from test_seat_isolation_boundary import host  # noqa: F401
 from phase_loop_runtime import (
     gemini_heartbeat, panel_invoker as panel, seat_provider_compatibility as compatibility,
 )
-from test_seat_codex_cli_shape import EXEC_HELP_0_167_0, FEATURES_0_167_0
+from test_seat_codex_cli_shape import EXEC_HELP_0_167_0, FEATURES_0_167_0, TOP_HELP_0_180_0
 
 
 AGY_HELP = """Usage: agy [flags]
@@ -122,7 +122,8 @@ def test_owned_codex_exec_requires_its_selected_surface(tmp_path, monkeypatch, e
 
     def observe(subject, env, commands, **kwargs):
         observed.append((subject, commands))
-        return (compatibility.observed_help(0, EXEC_HELP_0_167_0.replace("--json", "--gone")),
+        return (compatibility.observed_help(0, TOP_HELP_0_180_0),
+                compatibility.observed_help(0, EXEC_HELP_0_167_0.replace("--json", "--gone")),
                 compatibility.observed_help(0, FEATURES_0_167_0))
 
     monkeypatch.setattr(panel, "_observe_provider_cli", observe)
@@ -134,7 +135,7 @@ def test_owned_codex_exec_requires_its_selected_surface(tmp_path, monkeypatch, e
                 profile.compatibility_check(deadline_at=None, cancel=None)
         else:
             profile.compatibility_check(deadline_at=None, cancel=None)()
-    assert observed == [(str(executable), compatibility.CODEX_COMMANDS)]
+    assert observed == [(str(executable), compatibility.OWNED_CODEX_COMMANDS)]
     with panel._seat_command_profile(
         argv, env={}, cwd=tmp_path, role=panel.SeatLaunchRole.PROVIDER_ADMIN,
     ) as (_, profile):
@@ -155,6 +156,10 @@ def test_claude_accepts_comma_separated_long_aliases(names):
     missing = compatibility.observed_help(0, help_text.text.replace("--allowedTools", "--allowedToolsExtra"))
     with pytest.raises(compatibility.CompatibilityUnavailable, match="capability"):
         compatibility.require_claude(missing, argv)
+
+
+def _require_owned_codex(exec_help, features, argv, top=TOP_HELP_0_180_0):
+    compatibility.require_owned_codex(compatibility.observed_help(0, top), exec_help, features, argv)
 
 
 def _review_commands(tmp_path):
@@ -196,21 +201,22 @@ def test_every_option_a_review_command_passes_is_required(tmp_path):
         f"{name} stable true" for name in panel._BROKER_CODEX_DISABLED_FEATURES))
     checks = {
         "claude": compatibility.require_claude, "gemini": compatibility.require_agy,
-        "codex": lambda help_text, argv: compatibility.require_owned_codex(help_text, features, argv),
+        "codex": lambda help_text, argv: _require_owned_codex(help_text, features, argv),
     }
     shorts = {"claude": {"-p": "--print"}, "codex": {"-c": "--config"}, "gemini": {}}
     for vendor, argv in _review_commands(tmp_path):
         assert vendor != "claude" or panel._claude_discovery_route(argv)
-        flags = {arg.partition("=")[0] for arg in argv if arg.startswith("--")}
-        flags -= {"--ask-for-approval"}  # Top-level, so ``codex exec --help`` omits it.
+        before = argv[:argv.index("exec")] if vendor == "codex" else []  # See the next test.
+        flags = {arg.partition("=")[0] for arg in argv[len(before):] if arg.startswith("--")}
         aliases = {long: short for short, long in shorts[vendor].items() if short in argv}
         flags |= set(aliases)
 
-        def help_without(missing):
+        def help_without(missing, changed=None):
             return compatibility.observed_help(0, "Options:\n" + "".join(
                 f"  {aliases[flag] + ', ' if flag in aliases else ''}{flag}"
-                + (" <format> (choices: text, json, stream-json)" if flag.endswith("-format") else "")
-                + (" <mode> (choices: read-only)" if flag == "--sandbox" and vendor == "codex" else "")
+                + (" <value>" if (flag in compatibility._WITH_VALUE) != (flag == changed) else "")
+                + ("  (choices: text, json, stream-json)" if flag.endswith("-format") else "")
+                + ("  (choices: read-only)" if flag == "--sandbox" and vendor == "codex" else "")
                 + "\n" for flag in sorted(flags - {missing})))
 
         checks[vendor](help_without(None), argv)
@@ -218,6 +224,121 @@ def test_every_option_a_review_command_passes_is_required(tmp_path):
             with pytest.raises(compatibility.CompatibilityUnavailable, match="capability"):
                 checks[vendor](help_without(flag), argv)
                 pytest.fail(f"{argv[0]} {flag} is passed but not required")
+        if vendor == "gemini":  # agy's help does not say which options take a value.
+            continue
+        assert flags <= compatibility._WITH_VALUE | compatibility._WITHOUT_VALUE
+        for flag in sorted(flags):
+            with pytest.raises(compatibility.CompatibilityUnavailable, match="transport"):
+                checks[vendor](help_without(None, changed=flag), argv)
+                pytest.fail(f"{argv[0]} {flag} changed whether it takes a value")
+
+
+def test_codex_options_before_exec_are_checked_against_the_top_level_help(tmp_path):
+    exec_help = compatibility.observed_help(0, EXEC_HELP_0_167_0)
+    features = compatibility.observed_help(0, FEATURES_0_167_0)
+    checked = set()
+    for vendor, argv in _review_commands(tmp_path):
+        before = argv[:argv.index("exec")] if vendor == "codex" else []
+        for flag in {arg for arg in before if arg.startswith("--")}:
+            checked.add(flag)
+            for changed, reason in ((flag + "-gone", "capability"), (flag + "  ", "transport")):
+                top = TOP_HELP_0_180_0.replace(flag + (" " if changed.endswith(" ") else ""), changed)
+                assert top != TOP_HELP_0_180_0
+                _require_owned_codex(exec_help, features, argv)
+                with pytest.raises(compatibility.CompatibilityUnavailable, match=reason):
+                    _require_owned_codex(exec_help, features, argv, top)
+    assert checked == {"--ask-for-approval", "--disable"}
+    # ``codex exec`` itself refuses this option.
+    with pytest.raises(compatibility.CompatibilityUnavailable, match="capability"):
+        _require_owned_codex(exec_help, features, ["codex", "exec", "--ask-for-approval", "never", "-"])
+
+
+@pytest.mark.parametrize("vendor, words, text, removed", [
+    ("claude", ["-p", "--permission-prompts", "none"],
+     '--print\n  --permission-prompts <target>  Who answers: "host" or "none"\n'
+     '                                 (choices: "host", "none", default:\n'
+     '                                 "host")', ', "none"'),
+    ("claude", ["-p", "--permission-mode", "dontAsk"],
+     '--print\n  --permission-mode <mode>  (choices: "manual", "dontAsk")', ', "dontAsk"'),
+    ("claude", ["-p", "--permission-mode", "default"],
+     '--print\n  --permission-mode <mode>  (choices: "manual", "dontAsk")', '"manual", '),
+    # Claude would only warn, then run at its default effort.
+    ("claude", ["-p", "--effort", " High"],
+     "--print\n  --effort <level>  Effort level for the current session\n"
+     "                    (low, medium, high, xhigh, max)", " high,"),
+    ("gemini", ["--mode", "plan"],
+     "--input-format  Input format for print mode (text, stream-json)\n"
+     "  --output-format  Output format for print mode (text, json, stream-json) (default text)\n"
+     "  --mode  Set the agent execution mode for this session (accept-edits, auto, plan)", ", plan"),
+    ("codex", ["--ask-for-approval", "never"], None, "          - never:      Never"),
+    ("codex", ["-s", "read-only"], None, "read-only, "),
+])
+def test_a_tool_control_needs_the_value_it_passes(vendor, words, text, removed):
+    def check(text):
+        if vendor == "codex":
+            features = compatibility.observed_help(0, FEATURES_0_167_0)
+            _require_owned_codex(compatibility.observed_help(0, EXEC_HELP_0_167_0), features,
+                                 ["codex", *words, "exec", "-"], text)
+        else:
+            require = {"claude": compatibility.require_claude, "gemini": compatibility.require_agy}[vendor]
+            require(compatibility.observed_help(0, "  -p, " + text if vendor == "claude" else "  " + text),
+                    [vendor, *words])
+
+    text = TOP_HELP_0_180_0 if text is None else text
+    assert text.count(removed) == 1
+    check(text)
+    with pytest.raises(compatibility.CompatibilityUnavailable, match="transport"):
+        check(text.replace(removed, ""))
+
+
+def test_an_optional_value_is_refused_only_where_it_would_take_the_prompt():
+    help_text = compatibility.observed_help(0, "  -p, --print\n  --verbose [level]\n")
+    compatibility.require_claude(help_text, ["claude", "--verbose", "-p", "prompt"])
+    with pytest.raises(compatibility.CompatibilityUnavailable, match="transport"):
+        compatibility.require_claude(help_text, ["claude", "-p", "--verbose", "prompt"])
+    # Claude's ``-c`` is ``--continue``, not a setting.
+    compatibility.require_claude(help_text, ["claude", "-p", "-c", "prompt"])
+
+
+@pytest.mark.parametrize("words", [
+    ["-c", "features.shell_tool=true"],
+    ["-c", "features.shell_tool=false"],
+    ["-cfeatures.shell_tool=true"],
+    ["--config=features={shell_tool=true}"],
+    ["-c", "features.shell_tool.some_setting=3"],
+    ["--enable", "shell_tool"],
+    ["--enable=shell_tool"],
+    ["--disable", "shell_tool"],
+])
+def test_codex_must_list_every_feature_a_command_names(words):
+    """The installed Codex refuses an unlisted feature, but can still turn on a removed one."""
+    argv = ["codex", "exec", "-c", "a=b", "-c", 'web_search="disabled"', *words, "prompt"]
+    help_text = compatibility.observed_help(
+        0, "  -c, --config <key=value>\n  --enable <FEATURE>\n  --disable <FEATURE>\n")
+
+    def check(row):
+        _require_owned_codex(
+            help_text, compatibility.observed_help(0, "apps  stable  true\n" + row), argv)
+
+    for row in ("shell_tool  stable  false", "shell_tool  removed  true", "shell_tool  removed  false"):
+        check(row)
+    with pytest.raises(compatibility.CompatibilityUnavailable, match="capability"):
+        check("")
+
+
+def test_skill_evaluation_needs_its_framing_and_read_tools(tmp_path):
+    argv = next(argv for vendor, argv in _review_commands(tmp_path) if "features.shell_tool=true" in argv)
+    for old, new, rows, reason in (
+        ("", "", FEATURES_0_167_0, None),
+        ("      --json\n", "      --json <FORMAT>\n", FEATURES_0_167_0, "transport"),
+        ("", "", FEATURES_0_167_0.replace("\nshell_tool ", "\nother_tool "), "capability"),
+    ):
+        assert old in EXEC_HELP_0_167_0
+        with (pytest.raises(compatibility.CompatibilityUnavailable, match=reason)
+              if reason else contextlib.nullcontext()):
+            _require_owned_codex(
+                compatibility.observed_help(0, EXEC_HELP_0_167_0.replace(old, new) if old else EXEC_HELP_0_167_0),
+                compatibility.observed_help(0, rows), argv)
 
 
 @pytest.mark.parametrize("separator", [" ", "\n          "])
@@ -225,7 +346,7 @@ def test_codex_wrapped_reference_does_not_change_declared_alias(separator):
     extra = "\n      --check-keys\n          Fail on unknown keys from" + separator + "--config or the config file"
     help_text = compatibility.observed_help(0, EXEC_HELP_0_167_0 + extra)
     features = compatibility.observed_help(0, FEATURES_0_167_0)
-    compatibility.require_owned_codex(help_text, features, ["codex", "exec", "-c", "a=b"])
+    _require_owned_codex(help_text, features, ["codex", "exec", "-c", "a=b"])
 
 
 @pytest.mark.parametrize("before", [True, False])
@@ -243,9 +364,9 @@ def test_wrapped_reference_cannot_override_format_choices(before):
 def test_owned_codex_requires_selected_config_alias():
     help_text = compatibility.observed_help(0, EXEC_HELP_0_167_0.replace("-c, --config", "    --config"))
     features = compatibility.observed_help(0, FEATURES_0_167_0)
-    compatibility.require_owned_codex(help_text, features, ["codex", "exec", "--config", "a=b"])
+    _require_owned_codex(help_text, features, ["codex", "exec", "--config", "a=b"])
     with pytest.raises(compatibility.CompatibilityUnavailable, match="capability"):
-        compatibility.require_owned_codex(help_text, features, ["codex", "exec", "-c", "a=b"])
+        _require_owned_codex(help_text, features, ["codex", "exec", "-c", "a=b"])
 
 
 @pytest.mark.parametrize("before", [True, False])
@@ -266,10 +387,10 @@ def test_wrapped_reference_never_declares_a_codex_option(before, prose, declared
         argv = ["codex", "exec", flag, "a=b"]
         observed = compatibility.observed_help(0, help_text)
         if flag in accepted:
-            compatibility.require_owned_codex(observed, features, argv)
+            _require_owned_codex(observed, features, argv)
         else:
             with pytest.raises(compatibility.CompatibilityUnavailable, match="capability"):
-                compatibility.require_owned_codex(observed, features, argv)
+                _require_owned_codex(observed, features, argv)
 
 
 def test_argument_prose_never_declares_an_option():
@@ -310,7 +431,7 @@ def test_choices_after_a_bulleted_description_still_apply():
 def test_malformed_codex_feature_row_does_not_declare_a_capability():
     features = compatibility.observed_help(0, "hooks stable" + " " * 65536 + "unknown")
     with pytest.raises(compatibility.CompatibilityUnavailable, match="capability"):
-        compatibility.require_owned_codex(
+        _require_owned_codex(
             compatibility.observed_help(0, EXEC_HELP_0_167_0), features, ["codex", "exec", "--disable", "hooks"],
         )
 
@@ -515,7 +636,7 @@ def test_arguments_after_the_separator_are_not_options():
     with pytest.raises(compatibility.CompatibilityUnavailable, match="capability"):
         compatibility.require_claude(help_text, ["claude", "--prompt-text", "--", "x"])
     codex = [compatibility.observed_help(0, text) for text in (EXEC_HELP_0_167_0, FEATURES_0_167_0)]
-    compatibility.require_owned_codex(*codex, ["codex", "exec", "--json", "--", "-c", "--sandbox"])
+    _require_owned_codex(*codex, ["codex", "exec", "--json", "--", "-c", "--sandbox"])
 
 
 @pytest.mark.parametrize(("option", "value", "reason"), [
@@ -526,7 +647,7 @@ def test_codex_option_values_are_checked_in_both_spellings(option, value, reason
     codex = [compatibility.observed_help(0, text) for text in (EXEC_HELP_0_167_0, FEATURES_0_167_0)]
     argv = ["codex", "exec", *([f"{option}={value}"] if joined else [option, value])]
     with pytest.raises(compatibility.CompatibilityUnavailable, match=reason):
-        compatibility.require_owned_codex(*codex, argv)
+        _require_owned_codex(*codex, argv)
 
 
 @pytest.mark.parametrize(("harness", "args", "selected"), [
