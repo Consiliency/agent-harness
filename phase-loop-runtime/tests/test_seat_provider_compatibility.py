@@ -3,6 +3,7 @@ import subprocess
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -333,6 +334,68 @@ def test_bounded_capture_of_fake_executable(outcome):
                 timer.join()
             panel._terminate_process_group(process)
         assert process.poll() is not None
+
+
+# Owned Claude help starts after its review launch has checked identity.
+@pytest.mark.parametrize(("vendor", "stalled"), [
+    ("claude", "handshake"), ("codex", "identity"), ("codex", "handshake"),
+    ("gemini", "identity"), ("gemini", "handshake"),
+])
+def test_discovery_budget_covers_sandbox_startup(tmp_path, monkeypatch, vendor, stalled):
+    """A sandbox that never starts ends at the discovery deadline with a typed timeout."""
+    owner = ["/usr/bin/bwrap", "--unshare-pid", "--"]
+    started = []
+
+    def identity(*args, deadline_at, **kwargs):
+        if stalled == "identity":
+            time.sleep(max(0, deadline_at - time.monotonic()))
+            raise panel._sandbox_egress.SeatIdentityUnverified("seat_owner_unavailable")
+
+    def popen(*args, **kwargs):
+        started.append(real_popen(*args, **kwargs))
+        return started[-1]
+
+    real_popen = subprocess.Popen
+    monkeypatch.setattr(panel.subprocess, "Popen", popen)
+    monkeypatch.setattr(panel, "_seat_owner", lambda *a, **kw: owner)
+    monkeypatch.setattr(panel, "_compose_launch_prefix", lambda *a, **kw: owner)
+    monkeypatch.setattr(panel, "_probes_seat", lambda *a: True)
+    monkeypatch.setattr(panel, "_require_seat_identity", identity)
+    monkeypatch.setattr(panel, "_seat_command_profile", lambda *a, **kw: contextlib.nullcontext(
+        (["/fixture"], panel.SeatProfile(env={}))))
+    # The owner holds its info pipe open without ever reporting an init.
+    monkeypatch.setattr(panel, "_with_bwrap_lifecycle_fds", lambda *a: [
+        sys.executable, "-c", "import time; time.sleep(30)"])
+    subject = tmp_path / vendor
+    subject.write_bytes(b"fixture")
+    start = time.monotonic()
+    with pytest.raises(compatibility.CompatibilityTimedOut):
+        if vendor == "gemini":
+            digest = compatibility.sha256(b"fixture").hexdigest()
+            dependency = SimpleNamespace(
+                subject_sha256=digest, subject_source=str(subject), revalidate=lambda: None)
+            panel._require_agy_compatibility(
+                SimpleNamespace(sha256=digest), {}, ["agy"], deadline_at=start + 0.3,
+                dependency=dependency)
+        else:
+            invoke = None if vendor == "codex" else lambda args, discovery: (
+                panel._capture_compatibility_command(
+                    owner, [str(subject), *args], env={}, pass_fds=(), discovery=discovery))
+            panel._discover_review_cli(
+                vendor, subject, [vendor], {}, deadline_at=start + 0.3, invoke=invoke)
+    assert time.monotonic() - start < 3
+    assert len(started) == (stalled == "handshake")
+    assert all(process.poll() is not None for process in started)
+
+
+def test_sandbox_startup_failure_within_budget_keeps_its_reason():
+    def invoke(args, discovery):
+        raise panel._sandbox_egress.SeatIdentityUnverified("seat_owner_unavailable")
+
+    with pytest.raises(panel._sandbox_egress.SeatIdentityUnverified, match="seat_owner_unavailable"):
+        panel._observe_provider_cli(
+            "/fixture", {}, (("--help",),), discovery=compatibility.Discovery(),
+            revalidate=lambda: None, invoke=invoke)
 
 
 def test_compatibility_timeout_preserves_subprocess_fields():

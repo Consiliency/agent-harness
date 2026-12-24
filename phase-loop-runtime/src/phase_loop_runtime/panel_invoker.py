@@ -8447,15 +8447,7 @@ def _capture_compatibility_command(prefix, argv, *, env, pass_fds, discovery):
     except BaseException:
         witness.abandon()
         raise
-    try:
-        process = witness.complete(
-            process, timeout=min(_tree_proof.PIN_TIMEOUT_S,
-                                 max(0, discovery.deadline_at - time.monotonic())),
-            before_gate=lambda started: _require_launch_proof(started, owned=True),
-        )
-    except _tree_proof.WitnessUnavailable as exc:
-        discovery.remaining()
-        raise _sandbox_egress.SeatIdentityUnverified("seat_owner_unavailable") from exc
+    process = _complete_bwrap_witness(witness, process, deadline_at=discovery.deadline_at)
     with process:
         try:
             stdout, stderr = discovery.capture(process)
@@ -8496,10 +8488,15 @@ def _observe_provider_cli(executable, env, commands, *, discovery, revalidate,
                 **({"standalone_runtime": standalone_runtime} if standalone_runtime is not None else {}),
             )
 
-    return observe_commands(
-        commands, discovery=discovery, invoke=lambda args: invoke(args, discovery),
-        revalidate=revalidate,
-    )
+    def observe(args):
+        try:
+            return invoke(args, discovery)
+        except _sandbox_egress.SeatIdentityUnverified:
+            # Starting the sandbox spends the same budget. Report an expired budget as a timeout.
+            discovery.remaining()
+            raise
+
+    return observe_commands(commands, discovery=discovery, invoke=observe, revalidate=revalidate)
 
 
 def _discover_review_cli(harness, executable, argv, env, *, dependency=None,
@@ -10657,6 +10654,7 @@ def launch_provider(argv, *, process_owner=(), retain_caps=(), probe_owner=None,
                     owned_compatibility=None,
                     spawn_hook: "Callable[[], None] | None" = None,
                     standalone_runtime_check: "Callable[[], None] | None" = None,
+                    witness_deadline_at: float | None = None,
                     **kwargs) -> "subprocess.Popen[bytes]":
     """THE one place a review provider process is started. Popen form.
 
@@ -10861,7 +10859,7 @@ def launch_provider(argv, *, process_owner=(), retain_caps=(), probe_owner=None,
                 witness.abandon()
             raise
         if witness is not None:
-            process = _complete_bwrap_witness(witness, process)
+            process = _complete_bwrap_witness(witness, process, deadline_at=witness_deadline_at)
         elif unshares_pid:
             _tree_proof.attach(process, _tree_proof.TreeProof.pending())
     else:
@@ -10929,7 +10927,7 @@ def run_provider(argv, *, child_scratch=_sandbox_policy.CHILD_SCRATCH_RELOCATE,
         discovery.remaining()
         kwargs.update(start_new_session=True, qualification_deadline_at=discovery.deadline_at,
                       preflight_cancel=discovery.cancel,
-                      spawn_hook=discovery.remaining)
+                      spawn_hook=discovery.remaining, witness_deadline_at=discovery.deadline_at)
     with contextlib.ExitStack() as stack:
         if not count_spawn:
             stack.enter_context(_bind_spawn_counter(None))
@@ -14902,11 +14900,15 @@ def _require_launch_proof(proc: subprocess.Popen[bytes], *, owned: bool = False)
 
 
 def _complete_bwrap_witness(witness: "_tree_proof.BwrapLaunch",
-                            process: subprocess.Popen[bytes]) -> subprocess.Popen[bytes]:
+                            process: subprocess.Popen[bytes], *,
+                            deadline_at: float | None = None) -> subprocess.Popen[bytes]:
     """Pin an owned bwrap launch's PID-namespace init before its command runs."""
+    timeout = _tree_proof.PIN_TIMEOUT_S
+    if deadline_at is not None:
+        timeout = min(timeout, max(0, deadline_at - time.monotonic()))
     try:
         return witness.complete(
-            process, timeout=_tree_proof.PIN_TIMEOUT_S,
+            process, timeout=timeout,
             before_gate=lambda started: _require_launch_proof(started, owned=True),
         )
     except _tree_proof.WitnessUnavailable as exc:
