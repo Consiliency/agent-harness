@@ -9,7 +9,9 @@ import pytest
 
 from test_seat_isolation_boundary import host  # noqa: F401
 
-from phase_loop_runtime import panel_invoker as panel, seat_provider_compatibility as compatibility
+from phase_loop_runtime import (
+    gemini_heartbeat, panel_invoker as panel, seat_provider_compatibility as compatibility,
+)
 from test_seat_codex_cli_shape import EXEC_HELP_0_167_0, FEATURES_0_167_0
 
 
@@ -337,19 +339,16 @@ def test_bounded_capture_of_fake_executable(outcome):
 
 
 # Owned Claude help starts after its review launch has checked identity.
+@pytest.mark.parametrize("ended_by", ["deadline", "cancel"])
 @pytest.mark.parametrize(("vendor", "stalled"), [
     ("claude", "handshake"), ("codex", "identity"), ("codex", "handshake"),
-    ("gemini", "identity"), ("gemini", "handshake"),
+    ("gemini", "identity"), ("gemini", "handshake"), ("gemini-direct", "identity"),
 ])
-def test_discovery_budget_covers_sandbox_startup(tmp_path, monkeypatch, vendor, stalled):
-    """A sandbox that never starts ends at the discovery deadline with a typed timeout."""
+def test_discovery_budget_covers_sandbox_startup(tmp_path, monkeypatch, vendor, stalled, ended_by):
+    """A stalled sandbox start ends at the discovery deadline or cancellation, with its type."""
     owner = ["/usr/bin/bwrap", "--unshare-pid", "--"]
+    stall = [sys.executable, "-c", "import time; time.sleep(30)"]
     started = []
-
-    def identity(*args, deadline_at, **kwargs):
-        if stalled == "identity":
-            time.sleep(max(0, deadline_at - time.monotonic()))
-            raise panel._sandbox_egress.SeatIdentityUnverified("seat_owner_unavailable")
 
     def popen(*args, **kwargs):
         started.append(real_popen(*args, **kwargs))
@@ -358,34 +357,52 @@ def test_discovery_budget_covers_sandbox_startup(tmp_path, monkeypatch, vendor, 
     real_popen = subprocess.Popen
     monkeypatch.setattr(panel.subprocess, "Popen", popen)
     monkeypatch.setattr(panel, "_seat_owner", lambda *a, **kw: owner)
-    monkeypatch.setattr(panel, "_compose_launch_prefix", lambda *a, **kw: owner)
     monkeypatch.setattr(panel, "_probes_seat", lambda *a: True)
-    monkeypatch.setattr(panel, "_require_seat_identity", identity)
-    monkeypatch.setattr(panel, "_seat_command_profile", lambda *a, **kw: contextlib.nullcontext(
-        (["/fixture"], panel.SeatProfile(env={}))))
-    # The owner holds its info pipe open without ever reporting an init.
-    monkeypatch.setattr(panel, "_with_bwrap_lifecycle_fds", lambda *a: [
-        sys.executable, "-c", "import time; time.sleep(30)"])
+    if vendor == "gemini-direct":
+        monkeypatch.setattr(panel, "_filtered_holder_namespace", lambda: None)
+        monkeypatch.setattr(panel._sandbox_egress, "isolated_network",
+                            lambda **kw: contextlib.nullcontext(("/fixture-prefix",)))
+    else:
+        monkeypatch.setattr(panel, "_seat_command_profile", lambda *a, **kw: contextlib.nullcontext(
+            (["/fixture"], panel.SeatProfile(env={}))))
+    if stalled == "identity":
+        monkeypatch.setattr(panel, "_compose_launch_prefix", lambda *a, **kw: stall)
+    else:
+        # The owner holds its info pipe open without ever reporting an init.
+        monkeypatch.setattr(panel, "_compose_launch_prefix", lambda *a, **kw: owner)
+        monkeypatch.setattr(panel, "_require_seat_identity", lambda *a, **kw: None)
+        monkeypatch.setattr(panel, "_with_bwrap_lifecycle_fds", lambda *a: stall)
     subject = tmp_path / vendor
     subject.write_bytes(b"fixture")
+    cancel = threading.Event()
+    timer = threading.Timer(0.3, cancel.set)
     start = time.monotonic()
-    with pytest.raises(compatibility.CompatibilityTimedOut):
-        if vendor == "gemini":
-            digest = compatibility.sha256(b"fixture").hexdigest()
-            dependency = SimpleNamespace(
-                subject_sha256=digest, subject_source=str(subject), revalidate=lambda: None)
-            panel._require_agy_compatibility(
-                SimpleNamespace(sha256=digest), {}, ["agy"], deadline_at=start + 0.3,
-                dependency=dependency)
-        else:
-            invoke = None if vendor == "codex" else lambda args, discovery: (
-                panel._capture_compatibility_command(
-                    owner, [str(subject), *args], env={}, pass_fds=(), discovery=discovery))
-            panel._discover_review_cli(
-                vendor, subject, [vendor], {}, deadline_at=start + 0.3, invoke=invoke)
+    options = dict(deadline_at=start + (0.3 if ended_by == "deadline" else 20), cancel=cancel)
+    if ended_by == "cancel":
+        timer.start()
+    try:
+        with pytest.raises(compatibility.CompatibilityTimedOut if ended_by == "deadline"
+                           else panel._ReviewOperationCancelled):
+            if vendor == "gemini-direct":
+                image = gemini_heartbeat.VerifiedImage.from_bytes(f"fixture {ended_by}".encode())
+                with contextlib.closing(image):
+                    panel._require_agy_compatibility(
+                        image, {"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"}, ["agy"], **options)
+            elif vendor == "gemini":
+                digest = compatibility.sha256(b"fixture").hexdigest()
+                panel._require_agy_compatibility(
+                    SimpleNamespace(sha256=digest), {}, ["agy"], **options,
+                    dependency=SimpleNamespace(subject_sha256=digest, subject_source=str(subject),
+                                               revalidate=lambda: None))
+            else:
+                invoke = None if vendor == "codex" else lambda args, discovery: (
+                    panel._capture_compatibility_command(
+                        owner, [str(subject), *args], env={}, pass_fds=(), discovery=discovery))
+                panel._discover_review_cli(vendor, subject, [vendor], {}, invoke=invoke, **options)
+    finally:
+        timer.cancel()
     assert time.monotonic() - start < 3
-    assert len(started) == (stalled == "handshake")
-    assert all(process.poll() is not None for process in started)
+    assert len(started) == 1 and started[0].poll() is not None
 
 
 def test_sandbox_startup_failure_within_budget_keeps_its_reason():

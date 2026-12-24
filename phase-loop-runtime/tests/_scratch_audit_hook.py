@@ -210,6 +210,7 @@ def _runtime_caller() -> tuple[str, str] | None:
 #: owner's private scratch layout.
 _EXCEPTION_SITES = frozenset({
     "launch_provider", "run_provider", "_capture_compatibility_command", "_require_seat_identity",
+    "_run_identity_probe",
 })
 
 

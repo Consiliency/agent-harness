@@ -1038,6 +1038,8 @@ _PANEL_LAUNCH_CLASSIFICATION = {
         ("Capped", "credential provider CLI is a seat attempt"),
     ("_require_seat_identity", "subprocess.run", "host-helper", 1):
         ("Exempt", "identity probe"),
+    ("_run_identity_probe", "subprocess.Popen", "host-helper", 1):
+        ("Exempt", "identity probe that observes cancellation"),
     ("_run_claude_tui_session", "subprocess.Popen", "host-helper", 1):
         ("Exempt", "process type inventory only"),
     ("_run_claude_tui_session._popen", "launch_owned", "owned", 1):

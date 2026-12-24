@@ -7156,6 +7156,13 @@
   },
   {
     "count": 1,
+    "function": "_run_identity_probe",
+    "module": "panel_invoker",
+    "primitive": "subprocess.Popen",
+    "role": "host-helper"
+  },
+  {
+    "count": 1,
     "function": "_require_staged_tree",
     "module": "panel_invoker",
     "primitive": "io.read_text",

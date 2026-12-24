@@ -490,11 +490,16 @@ emit('' if mode in ('empty','denied-empty','empty-timeout') else '<truncated 123
     # qualification worker's candidate measurement; these tests play that worker.
     monkeypatch.setattr(panel, "_measuring_qualification_candidate", lambda: True)
     # The synthetic provider reads its mode and reports through files under tmp_path,
-    # which the sandbox view does not otherwise include; bind that one directory.
+    # which the sandbox view does not otherwise include; bind that one directory. Bind it
+    # before the root goes read-only: only a temp root under /tmp could be created after.
     view = panel._seat_filesystem_view
-    monkeypatch.setattr(panel, "_seat_filesystem_view",
-                        lambda cwd, **kwargs: [*view(cwd, **kwargs),
-                                                "--bind", str(tmp_path), str(tmp_path)])
+
+    def view_with_tmp_path(cwd, **kwargs):
+        args = view(cwd, **kwargs)
+        at = args.index("--remount-ro")
+        return [*args[:at], "--bind", str(tmp_path), str(tmp_path), *args[at:]]
+
+    monkeypatch.setattr(panel, "_seat_filesystem_view", view_with_tmp_path)
     return SimpleNamespace(module=gh, path=cli, attempts=attempts, observation=observation,
                            mode=mode_file, token=token, home=home)
 

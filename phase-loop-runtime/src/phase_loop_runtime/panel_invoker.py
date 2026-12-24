@@ -7832,8 +7832,29 @@ def _seat_probe_marker():
         os.unlink(marker)
 
 
+def _run_identity_probe(command, *, timeout, cancel, **kwargs) -> "subprocess.CompletedProcess[str]":
+    """Run the seat identity probe, ending early when ``cancel`` is set."""
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                          **kwargs) as process:
+        try:
+            while True:
+                if cancel.is_set():
+                    raise _ReviewOperationCancelled("review_operation_cancelled")
+                try:
+                    stdout, stderr = process.communicate(
+                        timeout=min(0.1, max(0, deadline - time.monotonic())))
+                    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline:
+                        raise
+        except BaseException:
+            process.kill()
+            raise
+
+
 def _require_seat_identity(prefix: "Sequence[str]", retain_caps=(), *, pass_fds=(),
-                           deadline_at: float | None = None) -> None:
+                           deadline_at: float | None = None, cancel=None) -> None:
     """Launch only on POSITIVE evidence that the seat is the operator, locked down.
 
     The probe runs through the very prefix the provider will run through (owner wrapper,
@@ -7850,14 +7871,14 @@ def _require_seat_identity(prefix: "Sequence[str]", retain_caps=(), *, pass_fds=
         env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
         if ("--tmpfs", "/tmp") in zip(prefix, prefix[1:]):
             env = _sandbox_policy.child_scratch_env(env, _sandbox_policy.CHILD_SCRATCH_PRIVATE_TMP)
+        command = [*prefix, "/bin/sh", "-c", _SEAT_PROBE, "sh", marker]
+        options = dict(
+            timeout=30 if deadline_at is None else min(30, max(0, deadline_at - time.monotonic())),
+            env=env, stdin=subprocess.DEVNULL, **({"pass_fds": pass_fds} if pass_fds else {}))
         try:
-            seen = subprocess.run(
-                [*prefix, "/bin/sh", "-c", _SEAT_PROBE, "sh", marker],
-                capture_output=True, text=True,
-                timeout=30 if deadline_at is None else min(30, max(0, deadline_at - time.monotonic())),
-                env=env, stdin=subprocess.DEVNULL,
-                **({"pass_fds": pass_fds} if pass_fds else {}),
-            ).stdout.splitlines()
+            seen = (subprocess.run(command, capture_output=True, text=True, **options)
+                    if cancel is None else
+                    _run_identity_probe(command, cancel=cancel, **options)).stdout.splitlines()
         except subprocess.TimeoutExpired as exc:
             timeout_error = exc
             seen = ["TIMEOUT"]
@@ -8447,7 +8468,7 @@ def _capture_compatibility_command(prefix, argv, *, env, pass_fds, discovery):
     except BaseException:
         witness.abandon()
         raise
-    process = _complete_bwrap_witness(witness, process, deadline_at=discovery.deadline_at)
+    process = _complete_bwrap_witness(witness, process, discovery=discovery)
     with process:
         try:
             stdout, stderr = discovery.capture(process)
@@ -8492,7 +8513,8 @@ def _observe_provider_cli(executable, env, commands, *, discovery, revalidate,
         try:
             return invoke(args, discovery)
         except _sandbox_egress.SeatIdentityUnverified:
-            # Starting the sandbox spends the same budget. Report an expired budget as a timeout.
+            # Starting the sandbox spends the same budget. Report an expired budget as a
+            # timeout and a cancelled one as a cancellation.
             discovery.remaining()
             raise
 
@@ -8552,6 +8574,10 @@ def _require_agy_compatibility(image, env, argv, *, deadline_at=None, cancel=Non
                     image, env, agy_qualification.agy_profile_digest(), discovery=discovery,
                     **({"observe": observe} if observe is not None else {}),
                 )
+        except _sandbox_egress.SeatIdentityUnverified:
+            # The direct help launch checks identity on the same budget.
+            discovery.remaining()
+            raise
         finally:
             _EXEC_OBSERVATION.reset(token)
         discovery.remaining()
@@ -10654,7 +10680,7 @@ def launch_provider(argv, *, process_owner=(), retain_caps=(), probe_owner=None,
                     owned_compatibility=None,
                     spawn_hook: "Callable[[], None] | None" = None,
                     standalone_runtime_check: "Callable[[], None] | None" = None,
-                    witness_deadline_at: float | None = None,
+                    discovery=None,
                     **kwargs) -> "subprocess.Popen[bytes]":
     """THE one place a review provider process is started. Popen form.
 
@@ -10827,6 +10853,8 @@ def launch_provider(argv, *, process_owner=(), retain_caps=(), probe_owner=None,
             _require_seat_identity(
                 probe, retain_caps, **({"pass_fds": probe_pass_fds} if probe_pass_fds else {}),
                 **({"deadline_at": deadline} if deadline is not None else {}),
+                **({"cancel": discovery.cancel}
+                   if discovery is not None and discovery.cancel is not None else {}),
             )
 
         if owned_preflight is None:
@@ -10859,7 +10887,7 @@ def launch_provider(argv, *, process_owner=(), retain_caps=(), probe_owner=None,
                 witness.abandon()
             raise
         if witness is not None:
-            process = _complete_bwrap_witness(witness, process, deadline_at=witness_deadline_at)
+            process = _complete_bwrap_witness(witness, process, discovery=discovery)
         elif unshares_pid:
             _tree_proof.attach(process, _tree_proof.TreeProof.pending())
     else:
@@ -10927,7 +10955,7 @@ def run_provider(argv, *, child_scratch=_sandbox_policy.CHILD_SCRATCH_RELOCATE,
         discovery.remaining()
         kwargs.update(start_new_session=True, qualification_deadline_at=discovery.deadline_at,
                       preflight_cancel=discovery.cancel,
-                      spawn_hook=discovery.remaining, witness_deadline_at=discovery.deadline_at)
+                      spawn_hook=discovery.remaining, discovery=discovery)
     with contextlib.ExitStack() as stack:
         if not count_spawn:
             stack.enter_context(_bind_spawn_counter(None))
@@ -14901,14 +14929,18 @@ def _require_launch_proof(proc: subprocess.Popen[bytes], *, owned: bool = False)
 
 def _complete_bwrap_witness(witness: "_tree_proof.BwrapLaunch",
                             process: subprocess.Popen[bytes], *,
-                            deadline_at: float | None = None) -> subprocess.Popen[bytes]:
-    """Pin an owned bwrap launch's PID-namespace init before its command runs."""
-    timeout = _tree_proof.PIN_TIMEOUT_S
-    if deadline_at is not None:
-        timeout = min(timeout, max(0, deadline_at - time.monotonic()))
+                            discovery=None) -> subprocess.Popen[bytes]:
+    """Pin an owned bwrap launch's PID-namespace init before its command runs.
+
+    A compatibility launch waits no longer than its ``discovery`` budget or cancellation.
+    """
+    timeout, cancel = _tree_proof.PIN_TIMEOUT_S, None
+    if discovery is not None:
+        timeout = min(timeout, max(0, discovery.deadline_at - time.monotonic()))
+        cancel = discovery.cancel
     try:
         return witness.complete(
-            process, timeout=timeout,
+            process, timeout=timeout, cancel=cancel,
             before_gate=lambda started: _require_launch_proof(started, owned=True),
         )
     except _tree_proof.WitnessUnavailable as exc:
@@ -15172,7 +15204,8 @@ def _run_leg_with_liveness(
             qualification_deadline_at=(compatibility_discovery.deadline_at
                                        if compatibility_discovery is not None else qualification_deadline_at),
             preflight_cancel=review_monitor.cancel if review_monitor is not None else None,
-            **({"spawn_hook": compatibility_discovery.remaining} if compatibility_discovery is not None else {}),
+            **({"spawn_hook": compatibility_discovery.remaining, "discovery": compatibility_discovery}
+               if compatibility_discovery is not None else {}),
             # The heartbeat jail mounts its own private /tmp (agent-harness#1181); a host
             # scratch dir would not exist inside it. Every other leg is relocated unless
             # the caller names its decision (the frozen capture route).

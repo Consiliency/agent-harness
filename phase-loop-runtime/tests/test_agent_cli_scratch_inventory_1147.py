@@ -164,6 +164,7 @@ INVENTORY: dict[tuple[str, str], tuple[str, str]] = {
         NOT_AGENT, "the owned seat's final link: execs the chain `launch_owned` hands it, "
                    "with that launch's decided env"),
     ("panel_invoker.py", "_require_seat_identity"): (NOT_AGENT, "/bin/sh namespace probe"),
+    ("panel_invoker.py", "_run_identity_probe"): (NOT_AGENT, "/bin/sh namespace probe"),
     ("sandbox_placement.py", "openshell_route_state"): (
         NOT_AGENT, "imports this package's own panel_invoker module to read a flag; starts no program"),
     ("lane_wave_executor.py", "_verify_laneexec_worktree"): (
