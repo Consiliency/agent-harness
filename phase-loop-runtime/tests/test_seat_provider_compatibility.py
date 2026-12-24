@@ -360,8 +360,6 @@ def test_discovery_budget_covers_sandbox_startup(tmp_path, monkeypatch, vendor, 
     monkeypatch.setattr(panel, "_probes_seat", lambda *a: True)
     if vendor == "gemini-direct":
         monkeypatch.setattr(panel, "_filtered_holder_namespace", lambda: None)
-        monkeypatch.setattr(panel._sandbox_egress, "isolated_network",
-                            lambda **kw: contextlib.nullcontext(("/fixture-prefix",)))
     else:
         monkeypatch.setattr(panel, "_seat_command_profile", lambda *a, **kw: contextlib.nullcontext(
             (["/fixture"], panel.SeatProfile(env={}))))
@@ -380,6 +378,7 @@ def test_discovery_budget_covers_sandbox_startup(tmp_path, monkeypatch, vendor, 
     options = dict(deadline_at=start + (0.3 if ended_by == "deadline" else 20), cancel=cancel)
     if ended_by == "cancel":
         timer.start()
+    held = panel._EGRESS_LAUNCH_PREFIX.set(("/fixture-prefix",))
     try:
         with pytest.raises(compatibility.CompatibilityTimedOut if ended_by == "deadline"
                            else panel._ReviewOperationCancelled):
@@ -400,9 +399,39 @@ def test_discovery_budget_covers_sandbox_startup(tmp_path, monkeypatch, vendor, 
                         owner, [str(subject), *args], env={}, pass_fds=(), discovery=discovery))
                 panel._discover_review_cli(vendor, subject, [vendor], {}, invoke=invoke, **options)
     finally:
+        panel._EGRESS_LAUNCH_PREFIX.reset(held)
         timer.cancel()
     assert time.monotonic() - start < 3
     assert len(started) == 1 and started[0].poll() is not None
+
+
+def test_direct_gemini_discovery_never_builds_a_namespace(tmp_path, monkeypatch):
+    monkeypatch.setattr(panel._sandbox_egress, "isolated_network",
+                        lambda **kw: pytest.fail("discovery built a namespace"))
+    image = gemini_heartbeat.VerifiedImage.from_bytes(b"fixture without a namespace")
+    with contextlib.closing(image), pytest.raises(
+            compatibility.CompatibilityUnavailable, match="transport"):
+        panel._require_agy_compatibility(
+            image, {"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"}, ["agy"])
+
+
+def test_owned_review_holds_its_namespace_before_discovery(tmp_path, monkeypatch):
+    class Launched(Exception):
+        pass
+
+    def launch(*args, **kwargs):
+        # The review's compatibility check runs inside this launch.
+        assert panel._EGRESS_LAUNCH_PREFIX.get() == ("/fixture-prefix",)
+        raise Launched
+
+    monkeypatch.setattr(panel, "_seat_command_profile", lambda *a, **kw: contextlib.nullcontext(
+        (["/fixture"], panel.SeatProfile(env={}))))
+    monkeypatch.setattr(panel._sandbox_egress, "isolated_network",
+                        lambda **kw: contextlib.nullcontext(("/fixture-prefix",)))
+    monkeypatch.setattr(panel, "launch_owned", launch)
+    assert not panel._EGRESS_LAUNCH_PREFIX.get()
+    with pytest.raises(Launched):
+        panel._run_leg_with_liveness(["agy"], cwd=tmp_path, env={}, deadline_s=5, input_text=None)
 
 
 def test_sandbox_startup_failure_within_budget_keeps_its_reason():
@@ -631,35 +660,39 @@ def test_jailed_gemini_uses_admitted_help_and_remeasures_replacement(tmp_path, m
     credential = tmp_path / ".gemini/antigravity-cli/antigravity-oauth-token"
     credential.parent.mkdir(parents=True)
     credential.touch(mode=0o600)
-    for version in ("original", "future"):
-        provider = tmp_path / version
-        transcript = f"agy {version}\n{help_text}"
-        script = (
-            "#!/usr/bin/python3\n"
-            "import sys\n"
-            "if sys.argv[1:] != ['--help']: sys.exit(2)\n"
-            f"print({transcript!r})\n"
-        )
-        provider.write_bytes(script.encode())
-        image = gemini_heartbeat.VerifiedImage.from_bytes(script.encode())
-        try:
-            # Prime the normal admission memo only for the original image.
-            if version == "original":
-                agy_qualification.measure_help(image, env, agy_qualification.agy_profile_digest())
-            jail = seat_jail.SeatJail(
-                leg="gemini", process_owner=(), path_map={}, env={}, pass_fds=(),
-                seccomp_fd=-1, profile_id="", profile_digest="", filter_digest="",
-                provider_path=str(provider),
+    # The board leg holds the seat's namespace around this call.
+    with panel._sandbox_egress.isolated_network(timeout_s=None, required=True) as prefix, \
+            contextlib.ExitStack() as stack:
+        stack.callback(panel._EGRESS_LAUNCH_PREFIX.reset, panel._EGRESS_LAUNCH_PREFIX.set(tuple(prefix)))
+        for version in ("original", "future"):
+            provider = tmp_path / version
+            transcript = f"agy {version}\n{help_text}"
+            script = (
+                "#!/usr/bin/python3\n"
+                "import sys\n"
+                "if sys.argv[1:] != ['--help']: sys.exit(2)\n"
+                f"print({transcript!r})\n"
             )
-            seat = panel._JailedGeminiSeat(
-                jail, jail, 1, b"", tmp_path, tmp_path, image_sha256=image.sha256,
-                compatibility_image=image, compatibility_env=env, private_proxy_token=b"proxy fixture",
-            )
-            panel._exec_jailed_gemini_leg(
-                seat, deadline_s=10, model="fixture", prompt="fixture", broker_evidence=None,
-            )
-        finally:
-            image.close()
+            provider.write_bytes(script.encode())
+            image = gemini_heartbeat.VerifiedImage.from_bytes(script.encode())
+            try:
+                # Prime the normal admission memo only for the original image.
+                if version == "original":
+                    agy_qualification.measure_help(image, env, agy_qualification.agy_profile_digest())
+                jail = seat_jail.SeatJail(
+                    leg="gemini", process_owner=(), path_map={}, env={}, pass_fds=(),
+                    seccomp_fd=-1, profile_id="", profile_digest="", filter_digest="",
+                    provider_path=str(provider),
+                )
+                seat = panel._JailedGeminiSeat(
+                    jail, jail, 1, b"", tmp_path, tmp_path, image_sha256=image.sha256,
+                    compatibility_image=image, compatibility_env=env, private_proxy_token=b"proxy fixture",
+                )
+                panel._exec_jailed_gemini_leg(
+                    seat, deadline_s=10, model="fixture", prompt="fixture", broker_evidence=None,
+                )
+            finally:
+                image.close()
     assert len(set(measured)) == len(measured) == 2
     assert launched == [str(tmp_path / "original"), str(tmp_path / "future")]
 

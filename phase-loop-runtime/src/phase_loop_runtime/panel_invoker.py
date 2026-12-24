@@ -15191,11 +15191,14 @@ def _run_leg_with_liveness(
             # An owned review launch runs only in the filtered namespace. A leg outside any
             # board leg (the agy --help measurement) holds none: it holds one for this
             # launch only, so trusted host work around it stays in the parent.
+            if compatibility_discovery is not None:
+                # Discovery runs in the namespace its review already holds. Building one
+                # would ignore the discovery budget and cancellation.
+                from .seat_provider_compatibility import CompatibilityUnavailable
+
+                raise CompatibilityUnavailable("transport")
             prefix = profile_stack.enter_context(
-                _sandbox_egress.isolated_network(
-                    timeout_s=compatibility_discovery.remaining() if compatibility_discovery else None,
-                    required=True,
-                ))
+                _sandbox_egress.isolated_network(timeout_s=None, required=True))
             token = _EGRESS_LAUNCH_PREFIX.set(tuple(prefix))
             profile_stack.callback(_EGRESS_LAUNCH_PREFIX.reset, token)
         proc = launch_owned(
