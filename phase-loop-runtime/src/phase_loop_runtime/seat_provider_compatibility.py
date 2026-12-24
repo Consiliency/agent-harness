@@ -102,26 +102,45 @@ def require_codex(exec_help: Observation, features: Observation) -> None:
         raise CompatibilityUnavailable("capability")
 
 
+_OPTION_LINE = re.compile(r"^\s+(?:(-\w),?\s+)?(--[\w-]+(?:,\s*--[\w-]+)*)(?=\s|=|$)")
+
+
+def _declaration_columns(matches) -> tuple[int, int]:
+    """Return the deepest indents at which long-only and short-form declarations start.
+
+    Wrapped prose can begin with an option reference, such as ``-c, --config``. Help
+    layouts put it deeper than every declaration, so it cannot declare an option or alias.
+    Long-only names start no deeper than the long names beside a short form.
+    """
+    found = [match for match in matches if match]
+    short = min((match.start(1) for match in found if match[1]), default=None)
+    beside = min((match.start(2) for match in found if match[1] and match.start(1) == short), default=None)
+    long_only = min((match.start(2) for match in found if not match[1]), default=beside)
+    if long_only is None:
+        return 0, 0
+    if short is None or short > long_only:
+        return long_only, 0
+    return min(long_only, beside), short
+
+
 def require_stream_options(observation: Observation, options: dict[str, str | None], *,
                            alias: tuple[str, str] | None = None) -> None:
     """Check declarations in CLI help and the framing choices listed for each option."""
+    lines = [line.expandtabs() for line in observation.text.splitlines()]
+    matches = [_OPTION_LINE.match(line) for line in lines]
+    long_column, short_column = _declaration_columns(matches)
     declarations: dict[str, list[str]] = {}
-    indents: dict[str, int] = {}
     current: list[str] = []
     alias_found = alias is None
-    for line in observation.text.splitlines():
-        match = re.match(r"^\s+(?:(-\w),?\s+)?(--[\w-]+(?:,\s*--[\w-]+)*)(?=\s|=|$)", line)
-        if match:
+    for line, match in zip(lines, matches):
+        indent = len(line) - len(line.lstrip())
+        if match and indent <= (short_column if match[1] else long_column):
             current = [line[match.end():].strip()]
-            indent = len(line) - len(line.lstrip())
             for name in re.split(r",\s*", match[2]):
-                # Wrapped prose can begin with a reference to another option.
-                if name not in declarations or indent < indents[name]:
-                    declarations[name] = current
-                    indents[name] = indent
+                declarations.setdefault(name, current)
                 if alias == (name, match[1]):
                     alias_found = True
-        elif line and (not line[0].isspace() or line.lstrip().startswith("-")):
+        elif line and (indent == 0 or (line.lstrip().startswith("-") and indent <= long_column)):
             current = []
         elif current:
             current.append(line.strip())

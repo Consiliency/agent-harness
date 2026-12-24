@@ -177,6 +177,65 @@ def test_owned_codex_requires_selected_config_alias():
         compatibility.require_owned_codex(help_text, features, ["codex", "exec", "-c", "a=b"])
 
 
+@pytest.mark.parametrize("before", [True, False])
+@pytest.mark.parametrize("prose", ["-c, --config or the config file", "--config, or -c, for the key"])
+@pytest.mark.parametrize(("declared", "accepted"), [
+    ("  -c, --config <key=value>", {"-c", "--config"}),
+    ("      --config <key=value>", {"--config"}),
+    ("      --other <key=value>", set()),
+])
+def test_wrapped_reference_never_declares_a_codex_option(before, prose, declared, accepted):
+    wrapped = f"\n      --check-keys\n          Fail on unknown keys from\n          {prose}\n"
+    fixture = EXEC_HELP_0_167_0.replace("  -c, --config <key=value>", declared)
+    assert declared in fixture
+    head, options, tail = fixture.partition("Options:\n")
+    help_text = head + options + wrapped + tail if before else fixture + wrapped
+    features = compatibility.observed_help(0, FEATURES_0_167_0)
+    for flag in ("-c", "--config"):
+        argv = ["codex", "exec", flag, "a=b"]
+        observed = compatibility.observed_help(0, help_text)
+        if flag in accepted:
+            compatibility.require_owned_codex(observed, features, argv)
+        else:
+            with pytest.raises(compatibility.CompatibilityUnavailable, match="capability"):
+                compatibility.require_owned_codex(observed, features, argv)
+
+
+def test_argument_prose_never_declares_an_option():
+    help_text = compatibility.observed_help(0, """Arguments:
+  [PROMPT]
+          Read from the file named by
+          --settings when set
+Options:
+  -p, --print
+      --model <model>
+""")
+    compatibility.require_claude(help_text, ["claude", "-p", "--model", "m"])
+    with pytest.raises(compatibility.CompatibilityUnavailable, match="capability"):
+        compatibility.require_claude(help_text, ["claude", "-p", "--settings", "s"])
+
+
+def test_short_reference_never_declares_an_alias_without_short_options():
+    help_text = compatibility.observed_help(0, """Options:
+  --print      Use
+               -p, --print to print
+""")
+    compatibility.require_claude(help_text, ["claude", "--print"])
+    with pytest.raises(compatibility.CompatibilityUnavailable, match="capability"):
+        compatibility.require_claude(help_text, ["claude", "-p"])
+
+
+def test_choices_after_a_bulleted_description_still_apply():
+    help_text = compatibility.observed_help(0, """Options:
+  -p, --print
+      --output-format <format>
+          Choose one:
+          - text: plain
+          [possible values: text, stream-json]
+""")
+    compatibility.require_claude(help_text, ["claude", "-p", "--output-format", "stream-json"])
+
+
 def test_malformed_codex_feature_row_does_not_declare_a_capability():
     features = compatibility.observed_help(0, "hooks stable" + " " * 65536 + "unknown")
     with pytest.raises(compatibility.CompatibilityUnavailable, match="capability"):
