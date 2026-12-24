@@ -259,12 +259,13 @@ def codex_admission_gate(
     except compatibility.CompatibilityUnavailable as exc:
         if exc.reason == "cancelled":
             raise pi._ReviewOperationCancelled("review_operation_cancelled") from None
-        return _refuse("seat_jail_qualification_timeout" if exc.reason == "timed_out"
-                       else "codex_seat_cli_shape")
+        if exc.reason == "timed_out":
+            raise  # Reported with its own reason and action, as for every other CLI.
+        return _refuse("codex_seat_cli_shape")
     except sandbox_egress.SeatIdentityUnverified as exc:
         if (isinstance(exc.__cause__, subprocess.TimeoutExpired)
                 or (discovery is not None and time.monotonic() >= discovery.deadline_at)):
-            return _refuse("seat_jail_qualification_timeout")
+            raise compatibility.CompatibilityTimedOut(discovery.timeout_s if discovery else 0) from exc
         raise
     except FileNotFoundError:
         return _refuse("seat_provider_unavailable")

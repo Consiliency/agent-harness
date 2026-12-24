@@ -174,8 +174,9 @@ def require_options(observation: Observation, options, *, framing=(), controls=(
     shorts: dict[str, str] = {}
     for match, lines in option_declarations(observation.text, _OPTION_LINE):
         rest = lines[0][match.end():]
+        declaration = rest, [rest.strip(), *(line.strip() for line in lines[1:])]
         for name in re.split(r",\s*", match[2]):
-            declarations.setdefault(name, (rest, [rest.strip(), *(line.strip() for line in lines[1:])]))
+            declarations.setdefault(name, declaration)
             if match[1]:
                 shorts.setdefault(match[1], name)
     if not declarations:
@@ -282,14 +283,18 @@ _BINDS = frozenset({"--ro-bind", "--ro-bind-try", "--bind", "--bind-try"})
 
 
 class PathSubject:
-    """An executable a launch binds by path. Calling it checks the path still names that file
-    and the launch may continue: ``interrupted`` raises when it was cancelled or its deadline
-    has passed. ``holder`` makes the private directory a copy goes in, which outlives the seat."""
+    """An executable a launch binds by path, and the private copy that is both checked and run.
+    Calling it checks the path still names that file and the launch may continue:
+    ``interrupted`` raises when it was cancelled or its deadline has passed. ``holder`` makes
+    the private directory the copy goes in, which outlives the seat. ``sha256`` is the digest
+    the copy must have, when the caller verified one."""
 
-    def __init__(self, path, holder, interrupted=lambda: None):
+    def __init__(self, path, holder, interrupted=lambda: None, *, sha256=None):
         self.path = path
         self.holder = holder
         self.interrupted = interrupted
+        self.sha256 = sha256
+        self._held = None
         self._identity = self._identify()
 
     def _identify(self, fd=None):
@@ -309,7 +314,9 @@ class PathSubject:
         self.interrupted()
 
     def copy(self) -> str:
-        """A private copy of the checked file, which an update of the CLI does not reach."""
+        """The private copy of the file, which an update of the CLI does not reach."""
+        if self._held is not None:
+            return self._held
         try:
             source = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
         except OSError as exc:
@@ -329,7 +336,16 @@ class PathSubject:
                 raise
             except OSError as exc:
                 raise CompatibilityUnavailable("staging") from exc
-            self(source)  # Unchanged since the check, so this copy is the checked file.
+            self(source)  # Unchanged while it was copied.
+            if self.sha256 is not None:
+                digest = sha256()
+                with open(held, "rb") as image:
+                    while chunk := image.read(1 << 24):
+                        digest.update(chunk)
+                        self.interrupted()
+                if digest.hexdigest() != self.sha256:
+                    raise CompatibilityUnavailable("subject_changed")
+            self._held = held
             return held
         finally:
             os.close(source)
@@ -353,12 +369,12 @@ def _execution_mount(prefix, command, subject):
 
 
 def held_prefix(prefix, command, subject):
-    """``prefix`` with a :class:`PathSubject` mounted from a private copy of the checked file.
+    """``prefix`` with a :class:`PathSubject` mounted from its private copy.
 
-    Bubblewrap opens its bind sources after the spawn, when an update could already have
-    changed the file. The copy takes the program's own place, so the seat's mounts, and the
-    path the program finds itself at, are those of a launch without it. A subject with its
-    own held projection needs no copy."""
+    Discovery and the launch both run that copy. Bubblewrap opens its bind sources after the
+    spawn, when an update could already have changed the file. The copy takes the program's
+    own place, so the seat's mounts, and the path the program finds itself at, are those of a
+    launch without it. A subject with its own held projection needs no copy."""
     mount = _execution_mount(prefix, command, subject) if isinstance(subject, PathSubject) else None
     if mount is None:
         return prefix

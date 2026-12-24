@@ -50,8 +50,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 - Discover local Claude, Codex and Gemini review transport capabilities against
   the admitted executable with bounded output and a shared probe deadline.
-  An incompatible transport degrades its own seat. The review starts from a
-  private copy of the checked executable
+  An incompatible transport degrades its own seat. A CLI update
+  during startup cannot make the review run a different build from the one checked.
+  Claude seats no longer require a minimum version
   (Consiliency/agent-harness#2622, EC-JAILCORE-4).
 
 ### Fixed

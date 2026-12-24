@@ -3010,7 +3010,8 @@ def test_review_board_continues_after_provider_compatibility_refusal(tmp_path, m
 
     def capture(prefix, argv, **kwargs):
         assert argv[-2:] == ["/run/phase-loop-seat/provider", "--help"]
-        assert str(fixture) in prefix
+        assert str(fixture) not in prefix  # Its private copy is what runs.
+        assert Path(prefix[prefix.index(argv[-2]) - 1]).read_bytes() == fixture.read_bytes()
         seen.append(argv)
         return original_capture(prefix, argv, **kwargs)
 

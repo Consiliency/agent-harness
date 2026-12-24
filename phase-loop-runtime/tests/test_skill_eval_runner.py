@@ -303,6 +303,7 @@ def fake_boundary(monkeypatch):
         yield ("fake-held-network",)
     @contextmanager
     def profile(cmd, **kwargs):
+        assert len(kwargs["executable_sha256"]) == 64  # The review starts only the pinned file.
         yield cmd, SimpleNamespace(env={"HOME": "/fresh-seat", "LC_ALL": "C"})
     monkeypatch.setattr(runner, "verify_executable", lambda spec: None)
     monkeypatch.setattr(sandbox_egress, "isolated_network", network)
@@ -328,6 +329,25 @@ def test_probe_failure_refuses_subject_and_binds_terminal(experiment, fake_bound
     launch = ev.load(directory / "launch.json")
     assert launch["interrupted"] is None and launch["cleanup_evidence"] is None
     assert not ev.evidence(root, frozen, spec, trial)["valid"]
+
+
+def test_a_compatibility_refusal_keeps_its_reason_in_the_terminal_record(experiment, fake_boundary):
+    from contextlib import nullcontext
+
+    from phase_loop_runtime.seat_provider_compatibility import ACTIONS, CompatibilityUnavailable
+
+    root, frozen, spec = experiment
+    trial = frozen["schedule"][0]
+    ev.write_new(root / "trials" / trial["id"] / "started.json", ev.binding(frozen, spec, trial))
+    def refuse(*args, **kwargs):
+        raise CompatibilityUnavailable("subject_changed")
+    fake_boundary.setattr(runner, "probe_sandbox", lambda *a: None)
+    fake_boundary.setattr(runner, "AccessObserver", lambda *a: nullcontext())
+    fake_boundary.setattr(launcher, "launch", refuse)
+    runner.run_trial(root, frozen, spec, trial)
+    terminal = ev.load(root / "trials" / trial["id"] / "terminal.json")
+    assert terminal["status"] == "invalid"
+    assert terminal["reason"] == f"provider_compatibility_subject_changed ({ACTIONS['subject_changed']})"
 
 
 @pytest.mark.parametrize("mode", ["success", "exit_failure", "diagnostic", "timeout", "interrupt"])

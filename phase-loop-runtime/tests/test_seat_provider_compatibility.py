@@ -1,5 +1,6 @@
 import contextlib
 import errno
+import hashlib
 import json
 import os
 import shutil
@@ -7,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+import tracemalloc
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -393,6 +395,18 @@ def test_wrapped_reference_never_declares_a_codex_option(before, prose, declared
                 _require_owned_codex(observed, features, argv)
 
 
+def test_many_names_for_one_option_share_its_description():
+    """The largest help a CLI may print stays cheap to check."""
+    names = ", ".join(f"--alias{index}" for index in range(9000))
+    help_text = compatibility.observed_help(0, f"  --tools, {names} <tools>\n" + "      text\n" * 9000)
+    tracemalloc.start()
+    try:
+        compatibility.require_claude(help_text, ["claude", "--tools", "Read"])
+        assert tracemalloc.get_traced_memory()[1] < 32 * 2**20
+    finally:
+        tracemalloc.stop()
+
+
 def test_argument_prose_never_declares_an_option():
     help_text = compatibility.observed_help(0, """Arguments:
   [PROMPT]
@@ -443,7 +457,7 @@ def test_review_budget_includes_parsing(tmp_path, monkeypatch):
     monkeypatch.setattr(compatibility, "require_claude", lambda *args: cancel.set())
     with pytest.raises(panel._ReviewOperationCancelled):
         panel._discover_review_cli(
-            "claude", str(executable), ["claude", "-p"], {}, cancel=cancel, keep=None,
+            "claude", str(executable), ["claude", "-p"], {}, cancel=cancel, keep=[].append,
             invoke=lambda *args: subprocess.CompletedProcess([], 0, b"  -p, --print"),
         )
 
@@ -583,11 +597,11 @@ def test_discovery_budget_covers_sandbox_startup(tmp_path, monkeypatch, vendor, 
                     dependency=SimpleNamespace(subject_sha256=digest, subject_source=str(subject),
                                                revalidate=lambda: None))
             else:
-                invoke = None if vendor == "codex" else lambda args, discovery: (
+                invoke = None if vendor == "codex" else lambda args, discovery, held: (
                     panel._capture_compatibility_command(
                         owner, [str(subject), *args], env={}, pass_fds=(), discovery=discovery))
                 panel._discover_review_cli(
-                    vendor, subject, [vendor], {}, invoke=invoke, keep=None, **options)
+                    vendor, subject, [vendor], {}, invoke=invoke, keep=[].append, **options)
     finally:
         panel._EGRESS_LAUNCH_PREFIX.reset(held)
         timer.cancel()
@@ -782,10 +796,11 @@ def test_bounded_gemini_president_preserves_discovery_timeout(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize("replacement", [True, False])
-def test_held_subject_rejects_replacement(tmp_path, replacement):
+def test_held_subject_rejects_replacement(tmp_path, monkeypatch, replacement):
     provider = tmp_path / "claude"
     provider.write_bytes(b"original")
-    revalidate = panel._compatibility_subject(str(provider), None, keep=None)
+    monkeypatch.setattr(panel._sandbox_policy, "staging_root", lambda: tmp_path)
+    revalidate, at_end = _subject(provider)
     provider.rename(tmp_path / "previous")
     if replacement:
         provider.write_bytes(b"replacement")
@@ -929,10 +944,116 @@ def test_sandbox_never_opens_a_later_build(tmp_path, monkeypatch, vendor, superv
     assert (process.returncode, stdout.strip()) == (0, "checked"), stderr
 
 
-def _subject(provider, directory, **limits):
-    """A subject whose copy goes in a holder under ``directory``, and the removals it registers."""
-    at_end = []
+@pytest.mark.parametrize("compatible", [True, False])
+@pytest.mark.parametrize("vendor", ["claude", "codex"])
+def test_an_update_undone_during_discovery_cannot_answer_for_the_build_that_runs(
+        tmp_path, monkeypatch, vendor, compatible):
+    """The whole folder is swapped for each discovery command and swapped back after it, so
+    the file at the path is unchanged at every check. Its own help must still decide."""
+    live = tmp_path / "live"
+    inside = "x86_64-unknown-linux-musl/bin/codex" if vendor == "codex" else "claude"
+    option = "--model" if vendor == "codex" else "--tools"
+
+    def build(folder, name, declared):
+        program = folder / inside
+        program.parent.mkdir(parents=True)
+        if vendor == "codex":
+            (program.parents[1] / "codex-path").mkdir()
+        program.write_text(
+            f"#!/bin/sh\ncase \"$*\" in\n*--help) echo '  {declared} <value>' ;;\n"
+            f"'features list') echo 'apps  stable  true' ;;\n*) echo {name} ;;\nesac\n")
+        program.chmod(0o755)
+
+    build(live, "checked", option if compatible else "--other")
+    build(tmp_path / "update", "unchecked", "--other" if compatible else option)
+    login = tmp_path / "home/.claude/.credentials.json"
+    login.parent.mkdir(parents=True)
+    login.write_text(json.dumps({"claudeAiOauth": {
+        "accessToken": "fixture", "expiresAt": int((time.time() + 86400) * 1000),
+        "scopes": ["user:inference"], "subscriptionType": "max"}}))
+    login.chmod(0o600)
+    (tmp_path / "home/.codex").mkdir()
+    (tmp_path / "home/.codex/auth.json").write_text("{}")
+    env = {"HOME": str(tmp_path / "home"), "PATH": "/usr/bin:/bin"}
+    popen, capture = subprocess.Popen, compatibility.Discovery.capture
+    swapped = []
+
+    def swap_then_start(command, *args, **kwargs):
+        if command[-1] in ("--help", "list"):
+            live.rename(tmp_path / "old")
+            (tmp_path / "update").rename(live)
+            swapped.append(command[-1])
+        return popen(command, *args, **kwargs)
+
+    def capture_then_restore(self, process):
+        try:
+            return capture(self, process)
+        finally:
+            live.rename(tmp_path / "update")
+            (tmp_path / "old").rename(live)
+
+    monkeypatch.setattr(panel, "_require_seat_identity", lambda *a, **kw: None)
+    monkeypatch.setattr(compatibility.Discovery, "capture", capture_then_restore)
+    with contextlib.ExitStack() as stack:
+        prefix = stack.enter_context(panel._sandbox_egress.isolated_network(timeout_s=60, required=True))
+        stack.callback(panel._EGRESS_LAUNCH_PREFIX.reset, panel._EGRESS_LAUNCH_PREFIX.set(tuple(prefix)))
+        command, profile = stack.enter_context(panel._seat_command_profile(
+            [str(live / inside), *(["exec"] if vendor == "codex" else []), option, "fixture"],
+            env=env, cwd=tmp_path))
+        monkeypatch.setattr(panel.subprocess, "Popen", swap_then_start)
+
+        def launch():
+            return panel.launch_owned(
+                command, role=panel.SeatLaunchRole.PROVIDER_REVIEW, profile=profile, cwd=str(tmp_path),
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+
+        if compatible:
+            stdout, stderr = launch().communicate(timeout=30)
+            assert stdout.strip() == "checked", stderr
+        else:
+            with pytest.raises(compatibility.CompatibilityUnavailable, match="capability"):
+                launch()
+    commands = ["--help", "--help", "list"] if vendor == "codex" else ["--help"]
+    assert swapped == commands  # Requirements are checked once every command has answered.
+    assert not list(panel._sandbox_policy.staging_root().glob("pl-seat-output-*"))
+
+
+def _subject(provider, at_end=None, **limits):
+    """A subject with its private copy, and the removals it registers."""
+    at_end = [] if at_end is None else at_end
     return panel._compatibility_subject(str(provider), None, keep=at_end.append, **limits), at_end
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+def test_a_verified_digest_is_the_only_content_that_starts(tmp_path, replaced):
+    """Skill evaluation pins its executable before it stages its files."""
+    provider = tmp_path / "x86_64-unknown-linux-musl/bin/codex"
+    provider.parent.mkdir(parents=True)
+    (provider.parents[1] / "codex-path").mkdir()
+    build = "#!/bin/sh\ncase \"$*\" in *--help) echo '  --model <value>' ;; *) echo 'apps  stable  true' ;; esac\n"
+    provider.write_text(build)
+    provider.chmod(0o755)
+    pinned = hashlib.sha256(provider.read_bytes()).hexdigest()
+    (tmp_path / "home/.codex").mkdir(parents=True)
+    (tmp_path / "home/.codex/auth.json").write_text("{}")
+    env = {"HOME": str(tmp_path / "home"), "PATH": "/usr/bin:/bin"}
+    with contextlib.ExitStack() as stack:
+        prefix = stack.enter_context(panel._sandbox_egress.isolated_network(timeout_s=60, required=True))
+        stack.callback(panel._EGRESS_LAUNCH_PREFIX.reset, panel._EGRESS_LAUNCH_PREFIX.set(tuple(prefix)))
+        command, profile = stack.enter_context(panel._seat_command_profile(
+            [str(provider), "exec", "--model", "fixture"], env=env, cwd=tmp_path, executable_sha256=pinned))
+        if replaced:
+            provider.write_text(build + "# another build with the same options\n")
+
+        def check():
+            return profile.compatibility_check(deadline_at=None, cancel=None)
+
+        if replaced:
+            with pytest.raises(compatibility.CompatibilityUnavailable, match="subject_changed"):
+                check()
+        else:
+            assert Path(check().copy()).read_text() == build
+    assert not list(panel._sandbox_policy.staging_root().glob("pl-seat-output-*"))
 
 
 def test_only_the_mount_the_program_runs_from_is_held(tmp_path, monkeypatch):
@@ -940,7 +1061,7 @@ def test_only_the_mount_the_program_runs_from_is_held(tmp_path, monkeypatch):
     provider = tmp_path / "bin/claude"
     provider.parent.mkdir()
     provider.write_bytes(b"checked build")
-    subject, at_end = _subject(provider, tmp_path)
+    subject, at_end = _subject(provider)
 
     def held(prefix, *command):
         mounts = compatibility.held_prefix(prefix, command, subject)
@@ -958,7 +1079,7 @@ def test_only_the_mount_the_program_runs_from_is_held(tmp_path, monkeypatch):
     assert held(["env"], str(provider)) == ["env"]
     with pytest.raises(compatibility.CompatibilityUnavailable, match="subject_changed"):
         held(given, "/cli")
-    assert len(at_end) == 4 and list(tmp_path.glob("pl-seat-output-*"))
+    assert len(at_end) == len(list(tmp_path.glob("pl-seat-output-*/provider"))) == 1  # One copy for them all.
     for remove in at_end:
         remove()
     assert not list(tmp_path.glob("pl-seat-output-*"))
@@ -991,14 +1112,14 @@ def test_a_copy_goes_where_programs_can_run(tmp_path, monkeypatch, noexec, ram, 
     monkeypatch.setenv("PHASE_LOOP_SANDBOX_REFUSE_RAM", "1" if options == "refuse" else "")
     provider = tmp_path / "claude"
     provider.write_bytes(b"checked build")
-    subject, at_end = _subject(provider, tmp_path)
     if chosen is None:
         with pytest.raises(compatibility.CompatibilityUnavailable, match="staging"):
-            subject.copy()
+            _subject(provider)
         return
     name, *degraded = chosen.split()
     with pytest.warns(RuntimeWarning, match="DEGRADED") if degraded else contextlib.nullcontext():
-        assert Path(subject.copy()).parent.parent == roots[name]
+        subject, at_end = _subject(provider)
+    assert Path(subject.copy()).parent.parent == roots[name]
     for remove in at_end:
         remove()
     assert not list(roots[name].iterdir())
@@ -1020,9 +1141,9 @@ def test_a_copy_that_cannot_be_staged_refuses_with_its_fix(tmp_path, monkeypatch
         def full(*args):
             raise OSError(errno.ENOSPC, "No space left on device")
         monkeypatch.setattr(os, "sendfile", full)
-    subject, at_end = _subject(provider, staging)
+    at_end = []
     with pytest.raises(compatibility.CompatibilityUnavailable, match="staging"):
-        compatibility.held_prefix(["--ro-bind", str(provider), "/cli"], ["/cli"], subject)
+        _subject(provider, at_end)
     for remove in at_end:
         remove()
     assert not staging.exists() or not list(staging.iterdir())
@@ -1085,8 +1206,8 @@ def test_copying_the_checked_executable_ends_typed(tmp_path, monkeypatch, moment
     provider.write_bytes(b"checked build")
     cancel, now = threading.Event(), time.monotonic()
     monkeypatch.setattr(panel._sandbox_policy, "staging_root", lambda: tmp_path)
-    subject, at_end = _subject(provider, tmp_path, deadline_at=now + 60, cancel=cancel)
-    sendfile = os.sendfile
+    at_end = []
+    sendfile, copy_file = os.sendfile, compatibility.PathSubject.copy
 
     def interrupt():
         if ended_by == "cancel":
@@ -1103,8 +1224,12 @@ def test_copying_the_checked_executable_ends_typed(tmp_path, monkeypatch, moment
             interrupt()
         return count
 
-    if ended_by in {"directory", "fifo"} and moment != "spawning":
+    def change_then_copy(subject):
         interrupt()
+        return copy_file(subject)
+
+    if ended_by in {"directory", "fifo"} and moment != "spawning":
+        monkeypatch.setattr(compatibility.PathSubject, "copy", change_then_copy)
     else:
         monkeypatch.setattr(os, "sendfile", copy)
     before = set(os.listdir("/proc/self/fd"))
@@ -1113,6 +1238,7 @@ def test_copying_the_checked_executable_ends_typed(tmp_path, monkeypatch, moment
         "deadline": (compatibility.CompatibilityTimedOut, "timed_out"),
     }.get(ended_by, (compatibility.CompatibilityUnavailable, "subject_changed"))
     with pytest.raises(expected, match=reason):
+        subject, _ = _subject(provider, at_end, deadline_at=now + 60, cancel=cancel)
         compatibility.held_prefix(["--ro-bind", str(provider), "/cli"], ["/cli"], subject)
         assert moment == "spawning"
         interrupt()
@@ -1313,11 +1439,13 @@ def test_registered_claude_keeps_qualified_mount_and_preflight(tmp_path, monkeyp
     monkeypatch.setattr(panel, "_require_qualified_jail", lambda *a, **k: None)
     monkeypatch.setattr(panel, "_require_jailed_seat_identity", lambda *a, **k: None)
     monkeypatch.setattr(panel, "_require_launch_proof", lambda *a, **k: None)
-    calls = []
+    calls, copies = [], []
     cancel = threading.Event()
 
     def capture(owner, argv, **kwargs):
-        assert owner == prefix
+        assert (owner[0], owner[2:]) == (prefix[0], prefix[2:])
+        assert open(owner[1], "rb").read() == provider.read_bytes()
+        copies.append(owner[1])
         assert argv == [destination, "--help"]
         calls.append("help")
         if outcome == "replacement":
@@ -1333,7 +1461,7 @@ def test_registered_claude_keeps_qualified_mount_and_preflight(tmp_path, monkeyp
             assert command == [*prefix, destination, "--tools", "Read"]
         else:  # A private copy of the checked file takes its place.
             assert (command[0], command[2:]) == ("--ro-bind", [*prefix[2:], destination, "--tools", "Read"])
-            assert command[1] != str(provider)
+            assert command[1] == copies[-1] != str(provider)  # The one its help came from.
             assert open(command[1], "rb").read() == provider.read_bytes()
         calls.append("review")
         return object()

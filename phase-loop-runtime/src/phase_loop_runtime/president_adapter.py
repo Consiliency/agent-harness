@@ -711,8 +711,7 @@ class PresidentInvoke:
             env = panel_invoker._broker_leg_env(self.base_env, "claude")
             # The panel print leg's pre-launch gates. A refusal is a failed launch with its
             # typed code as the log, the shape every president route failure takes.
-            supported, support_detail = panel_invoker._claude_code_support_status(
-                min_version=panel_invoker._CLAUDE_PRINT_MIN_VERSION)
+            supported, support_detail = panel_invoker._claude_code_support_status()
             if not supported:
                 return 1, "", support_detail
             with panel_invoker._claude_seat_credential_scope():

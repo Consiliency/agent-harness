@@ -4534,8 +4534,6 @@ _LEG_POST_EXIT_GRACE_S = 15.0
 _PROCESS_GROUP_TERM_GRACE_S = 5.0
 _PROCESS_GROUP_KILL_GRACE_S = 5.0
 _PROCESS_GROUP_POLL_S = 0.05
-_CLAUDE_CODE_MIN_VERSION = (2, 1, 197)
-_CLAUDE_CODE_MIN_VERSION_TEXT = "2.1.197"
 # The headless print route (Stage 1b of the graduated Claude route): `claude -p
 # --output-format stream-json` is the default for non-jailed Claude panel and president
 # seats, and the PTY TUI adapter is the explicit fallback (`tui`). Anthropic confirmed
@@ -4554,9 +4552,6 @@ _PANEL_CLAUDE_ROUTE_SDK = "sdk"
 _PANEL_CLAUDE_TRANSPORT_NOT_ADMITTED = "panel_claude_transport_not_admitted"
 _PANEL_CLAUDE_TRANSPORTS = (_PANEL_CLAUDE_ROUTE_PRINT, _PANEL_CLAUDE_ROUTE_TUI, _PANEL_CLAUDE_ROUTE_SDK)
 _PANEL_CLAUDE_ADMITTED_TRANSPORTS = frozenset({_PANEL_CLAUDE_ROUTE_PRINT, _PANEL_CLAUDE_ROUTE_TUI})
-# `--permission-prompts none` first shipped in 2.1.259; the TUI keeps its own minimum.
-_CLAUDE_PRINT_MIN_VERSION = (2, 1, 259)
-_CLAUDE_PRINT_MIN_VERSION_TEXT = "2.1.259"
 # The print route's in-band subscription guard. `system/init.apiKeySource` is "none" on
 # subscription OAuth; anything else means a key is billing the run. These retry
 # categories mean the credential itself stopped being a working subscription.
@@ -8431,9 +8426,11 @@ def _claude_discovery_route(argv) -> bool:
         flag for flag, _ in route_options(argv))
 
 
-def _compatibility_subject(executable, subject, *, keep, deadline_at=None, cancel=None):
-    """The check a launch repeats at its spawn. ``keep`` registers the removal of the copy the
-    launch runs from, for when the seat has ended."""
+def _compatibility_subject(executable, subject, *, keep, deadline_at=None, cancel=None, sha256=None):
+    """The check a launch repeats at its spawn. An executable bound by path is copied here,
+    before anything runs it, so that discovery and the launch use the same file. ``keep``
+    registers the removal of that copy, for when the seat has ended. ``sha256`` is the digest
+    the caller already verified, which the copy must then have."""
     from .seat_provider_compatibility import CompatibilityTimedOut, PathSubject
 
     if subject is not None:
@@ -8453,7 +8450,9 @@ def _compatibility_subject(executable, subject, *, keep, deadline_at=None, cance
         keep(lambda: _remove_seat_output_holder(directory) or _note_seat_output_retained(directory))
         return directory
 
-    return PathSubject(executable, holder, interrupted)
+    path_subject = PathSubject(executable, holder, interrupted, sha256=sha256)
+    path_subject.copy()
+    return path_subject
 
 
 def _capture_compatibility_command(prefix, argv, *, env, pass_fds, discovery):
@@ -8480,7 +8479,10 @@ def _capture_compatibility_command(prefix, argv, *, env, pass_fds, discovery):
     return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
 
 
-def _owned_claude_discovery(prefix, argv, *, wrapper, env, pass_fds, discovery):
+def _owned_claude_discovery(prefix, argv, *, wrapper, env, pass_fds, discovery, subject):
+    from .seat_provider_compatibility import held_prefix
+
+    prefix = held_prefix(prefix, [*wrapper, *argv], subject)
     # bwrap consumes the data descriptors. Give the help process independent offsets
     # while keeping the approved mount destinations and immutable file contents.
     with contextlib.ExitStack() as resources:
@@ -8501,7 +8503,7 @@ def _owned_claude_discovery(prefix, argv, *, wrapper, env, pass_fds, discovery):
 
 def _observe_provider_cli(executable, env, commands, *, discovery, revalidate,
                           dependency=None, standalone_runtime=None, invoke=None):
-    from .seat_provider_compatibility import observe_commands
+    from .seat_provider_compatibility import PathSubject, observe_commands
 
     if invoke is None:
         def invoke(args, budget):
@@ -8510,6 +8512,7 @@ def _observe_provider_cli(executable, env, commands, *, discovery, revalidate,
                 discovery=budget,
                 **({"dependency": dependency} if dependency is not None else {}),
                 **({"standalone_runtime": standalone_runtime} if standalone_runtime is not None else {}),
+                **({"revalidate_subject": revalidate} if isinstance(revalidate, PathSubject) else {}),
             )
 
     def observe(args):
@@ -8525,19 +8528,22 @@ def _observe_provider_cli(executable, env, commands, *, discovery, revalidate,
 
 
 def _discover_review_cli(harness, executable, argv, env, *, dependency=None,
-                         standalone_runtime=None, deadline_at=None, cancel=None, invoke=None, keep):
+                         standalone_runtime=None, deadline_at=None, cancel=None, invoke=None, keep,
+                         executable_sha256=None):
     from . import seat_provider_compatibility as compatibility
 
-    discovery = compatibility.Discovery(deadline_at=deadline_at, cancel=cancel)
     commands = compatibility.OWNED_CODEX_COMMANDS if harness == "codex" else (("--help",),)
 
     try:
-        discovery.remaining()
         revalidate = _compatibility_subject(executable, dependency or standalone_runtime,
-                                            keep=keep, deadline_at=deadline_at, cancel=cancel)
+                                            keep=keep, deadline_at=deadline_at, cancel=cancel,
+                                            sha256=executable_sha256)
+        discovery = compatibility.Discovery(deadline_at=deadline_at, cancel=cancel)
+        discovery.remaining()
         observations = _observe_provider_cli(
             executable, env, commands, discovery=discovery, revalidate=revalidate,
-            dependency=dependency, standalone_runtime=standalone_runtime, invoke=invoke,
+            dependency=dependency, standalone_runtime=standalone_runtime,
+            invoke=(lambda args, budget: invoke(args, budget, revalidate)) if invoke is not None else None,
         )
         if harness == "claude":
             compatibility.require_claude(observations[0], argv)
@@ -9763,8 +9769,12 @@ def _preflight_gemini_login_wait(
 def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None,
                           gemini_profile=None, role=SeatLaunchRole.PROVIDER_REVIEW,
                           readonly_paths=(), replaceable_outputs=(), grok_egress_proxy=None,
-                          standalone_runtime=None, dependency=None, research_seat=None):
+                          standalone_runtime=None, dependency=None, research_seat=None,
+                          executable_sha256=None):
     """The owned seat's command and profile for one launch.
+
+    ``executable_sha256`` is the digest the caller verified for the executable. A review then
+    starts only that content.
 
     ``grok_egress_proxy`` is the ``grok-review`` proxy a board leg holds for a grok leg on a
     frozen-basis receipt (grok tool-surface contract v1, section 4.6); the profile then
@@ -9929,7 +9939,8 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
                         harness, executable, command, env, dependency=dependency,
                         standalone_runtime=standalone_runtime,
                         deadline_at=deadline_at, cancel=cancel, keep=profile_exit.callback,
-                        invoke=(lambda args, budget: launch_help(provider, args, budget))
+                        executable_sha256=executable_sha256,
+                        invoke=(lambda args, *rest: launch_help(provider, args, *rest))
                         if harness == "claude" else None,
                     )
         provider, profile = profile_exit.enter_context(seat_profile(
@@ -10500,11 +10511,12 @@ def launch_owned(argv, *, role, profile: SeatProfile, supervisor=None,
                     and preflight.role is _seat_preflight.LaunchPreflightRole.REVIEW
                     and compatibility_check is not None):
                 def owned_compatibility(prefix):
-                    def launch_help(provider, args, discovery):
+                    def launch_help(provider, args, discovery, subject):
                         return _owned_claude_discovery(
                             prefix, [provider, *args],
                             wrapper=[*owner_wrapper, *_seat_fd_closer()],
                             env=kwargs["env"], pass_fds=kwargs["pass_fds"], discovery=discovery,
+                            subject=subject,
                         )
 
                     revalidate = None
@@ -10800,13 +10812,13 @@ def launch_provider(argv, *, process_owner=(), retain_caps=(), probe_owner=None,
 
             def check_claude():
                 nonlocal revalidate_subject
-                def launch_help(args, discovery):
+                def launch_help(args, discovery, subject):
                     template = SimpleNamespace(jail=probe_owner, probe_jail=None)
                     with _fresh_window_launch_jails(template) as (help_jail, _):
                         return _owned_claude_discovery(
                             _compose_seat_jail_prefix(help_jail),
                             [help_jail.provider_argv0, *args], wrapper=[], env=env,
-                            pass_fds=help_jail.pass_fds, discovery=discovery,
+                            pass_fds=help_jail.pass_fds, discovery=discovery, subject=subject,
                         )
 
                 revalidate_subject = _discover_review_cli(
@@ -13539,19 +13551,9 @@ def _claude_subscription_auth_ok(
     return unproven
 
 
-def _claude_code_version_tuple(text: str) -> tuple[int, int, int] | None:
-    match = re.search(r"\b(\d+)\.(\d+)\.(\d+)\b", text or "")
-    if not match:
-        return None
-    return tuple(int(part) for part in match.groups())
-
-
-def _claude_code_support_status(
-    claude_bin: str = "claude", *, min_version: tuple[int, int, int] | None = None,
-) -> tuple[bool, str]:
-    """``min_version`` is the route's minimum: the TUI's by default, the print route's
-    (``_CLAUDE_PRINT_MIN_VERSION``) when it asks."""
-    minimum = _CLAUDE_CODE_MIN_VERSION if min_version is None else min_version
+def _claude_code_support_status(claude_bin: str = "claude") -> tuple[bool, str]:
+    """Whether a Claude CLI is installed and starts. Its version is diagnostic: what the
+    launch needs is checked against the CLI's own help before the review starts."""
     try:
         proc = run_provider(
             [claude_bin, "--version"],
@@ -13570,18 +13572,8 @@ def _claude_code_support_status(
     output = (proc.stdout or "") + (proc.stderr or "")
     if proc.returncode != 0:
         return False, "claude_version_probe_failed"
-    version = _claude_code_version_tuple(output)
-    if version is None:
-        return False, "claude_version_unparseable"
-    if version < minimum:
-        return (
-            False,
-            f"claude_code_version_below_minimum:{'.'.join(str(part) for part in version)}",
-        )
-    return (
-        True,
-        f"claude_code_version_supported:{'.'.join(str(part) for part in version)}",
-    )
+    version = re.search(r"\b\d+\.\d+\.\d+\b", output)
+    return True, f"claude_code_version:{version[0] if version else 'unknown'}"
 
 
 def _classify_leg(
@@ -18226,7 +18218,7 @@ def _exec_claude_print_leg(
     already the seat's subscription env; ``settings_env`` is the caller's env the seat
     settings are rendered from, as on the TUI. Returns the same ``(status, text)``."""
     brokered = broker_prompt is not None
-    supported, support_detail = _claude_code_support_status(min_version=_CLAUDE_PRINT_MIN_VERSION)
+    supported, support_detail = _claude_code_support_status()
     if not supported:
         return "UNAVAILABLE", support_detail
     with _claude_seat_credential_scope():
@@ -20535,7 +20527,9 @@ def _prepare_jailed_codex(
         if seat_dir_created:
             shutil.rmtree(seat_dir, ignore_errors=True)
         _note_codex_identity_cause(exc)
-        if isinstance(exc, (_seat_jail.SeatSandboxRefused, _WindowRefused,
+        from .seat_provider_compatibility import CompatibilityUnavailable
+
+        if isinstance(exc, (_seat_jail.SeatSandboxRefused, _WindowRefused, CompatibilityUnavailable,
                             _ReviewOperationCancelled, ProviderProcessGroupQuiescenceError)):
             raise
         if isinstance(exc, ExecutableDependencyError):
@@ -21693,15 +21687,16 @@ def _window_named_refusals(allowlist_id: str) -> tuple[tuple[str, str, None], ..
     return named
 
 
-def _window_bound_image_sha256(seat: _JailedSeat) -> str:
+def _window_bound_image_sha256(seat: _JailedSeat, subject=None) -> str:
     """The projected subject digest of the image a seat's jail binds: the
     dependency's recorded subject digest, else the digest of the host file the builder bound
-    as the provider (never re-resolved)."""
+    as the provider (never re-resolved), or of ``subject``'s private copy of that file."""
+    from .seat_provider_compatibility import PathSubject
     dependency = getattr(seat.jail, "dependency", None)
     recorded = getattr(dependency, "subject_sha256", None) if dependency is not None else None
     if recorded is not None:
         return str(recorded)
-    source = getattr(seat.jail, "provider_path", "")
+    source = subject.copy() if isinstance(subject, PathSubject) else getattr(seat.jail, "provider_path", "")
     if not source:
         raise _seat_jail.SeatSandboxRefused("seat_provider_unavailable")
     fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -22175,9 +22170,11 @@ def _hold_window_fence_gap(acked_ns: int) -> None:
 
 
 def _window_launch_error(exc: BaseException) -> str:
+    from .seat_provider_compatibility import CompatibilityTimedOut
+
     if isinstance(exc, _seat_egress_proxy.EgressLayerUnavailable):
         return "proxy_unavailable"
-    if isinstance(exc, getattr(_sandbox_egress, "EgressUnavailable", ())):
+    if isinstance(exc, (getattr(_sandbox_egress, "EgressUnavailable", ()), CompatibilityTimedOut)):
         return "jail_unavailable"
     if isinstance(exc, _seat_jail.SeatSandboxRefused):
         return (
@@ -23555,8 +23552,6 @@ def _exec_jailed_gemini_leg(
                 if window_board is None and seat_window_supply.active_ledger() is None:
                     cancel = review_monitor.cancel if review_monitor is not None else _BOARD_CANCEL.get()
                     deadline_at = None if review_monitor is not None else time.monotonic() + deadline_s
-                    # Taken before the digest check below, so an unchanged identity at the
-                    # spawn means the jail still binds the image that was checked.
                     revalidate_subject = _compatibility_subject(
                         jail.provider_path, jail.dependency, keep=jail.at_end.append,
                         deadline_at=deadline_at, cancel=cancel)
@@ -23573,7 +23568,8 @@ def _exec_jailed_gemini_leg(
                     )
             finally:
                 image.close()
-            if window_board is None and _window_bound_image_sha256(seat) != image.sha256:
+            # The jail runs the private copy when there is one, so that is what must be the image.
+            if window_board is None and _window_bound_image_sha256(seat, revalidate_subject) != image.sha256:
                 from .agy_integrity import AgyImageUnqualified
 
                 raise AgyImageUnqualified("agy_image_unqualified", reason="image_changed")

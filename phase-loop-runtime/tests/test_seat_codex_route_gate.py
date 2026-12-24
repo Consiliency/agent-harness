@@ -165,6 +165,32 @@ def test_doctor_and_launch_agree_on_each_codex_prelaunch_refusal(ready_codex, mo
         assert decision.code == code and decision.steps[-1].step == step
 
 
+@pytest.mark.parametrize("step", ["owner", "help"])
+def test_a_codex_check_that_times_out_says_so(ready_codex, monkeypatch, step):
+    """Not that another qualification holds the lock, or that the jail is at fault."""
+    from phase_loop_runtime import seat_provider_compatibility as compatibility
+
+    def check(*args, **kwargs):
+        if step == "owner":
+            raise pi._sandbox_egress.SeatIdentityUnverified("seat_owner_unavailable") from (
+                subprocess.TimeoutExpired("identity probe", 1))
+        raise compatibility.CompatibilityTimedOut(60)
+
+    monkeypatch.setattr(pi, "run_provider", check)
+    monkeypatch.setattr(pi, "_approved_stage_or_refuse", lambda *a: ready_codex.parent)
+    monkeypatch.setattr(pi, "_validate_jail_dependency", lambda *a: None)
+    seat_dir = ready_codex.parents[1] / "refused-seat"
+    action = compatibility.ACTIONS["timed_out"]
+    doctor = seat_admission.verdict("codex", {}, execute=True)
+    assert (doctor.status, doctor.code, doctor.fix) == ("refuses", "provider_compatibility_timed_out", action)
+    with pytest.raises(compatibility.CompatibilityTimedOut) as refused:
+        pi._prepare_jailed_codex(ready_codex.parent, seat_dir, object(), 1, 1,
+                                ("bundle", "instructions"), object(), env={})
+    assert not seat_dir.exists()
+    assert pi._exception_failure(refused.value) == f"provider_compatibility_timed_out ({action})"
+    assert pi._window_launch_error(refused.value) == "jail_unavailable"
+
+
 @pytest.mark.parametrize("remote_required", [False, True])
 def test_registered_codex_admission_refuses_before_placement_or_egress(
     ready_codex, monkeypatch, remote_required,

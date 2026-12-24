@@ -74,6 +74,7 @@ import time
 
 from . import launcher, panel_invoker, review_stage, sandbox_egress, sandbox_policy
 from .models import ModelSelection
+from .seat_provider_compatibility import CompatibilityUnavailable
 from .seat_tool_evidence import launcher_diagnostic_in
 from .skill_eval_access import AccessObserver
 
@@ -164,6 +165,8 @@ def staged(command, files, parent):
 
 
 def verify_executable(spec):
+    """The experiment's pinned executable, for reproducible results. Its exact version is part
+    of the pin, not a statement of what the CLI can do, which the launch checks itself."""
     from .skill_eval import digest
     path = Path(spec.executable.path)
     if path.is_symlink() or not path.is_file() or not os.access(path, os.X_OK):
@@ -281,7 +284,8 @@ def run_trial(experiment, frozen, spec, trial):
                 token = panel_invoker._EGRESS_LAUNCH_PREFIX.set(tuple(prefix))
                 stack.callback(panel_invoker._EGRESS_LAUNCH_PREFIX.reset, token)
                 owned, profile = stack.enter_context(panel_invoker._seat_command_profile(
-                    resolved, env={**os.environ, "LC_ALL": "C"}, cwd=root, readonly_paths=(root,)))
+                    resolved, env={**os.environ, "LC_ALL": "C"}, cwd=root, readonly_paths=(root,),
+                    executable_sha256=spec.executable.sha256))
                 launched.update(command=resolved, owned_executable=owned[0], stage=str(root))
                 # The profile can inspect/copy files. Measure only after it and the probe.
                 probe_sandbox(resolved, owned, profile, root)
@@ -310,7 +314,10 @@ def run_trial(experiment, frozen, spec, trial):
                 status, reason = "completed", None
     except BaseException as exc:
         # Terminal evidence survives cancellation; no exception text can leak credentials.
-        reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+        if isinstance(exc, CompatibilityUnavailable):  # Our own fixed reason and action.
+            reason = panel_invoker._typed_refusal_code(exc) or type(exc).__name__
+        else:
+            reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
         if isinstance(exc, (KeyboardInterrupt, SystemExit)):
             interrupted = exc
     finally:

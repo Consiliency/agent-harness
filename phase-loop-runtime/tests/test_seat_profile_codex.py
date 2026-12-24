@@ -294,7 +294,8 @@ def test_admission_measures_the_prepared_binary_without_resolving_or_closing_it(
         assert admit() is None
         assert seen == [(str(executable), dependency)] * 2
     else:
-        assert admit().code == "seat_jail_qualification_timeout"
+        with pytest.raises(seat_provider_compatibility.CompatibilityTimedOut):
+            admit()
         assert seen == [(str(executable), dependency)]
     assert len(revalidations) >= 2
 

@@ -10816,7 +10816,7 @@
     "role": "host-io"
   },
   {
-    "count": 2,
+    "count": 3,
     "function": "PathSubject.copy",
     "module": "seat_provider_compatibility",
     "primitive": "io.open",
