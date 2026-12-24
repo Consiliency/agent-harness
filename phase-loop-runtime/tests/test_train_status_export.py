@@ -169,7 +169,46 @@ def test_legacy_keys_keep_values_and_order(tmp_path, capsys):
     ]
 
 
-@pytest.mark.parametrize("text", ["no title heading\n", DUPLICATE_MD], ids=["malformed", "duplicate-node"])
+REPEATED_FIELD_MD = TRAIN_MD + "**Depends on:** (none)\n"
+
+
+@pytest.mark.parametrize("command", [["run-train"], ["train-status"], ["train-status", "--json"]])
+def test_blank_train_id_is_rejected_before_ledger_access(tmp_path, capsys, command):
+    train = _train(tmp_path, name="   .md")
+    _ledger(train).write_text("invalid ledger\n", encoding="utf-8")
+    before = _tree(tmp_path)
+    assert cli_main([*command, "--train", str(train)]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "train_id must not be blank" in captured.err
+    assert _tree(tmp_path) == before
+
+
+def test_nonblank_train_id_keeps_spaces(tmp_path, capsys):
+    train = _train(tmp_path, name=" nightly .md")
+    payload = _export(capsys, "--train", str(train))
+    assert payload["train_id"] == " nightly "
+    assert Path(payload["ledger_path"]).name == "train- nightly .ledger.jsonl"
+
+
+def test_run_train_rejects_repeated_dependency_before_execution(tmp_path, capsys, monkeypatch):
+    train = _train(tmp_path, REPEATED_FIELD_MD)
+    monkeypatch.setattr("phase_loop_runtime.train_runner.run_train",
+                        lambda *a, **kw: pytest.fail("invalid train reached execution"))
+    assert cli_main(["run-train", "--train", str(train)]) == 1
+    assert f"node '{C}' repeats field 'Depends on'" in capsys.readouterr().err
+    assert not (train.parent / ".train-ledger").exists()
+
+
+def test_repeated_dependency_uses_ledger_only_in_plain_status(tmp_path, capsys):
+    train = _train(tmp_path, REPEATED_FIELD_MD)
+    ledger = _ledger(train, {"node_id": A, "status": "pending", "ts": "t"})
+    assert cli_main(["train-status", "--train", str(train)]) == 0
+    assert capsys.readouterr().out == f"train-status: {ledger}\n  [pending] {A}\n"
+
+
+@pytest.mark.parametrize("text", ["no title heading\n", DUPLICATE_MD, REPEATED_FIELD_MD],
+                         ids=["malformed", "duplicate-node", "repeated-field"])
 def test_fallback_discards_roadmap_metadata(tmp_path, capsys, text):
     if text is DUPLICATE_MD:  # parses, then fails topo ordering
         with pytest.raises(ValueError):

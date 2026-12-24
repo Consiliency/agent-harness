@@ -16,6 +16,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   train review evidence. Existing fields, text output and `--event-log` stay
   unchanged. The run-train skills and authoring guide describe optional tracker
   links and T3 thread groups. Neither integration is required to run a train.
+  The train parser now rejects repeated node fields, and both commands reject
+  blank train file stems (Consiliency/agent-harness#2722).
 - While offline Pi plan publication is pending, the `phase-loop` commands
   `status`, `state`, `handoff` and `monitor` exit 2 with inspection guidance.
   JSON callers receive `pi_plan_publication_pending` and no provisional phase

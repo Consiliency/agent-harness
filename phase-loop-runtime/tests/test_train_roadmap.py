@@ -155,6 +155,24 @@ IN_REPO_TOKEN_TRAIN_MD = """\
 # ---------------------------------------------------------------------------
 # Schema parse / validate
 
+@pytest.mark.parametrize("label", ["Depends on", "Channel", "Mode", "Workspace"])
+@pytest.mark.parametrize("first, second", [("value", "(none)"), ("", "value"), ("value", "")])
+def test_repeated_field_names_node_and_label(label, first, second):
+    text = (
+        "# Release Train: repeat\n### Node: client / plan.md\n"
+        f"**{label}:** {first}\n**{label.swapcase()}:** {second}"
+    )
+    with pytest.raises(ValueError) as exc:
+        parse_train_roadmap(text)
+    message = str(exc.value)
+    assert "client/plan.md" in message and f"repeats field '{label}'" in message
+
+
+def test_dependency_value_on_next_line_keeps_the_edge():
+    text = VALID_TRAIN_MD.replace("**Depends on:** repo-a", "**Depends on:**\nrepo-a")
+    assert parse_train_roadmap(text).edges == parse_train_roadmap(VALID_TRAIN_MD).edges
+
+
 class TestValidTrain:
     def test_parse_title(self) -> None:
         r = parse_train_roadmap(VALID_TRAIN_MD)

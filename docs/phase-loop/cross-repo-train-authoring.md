@@ -39,6 +39,11 @@ derives a topological execution order, and drives:
 One `### Node:` block per repo/plan pair. Node identifiers
 (`<repo> / <plan-path>`) must be unique within the train.
 
+Each field (`Depends on`, `Channel`, `Mode`, `Workspace`) may appear only once
+per node, regardless of capitalization. A node can declare one upstream.
+The block continues until the next node heading or the end of the file.
+A repeated field makes the roadmap invalid, even if both values are identical.
+
 ### Optional node attributes
 
 | Attribute | Values | Default | Meaning |
@@ -463,7 +468,8 @@ tracker status or a grouped thread grants no approval or merge authority.
 
 ### Identity
 
-A `train_id` is the unchanged file stem used by `run-train`. Node IDs come
+A `train_id` is the unchanged file stem used by `run-train`. Both `run-train`
+and `train-status --train` reject an empty or whitespace-only stem. Node IDs come
 verbatim from the declared roadmap nodes. Neither proves global uniqueness or
 stable identity across renames. Before importing, require an independently
 maintained, stable one-to-one binding in the target identity scope. Verify the

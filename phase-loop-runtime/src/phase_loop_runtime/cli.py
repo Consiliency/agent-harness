@@ -6262,6 +6262,13 @@ def _fabpub_inspect_exact_pr_command(*, args: argparse.Namespace) -> int:
     return 0
 
 
+def _train_id(train_path: Path) -> str:
+    train_id = train_path.stem
+    if not train_id.strip():
+        raise ValueError("train_id must not be blank (use a nonblank train file stem)")
+    return train_id
+
+
 def _run_train_command(*, parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     """Handle the 'run-train' subcommand (#29 P3+P4).
 
@@ -6292,6 +6299,7 @@ def _run_train_command(*, parser: argparse.ArgumentParser, args: argparse.Namesp
         return 1
 
     try:
+        train_id = _train_id(train_path)
         roadmap = load_train_roadmap(train_path)
     except ValueError as exc:
         print(f"run-train: failed to parse train roadmap: {exc}", file=sys.stderr)
@@ -6393,7 +6401,7 @@ def _run_train_command(*, parser: argparse.ArgumentParser, args: argparse.Namesp
         ledger_dir = Path(ledger_dir_arg)
     else:
         ledger_dir = train_path.parent / ".train-ledger"
-    ledger_path = default_ledger_path(ledger_dir, train_path.stem)
+    ledger_path = default_ledger_path(ledger_dir, train_id)
 
     as_json = bool(getattr(args, "json", False))
 
@@ -6467,11 +6475,11 @@ def _run_train_command(*, parser: argparse.ArgumentParser, args: argparse.Namesp
         else:
             broker_client = build_routing_broker_client(broker_root=coordinator_root)
         coordinator_runtime = train_runner.CoordinatorRuntime(
-            train_id=train_path.stem,
+            train_id=train_id,
             coordinator_root=coordinator_root,
             roadmap_path=str(train_path),
             roadmap_digest=roadmap_digest,
-            workspace_id=train_path.stem,
+            workspace_id=train_id,
             broker_client=broker_client,
         )
 
@@ -6725,10 +6733,15 @@ def _run_train_status_command(*, parser: argparse.ArgumentParser, args: argparse
     if not train_path.exists():
         print(f"train-status: train file not found: {train_path}", file=sys.stderr)
         return 1
+    try:
+        train_id = _train_id(train_path)
+    except ValueError as exc:
+        print(f"train-status: {exc}", file=sys.stderr)
+        return 1
 
     ledger_dir_arg = getattr(args, "ledger_dir", None)
     ledger_dir = Path(ledger_dir_arg) if ledger_dir_arg else train_path.parent / ".train-ledger"
-    ledger_path = default_ledger_path(ledger_dir, train_path.stem)
+    ledger_path = default_ledger_path(ledger_dir, train_id)
 
     try:
         state = read_ledger(ledger_path)
@@ -6786,7 +6799,7 @@ def _run_train_status_command(*, parser: argparse.ArgumentParser, args: argparse
             "nodes": rows,
             **train_fields(
                 train_file=train_file,
-                train_id=train_path.stem,
+                train_id=train_id,
                 roadmap_parsed=roadmap is not None,
                 review_rec=state.get(TRAIN_REVIEW_NODE_ID),
             ),

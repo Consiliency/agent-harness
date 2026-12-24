@@ -130,10 +130,11 @@ class TrainRoadmap:
 # Regex for the train-roadmap headings (new format — NOT the phase-plan regex)
 _TITLE_RE = re.compile(r"^#\s+Release Train:\s*(.+?)\s*$", re.MULTILINE)
 _NODE_HEADING_RE = re.compile(r"^###\s+Node:\s*(.+?)\s*$", re.MULTILINE)
-_FIELD_RE = re.compile(
-    r"^\*\*(?P<label>Depends on|Channel|Mode|Workspace):\*\*\s*(?P<value>.+)$",
+_FIELD_LABEL_RE = re.compile(
+    r"^\*\*(?P<label>Depends on|Channel|Mode|Workspace):\*\*",
     re.MULTILINE | re.IGNORECASE,
 )
+_FIELD_RE = re.compile(_FIELD_LABEL_RE.pattern + r"\s*(?P<value>.+)$", _FIELD_LABEL_RE.flags)
 
 # Reject in-repo IF-gate tokens used as node / dep references
 _IF_GATE_TOKEN_RE = re.compile(r"\bIF-0-[A-Za-z0-9]+-\d+\b")
@@ -196,6 +197,14 @@ def parse_train_roadmap(text: str) -> TrainRoadmap:
 
     for raw_id, body in node_bodies:
         base = _parse_node_id(raw_id)
+
+        # Check labels independently because a value can start on the next line.
+        seen = set()
+        for match in _FIELD_LABEL_RE.finditer(body):
+            label = match.group("label").lower()
+            if label in seen:
+                raise ValueError(f"(T-H) node '{base.node_id}' repeats field '{label.capitalize()}'")
+            seen.add(label)
 
         fields: Dict[str, str] = {}
         for m in _FIELD_RE.finditer(body):
