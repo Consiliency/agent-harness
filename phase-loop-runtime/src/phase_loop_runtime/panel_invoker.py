@@ -10553,6 +10553,8 @@ def launch_owned(argv, *, role, profile: SeatProfile, supervisor=None,
                                if kwargs.get("probe_pass_fds") else {}),
                             **({"deadline_at": qualification_deadline_at}
                                if qualification_deadline_at is not None else {}),
+                            **({"cancel": preflight.cancel}
+                               if preflight is not None and preflight.cancel is not None else {}),
                         )
 
                     if preflight is None:
@@ -10850,11 +10852,13 @@ def launch_provider(argv, *, process_owner=(), retain_caps=(), probe_owner=None,
             probe = _compose_launch_prefix(cwd, probe_owner, retain_caps)
         def check_identity():
             deadline = owned_preflight.deadline_at if owned_preflight is not None else None
+            cancel = owned_preflight.cancel if owned_preflight is not None else None
+            if discovery is not None:
+                cancel = discovery.cancel
             _require_seat_identity(
                 probe, retain_caps, **({"pass_fds": probe_pass_fds} if probe_pass_fds else {}),
                 **({"deadline_at": deadline} if deadline is not None else {}),
-                **({"cancel": discovery.cancel}
-                   if discovery is not None and discovery.cancel is not None else {}),
+                **({"cancel": cancel} if cancel is not None else {}),
             )
 
         if owned_preflight is None:
@@ -23532,7 +23536,7 @@ def _exec_jailed_gemini_leg(
                     )
                     preflight.require(
                         lambda: _require_agy_compatibility(
-                            image, seat.compatibility_env, command,
+                            image, seat.compatibility_env, command[2:],  # after ``env --chdir``
                             deadline_at=preflight.deadline_at, cancel=preflight.cancel,
                             dependency=jail.dependency,
                         ),

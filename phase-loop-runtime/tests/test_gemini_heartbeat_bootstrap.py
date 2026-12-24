@@ -2228,19 +2228,16 @@ def test_the_gemini_seat_probe_leaves_the_profile_descriptors_to_the_launch(fixt
     repo = _fixture_repo(tmp_path)
     monkeypatch.chdir(repo)
     calls: list[tuple[str, list[str]]] = []
-    real_run, real_popen = panel.subprocess.run, panel.subprocess.Popen
-
-    def run(argv, *a, **k):
-        if panel._SEAT_PROBE in argv:
-            calls.append(("probe", list(argv)))
-        return real_run(argv, *a, **k)
+    real_popen = panel.subprocess.Popen
 
     def popen(argv, *a, **k):
+        # ``subprocess.run`` starts its process here too.
+        if panel._SEAT_PROBE in argv:
+            calls.append(("probe", list(argv)))
         if "/dev/phase-loop-agy/agy" in argv:
             calls.append(("launch", list(argv)))
         return real_popen(argv, *a, **k)
 
-    monkeypatch.setattr(panel.subprocess, "run", run)
     monkeypatch.setattr(panel.subprocess, "Popen", popen)
     result = panel.invoke_board(
         gemini_board(), "synthetic review input", monitoring_policy="heartbeat_only",

@@ -150,42 +150,30 @@ def require_stream_options(observation: Observation, options: dict[str, str | No
 
 
 def _route_options(argv) -> dict[str, str | None]:
+    """The long options ``argv`` passes. Each must be declared in the CLI's help."""
     options = {}
     for index, arg in enumerate(argv):
-        if arg.startswith("--"):
-            flag, equals, value = arg.partition("=")
+        flag, equals, value = arg.partition("=")
+        if re.fullmatch(r"--[\w-]+", flag):
             options[flag] = value if equals else next(iter(argv[index + 1:index + 2]), None)
     return options
 
 
 def require_agy(observation: Observation, argv) -> None:
     framing = {"--input-format": "stream-json", "--output-format": "stream-json"}
-    flags = ("--model", "--sandbox", "--mode", "--add-dir", "--disable-slash-commands",
-             "--print", "--print-timeout", "--dangerously-skip-permissions")
-    used = _route_options(argv)
-    require_stream_options(observation, {
-        **framing, **{flag: None for flag in flags if flag in used},
-    })
+    require_stream_options(observation, {**dict.fromkeys(_route_options(argv)), **framing})
 
 
 def require_claude(observation: Observation, argv) -> None:
-    flags = (
-        "--no-chrome", "--model", "--effort", "--session-id", "--resume",
-        "--setting-sources", "--settings", "--strict-mcp-config", "--mcp-config", "--agents",
-        "--permission-mode", "--tools", "--allowedTools", "--disallowedTools",
-        "--disable-slash-commands", "--name", "--verbose", "--no-session-persistence",
-        "--json-schema", "--safe-mode", "--ax-screen-reader", "--permission-prompts",
-        "--add-dir", "--plugin-dir", "--dangerously-skip-permissions",
-    )
     used = _route_options(argv)
-    required = {option: None for option in flags if option in used}
+    required = dict.fromkeys(used)
     for option in ("--input-format", "--output-format"):
         if option in used:
             value = used[option]
             if value not in {"text", "json", "stream-json"}:
                 raise CompatibilityUnavailable("transport")
             required[option] = value
-    if "-p" in argv or "--print" in used:
+    if "-p" in argv:
         required["--print"] = None
     require_stream_options(observation, required, alias=("--print", "-p") if "-p" in argv else None)
 
@@ -203,11 +191,10 @@ ACTIONS = {
 def require_owned_codex(exec_help: Observation, features: Observation, argv) -> None:
     from .seat_codex_cli_shape import _features
 
-    flags = ("--disable", "--ignore-user-config", "--ignore-rules", "--ephemeral", "--json",
-             "--cd", "--skip-git-repo-check", "--sandbox", "--model", "--output-last-message",
-             "--output-schema")
-    required = {flag: None for flag in flags if flag in argv}
-    if "-c" in argv or "--config" in argv:
+    required = dict.fromkeys(_route_options(argv))
+    # A top-level option, which ``codex exec --help`` does not list.
+    required.pop("--ask-for-approval", None)
+    if "-c" in argv:
         required["--config"] = None
     if "--sandbox" in argv:
         required["--sandbox"] = argv[argv.index("--sandbox") + 1]

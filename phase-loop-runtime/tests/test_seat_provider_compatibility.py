@@ -153,7 +153,8 @@ def test_claude_accepts_comma_separated_long_aliases(names):
 
 
 def _review_commands(tmp_path):
-    from phase_loop_runtime import claude_seat_sdk, launcher
+    from phase_loop_runtime import claude_seat_print, claude_seat_sdk, launcher, skill_eval_runner
+    from phase_loop_runtime.advisor_board import research
 
     jail = SimpleNamespace(leg="claude", provider_argv0="/seat/bin/claude")
     seat = dict(model=None, effort=None, session_id="session")
@@ -166,6 +167,7 @@ def _review_commands(tmp_path):
     yield "claude", panel._broker_claude_tui_command(**seat, env={})
     yield "claude", panel._broker_claude_tui_command(**seat, env={}, sandboxed=jail, session_name="name")
     yield "claude", claude_seat_sdk.build_sdk_cli_argv(jail, **seat, env={}, session_name="name")
+    yield "claude", claude_seat_print.print_command(jail, **seat, env={}, session_name="name")
     yield "claude", panel._claude_print_seat_command(None, None, brokered=True, env={})
     yield "claude", panel._claude_print_seat_command(
         None, None, brokered=False, env={}, add_dirs=[tmp_path], session_name="name")
@@ -173,25 +175,43 @@ def _review_commands(tmp_path):
     yield "gemini", panel._brokered_gemini_command(
         model="fixture", deadline_s=8, monitoring_policy="heartbeat_only")
     yield "gemini", panel._jailed_gemini_command("fixture")[2:]
+    selection = SimpleNamespace(model="fixture", effort="high")
+    yield "codex", launcher.build_codex_command(
+        tmp_path, selection, "prompt", json_output=True, closeout_schema=schema, read_only=True)
+    yield "codex", panel._brokered_codex_command(
+        model=None, out_dir=tmp_path, out_file=tmp_path / "out", codex_effort_args=("-c", "a=b"))
+    yield "codex", skill_eval_runner.command_for(tmp_path, SimpleNamespace(
+        model="fixture", effort="high", executable=SimpleNamespace(path="/fixture/codex")), "prompt")
+    yield "codex", ["codex", "--ask-for-approval", "never", "exec", *research.codex_mcp_args(
+        SimpleNamespace(pmcp_command=("/fixture/pmcp",), pmcp_args=(), manifest_path=tmp_path)), "-"]
 
 
 def test_every_option_a_review_command_passes_is_required(tmp_path):
+    features = compatibility.observed_help(0, "\n".join(
+        f"{name} stable true" for name in panel._BROKER_CODEX_DISABLED_FEATURES))
+    checks = {
+        "claude": compatibility.require_claude, "gemini": compatibility.require_agy,
+        "codex": lambda help_text, argv: compatibility.require_owned_codex(help_text, features, argv),
+    }
+    shorts = {"claude": {"-p": "--print"}, "codex": {"-c": "--config"}, "gemini": {}}
     for vendor, argv in _review_commands(tmp_path):
-        assert vendor == "gemini" or panel._claude_discovery_route(argv)
-        require = compatibility.require_claude if vendor == "claude" else compatibility.require_agy
+        assert vendor != "claude" or panel._claude_discovery_route(argv)
         flags = {arg.partition("=")[0] for arg in argv if arg.startswith("--")}
-        flags |= {"--print"} if "-p" in argv else set()
+        flags -= {"--ask-for-approval"}  # Top-level, so ``codex exec --help`` omits it.
+        aliases = {long: short for short, long in shorts[vendor].items() if short in argv}
+        flags |= set(aliases)
 
         def help_without(missing):
             return compatibility.observed_help(0, "Options:\n" + "".join(
-                f"  {'-p, ' if flag == '--print' else ''}{flag}"
+                f"  {aliases[flag] + ', ' if flag in aliases else ''}{flag}"
                 + (" <format> (choices: text, json, stream-json)" if flag.endswith("-format") else "")
+                + (" <mode> (choices: read-only)" if flag == "--sandbox" and vendor == "codex" else "")
                 + "\n" for flag in sorted(flags - {missing})))
 
-        require(help_without(None), argv)
+        checks[vendor](help_without(None), argv)
         for flag in sorted(flags):
             with pytest.raises(compatibility.CompatibilityUnavailable, match="capability"):
-                require(help_without(flag), argv)
+                checks[vendor](help_without(flag), argv)
                 pytest.fail(f"{argv[0]} {flag} is passed but not required")
 
 
@@ -446,6 +466,33 @@ def test_discovery_budget_covers_sandbox_startup(tmp_path, monkeypatch, vendor, 
         timer.cancel()
     assert time.monotonic() - start < 3
     assert len(started) == 1 and started[0].poll() is not None
+
+
+@pytest.mark.parametrize("supervised", [False, True])
+@pytest.mark.parametrize("source", ["argument", "board"])
+def test_cancel_ends_the_identity_check_before_a_review(tmp_path, monkeypatch, supervised, source):
+    """The review's own identity check precedes discovery and stops on the same event."""
+    monkeypatch.setattr(panel, "_filtered_holder_namespace", lambda: 1)
+    monkeypatch.setattr(panel, "_seat_owner", lambda *a, **kw: [])
+    monkeypatch.setattr(panel, "_probes_seat", lambda *a: True)
+    monkeypatch.setattr(panel, "_compose_launch_prefix", lambda *a, **kw: [
+        sys.executable, "-c", "import time; time.sleep(30)"])
+    cancel = threading.Event()
+    timer = threading.Timer(0.3, cancel.set)
+    token = panel._BOARD_CANCEL.set(cancel if source == "board" else None)
+    start = time.monotonic()
+    timer.start()
+    try:
+        with pytest.raises(panel._ReviewOperationCancelled):
+            panel.launch_owned(
+                ["/fixture"], role=panel.SeatLaunchRole.PROVIDER_REVIEW,
+                profile=panel.SeatProfile(env={}), cwd=str(tmp_path),
+                preflight_cancel=cancel if source == "argument" else None,
+                **({"supervisor": lambda command, fds: command} if supervised else {}))
+    finally:
+        timer.cancel()
+        panel._BOARD_CANCEL.reset(token)
+    assert time.monotonic() - start < 3
 
 
 def test_direct_gemini_discovery_never_builds_a_namespace(tmp_path, monkeypatch):
