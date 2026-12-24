@@ -856,11 +856,13 @@ not automatically block.
 
 A judgment that was never requested is not a judgment. When the request
 cannot be built, the sample cannot be read, the judge worker fails, or the
-configured judge endpoint is a placeholder, Tier 3 records
+configured judge endpoint is invalid or a placeholder, Tier 3 records
 `tier3_status: not_evaluated` with `tier3_status_reason`. The runner then
 blocks the closeout with a non-human `unretryable_external_outage` blocker.
-Such an attempt is not counted in `tier3_calls_made`, and judgments already
-returned in the same audit are kept. Tier 3 stays opt-in: omit
+Only sent requests count toward `tier3_calls_made`. If the worker fails
+while parsing a received response, the call still has an audit event with
+the response digest, status `not_evaluated`, and null judgment, verdict and
+confidence. Earlier judgments are kept. Tier 3 stays opt-in. Omit
 `--enable-tier-3`, set `tier3_enabled: false`, or list the phase in
 `phase_aliases_exclude_tier3` to close out without it.
 

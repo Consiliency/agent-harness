@@ -2,6 +2,7 @@
 uncertain judgment."""
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import urllib.error
@@ -76,6 +77,18 @@ def test_a_placeholder_endpoint_is_never_called(tmp_path, monkeypatch, no_networ
     monkeypatch.setattr(evidence_audit, "build_baml_request", lambda *a, **k: _request(url))
     with pytest.raises(Tier3NotEvaluated, match="placeholder"):
         evidence_audit.evaluate_suspected_fake_evidence(_finding(sample), sample, "varied")
+    assert no_network == []
+
+
+@pytest.mark.parametrize("url", [
+    "htps://judge.example/v1", "https://judge.example:bad/v1", "https://bad host/v1",
+])
+def test_invalid_endpoint_blocks_without_counting_a_call(tmp_path, monkeypatch, no_network, url):
+    _samples(tmp_path)
+    monkeypatch.setattr(evidence_audit, "build_baml_request", lambda *a, **k: _request(url))
+    audit = run_tier3_runner_audit(tmp_path, dirty_only=False)
+    assert audit.tier3_status == "not_evaluated" and audit.blocker
+    assert audit.tier3_calls_made == 0 and audit.invocations == ()
     assert no_network == []
 
 
@@ -210,6 +223,28 @@ def test_a_worker_failure_is_not_evaluated(tmp_path, monkeypatch):
     assert audit.tier3_status == "not_evaluated"
     assert audit.tier3_calls_made == 0
     assert audit.blocker["blocker_class"] == "unretryable_external_outage"
+
+
+def test_worker_failure_after_response_records_the_call_without_a_judgment(tmp_path, monkeypatch):
+    _samples(tmp_path)
+    raw = "synthetic private reply"
+    monkeypatch.setattr(evidence_audit, "build_baml_request", lambda *a, **kw: _request("https://judge.example"))
+    monkeypatch.setattr(evidence_audit, "_execute_baml_request", lambda *a, **kw: raw)
+
+    def fail(*args):
+        raise BamlWorkerError("timeout")
+
+    monkeypatch.setattr(evidence_audit, "parse_baml_response", fail)
+    audit = run_tier3_runner_audit(tmp_path, dirty_only=False)
+    assert audit.blocker and audit.tier3_status == "not_evaluated"
+    assert audit.tier3_calls_made == len(audit.invocations) == 1
+    record = audit.to_json()["invocations"][0]
+    assert record["judgment"] is None
+    metadata = record["metadata"]
+    assert metadata["verdict"] is None and metadata["confidence"] is None
+    assert metadata["tier3_status"] == "not_evaluated"
+    assert metadata["response_sha256"] == hashlib.sha256(raw.encode()).hexdigest()
+    assert raw not in json.dumps(audit.to_json())
 
 
 def test_an_uncertain_judgment_still_only_warns(tmp_path, monkeypatch):

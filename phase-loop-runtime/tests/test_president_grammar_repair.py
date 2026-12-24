@@ -28,6 +28,15 @@ def test_finding_no_blocking_defects_is_ordinary_prose(dash):
     assert _accept(f"{prose}\n{ruling}").text == f"{prose}\n{ruling.replace('–', '—')}"
 
 
+@pytest.mark.parametrize("first", [True, False])
+def test_tab_separated_conflicting_rulings_are_refused(first):
+    conflict = "FINDING\tF002: BLOCKING — it breaks callers"
+    pair = (conflict, TWO) if first else (TWO, conflict)
+    outcome = _accept("\n".join([ONE, *pair, END]))
+    assert outcome.text is None
+    assert outcome.diagnostic.duplicate_ids == ("F002",)
+
+
 def test_a_clean_ruling_is_returned_byte_for_byte():
     text = f"Some reasoning.\n\n{CLEAN}\n"
     outcome = _accept(text)

@@ -212,7 +212,7 @@ class Tier3Budget:
 class Tier3InvocationRecord:
     finding_kind: str
     sample_path: str
-    judgment: EvidenceJudgment
+    judgment: EvidenceJudgment | None
     metadata: dict[str, Any]
 
 
@@ -242,7 +242,7 @@ class Tier3RunnerAudit:
                 {
                     "finding_kind": record.finding_kind,
                     "sample_path": record.sample_path,
-                    "judgment": evidence_judgment_to_json(record.judgment),
+                    "judgment": evidence_judgment_to_json(record.judgment) if record.judgment else None,
                     "metadata": record.metadata,
                 }
                 for record in self.invocations
@@ -852,8 +852,9 @@ def build_tier3_audit_event_metadata(
     tier2_finding: Any,
     sample_path: Path,
     expected_artifact_characteristics: str,
-    judgment: EvidenceJudgment,
+    judgment: EvidenceJudgment | None,
     latency_ms: int,
+    response_sha256: str | None = None,
     token_counts: dict[str, int] | None = None,
     estimated_cost_usd: float | None = None,
 ) -> dict[str, Any]:
@@ -862,14 +863,16 @@ def build_tier3_audit_event_metadata(
         "sample_path": str(sample_path),
         "expected_artifact_characteristics": str(expected_artifact_characteristics),
     }
-    response_payload = evidence_judgment_to_json(judgment)
+    response_payload = evidence_judgment_to_json(judgment) if judgment else None
     prompt_json = json.dumps(prompt_payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    response_json = json.dumps(response_payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    if response_payload is not None:
+        response_json = json.dumps(response_payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        response_sha256 = hashlib.sha256(response_json.encode("utf-8")).hexdigest()
     return {
         "prompt_sha256": hashlib.sha256(prompt_json.encode("utf-8")).hexdigest(),
-        "response_sha256": hashlib.sha256(response_json.encode("utf-8")).hexdigest(),
-        "verdict": judgment.verdict,
-        "confidence": judgment.confidence,
+        "response_sha256": response_sha256,
+        "verdict": judgment.verdict if judgment else None,
+        "confidence": judgment.confidence if judgment else None,
         "token_counts": token_counts,
         "latency_ms": latency_ms,
         "estimated_cost_usd": estimated_cost_usd,
@@ -926,6 +929,7 @@ def run_tier3_runner_audit(
                 }
             )
             continue
+        response_sha256 = None
         started = time.monotonic()
         try:
             judgment = evaluate_suspected_fake_evidence(
@@ -939,11 +943,13 @@ def run_tier3_runner_audit(
             # The outage blocker takes precedence over any earlier judgment, and
             # the remaining samples are not attempted (each would wait out the
             # same retry budget).
-            if not getattr(exc, "tier3_request_sent", False):
-                budget.release()
             tier3_status_reason = f"BAML worker {exc.kind} after the retry budget"
             blocker = _tier3_not_evaluated_blocker(tier3_status_reason)
-            break
+            response_sha256 = getattr(exc, "tier3_response_sha256", None)
+            if response_sha256 is None:
+                budget.release()
+                break
+            judgment = None
         except Tier3NotEvaluated as exc:
             # No request left this process: report "not evaluated" and block. There is
             # no judgment, warning or invocation to record, and the reserved call is
@@ -961,7 +967,10 @@ def run_tier3_runner_audit(
             expected_artifact_characteristics=expected_artifact_characteristics,
             judgment=judgment,
             latency_ms=latency_ms,
+            response_sha256=response_sha256,
         )
+        if judgment is None:
+            metadata.update(_tier3_status_json(TIER3_NOT_EVALUATED, tier3_status_reason))
         invocations.append(
             Tier3InvocationRecord(
                 finding_kind=_finding_kind(finding),
@@ -970,6 +979,8 @@ def run_tier3_runner_audit(
                 metadata=metadata,
             )
         )
+        if judgment is None:
+            break
         candidate = tier3_judgment_blocker(judgment, confidence_threshold=confidence_threshold)
         if candidate is not None and blocker is None:
             blocker = candidate
@@ -992,18 +1003,21 @@ def _read_sample_artifact(sample_path: Path, max_sample_bytes: int) -> str:
     return data.decode("utf-8", errors="replace")
 
 
-def _is_placeholder_endpoint(url: str) -> bool:
-    """True for a URL with no host, or one under the reserved ``.invalid`` domain."""
+def _validate_judge_endpoint(url: str) -> None:
     try:
-        host = (urllib.parse.urlsplit(url).hostname or "").rstrip(".").lower()
-    except (TypeError, ValueError):
-        return True
-    return not host or host == "invalid" or host.endswith(".invalid")
+        endpoint = urllib.parse.urlsplit(url)
+        host = (endpoint.hostname or "").rstrip(".").lower()
+        port = endpoint.port
+    except (TypeError, ValueError) as exc:
+        raise Tier3NotEvaluated("the configured judge endpoint is invalid") from exc
+    if not host or host == "invalid" or host.endswith(".invalid"):
+        raise Tier3NotEvaluated("the configured judge endpoint is a placeholder")
+    if endpoint.scheme not in {"http", "https"} or port == 0 or re.search(r"\s", url):
+        raise Tier3NotEvaluated("the configured judge endpoint is invalid")
 
 
 def _execute_baml_request(request: BamlRequest, *, timeout_seconds: int) -> str:
-    if _is_placeholder_endpoint(request.url):
-        raise Tier3NotEvaluated("the configured judge endpoint is a placeholder")
+    _validate_judge_endpoint(request.url)
     try:
         data = json.dumps(request.body, allow_nan=False).encode("utf-8")
         http_request = urllib.request.Request(
@@ -1054,16 +1068,18 @@ def evaluate_suspected_fake_evidence(
         raise Tier3NotEvaluated("the judge request could not be built") from exc
     try:
         raw_response = _execute_baml_request(request, timeout_seconds=timeout_seconds)
-        parsed = parse_baml_response("EvidenceJudgment", raw_response).payload
+        try:
+            parsed = parse_baml_response("EvidenceJudgment", raw_response).payload
+        except BamlWorkerError as exc:
+            exc.tier3_response_sha256 = hashlib.sha256(raw_response.encode("utf-8")).hexdigest()
+            raise
         return EvidenceJudgment(
             verdict=str(parsed["verdict"]),
             confidence=float(parsed["confidence"]),
             reasoning=str(parsed["reasoning"]),
             specific_concerns=tuple(str(item) for item in parsed["specific_concerns"]),
         )
-    except BamlWorkerError as exc:
-        # The response arrived but could not be parsed: the call itself was made.
-        exc.tier3_request_sent = True
+    except BamlWorkerError:
         raise
     except (
         OSError,

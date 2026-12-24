@@ -54,9 +54,6 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 - President rulings with formatting slips that cannot change their meaning are repaired
   locally instead of using the one re-ask. A formatted line that contradicts the plain
   ruling lines is refused.
-- The repeated-repair guard identifies a failure by its failing tests, exit codes and
-  each test's own errors, ignoring timestamps, durations, temp paths and test order. Test
-  IDs and expected or actual values are compared exactly, including UUIDs.
 - An enabled Tier 3 evidence audit that cannot send its judgment request now records
   `tier3_status: not_evaluated` and blocks the closeout instead of reporting an uncertain
   judgment. To close out without Tier 3, omit `--enable-tier-3`, set

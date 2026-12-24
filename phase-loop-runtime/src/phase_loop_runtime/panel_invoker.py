@@ -2435,7 +2435,7 @@ def _diagnose_president_grammar(
 
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     forcing = [line for line in lines if line.startswith("FORCING DECISION:")]
-    finding_lines = [line for line in lines if line.startswith("FINDING ")]
+    finding_lines = [line for line in lines if re.match(r"^FINDING\s", line)]
 
     reasons: list[str] = []
     if len(forcing) == 0:
