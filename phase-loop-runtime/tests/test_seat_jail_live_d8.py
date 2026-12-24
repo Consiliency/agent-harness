@@ -81,9 +81,15 @@ def live_seat(tmp_path: Path, name: str = "a", *, extra_owner: list[str] | None 
                 "base": base, "review": review, "tree": tree, "seat": seat_dir, "n": n}
         finally:
             seat_jail.close_jail_fds(jail)
+            for remove in jail.at_end:
+                remove()
             for parent in (review, seat_dir):
                 seat_uid.teardown_in_h(holder, str(parent))
             pi._EGRESS_LAUNCH_PREFIX.reset(token)
+
+
+def _held(jail):
+    return pi._compatibility_subject(jail.provider_path, None, keep=jail.at_end.append)
 
 
 def _run(prefix, jail, script, *args, timeout=60):
@@ -106,7 +112,7 @@ def test_j6_live_identity_probe_passes_through_the_production_prefix(tmp_path):
 @pytest.mark.parametrize("change", ["none", "renamed", "replaced", "rewritten"])
 def test_live_jail_never_opens_a_later_build(tmp_path, change):
     """An update after the last check: the jail still runs the checked executable."""
-    from phase_loop_runtime.seat_provider_compatibility import PathSubject, held_subject
+    from phase_loop_runtime.seat_provider_compatibility import held_prefix
 
     def build(path, name):
         path.write_text(f"#!/bin/sh\necho {name}\n")
@@ -114,9 +120,8 @@ def test_live_jail_never_opens_a_later_build(tmp_path, change):
 
     provider = tmp_path / "claude"
     build(provider, "checked")
-    with live_seat(tmp_path, provider=provider) as (jail, prefix, _holder, _dirs), \
-            held_subject(prefix, [f"{seat_jail.SEAT_BIN}/claude"], jail.pass_fds,
-                         PathSubject(jail.provider_path)) as (held, pass_fds):
+    with live_seat(tmp_path, provider=provider) as (jail, prefix, _holder, _dirs):
+        held = held_prefix(prefix, [f"{seat_jail.SEAT_BIN}/claude"], _held(jail))
         if change == "renamed":
             provider.rename(tmp_path / "previous")
         if change == "rewritten":
@@ -125,19 +130,34 @@ def test_live_jail_never_opens_a_later_build(tmp_path, change):
             build(tmp_path / "next", "unchecked")
             (tmp_path / "next").replace(provider)
         done = subprocess.run([*held, f"{seat_jail.SEAT_BIN}/claude"], capture_output=True, text=True,
-                              timeout=60, pass_fds=pass_fds, env=seat_uid._pythonpath_env())
+                              timeout=60, pass_fds=jail.pass_fds, env=seat_uid._pythonpath_env())
     assert (done.returncode, done.stdout.strip()) == (0, "checked"), done.stderr
 
 
 @needs_seat_uid_switch
-def test_live_jail_keeps_its_mount_layout_with_a_held_system_provider(tmp_path):
-    from phase_loop_runtime.seat_provider_compatibility import PathSubject, held_subject
+def test_live_jail_lets_a_held_provider_restart_itself(tmp_path):
+    from phase_loop_runtime.seat_provider_compatibility import held_prefix
 
-    with live_seat(tmp_path) as (jail, prefix, _holder, _dirs), \
-            held_subject(prefix, [f"{seat_jail.SEAT_BIN}/claude"], jail.pass_fds,
-                         PathSubject(jail.provider_path)) as (held, pass_fds):
+    provider = f"{seat_jail.SEAT_BIN}/claude"
+    script = ("import os; print(os.readlink('/proc/self/exe'))\n"
+              "try: os.unlink(os.readlink('/proc/self/exe'))\n"
+              "except OSError as error: print(error.strerror)")
+    system = os.path.realpath("/usr/bin/python3")
+    with live_seat(tmp_path, provider=Path(system)) as (jail, prefix, _holder, _dirs):
+        held = held_prefix(prefix, [provider], _held(jail))
+        done = subprocess.run([*held, provider, "-I", "-S", "-c", script], capture_output=True, text=True,
+                              timeout=60, pass_fds=jail.pass_fds, env=seat_uid._pythonpath_env())
+    assert done.stdout.splitlines() == [provider, "Read-only file system"], done.stderr
+
+
+@needs_seat_uid_switch
+def test_live_jail_keeps_its_mount_layout_with_a_held_system_provider(tmp_path):
+    from phase_loop_runtime.seat_provider_compatibility import held_prefix
+
+    with live_seat(tmp_path) as (jail, prefix, _holder, _dirs):
+        held = held_prefix(prefix, [f"{seat_jail.SEAT_BIN}/claude"], _held(jail))
         assert held != prefix
-        pi._require_jailed_seat_identity(held, jail, pass_fds)
+        pi._require_jailed_seat_identity(held, jail, jail.pass_fds)
 
 
 @needs_seat_uid_switch

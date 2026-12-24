@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import os
 import re
 import selectors
@@ -196,6 +195,8 @@ ACTIONS = {
     "transport": "check the selected provider transport",
     "capability": "report the missing capability in the current provider channel build",
     "subject_changed": "retry with the current provider executable",
+    "staging": "set PHASE_LOOP_SANDBOX_STAGING_DIR to a private directory with free space "
+               "where programs may run",
 }
 
 
@@ -218,17 +219,16 @@ def require_owned_codex(exec_help: Observation, features: Observation, argv) -> 
 
 
 _BINDS = frozenset({"--ro-bind", "--ro-bind-try", "--bind", "--bind-try"})
-# Linux values; some Python builds do not name them. Seal, shrink, grow and write.
-_F_ADD_SEALS, _F_SEAL_ALL = 1033, 0b1111
 
 
 class PathSubject:
     """An executable a launch binds by path. Calling it checks the path still names that file
     and the launch may continue: ``interrupted`` raises when it was cancelled or its deadline
-    has passed."""
+    has passed. ``holder`` makes the private directory a copy goes in, which outlives the seat."""
 
-    def __init__(self, path, interrupted=lambda: None):
+    def __init__(self, path, holder, interrupted=lambda: None):
         self.path = path
+        self.holder = holder
         self.interrupted = interrupted
         self._identity = self._identify()
 
@@ -248,66 +248,64 @@ class PathSubject:
             raise CompatibilityUnavailable("subject_changed")
         self.interrupted()
 
-    def sealed_copy(self) -> int:
-        """A sealed memfd of the checked file. The caller closes it."""
-        import fcntl
-
+    def copy(self) -> str:
+        """A private copy of the checked file, which an update of the CLI does not reach."""
         try:
             source = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
         except OSError as exc:
             raise CompatibilityUnavailable("subject_changed") from exc
         try:
             self(source)
-            image = os.memfd_create("seat-provider", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
             try:
-                while os.sendfile(image, source, None, 1 << 26):
-                    self.interrupted()
-                os.lseek(image, 0, os.SEEK_SET)
-                fcntl.fcntl(image, _F_ADD_SEALS, _F_SEAL_ALL)
-                self(source)  # Unchanged since the check, so this copy is the checked file.
-            except BaseException:
-                os.close(image)
+                held = os.path.join(self.holder(), "provider")
+                image = os.open(held, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o500)
+                try:
+                    while os.sendfile(image, source, None, 1 << 26):
+                        self.interrupted()
+                    os.fchmod(image, 0o555)
+                finally:
+                    os.close(image)
+            except CompatibilityUnavailable:  # Also an OSError.
                 raise
-            return image
+            except OSError as exc:
+                raise CompatibilityUnavailable("staging") from exc
+            self(source)  # Unchanged since the check, so this copy is the checked file.
+            return held
         finally:
             os.close(source)
 
 
 def _execution_mount(prefix, command, subject):
-    """The mount ``command`` runs ``subject`` from: the slice of ``prefix`` a held copy
-    replaces, and its destination. Other mounts of the same file are inputs, not the program."""
+    """The mount ``command`` runs ``subject`` from: its index in ``prefix`` and the word that
+    names it. Other mounts of the same file are inputs, not the program."""
     real = os.path.realpath(subject.path)
     for word in command:
         for index in range(len(prefix) - 3, -1, -1):  # the last mount over a path is the visible one
             flag, source, destination = prefix[index:index + 3]
-            if flag not in _BINDS or not (word + "/").startswith(destination.rstrip("/") + "/"):
+            if flag not in _BINDS or not (word + "/").startswith(destination + "/"):
                 continue
-            if os.path.realpath(source + word[len(destination.rstrip("/")):]) == real:
-                return (index if word == destination else index + 3), index + 3, word
+            if os.path.realpath(source + word[len(destination):]) == real:
+                return index, word
             break
     if _BINDS.isdisjoint(prefix):
         return None  # No sandbox mounts to hold it in.
     raise CompatibilityUnavailable("subject_changed")
 
 
-@contextlib.contextmanager
-def held_subject(prefix, command, pass_fds, subject):
-    """``prefix`` and ``pass_fds`` with a :class:`PathSubject` mounted from a sealed copy.
+def held_prefix(prefix, command, subject):
+    """``prefix`` with a :class:`PathSubject` mounted from a private copy of the checked file.
 
     Bubblewrap opens its bind sources after the spawn, when an update could already have
-    changed the file. The copy is taken from the checked file and cannot change. A subject
-    with its own held projection passes through unchanged."""
+    changed the file. The copy takes the program's own place, so the seat's mounts, and the
+    path the program finds itself at, are those of a launch without it. A subject with its
+    own held projection needs no copy."""
     mount = _execution_mount(prefix, command, subject) if isinstance(subject, PathSubject) else None
     if mount is None:
-        yield prefix, pass_fds
-        return
-    start, end, destination = mount
-    image = subject.sealed_copy()
-    try:
-        held = ["--perms", "0555", "--ro-bind-data", str(image), destination]
-        yield [*prefix[:start], *held, *prefix[end:]], (*pass_fds, image)
-    finally:
-        os.close(image)
+        return prefix
+    index, word = mount
+    # A program inside a mounted folder (vendored Codex) is covered there.
+    end = index if prefix[index + 2] == word else index + 3
+    return [*prefix[:end], "--ro-bind", subject.copy(), word, *prefix[index + 3:]]
 
 
 CODEX_COMMANDS = (("exec", "--help"), ("features", "list"))

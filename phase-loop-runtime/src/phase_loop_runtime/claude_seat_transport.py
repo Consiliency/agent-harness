@@ -1038,6 +1038,9 @@ SDK_PROOF_REGIONS: Mapping[str, tuple[str, ...]] = MappingProxyType({
         "_resolved_jail_subject",
         # The SDK CLI's metadata probe runs through the jailed owner and checks the same subject.
         "_claude_discovery_route", "_discover_review_cli", "_compatibility_subject",
+        # The private copy the CLI starts from, and its removal.
+        "_seat_output_holder", "_remove_seat_output_holder", "_note_seat_output_retained",
+        "_SEAT_OUTPUT_HOLDER_PREFIX", "_SEAT_OUTPUT_RETAINED", "_SEAT_OWNER_NOTICES",
         "_observe_provider_cli", "_owned_claude_discovery", "_capture_compatibility_command",
         "_fresh_window_launch_jails", "_BOARD_CANCEL",
         "_run_leg_with_liveness", "launch_provider", "_cleanup_jailed_seat",

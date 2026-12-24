@@ -74,9 +74,12 @@ Version strings are diagnostic. Existing login and image admission checks
 still apply.
 
 A checked Claude, vendored Codex or jailed Gemini executable starts from a
-sealed in-memory copy, so a CLI update during startup cannot replace it. Allow
-memory for one copy of the CLI, about 330 MB for current builds, in each such
-seat.
+private copy, so a CLI update during startup cannot replace it. The copy is
+removed when the seat ends. Allow disk space for one copy of the CLI, about
+330 MB for current builds, for each such seat. It goes in the sandbox staging
+folder, or, if programs may not run there, in the system temp folder or
+`/dev/shm`. If you set `PHASE_LOOP_SANDBOX_STAGING_DIR`, only that folder is
+used, and programs must be allowed to run there.
 
 A compatibility failure affects that seat. Check the selected transport when
 the CLI does not declare its framing or returns malformed help. Report missing
