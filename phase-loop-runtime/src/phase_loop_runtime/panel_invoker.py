@@ -163,7 +163,7 @@ from . import seat_profiles as _seat_profiles
 from .seat_window_supply import WindowRefused as _WindowRefused
 from . import claude_seat_transport as _claude_seat_transport
 from . import seat_route_contract as _seat_route_contract
-from .executable_dependency import ExecutableDependencyError
+from .executable_dependency import ExecutableDependencyError, check_reads
 from .advisor_board.research import (
     RESEARCH_CAPABLE_LANES,
     ResearchLedger,
@@ -742,6 +742,62 @@ class ProviderProcessGroupQuiescenceError(AgyCanaryEvidenceError):
     """A provider process group could not be proven absent after termination."""
 
 
+def unproven_teardown(exc: BaseException | None, handled: BaseException | None = None):
+    """The provider teardown failure that ``exc`` is, or that a cleanup error was raised
+    over, as the type every caller stops for; ``None`` when there is none. ``handled`` is
+    the exception already being handled when the work began, which is not part of it."""
+    pending, seen, native = [exc], {id(handled)}, None
+    while pending:
+        found = pending.pop()
+        if found is None or id(found) in seen:
+            continue
+        seen.add(id(found))
+        if isinstance(found, ProviderProcessGroupQuiescenceError):
+            return found
+        if isinstance(found, gemini_heartbeat.GeminiQuiescenceError):
+            native = found
+        pending += [found.__context__, found.__cause__]
+    if native is None:
+        return None
+    failure = ProviderProcessGroupQuiescenceError(str(native))
+    failure.__cause__ = native
+    return failure
+
+
+@contextlib.contextmanager
+def teardown_outranks(fatal: ProviderProcessGroupQuiescenceError | None):
+    """Clean up, or write a record, without replacing ``fatal`` by an error of its own. An
+    interrupt from the operator still ends it."""
+    try:
+        yield
+    except Exception:
+        if fatal is None:
+            raise
+        raise fatal
+
+
+@contextlib.contextmanager
+def teardown_failure_first():
+    """Run work whose own cleanup may fail, and raise an unproven teardown over that."""
+    handled = sys.exception()
+    try:
+        yield
+    except Exception as exc:
+        fatal = unproven_teardown(exc, handled)
+        if fatal is None:
+            raise
+        raise fatal
+
+
+class _LaunchResources(contextlib.ExitStack):
+    """What a launch or leg releases when it ends. ``ExitStack.close()`` drops the exception
+    being handled from the context of a cleanup error; an unproven teardown must survive."""
+
+    def close(self):
+        with teardown_outranks(unproven_teardown(sys.exception())):
+            super().close()
+
+
 class _ReviewOperationCancelled(RuntimeError):
     pass
 
@@ -959,7 +1015,18 @@ class _ProviderQuiescenceLatch:
                 raise self._primary
             if self._cancelled:
                 raise _ReviewOperationCancelled("review_operation_cancelled")
-            proc = factory()
+            handled = sys.exception()
+            try:
+                proc = factory()
+            except Exception as exc:
+                # A launch runs its provider's compatibility check in here. Keep a teardown
+                # failure for a caller that is waiting on this lock to cancel.
+                fatal = unproven_teardown(exc, handled)
+                if fatal is None:
+                    raise
+                self._primary = fatal
+                self._event.set()
+                raise fatal
             _anchor_process_group(proc)
             if proc.pid in self._processes:
                 _terminate_process_group(proc)
@@ -7828,27 +7895,43 @@ def _seat_probe_marker():
         os.unlink(marker)
 
 
-def _run_identity_probe(command, *, timeout, cancel, **kwargs) -> "subprocess.CompletedProcess[str]":
-    """Run the seat identity probe, ending early when ``cancel`` is set."""
-    if cancel.is_set():
+#: How long a killed identity probe may take to end before its teardown counts as unproven.
+_IDENTITY_PROBE_KILL_WAIT_S = 5.0
+
+
+def _run_identity_probe(command, *, timeout, cancel=None,
+                        **kwargs) -> "subprocess.CompletedProcess[str]":
+    """Run the seat identity probe, ending early when ``cancel`` is set. A probe that does
+    not end when killed is an unproven teardown, never waited for without a limit."""
+    if cancel is not None and cancel.is_set():
         raise _ReviewOperationCancelled("review_operation_cancelled")
     deadline = time.monotonic() + timeout
-    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                          **kwargs) as process:
-        try:
-            while True:
-                if cancel.is_set():
-                    raise _ReviewOperationCancelled("review_operation_cancelled")
-                try:
-                    stdout, stderr = process.communicate(
-                        timeout=min(0.1, max(0, deadline - time.monotonic())))
-                    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
-                except subprocess.TimeoutExpired:
-                    if time.monotonic() >= deadline:
-                        raise
-        except BaseException:
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                               **kwargs)
+    try:
+        while True:
+            if cancel is not None and cancel.is_set():
+                raise _ReviewOperationCancelled("review_operation_cancelled")
+            try:
+                stdout, stderr = process.communicate(
+                    timeout=min(0.1, max(0, deadline - time.monotonic())))
+                return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+            except subprocess.TimeoutExpired:
+                if time.monotonic() >= deadline:
+                    raise
+    except BaseException:
+        with contextlib.suppress(OSError):
             process.kill()
-            raise
+        try:
+            process.wait(timeout=_IDENTITY_PROBE_KILL_WAIT_S)
+        except subprocess.TimeoutExpired as survived:
+            raise ProviderProcessGroupQuiescenceError(
+                "seat identity probe did not end when killed") from survived
+        raise
+    finally:
+        for pipe in (process.stdout, process.stderr):
+            if pipe is not None:
+                pipe.close()
 
 
 def _require_seat_identity(prefix: "Sequence[str]", retain_caps=(), *, pass_fds=(),
@@ -7874,8 +7957,10 @@ def _require_seat_identity(prefix: "Sequence[str]", retain_caps=(), *, pass_fds=
             timeout=30 if deadline_at is None else min(30, max(0, deadline_at - time.monotonic())),
             env=env, stdin=subprocess.DEVNULL, **({"pass_fds": pass_fds} if pass_fds else {}))
         try:
+            if options["timeout"] <= 0:
+                raise subprocess.TimeoutExpired(command, 0)
             seen = (subprocess.run(command, capture_output=True, text=True, **options)
-                    if cancel is None else
+                    if cancel is None and deadline_at is None else
                     _run_identity_probe(command, cancel=cancel, **options)).stdout.splitlines()
         except subprocess.TimeoutExpired as exc:
             timeout_error = exc
@@ -8430,17 +8515,33 @@ def _compatibility_subject(executable, subject, *, keep, deadline_at=None, cance
     """The check a launch repeats at its spawn. An executable bound by path is copied here,
     before anything runs it, so that discovery and the launch use the same file. ``keep``
     registers the removal of that copy, for when the seat has ended. ``sha256`` is the digest
-    the caller already verified, which the copy must then have."""
-    from .seat_provider_compatibility import CompatibilityTimedOut, PathSubject
+    the caller already verified, which the copy must then have. Copying ends with the launch's
+    own deadline or cancellation; it does not count against the check's shorter limit. So
+    does each later verification of the subject, the one at the spawn included."""
+    from .seat_provider_compatibility import CompatibilityUnavailable, Discovery, PathSubject
+
+    budget = Discovery(deadline_at=deadline_at, cancel=cancel, timeout_s=math.inf)
+
+    @contextlib.contextmanager
+    def before_launch_ends():
+        try:
+            with budget.covering():
+                yield
+        except CompatibilityUnavailable as exc:
+            if exc.reason == "cancelled":
+                raise _ReviewOperationCancelled("review_operation_cancelled") from None
+            raise
 
     if subject is not None:
-        return subject.revalidate
+        def verify():
+            with before_launch_ends():
+                subject.revalidate()
+
+        return verify
 
     def interrupted():
-        if cancel is not None and cancel.is_set():
-            raise _ReviewOperationCancelled("review_operation_cancelled")
-        if deadline_at is not None and time.monotonic() >= deadline_at:
-            raise CompatibilityTimedOut(0)
+        with before_launch_ends():
+            pass
 
     def holder():
         try:
@@ -8450,9 +8551,25 @@ def _compatibility_subject(executable, subject, *, keep, deadline_at=None, cance
         keep(lambda: _remove_seat_output_holder(directory) or _note_seat_output_retained(directory))
         return directory
 
-    path_subject = PathSubject(executable, holder, interrupted, sha256=sha256)
-    path_subject.copy()
+    with before_launch_ends():
+        path_subject = PathSubject(executable, holder, interrupted, sha256=sha256)
+        path_subject.copy()
     return path_subject
+
+
+@contextlib.contextmanager
+def _discovery_process(process):
+    """End a discovery command by the bounded teardown, which proves it gone or raises.
+    ``Popen`` as a context would then wait for it without a limit."""
+    try:
+        yield process
+    finally:
+        try:
+            _terminate_process_group(process)
+        finally:
+            for pipe in (process.stdin, process.stdout, process.stderr):
+                if pipe is not None:
+                    pipe.close()
 
 
 def _capture_compatibility_command(prefix, argv, *, env, pass_fds, discovery):
@@ -8471,11 +8588,8 @@ def _capture_compatibility_command(prefix, argv, *, env, pass_fds, discovery):
         witness.abandon()
         raise
     process = _complete_bwrap_witness(witness, process, discovery=discovery)
-    with process:
-        try:
-            stdout, stderr = discovery.capture(process)
-        finally:
-            _terminate_process_group(process)
+    with _discovery_process(process):
+        stdout, stderr = discovery.capture(process)
     return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
 
 
@@ -8515,16 +8629,8 @@ def _observe_provider_cli(executable, env, commands, *, discovery, revalidate,
                 **({"revalidate_subject": revalidate} if isinstance(revalidate, PathSubject) else {}),
             )
 
-    def observe(args):
-        try:
-            return invoke(args, discovery)
-        except _sandbox_egress.SeatIdentityUnverified:
-            # Starting the sandbox spends the same budget. Report an expired budget as a
-            # timeout and a cancelled one as a cancellation.
-            discovery.remaining()
-            raise
-
-    return observe_commands(commands, discovery=discovery, invoke=observe, revalidate=revalidate)
+    return observe_commands(commands, discovery=discovery,
+                            invoke=lambda args: invoke(args, discovery), revalidate=revalidate)
 
 
 def _discover_review_cli(harness, executable, argv, env, *, dependency=None,
@@ -8539,17 +8645,16 @@ def _discover_review_cli(harness, executable, argv, env, *, dependency=None,
                                             keep=keep, deadline_at=deadline_at, cancel=cancel,
                                             sha256=executable_sha256)
         discovery = compatibility.Discovery(deadline_at=deadline_at, cancel=cancel)
-        discovery.remaining()
-        observations = _observe_provider_cli(
-            executable, env, commands, discovery=discovery, revalidate=revalidate,
-            dependency=dependency, standalone_runtime=standalone_runtime,
-            invoke=(lambda args, budget: invoke(args, budget, revalidate)) if invoke is not None else None,
-        )
-        if harness == "claude":
-            compatibility.require_claude(observations[0], argv)
-        else:
-            compatibility.require_owned_codex(*observations, argv)
-        discovery.remaining()
+        with discovery.covering():
+            observations = _observe_provider_cli(
+                executable, env, commands, discovery=discovery, revalidate=revalidate,
+                dependency=dependency, standalone_runtime=standalone_runtime,
+                invoke=(lambda args, budget: invoke(args, budget, revalidate)) if invoke is not None else None,
+            )
+            if harness == "claude":
+                compatibility.require_claude(observations[0], argv)
+            else:
+                compatibility.require_owned_codex(*observations, argv)
         return revalidate
     except compatibility.CompatibilityUnavailable as exc:
         if exc.reason == "cancelled":
@@ -8563,44 +8668,31 @@ def _require_agy_compatibility(image, env, argv, *, deadline_at=None, cancel=Non
     from . import agy_qualification, seat_provider_compatibility as compatibility
 
     discovery = compatibility.Discovery(deadline_at=deadline_at, cancel=cancel)
-    observe = None
-    if dependency is not None:
-        if image.sha256 != dependency.subject_sha256:
-            raise compatibility.CompatibilityUnavailable("subject_changed")
-
-        def observe():
-            help_observation, = _observe_provider_cli(
-                dependency.subject_source, env, (("--help",),), discovery=discovery,
-                revalidate=dependency.revalidate, dependency=dependency,
-            )
-            return help_observation.text.encode()
-
     try:
-        discovery.remaining()
         token = _EXEC_OBSERVATION.set(None)
         try:
-            with _bind_spawn_counter(None):
-                help_bytes = agy_qualification.measure_help(
-                    image, env, agy_qualification.agy_profile_digest(), discovery=discovery,
-                    **({"observe": observe} if observe is not None else {}),
-                )
-        except _sandbox_egress.SeatIdentityUnverified:
-            # The direct help launch checks identity on the same budget.
-            discovery.remaining()
-            raise
+            with _bind_spawn_counter(None), discovery.covering():
+                if dependency is not None:
+                    if image.sha256 != dependency.subject_sha256:
+                        raise compatibility.CompatibilityUnavailable("subject_changed")
+                    # Its other files can change what the same image prints, so this is never
+                    # the admitted measurement, and it answers for this launch only.
+                    observation, = _observe_provider_cli(
+                        dependency.subject_source, env, (("--help",),), discovery=discovery,
+                        revalidate=dependency.revalidate, dependency=dependency,
+                    )
+                else:
+                    observation = compatibility.observed_help(0, agy_qualification.measure_help(
+                        image, env, agy_qualification.agy_profile_digest(), discovery=discovery,
+                    ))
+                compatibility.require_agy(observation, argv)
         finally:
             _EXEC_OBSERVATION.reset(token)
-        discovery.remaining()
-        compatibility.require_agy(compatibility.observed_help(0, help_bytes), argv)
-        discovery.remaining()
     except compatibility.CompatibilityUnavailable as exc:
         if exc.reason == "cancelled":
             raise _ReviewOperationCancelled("review_operation_cancelled") from None
         raise
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        if cancel is not None and cancel.is_set():
-            raise _ReviewOperationCancelled("review_operation_cancelled") from None
-        discovery.remaining()
         raise compatibility.CompatibilityUnavailable("transport") from exc
 
 
@@ -8923,6 +9015,7 @@ def seat_profile(*, harness, executable, env, cwd, readonly_paths=(), readonly_f
 
         dependency_projection = None
         if dependency is not None:
+            check_reads()
             dependency.revalidate()
             dependency_projection = stack.enter_context(dependency.reopen_projection())
         if (harness == "gemini" and needs_login
@@ -9264,6 +9357,11 @@ def seat_profile(*, harness, executable, env, cwd, readonly_paths=(), readonly_f
                     image, env, agy_stream_argv, deadline_at=deadline_at, cancel=cancel,
                     dependency=dependency,
                 )
+                # The image is held already: with no dependency, only the launch's own end
+                # is left to check at its spawn.
+                held = dependency or SimpleNamespace(revalidate=lambda: None)
+                return _compatibility_subject(None, held, keep=None,
+                                              deadline_at=deadline_at, cancel=cancel)
 
         yield destination, SeatProfile(
             env=profile_env, mount_args=tuple(mounts), readonly_paths=tuple(readonly_paths),
@@ -10245,6 +10343,7 @@ def launch_owned(argv, *, role, profile: SeatProfile, supervisor=None,
             output_dirs=tuple(destination for _source, destination in profile.output_dirs),
             broker_socket=profile.broker_socket,
         )
+        check_reads()
         profile.dependency.revalidate()
         if profile.dependency.projection_digest != profile.dependency_projection_digest:
             raise _sandbox_egress.SeatIdentityUnverified("seat_profile_unavailable")
@@ -10360,6 +10459,7 @@ def launch_owned(argv, *, role, profile: SeatProfile, supervisor=None,
                 research_probe_projection = None
                 probe_fds: list[int] = []
                 if profile.dependency is not None:
+                    check_reads()
                     probe_projection = stack.enter_context(profile.dependency.reopen_projection())
                     if (
                         probe_projection.digest != profile.dependency_projection_digest
@@ -10741,8 +10841,9 @@ def launch_provider(argv, *, process_owner=(), retain_caps=(), probe_owner=None,
     immediately before ``subprocess.Popen``. A refusal anywhere before it creates no process
     and never calls it. Only the grok rehearsal passes one.
 
-    ``revalidate_subject`` runs at that same boundary. It refuses the launch when the
-    executable is no longer the one the caller checked for compatibility.
+    ``revalidate_subject`` runs at that same boundary, just after it. It refuses the launch
+    when the executable is no longer the one the caller checked for compatibility. A launch
+    that is itself part of that check then confirms that its ``discovery`` budget is not spent.
     """
     # A jailed seat's jail IS its owner (agent-harness#1132); every other provider start
     # comes through `launch_owned`. Any word of the argv naming a provider counts, so a
@@ -10892,10 +10993,14 @@ def launch_provider(argv, *, process_owner=(), retain_caps=(), probe_owner=None,
     if owned_compatibility is not None:
         revalidate_subject = owned_compatibility(prefix)
     if dependency is not None:
-        dependency.revalidate()
+        # A launch that was checked verifies this same dependency through ``revalidate_subject``,
+        # which also ends with the launch.
+        (dependency.revalidate if revalidate_subject is None else revalidate_subject)()
     from .seat_provider_compatibility import held_prefix
 
     prefix = held_prefix(prefix, argv, revalidate_subject)
+    last_checks = [check for check in (
+        revalidate_subject, None if discovery is None else discovery.remaining) if check is not None]
     if seat_caps is None:
         # An owned launch in its own PID namespace is witnessed by its pinned bwrap init.
         # The Gemini profile's owner already carries the lifecycle descriptors: its init is
@@ -10911,8 +11016,8 @@ def launch_provider(argv, *, process_owner=(), retain_caps=(), probe_owner=None,
                 standalone_runtime_check()
             if spawn_hook is not None:
                 spawn_hook()  # the spawn boundary: every argument above is settled
-            if revalidate_subject is not None:
-                revalidate_subject()
+            for check in last_checks:
+                check()
             process = subprocess.Popen(command, **spawn_kwargs)
         except BaseException:
             if witness is not None:
@@ -10933,13 +11038,14 @@ def launch_provider(argv, *, process_owner=(), retain_caps=(), probe_owner=None,
                 if _prev_owned_hook is not None:
                     _prev_owned_hook()
 
-        if revalidate_subject is not None:
+        if last_checks:
             preceding_hook = owned_before_spawn
 
             def owned_before_spawn():
                 if preceding_hook is not None:
                     preceding_hook()
-                revalidate_subject()
+                for check in last_checks:
+                    check()
 
         process = capped_popen(
             [*prefix, *argv], seat_key=seat_caps,
@@ -11014,9 +11120,10 @@ def run_provider(argv, *, child_scratch=_sandbox_policy.CHILD_SCRATCH_RELOCATE,
                 standalone_runtime=standalone_runtime,
                 dependency=dependency,
             ))
-            process = stack.enter_context(launch_owned(
+            process = launch_owned(
                 command, role=SeatLaunchRole.PROVIDER_ADMIN, profile=profile, **kwargs,
-            ))
+            )
+            stack.enter_context(process if discovery is None else _discovery_process(process))
         if discovery is None:
             try:
                 stdout, stderr = process.communicate(input_value, timeout=timeout)
@@ -11025,10 +11132,7 @@ def run_provider(argv, *, child_scratch=_sandbox_policy.CHILD_SCRATCH_RELOCATE,
                 process.wait()
                 raise
         else:
-            try:
-                stdout, stderr = discovery.capture(process)
-            finally:
-                _terminate_process_group(process)
+            stdout, stderr = discovery.capture(process)
         stdout = _redact_seat_credentials(stdout) if isinstance(stdout, str) else stdout
         stderr = _redact_seat_credentials(stderr) if isinstance(stderr, str) else stderr
         result = subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
@@ -14947,13 +15051,18 @@ def _complete_bwrap_witness(witness: "_tree_proof.BwrapLaunch",
     A compatibility launch waits no longer than its ``discovery`` budget or cancellation.
     """
     timeout, cancel = _tree_proof.PIN_TIMEOUT_S, None
+
+    def before_gate(started):
+        _require_launch_proof(started, owned=True)
+        if discovery is not None:
+            discovery.remaining()  # The command is held until the gate opens.
+
     if discovery is not None:
         timeout = min(timeout, max(0, discovery.deadline_at - time.monotonic()))
         cancel = discovery.cancel
     try:
         return witness.complete(
-            process, timeout=timeout, cancel=cancel,
-            before_gate=lambda started: _require_launch_proof(started, owned=True),
+            process, timeout=timeout, cancel=cancel, before_gate=before_gate,
         )
     except _tree_proof.WitnessUnavailable as exc:
         raise _sandbox_egress.SeatIdentityUnverified("seat_owner_unavailable") from exc
@@ -15148,7 +15257,7 @@ def _run_leg_with_liveness(
     if slept and review_monitor is None:
         deadline_s -= slept  # a bounded leg is charged the sleep
     proc = None
-    profile_stack = contextlib.ExitStack()
+    profile_stack = _LaunchResources()
 
     def _popen() -> subprocess.Popen[bytes]:
         nonlocal proc
@@ -16312,7 +16421,7 @@ def _run_claude_tui_session(
         _note_exec_unlaunched(command, env)
         return 1, "", "claude_tui_unsupported_platform", ""
 
-    profile_stack = contextlib.ExitStack()
+    profile_stack = _LaunchResources()
     profile: SeatProfile | None = None
     session_transcript_path = broker_transcript_path
     start_monotonic = time.monotonic()
@@ -16684,9 +16793,13 @@ def _run_claude_tui_session(
         _note_exec_unlaunched(command, env)
         return 127, "", "missing_claude_cli", ""
     except Exception as exc:
-        profile_stack.close()
-        if master_fd is not None:
-            os.close(master_fd)
+        fatal = unproven_teardown(exc)
+        with teardown_outranks(fatal):
+            profile_stack.close()
+            if master_fd is not None:
+                os.close(master_fd)
+        if fatal is not None:
+            raise fatal
         _note_exec_unlaunched(command, env)
         from .seat_provider_compatibility import CompatibilityUnavailable
 
@@ -20126,7 +20239,11 @@ def _jailed_gemini_failure(exc: Exception) -> _LegFailure:
     """agent-harness#1823: a jailed Gemini seat's preparation or execution exception as its
     leg failure: a typed refusal keeps its one code (the login-freshness gate on a dependency
     route reports ``gemini_credential_near_expiry``); anything else is the unknown failure,
-    whose text goes only to the private per-leg log. The leg record keeps the closed reason."""
+    whose text goes only to the private per-leg log. The leg record keeps the closed reason.
+    A teardown failure under a cleanup error is no leg failure, and is raised."""
+    fatal = unproven_teardown(exc)
+    if fatal is not None:
+        raise fatal
     failure = _exception_failure(exc)
     _note_exec_refusal(exc, failure)
     return failure if type(failure) is _LegFailure else _LegFailure(template=failure)
@@ -20529,6 +20646,9 @@ def _prepare_jailed_codex(
         _note_codex_identity_cause(exc)
         from .seat_provider_compatibility import CompatibilityUnavailable
 
+        fatal = unproven_teardown(exc)
+        if fatal is not None:
+            raise fatal
         if isinstance(exc, (_seat_jail.SeatSandboxRefused, _WindowRefused, CompatibilityUnavailable,
                             _ReviewOperationCancelled, ProviderProcessGroupQuiescenceError)):
             raise
@@ -21918,7 +22038,11 @@ def _open_window_launch(spec: WindowLaunchSpec):
             try:
                 fn()
             except BaseException as exc:
-                if primary is not None:
+                fatal = unproven_teardown(exc, primary)
+                if (fatal is not None and unproven_teardown(primary) is None
+                        and (primary is None or isinstance(primary, Exception))):
+                    teardown_errors.insert(0, fatal)
+                elif primary is not None:
                     primary.add_note(f"window launch teardown also failed: {type(exc).__name__}")
                 else:
                     teardown_errors.append(exc)
@@ -22187,6 +22311,16 @@ def _window_launch_error(exc: BaseException) -> str:
     return "launch_failed"
 
 
+def _stop_window_on_unproven_teardown(session, exc: BaseException | None = None) -> None:
+    """Raise a control launch's unproven teardown instead of recording it as one more
+    failed launch, so the window starts nothing after it. The window writes its terminal
+    record on the way out. The latch keeps a failure a step of the launch caught."""
+    if (fatal := unproven_teardown(exc)) is not None:
+        raise fatal
+    if session is not None:
+        session.quiescence_latch.raise_if_set()
+
+
 def window_control_launch(spec: WindowLaunchSpec) -> WindowLaunchResult:
     """Run one FIRSTSEAT control launch in its own staged tree, jail and proxy (I-11)."""
     from . import seat_jail_qualification as qualification
@@ -22413,6 +22547,7 @@ def window_control_launch(spec: WindowLaunchSpec) -> WindowLaunchResult:
     except seat_window_supply.WindowRefused:
         raise
     except Exception as exc:
+        _stop_window_on_unproven_teardown(session, exc)
         try:
             failed_stream = _seat_egress_proxy.proxy_stream(proxy) if proxy is not None else None
         except Exception:
@@ -22430,6 +22565,7 @@ def window_control_launch(spec: WindowLaunchSpec) -> WindowLaunchResult:
             help_sha256=help_sha256, help_lists_plugin=help_lists_plugin,
             plugin_validation=plugin_validation, binding=binding,
         )
+    _stop_window_on_unproven_teardown(session)
     return result
 
 
@@ -22609,7 +22745,9 @@ def _window_control_launch_leg(spec: WindowLaunchSpec) -> WindowLaunchResult:
     except seat_window_supply.WindowRefused:
         raise
     except Exception as exc:
+        _stop_window_on_unproven_teardown(session, exc)
         error = error or _window_launch_error(exc)
+    _stop_window_on_unproven_teardown(session)
     try:
         values["stream"] = _seat_egress_proxy.proxy_stream(proxy) if proxy is not None else None
     except Exception:
@@ -23113,6 +23251,7 @@ def window_board_launch(spec: WindowBoardSpec) -> WindowBoardResult:
     run = None
     authorization = None
     scratch = None
+    fatal = None
     try:
         scratch = Path(tempfile.mkdtemp(
             prefix="pl-window-board-", dir=_sandbox_policy.staging_root()
@@ -23147,18 +23286,23 @@ def window_board_launch(spec: WindowBoardSpec) -> WindowBoardResult:
                 stream_dir=stream_dir, pointer_brief=True,
             )
         run.finalize_proxy()
-    except Exception:
+    except Exception as exc:
         if run is not None:
             run.finalize_proxy()
+        # Reported as a failed board, an unproven teardown would let the next vendor start.
+        fatal = unproven_teardown(exc)
+        if fatal is not None:
+            raise fatal
     finally:
-        if run is not None:
-            obs = run.board_post_accounting_observation()
-            sink = _BOARD_POST_ACCOUNTING_SINK.get()
-            if obs is not None and sink is not None:
-                sink.append(obs)
-        close_review_isolation_authorization(authorization)
-        if scratch is not None:
-            _review_stage.remove_review_stage(scratch)
+        with teardown_outranks(fatal):
+            if run is not None:
+                obs = run.board_post_accounting_observation()
+                sink = _BOARD_POST_ACCOUNTING_SINK.get()
+                if obs is not None and sink is not None:
+                    sink.append(obs)
+            close_review_isolation_authorization(authorization)
+            if scratch is not None:
+                _review_stage.remove_review_stage(scratch)
     records: dict[str, str | None] = {}
     for seat in board.seats:
         vendor = str(seat.harness or "")
@@ -24308,8 +24452,9 @@ def _parent_auth_state(leg: str, env=None) -> str:
             return "healthy"
         if result.returncode != 0 and text in {"not logged in", "not signed in"}:
             return "signed_out"
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-        pass
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        if (fatal := unproven_teardown(exc)) is not None:
+            raise fatal
     finally:
         _EGRESS_LAUNCH_PREFIX.reset(token)
     return "unavailable"
@@ -24580,6 +24725,7 @@ def _retained_leg_exec(function):
                         duration_ms = int((time.perf_counter() - started) * 1000)
                     except Exception:
                         pass
+                probe_fatal = None
                 seat_memory, seat_memory_notice = memory_attempt.finish()
                 observation["seat_memory"] = seat_memory
                 rc = observation["returncode"]
@@ -24591,7 +24737,10 @@ def _retained_leg_exec(function):
                         host_env = signature.bind_partial(leg, *args, **kwargs).arguments.get("env")
                     except TypeError:
                         host_env = None
-                    observation["auth_state"] = _parent_auth_state(leg, host_env)
+                    try:
+                        observation["auth_state"] = _parent_auth_state(leg, host_env)
+                    except ProviderProcessGroupQuiescenceError as exc:
+                        probe_fatal = exc  # raised below, once the leg's record is written
                 # A refusal counts only when the leg did not end accepted after all.
                 accepted = result is not None and (
                     result[0] == "OK" or (type(result[0]) is int and result[0] == 0))
@@ -24760,6 +24909,13 @@ def _retained_leg_exec(function):
                                 result.leg_exec_metadata = memory_metadata
                     elif memory_metadata and leg_error is not None:
                         setattr(leg_error, "_leg_exec_metadata", memory_metadata)
+                if (probe_fatal is not None and unproven_teardown(leg_error) is None
+                        and (leg_error is None or isinstance(leg_error, Exception))):
+                    recorded = (getattr(leg_error, "_leg_exec_metadata", None) if result is None
+                                else getattr(result, "leg_exec_metadata", None))
+                    if recorded is not None:
+                        setattr(probe_fatal, "_leg_exec_metadata", recorded)
+                    raise probe_fatal
             return result
     return retained
 
@@ -26932,7 +27088,7 @@ def _default_spawn(
     # The leg's state behind the placement seam (agent-harness#896). Initialised before the
     # `try` so the `finally` releases whatever exists, however the leg exits.
     placement: "_sandbox_placement.LegPlacement | None" = None
-    egress_stack = contextlib.ExitStack()
+    egress_stack = _LaunchResources()
     if jailed:
         egress_stack.callback(_release_seat_route, seat_route)
     gemini_egress: "_seat_egress_proxy.SeatEgressProxy | None" = None
@@ -27656,6 +27812,9 @@ def _default_spawn(
                     except Exception as exc:
                         if leg != "gemini":
                             raise
+                        fatal = unproven_teardown(exc)
+                        if fatal is not None:
+                            raise fatal
                         # A typed seat refusal (admission, jail, egress) keeps its code and
                         # notice here exactly as off the broker (the outer handler below).
                         failure = _exception_failure(exc)
@@ -27699,11 +27858,25 @@ def _default_spawn(
                     elif qualify_agy:
                         broker.evidence.setdefault("provider_error_class", ProviderErrorClass.UNKNOWN.value)
                     return status, text
+                infer_ended = threading.Event()
+                # The broker allows a little longer, so a check that runs out of time is
+                # reported as that, not as the broker's failure.
+                infer_deadline_at = (None if review_monitor is not None
+                                     else time.monotonic() + float(leg_deadline))
+
+                def _infer_until_ended() -> tuple[str, str]:
+                    from .seat_provider_compatibility import launch_ended_by
+
+                    with launch_ended_by(infer_ended, deadline_at=infer_deadline_at):
+                        return _parent_infer()
+
                 def _cancel_parent_infer() -> None:
-                    # Expiry requests cancellation; only failed cleanup is fatal.
+                    # Expiry requests cancellation; only failed cleanup is fatal. A launch
+                    # holds the latch while its CLI is checked, so the check is ended first.
+                    infer_ended.set()
                     broker_latch.cancel()
                 adapter = _make_broker_inference_adapter(
-                    _exec_in_context(_parent_infer),
+                    _exec_in_context(_infer_until_ended),
                     _cancel_parent_infer,
                     broker_latch.is_quiescent,
                 )
@@ -27726,13 +27899,25 @@ def _default_spawn(
                 except ProviderProcessGroupQuiescenceError:
                     raise
                 except ValueError as exc:
-                    if type(exc) is not ValueError or not ((leg == "codex" and jailed) or claude_tui_disposition):
-                        raise
                     disposition = broker.evidence.get("broker_failure_disposition")
+                    # Cleaning up after a Gemini check can outlast the broker, which then knows
+                    # only its own deadline. The check's own reason is kept: a timeout or a
+                    # refusal.
+                    late_check = next((detail for detail in (gemini_detail, leg_detail) if type(
+                        getattr(detail, "template", detail)) is _ProviderCompatibilityDetail), None)
+                    if leg != "gemini" or disposition != "deadline_exceeded":
+                        late_check = None
+                    if type(exc) is not ValueError or not (
+                            late_check or (leg == "codex" and jailed) or claude_tui_disposition):
+                        raise
                     containment_codes = (
                         _CODEX_CONTAINMENT_CODES if leg == "codex" else _CLAUDE_CONTAINMENT_CODES
                     )
-                    if disposition == "operation_cancelled":
+                    if late_check is not None:
+                        with contextlib.suppress(_ReviewOperationCancelled):
+                            broker_latch.raise_if_set()
+                        broker_disposition_result = ("DEGRADED", late_check)
+                    elif disposition == "operation_cancelled":
                         try:
                             broker_latch.raise_if_set()
                         except _ReviewOperationCancelled:
@@ -27942,12 +28127,11 @@ def _default_spawn(
         if detail:
             return _with_placement((status, review_text, detail))
         return _with_placement((status, review_text))
-    except (ProviderProcessGroupQuiescenceError, gemini_heartbeat.GeminiQuiescenceError) as exc:
-        quiescence_failed = True
-        if isinstance(exc, gemini_heartbeat.GeminiQuiescenceError):
-            raise ProviderProcessGroupQuiescenceError(str(exc)) from exc
-        raise
     except Exception as exc:  # fail-closed
+        fatal = unproven_teardown(exc)
+        if fatal is not None:
+            quiescence_failed = True
+            raise fatal
         # THE REASON GOES IN `detail`, NEVER IN `text`. Three comments in this file say so
         # already, and this handler was violating all three: a 2-tuple puts the message in
         # `text`, and `governed_review._findings_from_panel` keys BLOCK-vs-WARN on

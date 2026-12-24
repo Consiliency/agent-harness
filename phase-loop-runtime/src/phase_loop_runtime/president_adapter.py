@@ -69,6 +69,7 @@ from .president_operation import (
     brief_digest,
     findings_digest,
 )
+from .seat_provider_compatibility import launch_ended_by
 
 # Kept for callers that still name the pre-PRESROUTE refusal; a seated rung no longer
 # returns it.
@@ -355,6 +356,7 @@ class PresidentInvoke:
         except (PresidentPolicyError, panel_invoker.ProviderProcessGroupQuiescenceError):
             raise
         except Exception as exc:  # a broken route is a typed failure, never a descent
+            self._raise_unproven_teardown(exc)
             # A cancelled operation stops the whole walk: no later rung may launch.
             self._raise_if_cancelled(rung, seat)
             refusal = panel_invoker._caused_refusal_code(exc)
@@ -439,7 +441,7 @@ class PresidentInvoke:
             return self._transport(*args, latch=latch, **kwargs)
         latch = latch or panel_invoker._ProviderQuiescenceLatch()
         progress = [time.monotonic()]
-        finished = threading.Event()
+        finished, ended = threading.Event(), threading.Event()
         outcome = []
         def transport():
             token = _ATTEMPT_PROGRESS.set(progress)
@@ -448,7 +450,8 @@ class PresidentInvoke:
                 # on the operation's cancellation instead of holding the latch.
                 panel_invoker._BOARD_CANCEL.set(self.cancel_event)
             try:
-                outcome.append(self._transport(*args, latch=latch, **kwargs))
+                with launch_ended_by(ended):
+                    outcome.append(self._transport(*args, latch=latch, **kwargs))
             except BaseException as exc:
                 outcome.append(exc)
             finally:
@@ -460,23 +463,34 @@ class PresidentInvoke:
         while not finished.wait(min(0.05, self.no_output_bound_s / 10)):
             self._raise_cancelled_transport(latch)
             if time.monotonic() - progress[0] >= self.no_output_bound_s:
+                ended.set()  # First: a launch holds the latch while its CLI is checked.
                 latch.cancel()
                 worker.join(5)
                 if worker.is_alive() or not latch.is_quiescent():
                     raise panel_invoker.ProviderProcessGroupQuiescenceError("president transport did not quiesce")
-                if outcome and isinstance(outcome[0], panel_invoker.ProviderProcessGroupQuiescenceError):
-                    raise outcome[0]
+                if latch.is_set():
+                    latch.raise_if_set()
+                self._raise_unproven_teardown(outcome[0] if outcome else None)
                 return _ATTEMPT_TIMED_OUT, "", "president_attempt_timed_out"
         latch.raise_if_set()
+        self._raise_unproven_teardown(outcome[0])
         if isinstance(outcome[0], panel_invoker._ReviewOperationCancelled):
             self._raise_cancelled_transport(latch)
         if isinstance(outcome[0], BaseException):
             raise outcome[0]
         return outcome[0]
 
+    @staticmethod
+    def _raise_unproven_teardown(outcome) -> None:
+        fatal = panel_invoker.unproven_teardown(outcome) if isinstance(outcome, BaseException) else None
+        if fatal is not None:
+            raise fatal
+
     def _raise_cancelled_transport(self, latch) -> None:
         if self.cancel_event is not None and self.cancel_event.is_set():
             latch.cancel()
+            if latch.is_set():
+                latch.raise_if_set()  # A process that is not proven gone outranks it.
             raise PresidentPolicyError(PRESIDENT_OPERATION_CANCELLED, "the president operation was cancelled")
 
     def _transport(
@@ -593,16 +607,24 @@ class PresidentInvoke:
             )
             outcome: dict[str, object] = {}
             latch = panel_invoker._ProviderQuiescenceLatch()
+            ended = threading.Event()
+            deadline_at = None if deadline_s is None else time.monotonic() + float(deadline_s)
             try:
 
                 def infer() -> tuple[str, str]:
-                    rc, text, log = self._supervise_transport(
-                        harness, route_model, prompt, stage, out_dir, monitor=monitor, latch=latch,
-                    )
+                    with launch_ended_by(ended, deadline_at=deadline_at):
+                        rc, text, log = self._supervise_transport(
+                            harness, route_model, prompt, stage, out_dir, monitor=monitor,
+                            latch=latch,
+                        )
                     outcome.update(rc=rc, log=log)
                     return ("OK" if rc == 0 and (text or "").strip() else "ERROR"), text
 
-                adapter = backing._make_broker_inference_adapter(infer, latch.cancel, latch.is_quiescent)
+                def end() -> None:
+                    ended.set()
+                    latch.cancel()
+
+                adapter = backing._make_broker_inference_adapter(infer, end, latch.is_quiescent)
                 cancel = monitor.cancel if monitor is not None else self.cancel_event
                 response, _probe = broker.run_credentialless_client(
                     adapter, deadline_s=None if deadline_s is None else float(deadline_s),

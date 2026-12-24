@@ -1516,6 +1516,37 @@ def test_broker_abnormal_completion_cleans_up_the_client_through_the_shared_help
         assert [proc for proc in calls if _is_client(proc)]
 
 
+@pytest.mark.parametrize("cancelled", [False, True])
+@pytest.mark.parametrize("masked", [False, True])
+def test_broker_raises_a_gemini_teardown_failure_whatever_else_ended(tmp_path, monkeypatch, masked, cancelled):
+    from phase_loop_runtime import gemini_heartbeat
+
+    cancel = threading.Event()
+
+    def infer():
+        if cancelled:
+            cancel.set()
+        try:
+            raise gemini_heartbeat.GeminiQuiescenceError("not proven gone")
+        finally:
+            if masked:
+                raise OSError("cleanup")
+
+    with real_broker(tmp_path) as (broker, _auth):
+        if masked:  # Its evidence cannot be collected either.
+            real_wait = backing._await_client
+
+            def wait(*args, **kwargs):
+                try:
+                    return real_wait(*args, **kwargs)
+                finally:
+                    (broker.staged_dir / "review-bundle.md").unlink()
+
+            monkeypatch.setattr(backing, "_await_client", wait)
+        with pytest.raises(panel.ProviderProcessGroupQuiescenceError, match="not proven gone"):
+            broker.run_credentialless_client(_ok_adapter(invoke=infer), deadline_s=None, cancel_event=cancel)
+
+
 def test_broker_root_is_retained_while_the_callers_provider_cleanup_is_unproven(tmp_path):
     latch = panel._ProviderQuiescenceLatch()
     unreleased = SimpleNamespace(pid=4_000_000)

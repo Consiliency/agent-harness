@@ -230,32 +230,32 @@ def codex_admission_gate(
             executable = Path(runtime.subject_source)
         if dependency is None and runtime is None:
             return _refuse(seat_jail.refused("identity"))
-        if runtime is not None:
-            if not isinstance(runtime, seat_codex_runtime.AdmittedStandaloneRuntime):
-                return _refuse(seat_jail.refused("identity"))
-            if executable is None or str(executable) != runtime.subject_source:
-                return _refuse(seat_jail.refused("identity"))
-            runtime.revalidate()
-        elif dependency is not None:
-            if hasattr(dependency, "subject_source") and (
-                executable is None or str(executable) != str(dependency.subject_source)
-            ):
-                return _refuse(seat_jail.refused("identity"))
-            if callable(getattr(dependency, "revalidate", None)):
-                dependency.revalidate()
-        if executable is None:
-            return _refuse("seat_provider_unavailable")
         deadline = time.monotonic() + deadline_s if deadline_s is not None else None
         discovery = compatibility.Discovery(
             deadline_at=deadline, cancel=pi._BOARD_CANCEL.get(), timeout_s=60,
         )
-        observations = pi._observe_provider_cli(
-            executable, env, compatibility.CODEX_COMMANDS, discovery=discovery,
-            dependency=dependency, standalone_runtime=runtime,
-            revalidate=getattr(runtime or dependency, "revalidate", lambda: None),
-        )
-        compatibility.require_codex(*observations)
-        discovery.remaining()
+        with discovery.covering():
+            if runtime is not None:
+                if not isinstance(runtime, seat_codex_runtime.AdmittedStandaloneRuntime):
+                    return _refuse(seat_jail.refused("identity"))
+                if executable is None or str(executable) != runtime.subject_source:
+                    return _refuse(seat_jail.refused("identity"))
+                runtime.revalidate()
+            elif dependency is not None:
+                if hasattr(dependency, "subject_source") and (
+                    executable is None or str(executable) != str(dependency.subject_source)
+                ):
+                    return _refuse(seat_jail.refused("identity"))
+                if callable(getattr(dependency, "revalidate", None)):
+                    dependency.revalidate()
+            if executable is None:
+                return _refuse("seat_provider_unavailable")
+            observations = pi._observe_provider_cli(
+                executable, env, compatibility.CODEX_COMMANDS, discovery=discovery,
+                dependency=dependency, standalone_runtime=runtime,
+                revalidate=getattr(runtime or dependency, "revalidate", lambda: None),
+            )
+            compatibility.require_codex(*observations)
     except compatibility.CompatibilityUnavailable as exc:
         if exc.reason == "cancelled":
             raise pi._ReviewOperationCancelled("review_operation_cancelled") from None
@@ -263,8 +263,7 @@ def codex_admission_gate(
             raise  # Reported with its own reason and action, as for every other CLI.
         return _refuse("codex_seat_cli_shape")
     except sandbox_egress.SeatIdentityUnverified as exc:
-        if (isinstance(exc.__cause__, subprocess.TimeoutExpired)
-                or (discovery is not None and time.monotonic() >= discovery.deadline_at)):
+        if isinstance(exc.__cause__, subprocess.TimeoutExpired):
             raise compatibility.CompatibilityTimedOut(discovery.timeout_s if discovery else 0) from exc
         raise
     except FileNotFoundError:

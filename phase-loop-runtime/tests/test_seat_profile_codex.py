@@ -263,7 +263,7 @@ def test_admission_measures_the_prepared_binary_without_resolving_or_closing_it(
 
     class TimedDiscovery(discovery):
         def __init__(self, **kwargs):
-            assert revalidations == [True]
+            assert revalidations == []  # The budget covers every verification of the subject.
             assert kwargs["timeout_s"] == 60
             super().__init__(**kwargs)
 

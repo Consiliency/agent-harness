@@ -626,6 +626,7 @@ def _window_fixture_key(profile_digest="f" * 64, allowlist_digest="b" * 64):
 
 
 def _window_session(events, *, delivered=b'{"token":{"access_token":"fixture","expiry":"2099-01-01T00:00:00+00:00"}}'):
+    from phase_loop_runtime import panel_invoker as pi
     class Session(SimpleNamespace):
         def cleanup(self):
             if not getattr(self, "cleaned", False):
@@ -657,7 +658,7 @@ def _window_session(events, *, delivered=b'{"token":{"access_token":"fixture","e
                                           allowlist_digest="b" * 64),
         prefix=("ns",), paths=paths,
         authorization=SimpleNamespace(staged_tree_sha256="c" * 64),
-        quiescence_latch=SimpleNamespace(is_quiescent=lambda: True),
+        quiescence_latch=pi._ProviderQuiescenceLatch(),
         trace_path=None, cleaned=False, qualification_key=key,
     )
 
@@ -2573,6 +2574,65 @@ def test_seats_firstseat_exec_record_window_board_retains_read_receipt(
     else:
         with pytest.raises((OSError, ValueError)):
             seat_window._source_record(name, result.tool_receipt_sha256)
+
+
+def test_an_unproven_teardown_ends_the_window_board(tmp_path, monkeypatch):
+    from phase_loop_runtime import panel_invoker as pi
+    from phase_loop_runtime.advisor_board.fixtures import DEFAULT_BOARD
+    _install_firstseat_supplier_double(monkeypatch)
+    monkeypatch.setattr(
+        "phase_loop_runtime.advisor_board.composition.compose_review_board_report",
+        lambda: SimpleNamespace(board=DEFAULT_BOARD,
+                                policy_outcome=lambda tier: SimpleNamespace(status="admitted")))
+    monkeypatch.setattr("phase_loop_runtime.president_adapter.build_president_invoke",
+                        lambda *a, **k: None)
+    monkeypatch.setattr(pi, "prepare_review_isolation_authorization", lambda *a, **k: object())
+    fatal = pi.ProviderProcessGroupQuiescenceError("not proven gone")
+    finalized = []
+
+    def board(*args, **kwargs):
+        raise fatal
+
+    def close(authorization):
+        raise OSError("cleanup")
+
+    monkeypatch.setattr(pi, "invoke_board", board)
+    monkeypatch.setattr(pi, "close_review_isolation_authorization", close)
+    monkeypatch.setattr(pi._WindowBoardLegRuntime, "finalize_proxy",
+                        lambda self: finalized.append(1))
+    with pytest.raises(pi.ProviderProcessGroupQuiescenceError) as raised:
+        pi.window_board_launch(pi.WindowBoardSpec(
+            qualification_input=SimpleNamespace(repo=tmp_path, layout=SimpleNamespace()),
+            monitoring_policy="bounded"))
+    assert raised.value is fatal and finalized == [1]
+
+
+@pytest.mark.parametrize("leg_fails", [False, True])
+def test_an_unproven_teardown_of_the_auth_probe_is_raised_after_the_record(
+        tmp_path, monkeypatch, leg_fails):
+    from phase_loop_runtime import panel_invoker as pi
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    fatal = pi.ProviderProcessGroupQuiescenceError("not proven gone")
+
+    def runner(*args, **kwargs):
+        raise fatal
+
+    monkeypatch.setattr(pi, "run_provider", runner)
+
+    @pi._retained_leg_exec
+    def run(leg):
+        pi._EXEC_OBSERVATION.get().update(returncode=1, model_turn=False, verdict=False)
+        if leg_fails:
+            raise ValueError("leg failed")
+        return "ERROR", ""
+
+    with pytest.raises(pi.ProviderProcessGroupQuiescenceError) as raised:
+        run("codex")
+    assert raised.value is fatal
+    if leg_fails:
+        assert fatal._leg_exec_metadata["attempt_id"]
+    record = json.loads(next((tmp_path / "state").rglob("leg-*.json")).read_text())
+    assert record["auth_state"] == "unavailable"
 
 
 def test_seats_firstseat_exec_record_window_board_refusal(tmp_path, monkeypatch):

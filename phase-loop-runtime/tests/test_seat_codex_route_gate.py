@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from phase_loop_runtime import panel_invoker as pi, seat_admission, seat_codex_credential as cred
-from phase_loop_runtime import seat_egress_proxy, seat_jail, seat_profiles, seat_route, seat_subject
+from phase_loop_runtime import seat_egress_proxy, seat_jail, seat_profile_codex, seat_profiles, seat_route, seat_subject
 from phase_loop_runtime.seat_route_contract import NamedException
 from test_seat_route import Capacity, Native, Remote, _admitted_projection, policy, request
 from test_seat_codex_credential import NOW, _claims, _login
@@ -189,6 +189,24 @@ def test_a_codex_check_that_times_out_says_so(ready_codex, monkeypatch, step):
     assert not seat_dir.exists()
     assert pi._exception_failure(refused.value) == f"provider_compatibility_timed_out ({action})"
     assert pi._window_launch_error(refused.value) == "jail_unavailable"
+
+
+def test_a_codex_check_not_proven_gone_is_not_a_refusal(ready_codex, monkeypatch):
+    def check(*args, **kwargs):
+        try:
+            raise pi.ProviderProcessGroupQuiescenceError("not proven gone")
+        finally:
+            raise OSError("closing the runtime")
+
+    monkeypatch.setattr(seat_profile_codex, "codex_admission_gate", check)
+    monkeypatch.setitem(seat_admission._GATES, "codex", [check])
+    with pytest.raises(pi.ProviderProcessGroupQuiescenceError, match="not proven gone"):
+        seat_admission.verdict("codex", {}, execute=True)
+    monkeypatch.setattr(pi, "_approved_stage_or_refuse", lambda *a: ready_codex.parent)
+    monkeypatch.setattr(pi, "_validate_jail_dependency", lambda *a: None)
+    with pytest.raises(pi.ProviderProcessGroupQuiescenceError, match="not proven gone"):
+        pi._prepare_jailed_codex(ready_codex.parent, ready_codex.parents[1] / "refused-seat", object(), 1, 1,
+                                ("bundle", "instructions"), object(), env={})
 
 
 @pytest.mark.parametrize("remote_required", [False, True])

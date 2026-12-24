@@ -2187,7 +2187,9 @@ def _run_help(image, env, *, cancel_event=None, discovery=None):
     carries it, so the existing liveness path stops the run when it is set, and a run
     stopped that way is ``CANCELLED``, never a failed measurement."""
     panel = _panel()
-    admission = gh.Admission(gh.VerifiedImage(image.reopen(), image.sha256), None, "qualification_candidate")
+    budget = {"check": discovery.remaining} if discovery is not None else {}
+    admission = gh.Admission(gh.VerifiedImage(image.reopen(**budget), image.sha256, **budget),
+                             None, "qualification_candidate")
     cancel = cancel_event if cancel_event is not None else threading.Event()
     try:
         with tempfile.TemporaryDirectory(prefix="agy-help-") as scratch:
@@ -2230,7 +2232,7 @@ def _run_help(image, env, *, cancel_event=None, discovery=None):
 
 
 def measure_help(image, env, profile_digest, *, cancel_event=None, before_start=None,
-                 discovery=None, observe=None):
+                 discovery=None):
     """The memoized help of ``image``; a cancelled run is not memoized. ``cancel_event`` (the
     hold's) reaches the run's liveness path."""
     key = (image.sha256, profile_digest)
@@ -2255,7 +2257,10 @@ def measure_help(image, env, profile_digest, *, cancel_event=None, before_start=
                 options["cancel_event"] = cancel_event
             if discovery is not None:
                 options.update(discovery=discovery, cancel_event=discovery.cancel)
-            _HELP_MEMO[key] = _run_help(image, env, **options) if observe is None else observe()
+            measured = _run_help(image, env, **options)
+            if discovery is not None:
+                discovery.remaining()
+            _HELP_MEMO[key] = measured
         return _HELP_MEMO[key]
     finally:
         _HELP_LOCK.release()

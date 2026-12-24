@@ -296,7 +296,12 @@ def _base_verdict(leg: str, env: Mapping[str, str], execute: bool) -> Verdict | 
             result = gate(leg, env, execute)
         except CompatibilityUnavailable as exc:
             return Verdict(leg, "refuses", f"provider_compatibility_{exc.reason}", ACTIONS[exc.reason])
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            from .panel_invoker import unproven_teardown
+
+            fatal = unproven_teardown(exc)
+            if fatal is not None:
+                raise fatal
             return Verdict(leg, "unknown", reason="inventory_failed")
         if result is not None:
             return result

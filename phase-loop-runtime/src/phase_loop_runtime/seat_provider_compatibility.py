@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import selectors
 import stat
 import subprocess
+import sys
 import time
 import tomllib
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from hashlib import sha256
 
+from .executable_dependency import checked_reads
 from .seat_codex_cli_shape import _features, codex_cli_shape_problem, option_declarations
 
 
@@ -41,6 +46,32 @@ class Observation:
         return sha256(self.text.encode()).hexdigest()
 
 
+#: The events and the earliest deadline of the operations a launch belongs to.
+_LAUNCH_LIMITS: ContextVar = ContextVar("_LAUNCH_LIMITS", default=((), math.inf))
+
+
+@contextmanager
+def launch_ended_by(event, *, deadline_at=None):
+    """A check made here also ends when ``event`` is set, or at ``deadline_at``. A broker or
+    president sets the event when it stops waiting for its seat, before it cancels the
+    seat's latch: a launch holds the latch while its CLI is checked."""
+    events, earliest = _LAUNCH_LIMITS.get()
+    token = _LAUNCH_LIMITS.set((
+        (*events, event), earliest if deadline_at is None else min(earliest, deadline_at)))
+    try:
+        yield
+    finally:
+        _LAUNCH_LIMITS.reset(token)
+
+
+class _AnySet:
+    def __init__(self, events):
+        self.events = events
+
+    def is_set(self) -> bool:
+        return any(event.is_set() for event in self.events)
+
+
 class Discovery:
     """Spend one monotonic budget across all observations for a launch."""
 
@@ -48,18 +79,47 @@ class Discovery:
 
     def __init__(self, *, deadline_at=None, cancel=None, timeout_s=15):
         started = time.monotonic()
-        limit = started + timeout_s
+        events, launch_deadline_at = _LAUNCH_LIMITS.get()
+        limit = min(started + timeout_s, launch_deadline_at)
         self.deadline_at = limit if deadline_at is None else min(limit, deadline_at)
         self.timeout_s = max(0, self.deadline_at - started)
-        self.cancel = cancel
+        self.requested_cancel = cancel
+        self.cancel = _AnySet([*events, *([] if cancel is None else [cancel])]) if events else cancel
 
     def remaining(self) -> float:
-        if self.cancel is not None and self.cancel.is_set():
+        # An operation that ended because its time ran out is reported as that.
+        if self.requested_cancel is not None and self.requested_cancel.is_set():
             raise CompatibilityUnavailable("cancelled")
         left = self.deadline_at - time.monotonic()
         if left <= 0:
             raise CompatibilityTimedOut(self.timeout_s)
+        if self.cancel is not None and self.cancel.is_set():
+            raise CompatibilityUnavailable("cancelled")
         return left
+
+    @contextmanager
+    def covering(self):
+        """Hold a whole check to this budget: its preparation, each read that verifies a
+        dependency again, its commands and the parsing of what they print. However it ends,
+        a spent budget or a cancellation is what is reported, and no further CLI starts. A
+        short step already under way may finish first.
+
+        One failure comes first: a provider process that could not be proven gone always
+        reaches the launch, even from under a later cleanup error."""
+        from .panel_invoker import unproven_teardown
+
+        handled = sys.exception()
+        with checked_reads(self.remaining):
+            self.remaining()
+            try:
+                yield
+            except Exception as exc:
+                fatal = unproven_teardown(exc, handled)
+                if fatal is not None:
+                    raise fatal
+                self.remaining()
+                raise
+            self.remaining()
 
     def capture(self, process: "subprocess.Popen[bytes]") -> tuple[bytes, bytes]:
         """Drain both pipes without accumulating more than the observation cap."""
@@ -69,6 +129,7 @@ class Discovery:
                 selector.register(pipe, selectors.EVENT_READ, buffer)
             while selector.get_map():
                 for key, _ in selector.select(min(0.1, self.remaining())):
+                    self.remaining()
                     chunk = os.read(key.fd, min(8192, self.output_limit + 1 - len(stdout) - len(stderr)))
                     if not chunk:
                         selector.unregister(key.fd)
@@ -309,9 +370,11 @@ class PathSubject:
         return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
     def __call__(self, fd=None):
-        if self._identify(fd) != self._identity:
-            raise CompatibilityUnavailable("subject_changed")
-        self.interrupted()
+        try:
+            if self._identify(fd) != self._identity:
+                raise CompatibilityUnavailable("subject_changed")
+        finally:
+            self.interrupted()  # Reported over a change seen after the launch has ended.
 
     def copy(self) -> str:
         """The private copy of the file, which an update of the CLI does not reach."""
@@ -327,8 +390,8 @@ class PathSubject:
                 held = os.path.join(self.holder(), "provider")
                 image = os.open(held, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o500)
                 try:
-                    while os.sendfile(image, source, None, 1 << 26):
-                        self.interrupted()
+                    while self.interrupted() or os.sendfile(image, source, None, 1 << 26):
+                        pass
                     os.fchmod(image, 0o555)
                 finally:
                     os.close(image)
@@ -340,9 +403,8 @@ class PathSubject:
             if self.sha256 is not None:
                 digest = sha256()
                 with open(held, "rb") as image:
-                    while chunk := image.read(1 << 24):
+                    while chunk := self.interrupted() or image.read(1 << 24):
                         digest.update(chunk)
-                        self.interrupted()
                 if digest.hexdigest() != self.sha256:
                     raise CompatibilityUnavailable("subject_changed")
             self._held = held
@@ -394,11 +456,14 @@ def observe_commands(commands, *, discovery, invoke, revalidate):
     for args in commands:
         discovery.remaining()
         revalidate()
+        discovery.remaining()
         if args not in observations:
             process = invoke(args)
             discovery.remaining()
             observations[args] = observed_help(
                 process.returncode, process.stdout, getattr(process, "stderr", "") or "",
             )
+    discovery.remaining()
     revalidate()
+    discovery.remaining()
     return [observations[args] for args in commands]

@@ -1,6 +1,7 @@
 import contextlib
 import errno
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -642,6 +643,37 @@ def test_cancelled_identity_check_starts_nothing(monkeypatch):
     monkeypatch.setattr(panel.subprocess, "Popen", lambda *a, **kw: pytest.fail("started"))
     with pytest.raises(panel._ReviewOperationCancelled):
         panel._run_identity_probe(["/fixture"], timeout=1, cancel=cancel)
+
+
+@pytest.mark.parametrize("cancellable", [False, True])
+def test_an_identity_probe_that_survives_its_kill_is_not_waited_for(monkeypatch, cancellable):
+    cancel = threading.Event() if cancellable else None
+    waits = []
+
+    class Survivor:
+        returncode = None
+
+        def __init__(self, *args, **kwargs):
+            self.stdout, self.stderr = io.StringIO(), io.StringIO()
+
+        def communicate(self, timeout):
+            if cancel is not None:
+                cancel.set()
+            raise subprocess.TimeoutExpired("probe", timeout)
+
+        def kill(self):
+            raise PermissionError("not permitted")
+
+        def wait(self, timeout=None):
+            assert timeout is not None, "waited without a limit"
+            waits.append(self)
+            raise subprocess.TimeoutExpired("probe", timeout)
+
+    monkeypatch.setattr(panel.subprocess, "Popen", Survivor)
+    with pytest.raises(panel.ProviderProcessGroupQuiescenceError):
+        panel._require_seat_identity(["/fixture"], cancel=cancel,
+                                     deadline_at=time.monotonic() + (30 if cancellable else 0.01))
+    assert len(waits) == 1 and waits[0].stdout.closed and waits[0].stderr.closed
 
 
 def test_arguments_after_the_separator_are_not_options():
@@ -1507,3 +1539,587 @@ def test_registered_claude_keeps_qualified_mount_and_preflight(tmp_path, monkeyp
         for remove in jail.at_end:
             remove()
         panel._BOARD_CANCEL.reset(cancel_token)
+
+
+@pytest.mark.parametrize("ending", ["cancelled", "timed_out"])
+@pytest.mark.parametrize("provider", ["codex", "gemini"])
+def test_no_dependency_read_starts_once_the_check_has_ended(tmp_path, monkeypatch, provider, ending):
+    """The dependency is verified many times before its CLI starts. Ending the check at any
+    one of those reads must stop the rest of them, and be reported as what it was."""
+    from contextlib import closing
+
+    from executable_dependency_test_support import build_fixture
+    from phase_loop_runtime import executable_dependency
+
+    cancel, budgets, reads, stop_at = threading.Event(), [], [], None
+    make, pread = compatibility.Discovery, os.pread
+
+    def budget(**kwargs):
+        made = make(**kwargs)
+        if kwargs.get("timeout_s") != float("inf"):  # The check's own, not the launch's.
+            budgets.append(made)
+        return made
+
+    def read(fd, *args):
+        reads.append(fd)
+        if len(reads) == stop_at:
+            if ending == "cancelled":
+                cancel.set()
+            else:
+                budgets[-1].deadline_at = 0
+        return pread(fd, *args)
+
+    class Started(Exception):
+        pass
+
+    def start(*args, **kwargs):
+        raise Started
+
+    monkeypatch.setattr(compatibility, "Discovery", budget)
+    monkeypatch.setattr(panel.subprocess, "Popen", start)
+    monkeypatch.setattr(panel, "_require_seat_identity", lambda *a, **k: None)
+    expected = (panel._ReviewOperationCancelled if ending == "cancelled"
+                else compatibility.CompatibilityTimedOut)
+    with closing(build_fixture(tmp_path / "cli", provider=provider)) as fixture:
+        with closing(executable_dependency.admit_executable_dependency(
+            fixture.requirement, fixture.authority_fd, fixture.requirement.expected_authority_sha256,
+        )) as dependency:
+            monkeypatch.setattr(executable_dependency.os, "pread", read)
+            env = {"HOME": str(tmp_path), "PATH": os.environ["PATH"]}
+
+            def check():
+                cancel.clear()
+                reads.clear()
+                if provider == "codex":
+                    panel._discover_review_cli(
+                        "codex", dependency.subject_source, [dependency.subject_source, "exec", "--json"],
+                        env, dependency=dependency, cancel=cancel, keep=[].append)
+                else:
+                    panel._require_agy_compatibility(
+                        SimpleNamespace(sha256=dependency.subject_sha256), env, ["agy", "--mode", "plan"],
+                        dependency=dependency, cancel=cancel)
+
+            with pytest.raises(Started):
+                check()
+            total = len(reads)
+            assert total > 20
+            for stop_at in range(1, total + 1):
+                with pytest.raises(expected):
+                    check()
+                assert len(reads) == stop_at
+
+
+def test_agy_help_from_one_dependency_never_answers_for_another(monkeypatch):
+    """The other files of a dependency can change what the same agy image prints."""
+    from phase_loop_runtime import agy_qualification
+
+    memo = {}
+    monkeypatch.setattr(agy_qualification, "_HELP_MEMO", memo)
+    image = SimpleNamespace(sha256="a" * 64)
+    argv = ["agy", "--input-format", "stream-json", "--output-format", "stream-json", "--mode", "plan"]
+    asked = []
+
+    def run(command, *, dependency, **kwargs):
+        asked.append(dependency.projection_digest)
+        text = "  --input-format (text, stream-json)\n  --output-format (text, stream-json)\n"
+        if dependency.projection_digest == "b" * 64:
+            text += "  --mode (auto, plan)\n"
+        return subprocess.CompletedProcess(command, 0, text, "")
+
+    monkeypatch.setattr(panel, "run_provider", run)
+
+    def check(projection):
+        panel._require_agy_compatibility(image, {}, argv, dependency=SimpleNamespace(
+            subject_source="/fixture/agy", subject_sha256=image.sha256,
+            projection_digest=projection, revalidate=lambda: None))
+
+    check("b" * 64)
+    with pytest.raises(compatibility.CompatibilityUnavailable, match="capability"):
+        check("c" * 64)
+    assert asked == ["b" * 64, "c" * 64]
+    # Nor does it become the measurement that admits the image, or use one.
+    assert memo == {}
+    memo[image.sha256, agy_qualification.agy_profile_digest()] = b"  --mode (plan)"
+    with pytest.raises(compatibility.CompatibilityUnavailable, match="capability"):
+        check("c" * 64)
+
+
+def test_hashing_the_agy_image_again_stops_with_its_check(monkeypatch):
+    image = gemini_heartbeat.VerifiedImage.from_bytes(b"x" * (3 * 1024 * 1024))
+    calls = []
+
+    def check():
+        calls.append(None)
+        if len(calls) == 2:
+            raise compatibility.CompatibilityUnavailable("cancelled")
+
+    try:
+        os.close(image.reopen())
+        reads, pread = [], os.pread
+        monkeypatch.setattr(gemini_heartbeat.os, "pread", lambda *a: reads.append(a) or pread(*a))
+        with pytest.raises(compatibility.CompatibilityUnavailable, match="cancelled"):
+            image.reopen(check=check)
+        assert (len(calls), len(reads)) == (2, 1)
+    finally:
+        image.close()
+
+
+@pytest.mark.parametrize("ending", ["cancelled", "timed_out"])
+@pytest.mark.parametrize("route", ["claude", "codex", "gemini", "gemini_dependency", "jailed_codex"])
+def test_how_a_check_ended_decides_what_it_reports(tmp_path, monkeypatch, route, ending):
+    """A check that ends during a step reports that, whatever the step then does. A provider
+    process that could not be proven gone is the exception: the launch must always see it."""
+    from phase_loop_runtime import agy_qualification, sandbox_egress, seat_codex_credential
+    from phase_loop_runtime import seat_jail, seat_profile_codex
+    from phase_loop_runtime.executable_dependency import ExecutableDependencyError
+    from phase_loop_runtime.seat_codex_runtime import CODEX_RUNTIME_DESTINATIONS
+
+    cancel, budgets, make = threading.Event(), [], compatibility.Discovery
+
+    def budget(**kwargs):
+        made = make(**kwargs)
+        if kwargs.get("timeout_s") != float("inf"):  # The check's own, not the launch's.
+            budgets.append(made)
+        return made
+
+    budget.output_limit = make.output_limit
+    monkeypatch.setattr(compatibility, "Discovery", budget)
+    monkeypatch.setattr(agy_qualification, "_HELP_MEMO", {})
+    monkeypatch.setattr(seat_codex_credential, "read_auth", lambda env: b"fixture")
+    for name in ("subscription_login_problem", "token_margin_problem", "scope_problem"):
+        monkeypatch.setattr(seat_codex_credential, name, lambda *a, **k: None)
+    step = None
+
+    def end():
+        if ending == "cancelled":
+            cancel.set()
+        else:
+            budgets[-1].deadline_at = 0
+
+    def run(command, **kwargs):
+        end()
+        if isinstance(step, Exception):
+            raise step
+        return subprocess.CompletedProcess(command, 0, step, "")
+
+    monkeypatch.setattr(panel, "run_provider", run)
+    monkeypatch.setattr(agy_qualification, "_run_help", lambda *a, **k: run([]).stdout.encode())
+    dependency = SimpleNamespace(
+        subject_source="/fixture/cli", subject_sha256="a" * 64, revalidate=lambda: None,
+        projection_digest="b" * 64, subject_destination=CODEX_RUNTIME_DESTINATIONS[0],
+        entries=[SimpleNamespace(kind="file", destination=p) for p in CODEX_RUNTIME_DESTINATIONS])
+
+    def check():
+        cancel.clear()
+        if route == "jailed_codex":
+            token = panel._BOARD_CANCEL.set(cancel)
+            try:
+                return seat_profile_codex.codex_admission_gate(
+                    "codex", {}, True, executable=Path(dependency.subject_source), dependency=dependency)
+            finally:
+                panel._BOARD_CANCEL.reset(token)
+        if route.startswith("gemini"):
+            return panel._require_agy_compatibility(
+                SimpleNamespace(sha256="a" * 64), {}, ["agy", "--mode", "plan"], cancel=cancel,
+                dependency=dependency if route == "gemini_dependency" else None)
+        return panel._discover_review_cli(
+            route, "/fixture/cli", ["cli", "exec", "--json"], {}, dependency=dependency,
+            cancel=cancel, keep=[].append)
+
+    expected = (panel._ReviewOperationCancelled if ending == "cancelled"
+                else compatibility.CompatibilityTimedOut)
+    for step in ("no options here", "", OSError("gone"), subprocess.SubprocessError(), RuntimeError("gone"),
+                 ExecutableDependencyError("source_changed"), seat_jail.SeatSandboxRefused(seat_jail.refused("identity")),
+                 sandbox_egress.SeatIdentityUnverified("seat_owner_unavailable"),
+                 compatibility.CompatibilityUnavailable("subject_changed")):
+        with pytest.raises(expected):
+            check()
+    assert agy_qualification._HELP_MEMO == {}  # An ended check leaves no measurement behind.
+    for step in (panel.ProviderProcessGroupQuiescenceError("not proven gone"),
+                 gemini_heartbeat.GeminiQuiescenceError("not proven gone")):
+        for cleanup in (None, OSError("cleanup failed"), RuntimeError("cleanup failed")):
+            fatal = step
+            if cleanup is not None:
+                cleanup.__context__ = fatal
+                step = cleanup
+            with pytest.raises(panel.ProviderProcessGroupQuiescenceError, match="not proven gone") as raised:
+                check()
+            assert fatal in (raised.value, raised.value.__cause__)
+            step = fatal
+
+
+@pytest.mark.parametrize("ending", ["cancelled", "timed_out"])
+def test_jailed_codex_reports_an_ended_check_before_it_verifies_its_runtime(monkeypatch, ending):
+    from phase_loop_runtime import seat_codex_credential, seat_profile_codex
+    from phase_loop_runtime.seat_codex_runtime import AdmittedStandaloneRuntime
+
+    monkeypatch.setattr(seat_codex_credential, "read_auth", lambda env: b"fixture")
+    for name in ("subscription_login_problem", "token_margin_problem", "scope_problem"):
+        monkeypatch.setattr(seat_codex_credential, name, lambda *a, **k: None)
+    runtime = object.__new__(AdmittedStandaloneRuntime)
+    monkeypatch.setattr(AdmittedStandaloneRuntime, "subject_source", "/fixture/codex", raising=False)
+    monkeypatch.setattr(AdmittedStandaloneRuntime, "revalidate",
+                        lambda self: pytest.fail("verified after the check had ended"))
+    cancel = threading.Event()
+    if ending == "cancelled":
+        cancel.set()
+    token = panel._BOARD_CANCEL.set(cancel)
+    try:
+        with pytest.raises(panel._ReviewOperationCancelled if ending == "cancelled"
+                           else compatibility.CompatibilityTimedOut):
+            seat_profile_codex.codex_admission_gate(
+                "codex", {}, True, executable=Path("/fixture/codex"), runtime=runtime,
+                deadline_s=None if ending == "cancelled" else 0)
+    finally:
+        panel._BOARD_CANCEL.reset(token)
+
+
+def test_an_ended_agy_check_reports_that_before_a_changed_image():
+    cancel = threading.Event()
+    dependency = SimpleNamespace(subject_sha256="a" * 64)
+
+    def check(**kwargs):
+        panel._require_agy_compatibility(
+            SimpleNamespace(sha256="b" * 64), {}, ["agy"], dependency=dependency, **kwargs)
+
+    with pytest.raises(compatibility.CompatibilityUnavailable, match="subject_changed"):
+        check()
+    with pytest.raises(compatibility.CompatibilityTimedOut):
+        check(deadline_at=0)
+    cancel.set()
+    with pytest.raises(panel._ReviewOperationCancelled):
+        check(cancel=cancel)
+
+
+@pytest.mark.parametrize("ending", ["cancelled", "timed_out"])
+@pytest.mark.parametrize("failing", ["before", "folder"])
+def test_an_ended_launch_reports_that_when_its_copy_fails(tmp_path, monkeypatch, ending, failing):
+    cancel, provider = threading.Event(), tmp_path / "claude"
+    deadline = {}
+    if failing == "folder":
+        provider.write_bytes(b"fixture executable")
+
+    def folder(root):
+        if ending == "cancelled":
+            cancel.set()
+        else:
+            deadline["passed"] = True
+        raise OSError("no space")
+
+    clock = time.monotonic
+    monkeypatch.setattr(panel, "_seat_output_holder", folder)
+    monkeypatch.setattr(compatibility.time, "monotonic",
+                        lambda: clock() + (1000 if deadline.get("passed") else 0))
+    if failing == "before":
+        with pytest.raises(OSError):
+            folder(None)
+    with pytest.raises(panel._ReviewOperationCancelled if ending == "cancelled"
+                       else compatibility.CompatibilityTimedOut):
+        panel._discover_review_cli("claude", str(provider), ["claude", "--print"], {}, cancel=cancel,
+                                   deadline_at=clock() + 500, keep=[].append)
+
+
+def test_no_step_starts_once_another_has_ended_the_check(monkeypatch):
+    for ends_at in (1, 2, 3):
+        cancel, verified, commands = threading.Event(), [], []
+
+        def revalidate():
+            verified.append(None)
+            if len(verified) == ends_at:
+                cancel.set()
+
+        def invoke(args):
+            assert not cancel.is_set()
+            commands.append(args)
+            return subprocess.CompletedProcess(args, 0, "help", "")
+
+        with pytest.raises(compatibility.CompatibilityUnavailable, match="cancelled"):
+            compatibility.observe_commands(
+                (("--help",), ("features", "list")), discovery=compatibility.Discovery(cancel=cancel),
+                invoke=invoke, revalidate=revalidate)
+        assert (len(verified), len(commands)) == (ends_at, ends_at - 1)
+
+    cancel, verified = threading.Event(), []
+
+    def parsed(*args):
+        cancel.set()
+
+    monkeypatch.setattr(compatibility, "observed_help", parsed)
+    with pytest.raises(compatibility.CompatibilityUnavailable, match="cancelled"):
+        compatibility.observe_commands(
+            (("--help",),), discovery=compatibility.Discovery(cancel=cancel),
+            invoke=lambda args: subprocess.CompletedProcess(args, 0, "help", ""),
+            revalidate=lambda: verified.append(None))
+    assert len(verified) == 1
+
+
+def test_releasing_a_launchs_resources_never_replaces_an_unproven_teardown():
+    def fail():
+        raise OSError("release")
+
+    for fatal, expected in ((panel.ProviderProcessGroupQuiescenceError("not proven gone"),) * 2,
+                            (ValueError("ordinary"), None)):
+        resources = panel._LaunchResources()
+        resources.callback(fail)
+        with pytest.raises((panel.ProviderProcessGroupQuiescenceError, OSError)) as raised:
+            try:
+                raise fatal
+            finally:
+                resources.close()
+        assert (raised.value is fatal) if expected else str(raised.value) == "release"
+
+
+def test_no_copying_starts_once_the_folder_step_ended_the_launch(tmp_path, monkeypatch):
+    cancel, provider = threading.Event(), tmp_path / "claude"
+    provider.write_bytes(b"fixture executable")
+
+    def folder(root):
+        cancel.set()
+        (tmp_path / "held").mkdir()
+        return tmp_path / "held"
+
+    monkeypatch.setattr(panel, "_seat_output_holder", folder)
+    with pytest.raises(panel._ReviewOperationCancelled):
+        panel._discover_review_cli("claude", str(provider), ["claude", "--print"], {}, cancel=cancel,
+                                   keep=[].append)
+    assert (tmp_path / "held/provider").read_bytes() == b""
+
+
+def test_a_check_started_while_handling_an_earlier_teardown_failure_reports_its_own():
+    latch = panel._ProviderQuiescenceLatch()
+
+    def launch():
+        raise OSError("this one")
+
+    try:
+        raise panel.ProviderProcessGroupQuiescenceError("an earlier one")
+    except panel.ProviderProcessGroupQuiescenceError:
+        with pytest.raises(OSError, match="this one"), compatibility.Discovery().covering():
+            launch()
+        with pytest.raises(OSError, match="this one"):
+            latch.launch(launch)
+    assert not latch.is_set()
+
+
+@pytest.mark.parametrize("ending", ["cancelled", "timed_out"])
+def test_a_check_ended_just_before_the_gate_never_runs_its_command(monkeypatch, ending):
+    cancel, opened = threading.Event(), []
+    discovery = compatibility.Discovery(cancel=cancel)
+
+    class Witness:
+        def complete(self, process, *, before_gate, **kwargs):
+            before_gate(process)
+            opened.append(process)
+
+    def proof(*args, **kwargs):
+        if ending == "cancelled":
+            cancel.set()
+        else:
+            discovery.deadline_at = 0
+
+    monkeypatch.setattr(panel, "_require_launch_proof", proof)
+    with pytest.raises(compatibility.CompatibilityUnavailable, match=ending):
+        panel._complete_bwrap_witness(Witness(), object(), discovery=discovery)
+    assert opened == []
+    panel._complete_bwrap_witness(Witness(), "a launch without a check")
+    assert opened == ["a launch without a check"]
+
+
+@pytest.mark.parametrize("capped", [False, True])
+@pytest.mark.parametrize("ending", ["cancelled", "timed_out"])
+def test_a_check_ended_by_its_last_verification_starts_no_process(monkeypatch, ending, capped):
+    from phase_loop_runtime import seat_resource_caps
+
+    cancel, started = threading.Event(), []
+    discovery = compatibility.Discovery(cancel=cancel)
+
+    def end():
+        if ending == "cancelled":
+            cancel.set()
+        else:
+            discovery.deadline_at = 0
+
+    def capped_popen(command, *, before_spawn, **kwargs):
+        before_spawn()
+        started.append(command)
+
+    monkeypatch.setattr(panel, "_require_seat_identity", lambda *a, **kw: None)
+    monkeypatch.setattr(seat_resource_caps, "capped_popen", capped_popen)
+    monkeypatch.setattr(panel.subprocess, "Popen", lambda command, **kw: started.append(command))
+    token = panel._EGRESS_LAUNCH_PREFIX.set(("fixture",))
+    try:
+        with pytest.raises(compatibility.CompatibilityUnavailable, match=ending):
+            panel.launch_provider(["/fixture/cli", "--help"], env={"PATH": "/usr/bin"}, discovery=discovery,
+                                  revalidate_subject=end, seat_caps="fixture" if capped else None)
+    finally:
+        panel._EGRESS_LAUNCH_PREFIX.reset(token)
+    assert started == []
+
+
+@pytest.mark.parametrize("cancellable", [False, True])
+def test_an_identity_probe_out_of_time_is_not_started(monkeypatch, cancellable):
+    clock = [time.monotonic()]
+
+    def prefix(marker):
+        clock[0] += 10
+        return ("fixture",)
+
+    monkeypatch.setattr(panel.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(panel.subprocess, "Popen", lambda *a, **kw: pytest.fail("the probe started"))
+    with pytest.raises(panel._sandbox_egress.SeatIdentityUnverified, match="seat_owner_unavailable") as raised:
+        panel._require_seat_identity(prefix, deadline_at=clock[0] + 5,
+                                     cancel=threading.Event() if cancellable else None)
+    assert isinstance(raised.value.__cause__, subprocess.TimeoutExpired)
+
+
+def test_a_command_that_survives_its_teardown_is_not_waited_for(monkeypatch):
+    process = subprocess.Popen(["/bin/sleep", "30"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               start_new_session=True)
+
+    def fail(process):
+        raise panel.ProviderProcessGroupQuiescenceError("not proven gone")
+
+    monkeypatch.setattr(panel, "_terminate_process_group", fail)
+    cancel = threading.Event()
+    cancel.set()
+    try:
+        started = time.monotonic()
+        with pytest.raises(panel.ProviderProcessGroupQuiescenceError), panel._discovery_process(process):
+            compatibility.Discovery(cancel=cancel).capture(process)
+        assert time.monotonic() - started < 10 and process.poll() is None
+        assert process.stdout.closed and process.stderr.closed
+    finally:
+        process.kill()
+        process.wait()
+
+
+def test_a_review_launch_raises_an_unproven_teardown_over_its_network_cleanup(tmp_path, monkeypatch):
+    from phase_loop_runtime import launcher
+
+    @contextlib.contextmanager
+    def network(**kwargs):
+        try:
+            yield ("fixture",)
+        finally:
+            raise subprocess.TimeoutExpired("namespace", 5)
+
+    def fail(*args, **kwargs):
+        raise panel.ProviderProcessGroupQuiescenceError("not proven gone")
+
+    monkeypatch.setattr(panel._sandbox_egress, "isolated_network", network)
+    monkeypatch.setattr(panel, "_seat_command_profile", fail)
+    with pytest.raises(panel.ProviderProcessGroupQuiescenceError, match="not proven gone"):
+        launcher.launch(["/fixture/claude", "--print"], action="review", cwd=str(tmp_path),
+                        env={"HOME": str(tmp_path), "PATH": "/usr/bin"})
+
+
+def test_an_agy_check_past_the_deadline_of_its_leg_is_reported_as_timed_out():
+    """Also when the broker has ended the leg for that reason before the check notices."""
+    clock, ended = time.monotonic(), threading.Event()
+    image = SimpleNamespace(sha256="a" * 64)
+    dependency = SimpleNamespace(subject_sha256=image.sha256, subject_source="/fixture/agy",
+                                 revalidate=lambda: None, projection_digest="b" * 64)
+    ended.set()
+    with compatibility.launch_ended_by(ended, deadline_at=clock - 1):
+        with pytest.raises(compatibility.CompatibilityTimedOut) as raised:
+            panel._require_agy_compatibility(image, {}, ["agy"], dependency=dependency)
+    failure = panel._jailed_gemini_failure(raised.value)
+    assert failure.template.startswith("provider_compatibility_timed_out")
+    with compatibility.launch_ended_by(ended, deadline_at=clock + 60):
+        with pytest.raises(panel._ReviewOperationCancelled):
+            panel._require_agy_compatibility(image, {}, ["agy"], dependency=dependency)
+
+
+def test_the_limits_of_nested_operations_all_apply():
+    outer, inner = threading.Event(), threading.Event()
+    now = time.monotonic()
+    with compatibility.launch_ended_by(outer, deadline_at=now + 5):
+        with compatibility.launch_ended_by(inner, deadline_at=now + 9):
+            discovery = compatibility.Discovery()
+    assert discovery.deadline_at == now + 5 and discovery.remaining() > 0
+    outer.set()
+    with pytest.raises(compatibility.CompatibilityUnavailable, match="cancelled"):
+        discovery.remaining()
+    assert compatibility.Discovery().cancel is None
+
+
+def test_a_cancelled_launch_is_reported_over_a_changed_executable(tmp_path):
+    executable, cancel, kept = tmp_path / "cli", threading.Event(), []
+    executable.write_bytes(b"one")
+    subject = panel._compatibility_subject(str(executable), None, keep=kept.append, cancel=cancel)
+    try:
+        executable.write_bytes(b"another")
+        with pytest.raises(compatibility.CompatibilityUnavailable, match="subject_changed"):
+            subject()
+        cancel.set()
+        with pytest.raises(panel._ReviewOperationCancelled):
+            subject()
+        executable.unlink()
+        with pytest.raises(panel._ReviewOperationCancelled):
+            subject()
+    finally:
+        for remove in kept:
+            remove()
+
+
+@pytest.mark.parametrize("capped", [False, True])
+@pytest.mark.parametrize("ending", ["cancelled", "timed_out", "broker_ended"])
+@pytest.mark.parametrize("last", [1, 2])
+def test_a_launch_ended_during_its_last_verification_starts_no_provider(monkeypatch, last, ending, capped):
+    """After the check has passed, the launch verifies a dependency's files twice more: once
+    as it is prepared and once at its spawn. The broker's own limit, or the board's
+    cancellation, may be reached while it reads them."""
+    from phase_loop_runtime import executable_dependency, seat_resource_caps
+
+    clock, cancel, ended, started, reads = [time.monotonic()], threading.Event(), threading.Event(), [], []
+
+    class Subject:
+        verified = 0
+
+        def revalidate(self):
+            self.verified += 1
+            for _ in range(3):
+                executable_dependency.check_reads()
+                reads.append(1)
+                if self.verified < last:
+                    continue
+                if ending == "timed_out":
+                    clock[0] += 10
+                else:
+                    (cancel if ending == "cancelled" else ended).set()
+
+    subject = Subject()
+
+    def capped_popen(command, *, before_spawn, **kwargs):
+        before_spawn()
+        started.append(command)
+
+    monkeypatch.setattr(panel.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(panel, "_require_seat_identity", lambda *a, **kw: None)
+    monkeypatch.setattr(seat_resource_caps, "capped_popen", capped_popen)
+    monkeypatch.setattr(panel.subprocess, "Popen", lambda command, **kw: started.append(command))
+    expected = (compatibility.CompatibilityTimedOut if ending == "timed_out"
+                else panel._ReviewOperationCancelled)
+    token = panel._EGRESS_LAUNCH_PREFIX.set(("fixture",))
+    try:
+        with compatibility.launch_ended_by(ended), pytest.raises(expected):
+            panel.launch_provider(
+                ["/fixture/cli", "review"], env={"PATH": "/usr/bin"}, dependency=subject,
+                owned_compatibility=lambda prefix: panel._compatibility_subject(
+                    "/fixture/cli", subject, keep=[].append, deadline_at=clock[0] + 5, cancel=cancel),
+                seat_caps="fixture" if capped else None)
+    finally:
+        panel._EGRESS_LAUNCH_PREFIX.reset(token)
+    assert started == [] and len(reads) == 3 * (last - 1) + 1
+
+
+def test_an_outer_read_check_still_applies_inside_another():
+    from phase_loop_runtime.executable_dependency import check_reads, checked_reads
+
+    seen = []
+    with checked_reads(lambda: seen.append("outer")):
+        with checked_reads(lambda: seen.append("inner")):
+            check_reads()
+        check_reads()
+    check_reads()
+    assert seen == ["outer", "inner", "outer"]

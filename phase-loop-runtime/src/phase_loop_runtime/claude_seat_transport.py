@@ -1054,6 +1054,7 @@ SDK_PROOF_REGIONS: Mapping[str, tuple[str, ...]] = MappingProxyType({
         "_ClaudeSdkDuplex", "_await_claude_sdk_ready", "_drain_claude_sdk_worker",
         "_claude_sdk_worker_count", "_run_claude_sdk_leg", "_claude_sdk_preflight",
         "_claude_mode_transport_refusal", "_EGRESS_LAUNCH_PREFIX", "_enters_namespace",
+        "_LaunchResources", "teardown_outranks", "unproven_teardown", "_discovery_process",
         "_anchor_process_group", "_terminate_process_group", "_LegRun",
         # Teardown: the process-group termination the launcher and the CLI rely on.
         "_PROCESS_GROUP_TERM_GRACE_S", "_PROCESS_GROUP_KILL_GRACE_S", "_process_group_exists",

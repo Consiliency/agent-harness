@@ -478,6 +478,35 @@ def test_returned_interrupt_retains_bound_evidence(
     assert len(stages) == 1 and not stages[0].exists()
 
 
+@pytest.mark.parametrize("full", [False, True])
+def test_run_stops_when_a_subject_is_not_proven_gone(experiment, fake_boundary, full):
+    root, frozen, spec = experiment
+    write_new = ev.write_new
+    def write(path, value):
+        if full and path.name == "terminal.json":
+            raise OSError("disk full")
+        return write_new(path, value)
+    fake_boundary.setattr(ev, "write_new", write)
+    calls = []
+    def subject(argv, **kwargs):
+        calls.append(argv)
+        try:
+            raise panel_invoker.ProviderProcessGroupQuiescenceError("not proven gone")
+        finally:
+            raise OSError("cleanup")
+    fake_boundary.setattr(runner, "probe_sandbox", lambda *a: None)
+    fake_boundary.setattr(launcher, "launch", subject)
+    with pytest.raises(panel_invoker.ProviderProcessGroupQuiescenceError, match="not proven gone"):
+        ev.run(root)
+    assert len(calls) == 1
+    first, second = (root / "trials" / trial["id"] for trial in frozen["schedule"][:2])
+    if not full:
+        terminal = ev.load(first / "terminal.json")
+        assert (terminal["status"], terminal["interrupted"]) == ("invalid", False)
+    assert not ev.evidence(root, frozen, spec, frozen["schedule"][0])["valid"]
+    assert not (second / "started.json").exists()
+
+
 def test_run_stops_before_next_claim_on_returned_interrupt(experiment, fake_boundary):
     root, frozen, spec = experiment
     assert len(frozen["schedule"]) >= 2
