@@ -91,19 +91,52 @@ _POSSIBLE = re.compile(r"\[possible values:(?P<values>[^\[\]]*)\]")
 _FEATURE = re.compile(r"^(?P<name>[a-z0-9][a-z0-9_.]*)[ \t]+\S(?:.*\S)?[ \t]+(?:true|false)$")
 
 
+def _declaration_columns(matches) -> tuple[int, int]:
+    """Return the deepest indents at which long-only and short-form declarations start.
+
+    Wrapped prose can begin with an option reference, such as ``-c, --config``. Help
+    layouts put it deeper than every declaration, so it cannot declare an option or alias.
+    Long-only names start no deeper than the long names beside a short form.
+    """
+    found = [match for match in matches if match]
+    short = min((match.start(1) for match in found if match[1]), default=None)
+    beside = min((match.start(2) for match in found if match[1] and match.start(1) == short), default=None)
+    long_only = min((match.start(2) for match in found if not match[1]), default=beside)
+    if long_only is None:
+        return 0, 0
+    if short is None or short > long_only:
+        return long_only, 0
+    return min(long_only, beside), short
+
+
+def option_declarations(text: str, pattern: re.Pattern[str]) -> list[tuple[re.Match[str], list[str]]]:
+    """Return each option declaration in CLI help with its lines.
+
+    ``pattern`` matches a declaration line: group 1 is the short alias, group 2 the long
+    name. An unindented line or another option ends a declaration. Deeper lines describe it.
+    """
+    lines = [line.expandtabs() for line in text.splitlines()]
+    matches = [pattern.match(line) for line in lines]
+    long_column, short_column = _declaration_columns(matches)
+    declarations: list[tuple[re.Match[str], list[str]]] = []
+    current: list[str] | None = None
+    for line, match in zip(lines, matches):
+        indent = len(line) - len(line.lstrip())
+        if match and indent <= (short_column if match[1] else long_column):
+            current = [line]
+            declarations.append((match, current))
+        elif line and (indent == 0 or (line.lstrip().startswith("-") and indent <= long_column)):
+            current = None
+        elif current is not None:
+            current.append(line)
+    return declarations
+
+
 def _options(exec_help: str) -> dict[str, tuple[str | None, bool, str]]:
     """``long name -> (short alias, takes a value, its help block)``."""
-    lines = exec_help.splitlines()
-    found: list[tuple[int, re.Match[str]]] = [
-        (index, match) for index, line in enumerate(lines)
-        if (match := _OPTION.match(line)) is not None
-    ]
     options: dict[str, tuple[str | None, bool, str]] = {}
-    for position, (index, match) in enumerate(found):
-        end = found[position + 1][0] if position + 1 < len(found) else len(lines)
-        block = "\n".join(lines[index:end])
-        block = re.split(r"\n[ \t]*-", block, maxsplit=1)[0]
-        options.setdefault(match["long"], (match["short"], match["value"] is not None, block))
+    for match, block in option_declarations(exec_help, _OPTION):
+        options.setdefault(match["long"], (match["short"], match["value"] is not None, "\n".join(block)))
     return options
 
 

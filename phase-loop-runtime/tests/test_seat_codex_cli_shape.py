@@ -234,7 +234,9 @@ def test_a_changed_value_shape_is_named(before, after, named):
 @pytest.mark.parametrize("values", [
     "[possible values: read-only, workspace-write]",
     "[possible values: read-only, workspace-write, danger-full-access-v2]",
-    "  -x <MODE> [possible values: danger-full-access]",
+    "\n  -x <MODE> [possible values: danger-full-access]",
+    "\n      --other[=<MODE>]\n          [possible values: danger-full-access]",
+    "\nOther:\n  <MODE>  [possible values: danger-full-access]",
     pytest.param("[possible values:" + " " * 65536 + "danger-full-access", id="unclosed"),
     "",
 ])
@@ -244,6 +246,30 @@ def test_a_missing_sandbox_value_is_named(values):
     changed = EXEC_HELP_0_167_0.replace(original, values)
     problem = codex_cli_shape_problem(changed, FEATURES_0_167_0)
     assert problem == f"codex exec --help lists no --sandbox value {JAILED_CODEX_SANDBOX}"
+
+
+@pytest.mark.parametrize("prose", ["--config overrides", "-c, --config <key=value>", "- read-only: no writes"])
+def test_wrapped_prose_keeps_the_sandbox_values(prose):
+    original = "model-generated shell commands"
+    changed = EXEC_HELP_0_167_0.replace(original, f"{original} with\n          {prose}")
+    assert changed != EXEC_HELP_0_167_0
+    assert codex_cli_shape_problem(changed, FEATURES_0_167_0) is None
+
+
+@pytest.mark.parametrize("before", [True, False])
+@pytest.mark.parametrize("prose", ["-c, --config <key=value>", "--config", "--config <key=value>"])
+@pytest.mark.parametrize(("declared", "problem"), [
+    ("  -c, --config <key=value>", None),
+    ("      --config <key=value>", "codex exec --help lists no -c alias for --config"),
+    ("      --other <key=value>", "codex exec --help lists no --config option"),
+])
+def test_a_wrapped_reference_never_declares_an_option(before, prose, declared, problem):
+    wrapped = f"\n      --check-keys\n          Check keys supplied with\n          {prose}\n"
+    changed = EXEC_HELP_0_167_0.replace("  -c, --config <key=value>", declared)
+    assert declared in changed
+    head, options, tail = changed.partition("Options:\n")
+    help_text = head + options + wrapped + tail if before else changed + wrapped
+    assert codex_cli_shape_problem(help_text, FEATURES_0_167_0) == problem
 
 
 def test_the_sandbox_value_is_read_from_the_sandbox_option_only():
