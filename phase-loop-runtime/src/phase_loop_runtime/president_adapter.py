@@ -443,6 +443,10 @@ class PresidentInvoke:
         outcome = []
         def transport():
             token = _ATTEMPT_PROGRESS.set(progress)
+            if self.cancel_event is not None:
+                # This thread's own context: launch preflight and provider discovery end
+                # on the operation's cancellation instead of holding the latch.
+                panel_invoker._BOARD_CANCEL.set(self.cancel_event)
             try:
                 outcome.append(self._transport(*args, latch=latch, **kwargs))
             except BaseException as exc:
@@ -464,6 +468,8 @@ class PresidentInvoke:
                     raise outcome[0]
                 return _ATTEMPT_TIMED_OUT, "", "president_attempt_timed_out"
         latch.raise_if_set()
+        if isinstance(outcome[0], panel_invoker._ReviewOperationCancelled):
+            self._raise_cancelled_transport(latch)
         if isinstance(outcome[0], BaseException):
             raise outcome[0]
         return outcome[0]

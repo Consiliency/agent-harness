@@ -152,6 +152,49 @@ def test_claude_accepts_comma_separated_long_aliases(names):
         compatibility.require_claude(missing, argv)
 
 
+def _review_commands(tmp_path):
+    from phase_loop_runtime import claude_seat_sdk, launcher
+
+    jail = SimpleNamespace(leg="claude", provider_argv0="/seat/bin/claude")
+    seat = dict(model=None, effort=None, session_id="session")
+    schema = launcher._closeout_schema_for_request(SimpleNamespace(action="review"))
+    yield "claude", launcher.build_claude_command(
+        tmp_path, SimpleNamespace(model="fixture", effort="high"), "prompt",
+        permission_mode="plan", closeout_schema=schema, bypass_approvals=True)
+    yield "claude", panel._claude_tui_command(
+        review_dir=tmp_path, repo_dir=tmp_path, model=None, effort=None, env={}, session_name="name")
+    yield "claude", panel._broker_claude_tui_command(**seat, env={})
+    yield "claude", panel._broker_claude_tui_command(**seat, env={}, sandboxed=jail, session_name="name")
+    yield "claude", claude_seat_sdk.build_sdk_cli_argv(jail, **seat, env={}, session_name="name")
+    yield "claude", panel._claude_print_seat_command(None, None, brokered=True, env={})
+    yield "claude", panel._claude_print_seat_command(
+        None, None, brokered=False, env={}, add_dirs=[tmp_path], session_name="name")
+    yield "gemini", panel._brokered_gemini_command(model="fixture", deadline_s=8)
+    yield "gemini", panel._brokered_gemini_command(
+        model="fixture", deadline_s=8, monitoring_policy="heartbeat_only")
+    yield "gemini", panel._jailed_gemini_command("fixture")[2:]
+
+
+def test_every_option_a_review_command_passes_is_required(tmp_path):
+    for vendor, argv in _review_commands(tmp_path):
+        assert vendor == "gemini" or panel._claude_discovery_route(argv)
+        require = compatibility.require_claude if vendor == "claude" else compatibility.require_agy
+        flags = {arg.partition("=")[0] for arg in argv if arg.startswith("--")}
+        flags |= {"--print"} if "-p" in argv else set()
+
+        def help_without(missing):
+            return compatibility.observed_help(0, "Options:\n" + "".join(
+                f"  {'-p, ' if flag == '--print' else ''}{flag}"
+                + (" <format> (choices: text, json, stream-json)" if flag.endswith("-format") else "")
+                + "\n" for flag in sorted(flags - {missing})))
+
+        require(help_without(None), argv)
+        for flag in sorted(flags):
+            with pytest.raises(compatibility.CompatibilityUnavailable, match="capability"):
+                require(help_without(flag), argv)
+                pytest.fail(f"{argv[0]} {flag} is passed but not required")
+
+
 @pytest.mark.parametrize("separator", [" ", "\n          "])
 def test_codex_wrapped_reference_does_not_change_declared_alias(separator):
     extra = "\n      --check-keys\n          Fail on unknown keys from" + separator + "--config or the config file"

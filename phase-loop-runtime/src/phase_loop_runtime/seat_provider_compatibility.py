@@ -174,6 +174,8 @@ def require_claude(observation: Observation, argv) -> None:
         "--setting-sources", "--settings", "--strict-mcp-config", "--mcp-config", "--agents",
         "--permission-mode", "--tools", "--allowedTools", "--disallowedTools",
         "--disable-slash-commands", "--name", "--verbose", "--no-session-persistence",
+        "--json-schema", "--safe-mode", "--ax-screen-reader", "--permission-prompts",
+        "--add-dir", "--plugin-dir", "--dangerously-skip-permissions",
     )
     used = _route_options(argv)
     required = {option: None for option in flags if option in used}

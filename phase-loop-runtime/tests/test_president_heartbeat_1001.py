@@ -127,6 +127,54 @@ def test_seats_firstseat_president_quiescence(monkeypatch):
         release.set()
 
 
+def test_bounded_president_cancellation_ends_provider_discovery(tmp_path, monkeypatch):
+    """A cancel during the Gemini help probe ends it and starts no ruling process."""
+    from contextlib import nullcontext
+
+    from phase_loop_runtime import agy_integrity, agy_qualification, gemini_heartbeat, seat_resource_caps
+
+    cancel, probing = threading.Event(), threading.Event()
+    waited, spawned = [], []
+
+    def help_probe(*args, discovery, **kwargs):
+        start = time.monotonic()
+        probing.set()
+        try:
+            while time.monotonic() < start + 10:
+                discovery.remaining()
+                time.sleep(0.01)
+        finally:
+            waited.append(time.monotonic() - start)
+
+    monkeypatch.setattr(president_adapter, "_president_agy_environment", nullcontext)
+    monkeypatch.setattr(panel_invoker, "_broker_leg_env", lambda *a: {"HOME": str(tmp_path)})
+    monkeypatch.setattr(panel_invoker, "_seat_provider_source", lambda *a: ("gemini", str(tmp_path / "agy")))
+    monkeypatch.setattr(panel_invoker, "_await_gemini_login", lambda *a, **kw: 0)
+    monkeypatch.setattr(panel_invoker, "_gemini_credential_fresh", lambda *a: True)
+    monkeypatch.setattr(panel_invoker, "_seat_credential", lambda *a: b"{}")
+    monkeypatch.setattr(agy_integrity, "admit_for_seat",
+                        lambda *a, **kw: gemini_heartbeat.VerifiedImage.from_bytes(b"fixture"))
+    monkeypatch.setattr(agy_qualification, "_HELP_MEMO", {})
+    monkeypatch.setattr(agy_qualification, "_run_help", help_probe)
+    monkeypatch.setattr(panel_invoker, "_filtered_holder_namespace", lambda: 1)
+    monkeypatch.setattr(panel_invoker, "_seat_owner", lambda *a, **kw: [])
+    monkeypatch.setattr(panel_invoker, "_compose_launch_prefix", lambda *a, **kw: [])
+    monkeypatch.setattr(panel_invoker, "_probes_seat", lambda *a: False)
+    monkeypatch.setattr(seat_resource_caps, "capped_popen", lambda *a, **kw: spawned.append(a))
+    seam = president_adapter.PresidentInvoke(DEFAULT_BOARD, base_env={}, cancel_event=cancel)
+    canceller = threading.Thread(target=lambda: (probing.wait(10), cancel.set()))
+    token = panel_invoker._EGRESS_LAUNCH_PREFIX.set(("fixture",))
+    canceller.start()
+    try:
+        with pytest.raises(president_adapter.PresidentPolicyError, match="cancelled"):
+            seam._supervise_transport("gemini", "model", "prompt", tmp_path, tmp_path)
+    finally:
+        panel_invoker._EGRESS_LAUNCH_PREFIX.reset(token)
+        canceller.join()
+    assert waited and waited[0] < 2 and not spawned
+    assert panel_invoker._BOARD_CANCEL.get() is None
+
+
 @pytest.mark.parametrize("rung", PROVIDER_RUNGS)
 @pytest.mark.parametrize("policy", ["bounded", "heartbeat_only"])
 def test_seats_firstseat_president_start_and_terminal(tmp_path, monkeypatch, rung, policy):
