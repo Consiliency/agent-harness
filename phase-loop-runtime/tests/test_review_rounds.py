@@ -744,6 +744,25 @@ def test_a_writable_record_parent_blocks_approval_reuse_and_review(
         assert str(_records()) in text and f"run: chmod go-w {shlex.quote(str(parent))};" in text
 
 
+def test_a_group_writable_record_parent_holds_without_an_account_entry(repo, plan, monkeypatch):
+    """A bare user id has no private group to prove, so it gets the hold and never a crash."""
+    request = _plan_review(repo, plan)
+    assert _run(request, Seats()).promoted
+    pwd = pytest.importorskip("pwd")
+
+    def missing(uid):
+        raise KeyError(f"getpwuid(): uid not found: {uid}")
+
+    monkeypatch.setattr(pwd, "getpwuid", missing)
+    parent = _records().parent
+    parent.chmod(0o775)
+    with pytest.raises(rr.ReviewHold) as held:
+        _approved(repo)
+    for result in (held.value.result, _run(request, compose=_never)):
+        assert result.reason == "governed_review_record_unavailable"
+        assert f"run: chmod go-w {shlex.quote(str(parent))};" in result.findings[0].reason
+
+
 def test_a_shared_record_directory_holds(repo, plan):
     request = _stage(repo, plan, "VALUE = 1\n")
     _run(request, Seats({"grok": DISAGREE}))
@@ -1106,6 +1125,15 @@ def test_an_approval_from_before_the_tier_switch_does_not_count_after_it(repo, p
 def test_an_approval_does_not_count_while_the_policy_state_is_unreadable(repo, plan):
     assert _run(_plan_review(repo, plan), Seats()).promoted
     _switch(repo, "not json")
+    assert _approved(repo) is None
+
+
+def test_the_tier_policys_own_approval_does_not_count_while_its_state_is_unreadable(repo, plan):
+    _switch(repo)
+    assert _run(_plan_review(repo, plan), Seats()).promoted
+    assert _approved(repo) == rr.plan_sha256(plan)
+    (repo / "plans/manifest.json").write_text("not json")
+    git(repo, "commit", "-q", "-m", "broken governance", "--", "plans")
     assert _approved(repo) is None
 
 

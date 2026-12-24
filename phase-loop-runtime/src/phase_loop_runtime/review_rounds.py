@@ -698,15 +698,15 @@ class _Store:
 
 
 def _approval_still_applies(record: _Record, repo: Path) -> bool:
-    """An approval given before the repository switched to the tier policy ends with the switch."""
+    """An approval given before the repository switched to the tier policy ends with the switch,
+    and none counts while the policy state is unreadable."""
     from .panel_invoker import PresidentPolicyError, _govlean_authority_switched
 
-    if record.key.get("switched") is True:
-        return True
     try:
-        return not _govlean_authority_switched(repo)
+        switched = _govlean_authority_switched(repo)
     except PresidentPolicyError:
         return False
+    return not switched or record.key.get("switched") is True
 
 
 def approved_plan_sha256(repo: Path, roadmap: object, phase: str) -> str | None:
