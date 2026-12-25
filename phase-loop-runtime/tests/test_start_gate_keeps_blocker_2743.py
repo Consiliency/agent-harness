@@ -18,6 +18,7 @@ import pytest
 
 from phase_loop_runtime import executor_availability, runner
 from phase_loop_runtime.cli import main
+from phase_loop_runtime.dispatch_lock import DispatchLock
 from phase_loop_runtime.events import append_event, read_events
 from phase_loop_runtime.launcher import AuthPreflightResult, LaunchResult
 from phase_loop_runtime.models import EXECUTORS, LoopEvent, utc_now
@@ -159,8 +160,10 @@ def test_the_stop_is_reported(loop, capsys, phase, as_json):
         + (["--json"] if as_json else [])
     )
 
-    out = capsys.readouterr().out
+    captured = capsys.readouterr()
+    out, err = captured.out, captured.err
     assert code == 5
+    assert f"{stopped} also cannot start while {dirty} owns dirty path(s): {OWNED[dirty]}" in err
     if not as_json:
         assert f"Human required{f' for {phase}' if phase else ''}: admin_approval" in out
     else:
@@ -224,6 +227,32 @@ def test_the_gate_still_refuses_after_a_refusal(loop, newer):
             loop.record("ONE", None, action="run", metadata={"max_phases_hint": {"status": "emitted"}})
 
     assert (loop.run("TWO"), loop.refused()) == ([], ("TWO", "ONE", [OWNED["ONE"]]))
+
+
+@pytest.mark.parametrize("refusal", ["second_runner", "rotation"])
+def test_a_run_that_never_started_does_not_hide_a_dirty_file(loop, refusal):
+    """FOUR's stop records nothing, so only ONE's own record protects ONE's file."""
+    loop.record("ONE", NO_PERSON, dirty=OWNED["ONE"])
+    loop.record("FOUR", PERSON)
+    assert loop.run("FOUR") == []
+    if refusal == "second_runner":
+        with DispatchLock(loop.repo, loop.roadmap, caller_run_id="other").acquire():
+            assert loop.run("ONE") == []
+    else:
+        assert loop.run("ONE", rotate_executors="nobody") == []
+    event = read_events(loop.repo)[-1]
+    assert (event["phase"], event["metadata"]["terminal_summary"]["phase_owned_dirty_paths"]) == ("ONE", [])
+
+    assert (loop.run("TWO"), loop.refused()) == ([], ("TWO", "ONE", [OWNED["ONE"]]))
+
+
+def test_lanes_that_ran_are_not_a_refusal(loop):
+    """They can fail with the reason of a refused start, but that event has a terminal summary."""
+    loop.record("ONE", PERSON)
+    summary = {"terminal_status": "blocked", "phase_owned_dirty_paths": []}
+    lanes = {"lane_scheduler": {"reason": "lane_recovery_required"}, "terminal_summary": summary}
+    loop.record("ONE", {**NO_PERSON, "blocker_class": "contract_bug"}, metadata=lanes)
+    assert loop.needs("ONE") == (False, "contract_bug")
 
 
 def test_an_old_ledger_gets_its_blocker_and_owners_back(loop):

@@ -646,7 +646,7 @@ ledger events, not counting notes that only repeat a status, ignores malformed
 events and same-phase evidence, keeps the latest dirty evidence per prior phase,
 and intersects `phase_owned_dirty_paths` plus `previous_phase_owned_paths` with
 current git dirty paths. The paths in a `start_gate_refused` event count for the
-phase that last recorded them as its own, never for the refused phase.
+phase that last recorded them as its own.
 
 When an overlap remains dirty, the runner refuses dispatch and appends
 `start_gate_refused` with `blocker_class=dirty_worktree_conflict` and

@@ -646,7 +646,7 @@ ledger events, not counting notes that only repeat a status, ignores malformed
 events and same-phase evidence, keeps the latest dirty evidence per prior phase,
 and intersects `phase_owned_dirty_paths` plus `previous_phase_owned_paths` with
 current git dirty paths. The paths in a `start_gate_refused` event count for the
-phase that last recorded them as its own, never for the refused phase. A prior phase
+phase that last recorded them as its own. A prior phase
 holds its dirty-path lien only while it remains in the active plan: an
 `unplanned` phase (dropped by a roadmap edit) or one absent from the roadmap
 entirely is skipped, so its stale ownership cannot perpetually block dispatch.

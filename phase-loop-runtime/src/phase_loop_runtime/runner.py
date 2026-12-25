@@ -299,6 +299,7 @@ from .reconcile import (
     pending_run_scratch_for_phase,
     reconcile,
     _event_only_repeats_status,
+    _event_refused_before_launch,
     trusted_work_unit_state_for_phase,
 )
 from .run_scratch import (
@@ -1308,6 +1309,9 @@ def _cross_phase_dirty_start_gate(
             prior_phase, evidence = _refused_start_evidence(event, recorded_by, other_owners, current_dirty)
             if evidence is None:
                 continue
+        elif _event_refused_before_launch(event):
+            # Nothing ran, so its empty path lists say nothing about the phase's files.
+            continue
         else:
             evidence = None if prior_phase in phases_seen else _dirty_evidence_from_metadata(event.get("metadata"))
             if evidence is None:
@@ -2254,6 +2258,11 @@ def run_loop(
                 if classifications.get(alias) == "blocked" and snapshot.human_required:
                     # agent-harness#2743: this phase stops for a person either way. A refusal
                     # event would replace that blocker with one that needs no person.
+                    print(
+                        f"phase-loop: {alias} also cannot start while {start_gate['offending_phase']} "
+                        f"owns dirty path(s): {', '.join(start_gate['overlapping_dirty_paths'])}",
+                        file=sys.stderr,
+                    )
                     return (_DispatchOutcome("break", None), None)
                 classifications[alias] = "blocked"
                 blocker = {
