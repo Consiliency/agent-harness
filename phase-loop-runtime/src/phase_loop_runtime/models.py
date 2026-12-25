@@ -23,7 +23,7 @@ PHASE_STATUSES = (
 EVENT_STATUSES = PHASE_STATUSES + ("plan_skipped",)
 
 COMMANDS = ("run", "resume", "status", "dry-run", "maintain-skills", "monitor", "hotfix")
-MODEL_PROFILES = ("roadmap", "plan", "execute", "repair", "review", "skill-maintenance")
+MODEL_PROFILES = ("roadmap", "plan", "execute", "repair", "review", "skill-maintenance", "skill-edit")
 EXECUTORS = ("codex", "claude", "gemini", "grok", "opencode", "pi", "command", "manual")
 # agent-harness#2051: executors whose name is a router, not a model vendor. Governed runs
 # refuse to select one (``governed_review.governed_executor_refusal``) until its routed

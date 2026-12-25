@@ -1035,7 +1035,7 @@ def test_owned_review_bounds_probe_and_preserves_typed_refusal(
             raise subprocess.TimeoutExpired(argv, timeout)
         return SimpleNamespace(stdout="")
 
-    monkeypatch.setattr(subprocess, "run", probe)
+    monkeypatch.setattr(panel, "_run_identity_probe", probe)
     with pytest.raises(sandbox_egress.SeatIdentityUnverified, match="^seat_owner_unavailable$") as refusal:
         panel.launch_owned(
             [str(provider)], role=panel.SeatLaunchRole.PROVIDER_REVIEW, profile=profile,

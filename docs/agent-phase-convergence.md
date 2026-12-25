@@ -226,7 +226,9 @@ fixed before round one, bound it:
 
 1. **Delta review.** After a fix round, the seats that dissented — `DISAGREE`,
    `PARTIALLY AGREE`, or any blocking finding — review again, and they review the delta since
-   the round they dissented on; the round record names that delta's base and head. A seat's
+   the round they dissented on; the round record names that delta's base and head.
+   (`phase-loop review-packet` is one way to build that delta for a pull request; see
+   `docs/phase-loop/pr-review-packet.md`.) A seat's
    standing verdict is the usable verdict from its most recent run; a run that errored, timed
    out, or returned nothing leaves no standing verdict, and that seat is re-run until it has
    one — never carried. A seat is carried forward, marked as carried, only when its standing

@@ -173,12 +173,12 @@ git commit -m "chore(plan): detailed plan for <short task summary>"
 
 Write the plan first, then write the reflection and handoff serially. The handoff should reference the final plan path and may quote final decisions verbatim; do not parallelize handoff writing with the final plan-body write.
 
-Resolve `REFLECTION_PATH` (`phase-loop skill-paths reflection-root --harness=claude --skill claude-plan-detailed`) and the repo-local handoff slot (`phase-loop skill-paths handoff-root --repo .`, backed by `phase_loop_runtime.skill_paths`). Then spawn ONE close-out agent on the `frontier` tier; it writes both files via the Write tool:
+Write both bodies yourself in this session, then run `phase-loop skill-closeout`. Do not launch an agent for close-out.
 
-- FILE 1, a repo-agnostic reflection with `## Run context`, `## What worked`, `## What didn't` and `## Improvements to SKILL.md`. It must not reference this project or the specific plan produced.
-- FILE 2, the repo-specific handoff (`from: claude-plan-detailed`, `timestamp`, `artifact`), opening with the consumer-validation preamble described under `## Consumer contract`.
+- **Reflection**, repo-agnostic, with `## Run context`, `## What worked`, `## What didn't` and `## Improvements to SKILL.md`. `Skills read this run:` in the run context lists only skills whose `SKILL.md` was actually opened, or `none`. It must not reference this project or the specific plan produced.
+- **Handoff**, repo-specific. The helper adds the frontmatter (`from: claude-plan-detailed`, `timestamp`, `artifact` and the repo, branch and run fields) and the consumer-validation preamble described under `## Consumer contract`.
 
-The path-resolution script and the agent prompt with both templates are in [references/closeout-reflection-handoff.md](references/closeout-reflection-handoff.md).
+The reflection goes under `phase-loop skill-paths reflection-root --harness=claude --skill claude-plan-detailed`, the handoff under `phase-loop skill-paths handoff-root --repo .` (both backed by `phase_loop_runtime.skill_paths`). Both templates, the command, its exit codes and the older-runtime fallback are in [references/closeout-reflection-handoff.md](references/closeout-reflection-handoff.md). A refusal is never a reason to write the files by hand.
 
 Exit message to user:
 
@@ -193,11 +193,11 @@ Then the recommended next step depends on the Step 6 path:
 
 ## Consumer contract
 
-`claude-execute-detailed` is the paired executor; a fresh Claude Code session can invoke it after `/clear` (except on the continue-to-implementation path of Step 6, where Plan Mode was inactive and the operator asked to implement — then this same session implements the plan directly). The handoff is the only channel carrying pre-`/clear` context forward, so validation has to be self-serve. Every handoff this skill writes embeds the consumer-validation preamble (see the FILE 2 template in [references/closeout-reflection-handoff.md](references/closeout-reflection-handoff.md)); a fresh implementer reading the file sees those instructions first and should apply them before acting on any downstream content:
+`claude-execute-detailed` is the paired executor; a fresh Claude Code session can invoke it after `/clear` (except on the continue-to-implementation path of Step 6, where Plan Mode was inactive and the operator asked to implement — then this same session implements the plan directly). The handoff is the only channel carrying pre-`/clear` context forward, so validation has to be self-serve. Every handoff this skill writes carries the consumer-validation preamble directly after its frontmatter (see [references/closeout-reflection-handoff.md](references/closeout-reflection-handoff.md)); a fresh implementer sees those instructions before the body and should apply them before acting on it:
 
 1. **`from:` check** — must be `claude-plan-detailed`. A mismatch means the file belongs to a different skill and should not be consumed as a claude-plan-detailed handoff.
 2. **Timestamp check** — must be within the last 7 days. Older handoffs are likely stale; the plan artifact may already be merged, abandoned, or superseded.
-3. **`artifact:` containment check** — every path in the `artifact:` field must resolve under the current `$(git rev-parse --show-toplevel)`. A path pointing elsewhere means the handoff was written against a different workspace (repo-key collision on a symlink-shared volume, manual file copy, or stale entry from a prior invocation in a renamed/moved repo).
+3. **`artifact:` containment check** — every path in `artifact:` and, when present, `additional_artifacts:` must resolve under the current `$(git rev-parse --show-toplevel)`. A path pointing elsewhere means the handoff was written against a different workspace (repo-key collision on a symlink-shared volume, manual file copy, or stale entry from a prior invocation in a renamed/moved repo).
 
 On any failure, stop and surface to the user — do not silently proceed. The per-repo handoff path already filters out most cross-project bleed, but these checks catch the residual cases the path scheme can't.
 

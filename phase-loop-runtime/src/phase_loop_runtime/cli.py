@@ -675,7 +675,8 @@ def build_parser() -> argparse.ArgumentParser:
             sub.description = "Skill Maintenance: planner-only by default; edits require --apply-skill-edits and --allow-skill."
             sub.add_argument("--min-reflections", type=int, default=2)
             sub.add_argument("--apply-skill-edits", action="store_true")
-            sub.add_argument("--allow-skill", action="append", default=())
+            # A list default: argparse copies it and appends, which a tuple does not support.
+            sub.add_argument("--allow-skill", action="append", default=[])
             sub.add_argument("--improvement-plan")
         if name == "validate-roadmap":
             sub.description = "Mechanically lint a phase-plan roadmap spec (headings, aliases, IF-gates, DAG, lane hints).  Pass --train for cross-repo release-train roadmaps."
@@ -1234,6 +1235,63 @@ def build_parser() -> argparse.ArgumentParser:
               "not publish."),
     )
     publication_mode_sub.add_argument("--repo", default=argparse.SUPPRESS)
+    # review-packet: hash-bound delta material for one PR. No roadmap, ledger, seat or approval.
+    review_packet_sub = subparsers.add_parser(
+        "review-packet",
+        description=(
+            "Build a reproducible packet of what changed in one PR since a reviewed commit. "
+            "Review material only: it records no verdict or approval and does not replace a "
+            "required exact-head final board. Git objects must already be local; nothing is "
+            "fetched. Without --pr-metadata it makes one read-only `gh pr view` call."
+        ),
+        help=(
+            "Build a hash-bound review packet for a PR's changes since a reviewed commit "
+            "(review material only; records no approval)."
+        ),
+    )
+    review_packet_sub.add_argument(
+        "review_packet_pr",
+        metavar="PR",
+        help="PR number in the checkout's github.com origin, or a full https://github.com/OWNER/REPO/pull/N URL.",
+    )
+    review_packet_sub.add_argument(
+        "--since",
+        dest="review_packet_since",
+        metavar="SHA",
+        required=True,
+        help="Commit the previous review round covered (full SHA, or a unique prefix of at least 7 digits).",
+    )
+    review_packet_sub.add_argument(
+        "--output",
+        dest="review_packet_output",
+        metavar="DIR",
+        default=None,
+        help=(
+            "New or empty directory outside the repository. Default: a digest-named directory under "
+            "$XDG_STATE_HOME/phase-loop/pr-review-packets (or ~/.local/state/...)."
+        ),
+    )
+    review_packet_sub.add_argument(
+        "--pr-metadata",
+        dest="review_packet_metadata",
+        metavar="FILE",
+        default=None,
+        help=(
+            "Saved `gh pr view --json url,state,headRefOid,baseRefName,baseRefOid` output. "
+            "With it the command makes no network call."
+        ),
+    )
+    review_packet_sub.add_argument(
+        "--repo",
+        default=argparse.SUPPRESS,
+        help="Checkout holding the PR's Git objects (defaults to the current working directory).",
+    )
+    review_packet_sub.add_argument(
+        "--json",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Emit the receipt as JSON.",
+    )
     # skill-paths (agent-harness#1692): expose phase_loop_runtime.skill_paths resolvers
     # through the installed phase-loop CLI so callers do not require the shell's default
     # python3 to import phase_loop_runtime.
@@ -1276,6 +1334,49 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=argparse.SUPPRESS,
         help="Emit structured JSON instead of a single path line.",
+    )
+    # skill-closeout: write a skill run's reflection and handoff from bodies the session wrote.
+    skill_closeout_sub = subparsers.add_parser(
+        "skill-closeout",
+        description=(
+            "Write one skill run's reflection, handoff and latest.md from two body files the "
+            "running session already wrote. Validates everything before writing, stamps the "
+            "handoff frontmatter, and starts no agent or provider. Exit 2 means refused and "
+            "nothing was written; exit 1 means the write failed and was rolled back."
+        ),
+        help="Validate and write a skill run's reflection and handoff files (provider-free).",
+    )
+    skill_closeout_sub.add_argument(
+        "--harness", dest="skill_closeout_harness", required=True,
+        help="Harness that ran the skill (claude, codex, gemini, opencode).",
+    )
+    skill_closeout_sub.add_argument(
+        "--skill", dest="skill_closeout_skill", required=True,
+        help="Full skill name, including its harness prefix.",
+    )
+    skill_closeout_sub.add_argument(
+        "--repo", default=argparse.SUPPRESS,
+        help="Repository the handoff belongs to (defaults to the current directory).",
+    )
+    skill_closeout_sub.add_argument(
+        "--run-id", dest="skill_closeout_run_id", required=True,
+        help="Unique run ID. An ID that already has a reflection or handoff is refused.",
+    )
+    skill_closeout_sub.add_argument(
+        "--artifact", dest="skill_closeout_artifacts", action="append", required=True,
+        help="Artifact path; repeatable. The first is the primary artifact.",
+    )
+    skill_closeout_sub.add_argument(
+        "--reflection-body", dest="skill_closeout_reflection", required=True,
+        help="Path to the finished reflection Markdown.",
+    )
+    skill_closeout_sub.add_argument(
+        "--handoff-body", dest="skill_closeout_handoff", required=True,
+        help="Path to the handoff Markdown, without frontmatter.",
+    )
+    skill_closeout_sub.add_argument(
+        "--json", action="store_true", default=argparse.SUPPRESS,
+        help="Emit structured JSON instead of one line per written file.",
     )
     # validate-plan-hints (agent-harness#449): expose validate_plan_dispatch_hints through
     # the installed phase-loop CLI without requiring default python3 to import the runtime.
@@ -1906,6 +2007,17 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
         from . import publication_mode
 
         return publication_mode.main(repo=args.repo)
+    if command == "review-packet":
+        from . import pr_review_packet as _pr_review_packet
+
+        return _pr_review_packet.cli_main(
+            args.review_packet_pr,
+            since=args.review_packet_since,
+            output=args.review_packet_output,
+            repo=args.repo or ".",
+            pr_metadata=args.review_packet_metadata,
+            as_json=bool(getattr(args, "json", False)),
+        )
     if command == "skill-paths":
         from . import skill_paths as _skill_paths
 
@@ -1914,6 +2026,19 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
             harness=getattr(args, "skill_path_harness", None),
             repo=getattr(args, "repo", None),
             skill=getattr(args, "skill_path_name", None),
+            as_json=bool(getattr(args, "json", False)),
+        )
+    if command == "skill-closeout":
+        from . import skill_closeout as _skill_closeout
+
+        return _skill_closeout.cli_main(
+            harness=args.skill_closeout_harness,
+            skill=args.skill_closeout_skill,
+            repo=getattr(args, "repo", None),
+            run_id=args.skill_closeout_run_id,
+            artifacts=tuple(args.skill_closeout_artifacts),
+            reflection_body=args.skill_closeout_reflection,
+            handoff_body=args.skill_closeout_handoff,
             as_json=bool(getattr(args, "json", False)),
         )
     if command == "validate-plan-hints":
@@ -2235,7 +2360,7 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
         return _reopen_command(repo=repo, roadmap=roadmap, args=args, as_json=as_json)
 
     dry_run = command == "dry-run" or bool(args.dry_run)
-    model_profile = args.model_profile or ("skill-maintenance" if command == "maintain-skills" else None)
+    model_profile = args.model_profile
 
     # Use local variables for parameters that might come from the 'execute' shim
     effective_phase = getattr(args, "phase_arg", None) or args.phase
@@ -2277,8 +2402,11 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
     # DECOUPLE SL-1: lazy import keeps the maintenance module out of
     # `import phase_loop_runtime.cli` (used here only to carry skill-maintenance
     # options through to the run loop).
-    from .maintenance import MaintenanceOptions
+    from .maintenance import MaintenanceOptions, default_maintenance_profile
     from .governed_review import resolve_run_mode
+
+    if command == "maintain-skills" and not model_profile:
+        model_profile = default_maintenance_profile(bool(getattr(args, "apply_skill_edits", False)))
 
     # model-routing-v2 P1: operator surfacing of run_mode. Only `--governed` opts
     # `run`, `resume` and `dry-run` into governed mode; the CLI does not read
@@ -3359,6 +3487,14 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
         usable = any(counts_as_grounded_vote(leg, counts_toward_landing) for leg in result.legs)
     else:
         usable = grounded_count >= FLOOR_SEATS
+    # A president-tier board with no eligible seat is blocked without a ruling, so the seat
+    # floor alone can never make it usable.
+    president_block_reason = getattr(result, "president_block_reason", None)
+    if president_block_reason:
+        usable = False
+        print(f"advisor-board: BLOCKED ({president_block_reason}): no seat returned a review that "
+              "counts toward landing, so no president was asked and nothing may land.",
+              file=sys.stderr)
     exit_code = 0 if usable else 1
     # PRESROUTE: a president-tier board that the president ruled BLOCKING is not a
     # usable landing; say so and exit nonzero.
@@ -3462,6 +3598,8 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
             for entry, leg in zip(payload["legs"], result.legs):
                 entry["source_grounded"] = leg.source_grounded
                 entry["notices"] += [n.as_json() for n in leg.seat_preflight_notices]
+        if president_block_reason:
+            payload["president_block_reason"] = president_block_reason
         if advisory:
             payload.update(_advisory_labels(review_brief, composed_board=board.name))
         if capture is not None:
@@ -3486,7 +3624,7 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
             # byte-for-byte as before.
             capture_payload = {key: value for key, value in payload.items()
                                if key not in ("notices", "seat_modes", "composition",
-                                              "refused_seats")}
+                                              "refused_seats", "president_block_reason")}
             capture_payload["legs"] = [
                 {key: value for key, value in leg.items()
                  if key not in ("notices", "claude_code_version")}
@@ -3570,13 +3708,14 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
     if not usable:
         grounded = (f" ({grounded_count} source-grounded)" if grounded_count != usable_count
                     else "")
-        print(
-            ("advisor-board: no usable source-grounded leg qualified to count for landing."
-             if grounded_tier else
-             f"advisor-board: only {usable_count} usable review leg(s){grounded} < floor {FLOOR_SEATS} "
-             "— below the board's independence floor, not a usable board."),
-            file=sys.stderr,
-        )
+        if not president_block_reason:  # already named above
+            print(
+                ("advisor-board: no usable source-grounded leg qualified to count for landing."
+                 if grounded_tier else
+                 f"advisor-board: only {usable_count} usable review leg(s){grounded} < floor {FLOOR_SEATS} "
+                 "— below the board's independence floor, not a usable board."),
+                file=sys.stderr,
+            )
         # agent-harness#1244: a seat refused before it ran (a route that is not jailed, or
         # no tree to read) is named with its fix, as composition exclusions are.
         for notice in refused_seat_notices(result.legs):

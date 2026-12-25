@@ -92,7 +92,7 @@ def test_planner_and_reviewer_classes_are_unchanged_by_the_roster():
 def test_workers():
     assert profiles.resolve_model_class("gemini", "worker") == "gemini-4-neon-high"
     assert profiles.resolve_model_class("codex", "worker") == "gpt-5.6-luna"
-    assert profiles.resolve_model_class("claude", "worker") == "claude-haiku-4-5-20251001"
+    assert profiles.resolve_model_class("claude", "worker") == "claude-haiku-5-5"
     assert profiles.resolve_model_class("grok", "worker") == "grok-4.7"
 
 
