@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, fields, is_dataclass
+import contextlib
 import datetime as dt
 import hashlib
 import json
@@ -1099,10 +1100,11 @@ def run_native_window(*, repo, monitoring_policy, host_class, model=None, vendor
             if accounting is None and board_accounting_sink:
                 accounting = board_accounting_sink[-1]
             if accounting is not None:
-                _write_row_file(
-                    f"window-board-post-accounting-{vendor}-{context_id}.json",
-                    _json_value(accounting),
-                )
+                with contextlib.suppress(OSError, ValueError):  # the receipt matters more
+                    _write_row_file(
+                        f"window-board-post-accounting-{vendor}-{context_id}.json",
+                        _json_value(accounting),
+                    )
             write_completion(
                 vendor=vendor, context_id=context_id,
                 run_binding_digest=run["binding_digest"], status="aborted",
@@ -1141,8 +1143,8 @@ def run_native_window(*, repo, monitoring_policy, host_class, model=None, vendor
         return result
 
     try:
-        with tempfile.TemporaryDirectory(prefix="phase-loop-window-",
-                                         dir=sandbox_policy.staging_root()) as temporary:
+        with panel.teardown_failure_first(), tempfile.TemporaryDirectory(
+                prefix="phase-loop-window-", dir=sandbox_policy.staging_root()) as temporary:
             base = Path(temporary)
             layout = _profile_plant_layout(
                 jailq, plugin_form="nested", window_rows=window_rows,

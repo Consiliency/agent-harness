@@ -354,42 +354,42 @@ def test_under_claude_code_defers_before_the_route_is_read(tmp_path, monkeypatch
     assert launched == []
 
 
-def _version_probe(monkeypatch, version: str) -> None:
-    monkeypatch.setattr(
-        pi, "run_provider",
-        lambda *a, **k: types.SimpleNamespace(returncode=0, stdout=f"{version} (Claude Code)", stderr=""),
-    )
+class _Reached(Exception):
+    pass
 
 
-def test_print_route_minimum_version(monkeypatch):
-    _version_probe(monkeypatch, "2.1.258")
-    assert pi._claude_code_support_status(min_version=pi._CLAUDE_PRINT_MIN_VERSION) == (
-        False, "claude_code_version_below_minimum:2.1.258",
-    )
-    # The TUI keeps its own, lower minimum.
-    assert pi._claude_code_support_status()[0] is True
-    _version_probe(monkeypatch, pi._CLAUDE_PRINT_MIN_VERSION_TEXT)
-    assert pi._claude_code_support_status(min_version=pi._CLAUDE_PRINT_MIN_VERSION)[0] is True
-
-
-def test_old_cli_is_unavailable_on_print_without_launching(tmp_path, monkeypatch):
-    review_dir, out_dir = _stage(tmp_path)
-    monkeypatch.delenv(_ROUTE_ENV, raising=False)
+@pytest.mark.parametrize("route", ["print", "tui", "president"])
+@pytest.mark.parametrize("printed", ["2.1.100 (Claude Code)", "99.0.0 (Claude Code)", "next"])
+def test_the_claude_version_never_decides(tmp_path, monkeypatch, route, printed):
+    """The CLI's own help decides, at the launch every one of these routes reaches."""
+    monkeypatch.setenv(_ROUTE_ENV, "tui" if route == "tui" else "print")
     monkeypatch.setattr(pi, "_under_claude_code", lambda env=None: False)
     monkeypatch.setattr(pi, "_claude_subscription_auth_ok", lambda env: (True, ""))
-    _version_probe(monkeypatch, "2.1.258")
-    launched = _forbid_launches(monkeypatch)
-    assert pi._exec_claude_tui_leg(review_dir, out_dir, 60, "bundle") == (
-        "UNAVAILABLE", "claude_code_version_below_minimum:2.1.258",
-    )
-    assert launched == []
+    monkeypatch.setattr(
+        pi, "run_provider",
+        lambda *a, **k: types.SimpleNamespace(returncode=0, stdout=printed, stderr=""))
+    launched: list = []
+
+    def reached(command=None, *args, **kwargs):
+        launched.append(kwargs.get("command", command))
+        raise _Reached()
+
+    monkeypatch.setattr(
+        pi, "_run_claude_tui_session" if route == "tui" else "_run_claude_print_session", reached)
+    if route == "president":
+        president_adapter.build_president_invoke(
+            DEFAULT_BOARD, repo_dir=str(tmp_path), base_env={}
+        )("fable", "F001: [fable] the dispatch lock is never released")
+    else:
+        with pytest.raises(_Reached):
+            pi._exec_claude_tui_leg(*_stage(tmp_path), 60, "bundle")
+    (command,) = launched
+    assert pi._claude_discovery_route(command)
+    assert pi._claude_code_support_status() == (
+        True, f"claude_code_version:{printed.split()[0] if printed != 'next' else 'unknown'}")
 
 
 # --- president -------------------------------------------------------------------------
-
-
-class _Reached(Exception):
-    pass
 
 
 def test_president_fable_rung_runs_the_print_session_by_default(tmp_path, monkeypatch, ready_host):
@@ -430,7 +430,7 @@ def test_president_invalid_route_fails_without_launching(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("gate,code", [
-    ("_claude_code_support_status", "claude_code_version_below_minimum:2.1.258"),
+    ("_claude_code_support_status", "claude_version_probe_failed"),
     ("_claude_subscription_auth_ok", "subscription_auth_unproven"),
 ])
 def test_president_print_gates_fail_before_launching(tmp_path, monkeypatch, ready_host, gate, code):
@@ -451,7 +451,7 @@ def test_president_print_gates_fail_before_launching(tmp_path, monkeypatch, read
     assert code in response["detail"]
     assert launched == []
     if gate == "_claude_code_support_status":
-        assert seen == [{"min_version": pi._CLAUDE_PRINT_MIN_VERSION}]
+        assert seen == [{}]
 
 
 # --- the pre-launch gates, driven through the real probe seam (advisor board F001) ------

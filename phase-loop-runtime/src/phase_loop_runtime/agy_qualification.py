@@ -2177,24 +2177,33 @@ def requalify_once(env, *, cancel_event=None, heartbeat=None, subject_path=None,
 # Help measured from a VerifiedImage memfd, per (image digest, runtime identity), so a
 # board's per-leg lookups do not execute ``--help`` again.
 _HELP_MEMO = {}
+#: The environment each kept measurement was made in.
+_HELP_ENVIRONMENTS = {}
 _HELP_LOCK = threading.Lock()
 
 
-def _run_help(image, env, *, cancel_event=None):
+def _run_help(image, env, *, cancel_event=None, discovery=None):
     """Execute ``--help`` from the sealed memfd inside the owned profile; return the bytes.
 
     ``cancel_event`` is the caller's cancellation (the hold passes its own). The run's monitor
     carries it, so the existing liveness path stops the run when it is set, and a run
     stopped that way is ``CANCELLED``, never a failed measurement."""
     panel = _panel()
-    admission = gh.Admission(gh.VerifiedImage(image.reopen(), image.sha256), None, "qualification_candidate")
+    budget = {"check": discovery.remaining} if discovery is not None else {}
+    admission = gh.Admission(gh.VerifiedImage(image.reopen(**budget), image.sha256, **budget),
+                             None, "qualification_candidate")
     cancel = cancel_event if cancel_event is not None else threading.Event()
     try:
         with tempfile.TemporaryDirectory(prefix="agy-help-") as scratch:
             monitor = panel._ReviewMonitor(Path(scratch) / "monitor.json", "agy-help", 0, cancel)
-            home = env.get("HOME") or str(Path.home())
+            home = Path(env.get("HOME") or Path.home())
+            credential = home / ".gemini/antigravity-cli/antigravity-oauth-token"
+            if discovery is not None:
+                credential = Path(scratch) / ".gemini/antigravity-cli/antigravity-oauth-token"
+                credential.parent.mkdir(parents=True, mode=0o700)
+                credential.touch(mode=0o600)
             with gh.owned_profile(env, settings_bytes=panel._broker_agy_settings_bytes(),
-                                  credential_path=Path(home) / ".gemini/antigravity-cli/antigravity-oauth-token",
+                                  credential_path=credential,
                                   admission=admission) as profile:
                 with panel._uncapped_nonseat_probe():
                     try:
@@ -2202,11 +2211,16 @@ def _run_help(image, env, *, cancel_event=None):
                             [profile.executable, "--help"], cwd=scratch, env=profile.env,
                             deadline_s=panel._MAX_LEG_TIMEOUT_S, input_text=None,
                             review_monitor=monitor, gemini_profile=profile,
+                            **({"compatibility_discovery": discovery} if discovery is not None else {}),
                         )
                     except panel._ReviewOperationCancelled as exc:
                         if cancel.is_set():
                             raise ValueError(CANCELLED) from exc
                         raise
+        if discovery is not None:
+            from .seat_provider_compatibility import observed_help
+
+            return observed_help(proc.returncode, proc.stdout, proc.stderr).text.encode()
         if cancel.is_set():
             raise ValueError(CANCELLED)
         # agy prints its usage on stderr; the measured help is both streams, in that
@@ -2235,11 +2249,20 @@ def measure_help(image, env, profile_digest, *, cancel_event=None, before_start=
         if key not in _HELP_MEMO:
             if before_start is not None:
                 before_start()
-            _HELP_MEMO[key] = (_run_help(image, env) if cancel_event is None
-                               else _run_help(image, env, cancel_event=cancel_event))
+            measured = (_run_help(image, env) if cancel_event is None
+                        else _run_help(image, env, cancel_event=cancel_event))
+            _HELP_ENVIRONMENTS[key] = dict(env)
+            _HELP_MEMO[key] = measured
         return _HELP_MEMO[key]
     finally:
         _HELP_LOCK.release()
+
+
+def admitted_help(image, env):
+    """The measurement that admitted ``image``, if it was made in this same environment, which
+    can change what the image prints. Otherwise None."""
+    key = (image.sha256, agy_profile_digest())
+    return _HELP_MEMO.get(key) if _HELP_ENVIRONMENTS.get(key) == dict(env) else None
 
 
 def _host():
@@ -3566,6 +3589,7 @@ def cli_main(args):
         if not args.all:
             removed = store.remove(("failed", "transient"))
             _HELP_MEMO.clear()
+            _HELP_ENVIRONMENTS.clear()
             print(json.dumps({"removed": removed}))
             return 0
         from . import agy_hold
@@ -3579,6 +3603,7 @@ def cli_main(args):
         except Exception as exc:  # noqa: BLE001 - re-raised below, after the cache step
             entry_error, removed = exc, None
         _HELP_MEMO.clear()
+        _HELP_ENVIRONMENTS.clear()
         cleared = agy_hold.clear_held(store)
         output = {"removed": removed, "held_removed": cleared.removed}
         if cleared.not_removed:
