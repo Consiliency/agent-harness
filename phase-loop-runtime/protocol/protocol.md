@@ -642,9 +642,11 @@ Portal, Greenfield, or any acknowledged Pipeline contract.
 Before `run`, `resume`, or `dry-run` dispatches planning, execution, lane
 scheduling, work-unit mode, repair, closeout, or `launch_with_spec`, the runner
 performs a cross-phase dirty start gate. The gate scans at most the last 50
-ledger events, ignores malformed events and same-phase evidence, keeps the
-latest dirty evidence per prior phase, and intersects `phase_owned_dirty_paths`
-plus `previous_phase_owned_paths` with current git dirty paths.
+ledger events, not counting notes that only repeat a status, ignores malformed
+events and same-phase evidence, keeps the latest dirty evidence per prior phase,
+and intersects `phase_owned_dirty_paths` plus `previous_phase_owned_paths` with
+current git dirty paths. The paths in a `start_gate_refused` event count for the
+phase that last recorded them as its own, never for the refused phase.
 
 When an overlap remains dirty, the runner refuses dispatch and appends
 `start_gate_refused` with `blocker_class=dirty_worktree_conflict` and
@@ -653,7 +655,10 @@ offending phase, `last_event_timestamp`, `overlapping_dirty_paths`,
 `scanned_events`, and operator `next_actions`: commit or stash the paths, or run
 `phase-loop reconcile --phase <ALIAS> --to-status planned --reason <text>` to
 record `manual_recovery` for stale dirty-state blockers. The terminal summary
-is blocked and the refusal does not launch a child process.
+is blocked and the refusal does not launch a child process. A blocked phase that
+needs a person keeps its blocker: the run stops and reports it, and no refusal is
+appended. Replay also ignores a recorded refusal (start gate, dispatch lock,
+invalid rotation options or lane recovery) over such a blocker.
 
 Operators may pass `--allow-cross-phase-dirty <reason>` to `phase-loop run`,
 `phase-loop resume`, or `phase-loop dry-run`. The reason is required and the

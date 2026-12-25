@@ -1,0 +1,275 @@
+"""A start-gate refusal keeps the refused phase's blocker and names the real owner (agent-harness#2743).
+
+The gate refuses to start a phase beside another phase's dirty file. Its event used to
+replace a blocker that needs a person, and to list the other phase's file under the refused
+phase, so two phases could refuse each other over one file.
+
+Launches are replaced by a function that writes the launched phase's file.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from phase_loop_runtime import executor_availability, runner
+from phase_loop_runtime.cli import main
+from phase_loop_runtime.events import append_event, read_events
+from phase_loop_runtime.launcher import AuthPreflightResult, LaunchResult
+from phase_loop_runtime.models import EXECUTORS, LoopEvent, utc_now
+from phase_loop_runtime.observability import build_terminal_summary
+from phase_loop_runtime.provenance import event_provenance
+from phase_loop_runtime.reconcile import reconcile
+from phase_loop_test_utils import (
+    build_fake_automation_output,
+    commit_fixture_paths,
+    make_repo,
+    write_named_roadmap,
+    write_phase_plan,
+)
+
+PHASES = ("ONE", "TWO", "FOUR")
+OWNED = {phase: f"src/{phase.lower()}.py" for phase in PHASES}
+PERSON = {
+    "human_required": True,
+    "blocker_class": "admin_approval",
+    "blocker_summary": "An administrator must approve the release.",
+    "required_human_inputs": ("approval from an administrator",),
+    "access_attempts": (),
+}
+NO_PERSON = {**PERSON, "human_required": False, "blocker_class": "dirty_worktree_conflict", "required_human_inputs": ()}
+OTHERS = tuple(item for item in EXECUTORS if item != "codex")
+
+
+@pytest.fixture
+def loop(tmp_path: Path, monkeypatch):
+    repo = make_repo(tmp_path)
+    roadmap = write_named_roadmap(repo, tuple((phase, phase.title()) for phase in PHASES))
+    plans = {phase: write_phase_plan(repo, phase, roadmap, owned_files=(OWNED[phase],)) for phase in PHASES}
+    (repo / "src").mkdir()
+    for path in OWNED.values():
+        (repo / path).write_text("start\n", encoding="utf-8")
+    commit_fixture_paths(repo, "add plans", roadmap, *plans.values(), *(repo / path for path in OWNED.values()))
+
+    def git(*args: str) -> str:
+        return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout
+
+    git("checkout", "-q", "-b", "work")
+    launched: list[str] = []
+
+    def launch(spec, **_kwargs):
+        prompt = spec.prompt_bundle.render_prompt()
+        phase = next(item for item, plan in plans.items() if plan.name in prompt)
+        launched.append(phase)
+        (repo / OWNED[phase]).write_text(f"{phase} done\n", encoding="utf-8")
+        output = build_fake_automation_output(
+            status="complete", verification_status="passed", artifact=str(plans[phase]), artifact_state="tracked"
+        )
+        return LaunchResult(command=spec.command, returncode=0, executor=spec.executor, output=output)
+
+    monkeypatch.setattr(runner, "launch_with_spec", launch)
+    monkeypatch.setattr(runner, "run_auth_preflight", lambda *_a, **_k: AuthPreflightResult(ok=True, metadata={}))
+    monkeypatch.setattr(
+        executor_availability, "_run_probe", lambda command: subprocess.CompletedProcess(command, 1, "", "")
+    )
+    monkeypatch.setattr("phase_loop_runtime.injection._resolve_pack_skill_dirs", lambda *_a, **_k: {})
+
+    def record(phase: str, blocker: dict | None, *, dirty: str | None = None, status: str = "blocked", **fields) -> None:
+        if dirty:
+            (repo / dirty).write_text(f"{phase} unfinished\n", encoding="utf-8")
+        owned = (dirty,) if dirty else ()
+        summary = build_terminal_summary(
+            terminal_status=status, terminal_blocker=None, verification_status="not_run",
+            next_action=f"continue {phase}", dirty_paths=owned, phase_owned_dirty=bool(dirty),
+            phase_owned_dirty_paths=owned,
+        )
+        values = {"action": "run", "metadata": {"terminal_summary": summary}, **fields}
+        append_event(
+            repo,
+            LoopEvent(
+                timestamp=utc_now(), repo=str(repo), roadmap=str(roadmap), phase=phase, status=status,
+                model="fixture", reasoning_effort="medium", source="fixture", blocker=blocker,
+                **values, **event_provenance(roadmap, phase),
+            ),
+        )
+
+    def old_refusal(phase: str, owner: str, path: str) -> None:
+        """The event as the runtime wrote it before this change."""
+        gate = {"status": "refused", "offending_phase": owner, "overlapping_dirty_paths": [path]}
+        summary = {
+            "terminal_status": "blocked", "dirty_paths": [path],
+            "phase_owned_dirty_paths": [], "previous_phase_owned_paths": [path],
+        }
+        record(phase, NO_PERSON, action="start_gate_refused", metadata={"start_gate": gate, "terminal_summary": summary})
+
+    def run(phase: str | None = None, **options) -> list[str]:
+        launched.clear()
+        runner.run_loop(
+            repo, roadmap, phase=phase, closeout_mode="commit", executor="codex", disabled_executors=OTHERS, **options
+        )
+        return list(launched)
+
+    def needs(phase: str) -> tuple[bool, str | None]:
+        snapshot = reconcile(repo, roadmap, blocker_for=phase)
+        return snapshot.human_required, snapshot.blocker_class
+
+    def refused() -> tuple[str, str, list[str]] | None:
+        """The refused phase, the phase named as owner and its paths, if the last event is a refusal."""
+        event = read_events(repo)[-1]
+        if event["action"] != "start_gate_refused":
+            return None
+        gate = event["metadata"]["start_gate"]
+        return event["phase"], gate["offending_phase"], gate["overlapping_dirty_paths"]
+
+    return SimpleNamespace(
+        repo=repo, roadmap=roadmap, git=git, record=record, old_refusal=old_refusal,
+        run=run, needs=needs, refused=refused,
+    )
+
+
+def test_the_blocker_outlives_another_phases_dirty_file(loop):
+    """The sequence in the issue."""
+    loop.record("ONE", PERSON)
+    loop.record("FOUR", NO_PERSON, dirty=OWNED["FOUR"])
+    before = read_events(loop.repo)
+
+    assert loop.run() == []
+    assert (loop.needs("ONE"), read_events(loop.repo)) == ((True, "admin_approval"), before)
+
+    loop.git("commit", "-qm", "by hand", OWNED["FOUR"])
+    assert loop.run() == []
+    assert loop.needs("ONE") == (True, "admin_approval")
+
+
+@pytest.mark.parametrize("phase", [None, "FOUR"], ids=["run", "run_named"])
+@pytest.mark.parametrize("as_json", [True, False], ids=["json", "text"])
+def test_the_stop_is_reported(loop, capsys, phase, as_json):
+    stopped, dirty = ("FOUR", "ONE") if phase else ("ONE", "FOUR")
+    loop.record(dirty, NO_PERSON, dirty=OWNED[dirty])
+    loop.record(stopped, PERSON)
+    capsys.readouterr()
+
+    code = main(
+        ["run", "--repo", str(loop.repo), "--roadmap", str(loop.roadmap), "--executor", "codex"]
+        + (["--phase", phase] if phase else [])
+        + (["--json"] if as_json else [])
+    )
+
+    out = capsys.readouterr().out
+    assert code == 5
+    if not as_json:
+        assert f"Human required{f' for {phase}' if phase else ''}: admin_approval" in out
+    else:
+        payload = json.loads(out)
+        reported = payload["requested_phase_blocker"] if phase else payload
+        assert (reported["human_required"], reported["blocker_class"]) == (True, "admin_approval")
+    assert loop.needs(stopped) == (True, "admin_approval")
+
+
+def test_one_dirty_phase_does_not_cause_mutual_refusals(loop):
+    loop.record("ONE", NO_PERSON)
+    loop.record("FOUR", NO_PERSON, dirty=OWNED["FOUR"])
+
+    assert (loop.run(), loop.refused()) == ([], ("ONE", "FOUR", [OWNED["FOUR"]]))
+    summary = read_events(loop.repo)[-1]["metadata"]["terminal_summary"]
+    assert (summary["previous_phase_owned_paths"], summary["unowned_dirty_paths"]) == ([], [OWNED["FOUR"]])
+
+    assert loop.run("FOUR") == ["FOUR"]
+    assert loop.run("ONE") == ["ONE"]
+    assert loop.git("status", "--porcelain", "src") == ""
+
+
+def test_two_dirty_phases_finish_once_one_file_is_committed(loop):
+    loop.record("ONE", NO_PERSON, dirty=OWNED["ONE"])
+    loop.record("FOUR", NO_PERSON, dirty=OWNED["FOUR"])
+
+    assert (loop.run("FOUR"), loop.refused()) == ([], ("FOUR", "ONE", [OWNED["ONE"]]))
+    assert (loop.run("ONE"), loop.refused()) == ([], ("ONE", "FOUR", [OWNED["FOUR"]]))
+
+    loop.git("commit", "-qm", "by hand", OWNED["FOUR"])
+    assert loop.run("ONE") == ["ONE"]
+    assert loop.run("FOUR") == ["FOUR"]
+
+
+def test_a_refused_phase_still_protects_its_own_dirty_file(loop):
+    """FOUR's refusal is newer than FOUR's own record and used to hide it."""
+    loop.record("ONE", NO_PERSON, dirty=OWNED["ONE"])
+    loop.record("FOUR", NO_PERSON, dirty=OWNED["FOUR"])
+    loop.run("FOUR")
+    loop.git("commit", "-qm", "by hand", OWNED["ONE"])
+
+    assert (loop.run("ONE"), loop.refused()) == ([], ("ONE", "FOUR", [OWNED["FOUR"]]))
+
+
+@pytest.mark.parametrize("newer", ["none", "blank_record", "old_records", "notes"])
+def test_the_gate_still_refuses_after_a_refusal(loop, newer):
+    """TWO must not start beside ONE's file, also when ONE's own record is hard to find."""
+    loop.record("ONE", NO_PERSON, dirty=OWNED["ONE"])
+    if newer == "old_records":
+        for _ in range(30):
+            loop.record("TWO", None, status="planned", metadata={})
+    if newer != "notes":
+        loop.run("FOUR")
+    if newer == "blank_record":
+        loop.record("ONE", NO_PERSON)
+    elif newer == "old_records":
+        for _ in range(30):
+            loop.record("TWO", None, status="planned", metadata={})
+    elif newer == "notes":
+        for _ in range(60):
+            loop.record("ONE", None, action="run", metadata={"max_phases_hint": {"status": "emitted"}})
+
+    assert (loop.run("TWO"), loop.refused()) == ([], ("TWO", "ONE", [OWNED["ONE"]]))
+
+
+def test_an_old_ledger_gets_its_blocker_and_owners_back(loop):
+    loop.record("ONE", PERSON)
+    loop.record("FOUR", NO_PERSON, dirty=OWNED["FOUR"])
+    loop.old_refusal("ONE", "FOUR", OWNED["FOUR"])
+    loop.old_refusal("TWO", "ONE", OWNED["FOUR"])
+    loop.old_refusal("FOUR", "ONE", OWNED["FOUR"])
+
+    assert loop.needs("ONE") == (True, "admin_approval")
+    assert (loop.run("TWO"), loop.refused()) == ([], ("TWO", "FOUR", [OWNED["FOUR"]]))
+    assert loop.run("FOUR") == ["FOUR"]
+    assert (loop.run(), loop.needs("ONE")) == ([], (True, "admin_approval"))
+
+    # A person's decision, and any later outcome of the phase, still replaces the blocker.
+    loop.record("ONE", None, status="planned", action="phase_reopen", metadata={})
+    assert loop.needs("ONE") == (False, None)
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"dispatch_lock": {"status": "blocked"}},
+        {"rotation": {"status": "blocked", "reason": "invalid_rotation_options"}},
+        {"lane_scheduler": {"reason": "lane_recovery_required"}},
+    ],
+    ids=lambda value: next(iter(value)),
+)
+def test_other_refusals_before_a_launch_keep_the_blocker(loop, metadata):
+    loop.record("ONE", PERSON)
+    loop.record("ONE", {**NO_PERSON, "blocker_class": "contract_bug"}, metadata=metadata)
+    assert loop.needs("ONE") == (True, "admin_approval")
+
+    # The same refusal is still recorded for a phase that needs no person, and a real outcome counts.
+    loop.record("FOUR", NO_PERSON)
+    loop.record("FOUR", {**NO_PERSON, "blocker_class": "contract_bug"}, metadata=metadata)
+    assert loop.needs("FOUR") == (False, "contract_bug")
+    loop.record("ONE", {**NO_PERSON, "blocker_class": "contract_bug"})
+    assert loop.needs("ONE") == (False, "contract_bug")
+
+
+def test_invalid_rotation_options_keep_the_blocker(loop):
+    loop.record("ONE", PERSON)
+
+    snapshot, _results = runner.run_loop(loop.repo, loop.roadmap, executor="codex", rotate_executors="nobody")
+
+    assert snapshot.blocker_class == "contract_bug"
+    assert loop.run() == []
+    assert loop.needs("ONE") == (True, "admin_approval")
