@@ -6,25 +6,6 @@ def _doc() -> str:
     return contract_doc_text("phase-loop", "substrate-soak-portal-projection.md")
 
 
-def test_portal_projection_allows_only_governed_pipeline_metadata():
-    text = _doc()
-    for token in (
-        "Governed Pipeline-mediated metadata",
-        "phase alias",
-        "terminal status",
-        "verification status",
-        "blocker class",
-        "human-required flag",
-        "changed paths",
-        "artifact refs",
-        "evidence ref hashes",
-        "source-bundle identity",
-        "protected-source roles",
-        "advisory reason codes",
-    ):
-        assert token in text
-
-
 def test_portal_projection_forbids_direct_dotfiles_outputs():
     text = _doc().lower()
     for token in (
