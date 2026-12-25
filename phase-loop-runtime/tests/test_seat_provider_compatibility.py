@@ -919,13 +919,24 @@ def test_discovery_budget_covers_sandbox_startup(tmp_path, monkeypatch, vendor, 
     """A stalled sandbox start ends at the discovery deadline or cancellation, with its type."""
     owner = ["/usr/bin/bwrap", "--unshare-pid", "--"]
     stall = [sys.executable, "-c", "import time; time.sleep(30)"]
-    started = []
+    started, launched = [], []
+    cancel = threading.Event()
+    timer = threading.Timer(0.3, cancel.set)
+
+    # Time stands still until the sandbox starts, so a slow machine cannot end the check before it.
+    def clock():
+        return start + (real_clock() - launched[0] if launched else 0)
 
     def popen(*args, **kwargs):
         started.append(real_popen(*args, **kwargs))
+        launched.append(real_clock())
+        if ended_by == "cancel" and len(started) == 1:
+            timer.start()
         return started[-1]
 
-    real_popen = subprocess.Popen
+    real_popen, real_clock = subprocess.Popen, time.monotonic
+    start = real_clock()
+    monkeypatch.setattr(time, "monotonic", clock)
     monkeypatch.setattr(panel.subprocess, "Popen", popen)
     monkeypatch.setattr(panel, "_seat_owner", lambda *a, **kw: owner)
     monkeypatch.setattr(panel, "_probes_seat", lambda *a: True)
@@ -943,12 +954,7 @@ def test_discovery_budget_covers_sandbox_startup(tmp_path, monkeypatch, vendor, 
         monkeypatch.setattr(panel, "_with_bwrap_lifecycle_fds", lambda *a: stall)
     subject = tmp_path / vendor
     subject.write_bytes(b"fixture")
-    cancel = threading.Event()
-    timer = threading.Timer(0.3, cancel.set)
-    start = time.monotonic()
     options = dict(deadline_at=start + (0.3 if ended_by == "deadline" else 20), cancel=cancel)
-    if ended_by == "cancel":
-        timer.start()
     held = panel._EGRESS_LAUNCH_PREFIX.set(("/fixture-prefix",))
     try:
         with pytest.raises(compatibility.CompatibilityTimedOut if ended_by == "deadline"
