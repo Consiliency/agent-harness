@@ -3,15 +3,16 @@ dependency is not complete. Every launch here is stubbed."""
 from __future__ import annotations
 
 import itertools
+import subprocess
 from unittest.mock import patch
 
 import pytest
 
-from phase_loop_runtime import runner, worker_pool
+from phase_loop_runtime import executor_availability, runner, worker_pool
 from phase_loop_runtime.discovery import select_ready_phase_wave
-from phase_loop_runtime.events import append_event
+from phase_loop_runtime.events import append_event, read_events
 from phase_loop_runtime.launcher import AuthPreflightResult, LaunchResult
-from phase_loop_runtime.models import LoopEvent, utc_now
+from phase_loop_runtime.models import EXECUTORS, LoopEvent, utc_now
 from phase_loop_runtime.plan_ir import iter_waves
 from phase_loop_runtime.provenance import event_provenance
 from phase_loop_test_utils import build_fake_automation_output, commit_fixture_paths, make_repo, write_phase_plan
@@ -28,35 +29,42 @@ def _write_roadmap(repo, dependencies):
     return roadmap
 
 
-def _record(repo, roadmap, phase, status, *, human_required=False):
+def _record(repo, roadmap, phase, kind):
+    """``kind``: complete, blocked, blocked-human, blocked-bare (no blocker field) or reopened."""
+    status = {"complete": "complete", "reopened": "planned"}.get(kind, "blocked")
+    human = kind == "blocked-human"
     blocker = {
-        "human_required": human_required,
-        "blocker_class": "admin_approval" if human_required else "stalled_child_observation",
+        "human_required": human,
+        "blocker_class": "admin_approval" if human else "stalled_child_observation",
         "blocker_summary": f"{phase} stopped",
-        "required_human_inputs": ("approve",) if human_required else (),
+        "required_human_inputs": ("approve",) if human else (),
         "access_attempts": (),
     }
     terminal = {"terminal_status": status, "verification_status": "not_run", "next_action": "none"}
     append_event(repo, LoopEvent(
-        timestamp=utc_now(), repo=str(repo), roadmap=str(roadmap), phase=phase, action="run",
+        timestamp=utc_now(), repo=str(repo), roadmap=str(roadmap), phase=phase,
+        action="phase_reopen" if kind == "reopened" else "run",
         status=status, model="stub", reasoning_effort="medium", source="test",
-        blocker=blocker if status == "blocked" else None, metadata={"terminal_summary": terminal},
+        blocker=blocker if kind in {"blocked", "blocked-human"} else None,
+        metadata={"phase_reopen": {"reason": "approved"}} if kind == "reopened" else {"terminal_summary": terminal},
         **event_provenance(roadmap, phase),
     ))
 
 
-def _run(tmp_path, dependencies, recorded, *, failing=(), full_phase=False):
+def _run(tmp_path, dependencies, recorded, *, failing=(), full_phase=False, shared_file=()):
     """Run the concurrent loop and return ``(launched phases in order, snapshot)``."""
     repo = make_repo(tmp_path)
     roadmap = _write_roadmap(repo, dependencies)
     plans = {
-        phase: write_phase_plan(repo, phase, roadmap, owned_files=(f"src/{phase.lower()}.py",))
+        phase: write_phase_plan(
+            repo, phase, roadmap, owned_files=("src/shared.py" if phase in shared_file else f"src/{phase.lower()}.py",)
+        )
         for phase in dependencies
     }
     commit_fixture_paths(repo, "add plans", roadmap, *plans.values())
-    for phase, status in recorded:
-        _record(repo, roadmap, phase, status.removesuffix("-human"), human_required=status.endswith("-human"))
-    launched = []
+    for phase, kind in recorded:
+        _record(repo, roadmap, phase, kind)
+    launched, probed = [], []
     real_create = runner.create_phase_worktree
 
     def create(*args, **kwargs):
@@ -74,7 +82,12 @@ def _run(tmp_path, dependencies, recorded, *, failing=(), full_phase=False):
             output=build_fake_automation_output(**status, artifact=str(plans[phase]), artifact_state="tracked"),
         )
 
+    def probe(command):
+        probed.append(command)
+        return subprocess.CompletedProcess(command, 1, "", "")
+
     with (
+        patch.object(executor_availability, "_run_probe", side_effect=probe),
         patch.object(runner, "run_auth_preflight", return_value=AuthPreflightResult(ok=True, metadata={})),
         patch.object(runner, "create_phase_worktree", side_effect=create),
         patch.object(runner, "launch_with_spec", side_effect=launch),
@@ -82,9 +95,24 @@ def _run(tmp_path, dependencies, recorded, *, failing=(), full_phase=False):
         patch("phase_loop_runtime.injection._resolve_pack_skill_dirs", return_value={}),
     ):
         snapshot, _results = runner.run_loop(
-            repo, roadmap, phase_scheduler_mode="concurrent", max_phases=1, full_phase=full_phase
+            repo, roadmap, phase_scheduler_mode="concurrent", max_phases=1, full_phase=full_phase,
+            # One fixed executor and no fallback: the runner would otherwise probe the
+            # host's provider tools to choose one.
+            executor="codex", disabled_executors=tuple(item for item in EXECUTORS if item != "codex"),
         )
+    assert probed == []
     return launched, snapshot
+
+
+def _handoff(tmp_path):
+    return (tmp_path / "repo" / ".phase-loop" / "tui-handoff.md").read_text(encoding="utf-8")
+
+
+def _waves(tmp_path):
+    return [
+        event["metadata"]["coordinator"]["wave"] for event in read_events(tmp_path / "repo")
+        if event["action"] == "coordinator.concurrent_wave_started"
+    ]
 
 
 FAN_OUT = {"ONE": (), "TWO": ("ONE",), "THREE": ("ONE",)}
@@ -120,6 +148,9 @@ def test_independent_phase_runs_while_another_branch_needs_a_person(tmp_path):
     launched, snapshot = _run(tmp_path, dependencies, [("FOUR", "complete"), ("ONE", "blocked-human")])
     assert launched == ["FIVE"]
     assert snapshot.phases["ONE"] == "blocked"
+    assert (snapshot.human_required, snapshot.blocker_class) == (True, "admin_approval")
+    assert "requires operator action" in _handoff(tmp_path)
+    assert "non-human repair" not in _handoff(tmp_path)
 
 
 def test_independent_phases_in_a_later_wave_run_past_held_dependents(tmp_path):
@@ -130,6 +161,49 @@ def test_independent_phases_in_a_later_wave_run_past_held_dependents(tmp_path):
     recorded = [("FOUR", "complete"), ("FIVE", "complete"), ("ONE", "blocked-human")]
     launched, _snapshot = _run(tmp_path, dependencies, recorded)
     assert sorted(launched) == ["SEVEN", "SIX"]
+
+
+@pytest.mark.parametrize("recorded", [
+    [("ONE", "blocked-human"), ("FOUR", "complete")],  # FOUR's event cleared the flag
+    [("FOUR", "complete"), ("ONE", "blocked-human")],
+])
+def test_only_ready_phase_runs_instead_of_one_that_needs_a_person(tmp_path, recorded):
+    launched, snapshot = _run(tmp_path, {"ONE": (), "FOUR": (), "FIVE": ("FOUR",)}, recorded)
+    assert launched == ["FIVE"]
+    assert (snapshot.phases["ONE"], snapshot.human_required) == ("blocked", True)
+    assert "non-human repair" not in _handoff(tmp_path)
+
+
+def test_only_ready_phase_runs_before_its_blocked_dependent(tmp_path):
+    recorded = [("ONE", "blocked"), ("TWO", "blocked"), ("ONE", "reopened")]
+    launched, snapshot = _run(tmp_path, FAN_OUT, recorded)
+    assert launched[0] == "ONE"
+    assert set(snapshot.phases.values()) == {"complete"}
+
+
+@pytest.mark.parametrize("failing", [(), ("ONE",)])
+def test_repairable_phase_gets_a_turn_and_does_not_starve_the_only_ready_phase(tmp_path, failing):
+    launched, snapshot = _run(tmp_path, {"ONE": (), "FOUR": ()}, [("ONE", "blocked")], failing=failing)
+    assert launched == ["ONE", "FOUR"]
+    assert snapshot.phases == {"ONE": "blocked" if failing else "complete", "FOUR": "complete"}
+
+
+@pytest.mark.parametrize("kind, expected", [("blocked-human", []), ("blocked", ["ONE"])])
+def test_overlapping_independent_phases_run_one_at_a_time_past_a_blocked_phase(tmp_path, kind, expected):
+    launched, snapshot = _run(
+        tmp_path, {"ONE": (), "FOUR": (), "FIVE": ()}, [("ONE", kind)],
+        failing=("ONE",), shared_file=("FOUR", "FIVE"),
+    )
+    assert launched == [*expected, "FOUR", "FIVE"]
+    assert _waves(tmp_path) == [["FOUR"], ["FIVE"]]
+    assert (snapshot.phases["ONE"], snapshot.human_required) == ("blocked", kind == "blocked-human")
+
+
+def test_an_approval_that_was_cleared_does_not_stop_the_run_again(tmp_path):
+    recorded = [("ONE", "blocked-human"), ("ONE", "reopened"), ("ONE", "blocked-bare")]
+    launched, snapshot = _run(tmp_path, FAN_OUT, recorded)
+    assert launched[0] == "ONE"
+    assert set(snapshot.phases.values()) == {"complete"}
 
 
 @pytest.mark.parametrize("status", [

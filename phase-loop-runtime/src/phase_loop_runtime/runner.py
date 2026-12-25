@@ -297,6 +297,7 @@ from .panel_invoker import available_panel_legs, invoke_board as _PRODUCTION_INV
 from .reconcile import (
     DIAGNOSTIC_EVENT_ACTIONS,
     _event_blocker,
+    _planned_event_clears_blocker,
     pending_run_scratch_for_phase,
     reconcile,
     trusted_work_unit_state_for_phase,
@@ -1885,6 +1886,9 @@ def run_loop(
     phase_cycles_completed = 0
     coordinator_waves = tuple(iter_waves(roadmap)) if parallel_dispatch and phase is None else ()
     coordinator_started_waves: set[int] = set()
+    # Blocked phases the concurrent scheduler already gave a serial turn ahead of
+    # independent work in this run (agent-harness#2737).
+    serial_turn_taken: set[str] = set()
     # Set per-phase by the concurrent scheduler so _prepare_phase_launch targets
     # the phase's isolated worktree; None for the serial/coordinator paths.
     concurrent_exec_repo: Path | None = None
@@ -6294,8 +6298,8 @@ def run_loop(
 
             Returns one of: ``"empty"`` (no ready phases — stop the loop),
             ``"serial"`` (one ready phase, every ready phase waits on a blocked one,
-            or overlapping ownership — caller should fall back to the single-phase
-            serial path this iteration), ``"halt"`` (stop the loop for a person), or
+            or overlapping ownership, and the serial path's own choice may run — caller
+            should fall back to it this iteration), ``"halt"`` (stop the loop), or
             ``"dispatched"`` (a wave was launched; caller should re-evaluate next
             iteration). Phases launch through ``run_phase_worker_pool`` and merge
             back conflict-free thanks to the ownership-disjointness gate; the
@@ -6315,21 +6319,34 @@ def run_loop(
             # agent-harness#2737: the selector walks past a blocked phase, so what it
             # returns may still depend on one. Start only phases whose dependencies are
             # complete, from the first wave that has any.
-            wave = select_ready_phase_wave(
-                _dependency_complete_waves(roadmap, waves, reconciled), reconciled, "concurrent"
-            )
+            startable = _dependency_complete_waves(roadmap, waves, reconciled)
+            wave = select_ready_phase_wave(startable, reconciled, "concurrent")
+            # The serial path takes the first blocked phase and checks neither its
+            # dependencies nor, once another phase has recorded an event, whether it
+            # needs a person. Fall back to it only when that choice may run.
+            choice = _select_ready_phase(repo, roadmap, classifications)
+            choice_blocked = classifications.get(choice) == "blocked"
+            serial_allowed = True
+            if choice_blocked:
+                needs_person = snapshot.human_required or _blocker_for_a_person(repo, roadmap, choice) is not None
+                # Same condition as the break-glass closeout in _prepare_phase_launch.
+                break_glass = (
+                    snapshot.human_required
+                    and snapshot.blocker_class == "closeout_scope_violation"
+                    and bool((allow_unowned_reason or "").strip())
+                    and closeout_mode != "manual"
+                )
+                serial_allowed = any(choice in item for item in startable) and (break_glass or not needs_person)
             if not wave:
-                # Every ready phase waits on a blocked one. The serial path takes the
-                # blocked phase first and stops when the snapshot says it needs a person,
-                # but an event from another phase clears that flag.
-                blocked = _select_ready_phase(repo, roadmap, classifications)
-                if not snapshot.human_required and _latest_blocker_needs_person(repo, roadmap, blocked):
-                    return "halt"
+                # Every ready phase waits on a blocked one.
+                return "serial" if serial_allowed else "halt"
+            # With independent work ready, a blocked phase gets one serial turn first;
+            # if that does not clear it, the independent work runs.
+            serial_first = serial_allowed and choice not in serial_turn_taken
+            if len(wave) == 1 and wave == ready and serial_first:
+                if choice_blocked:
+                    serial_turn_taken.add(choice)
                 return "serial"
-            if len(wave) == 1 and wave == ready:
-                return "serial"
-            # A single phase left over from a filtered wave still launches here: the
-            # serial path would take the blocked phase instead.
             diagnostics = validate_concurrent_phase_ownership(repo, roadmap, wave)
             if diagnostics:
                 # Overlapping owned files: never silently race — serialize this
@@ -6346,7 +6363,11 @@ def run_loop(
                         "diagnostics": [diagnostic.to_json() for diagnostic in diagnostics],
                     },
                 )
-                return "serial"
+                if serial_first:
+                    if choice_blocked:
+                        serial_turn_taken.add(choice)
+                    return "serial"
+                wave = wave[:1]
             base_sha = resolve_base_sha(repo)
             target_branch = current_branch(repo)
             _append_coordinator_event(
@@ -6708,6 +6729,35 @@ def run_loop(
                     continue
             if phase:
                 break
+
+        if phase_scheduler_mode == "concurrent" and phase is None and not coordinator_waves and not dry_run:
+            # Independent phases ran past a blocked one, and their events cleared its
+            # needs-a-person flag. Record its blocker again so the final state, the
+            # handoff and the next run report it.
+            snapshot = reconcile(repo, roadmap)
+            stopped_at = _select_ready_phase(repo, roadmap, snapshot.phases)
+            if (
+                snapshot.phases.get(stopped_at) == "blocked"
+                and not snapshot.human_required
+                and (person_blocker := _blocker_for_a_person(repo, roadmap, stopped_at)) is not None
+            ):
+                append_event(
+                    repo,
+                    LoopEvent(
+                        timestamp=utc_now(),
+                        repo=str(repo),
+                        roadmap=str(roadmap),
+                        phase=stopped_at,
+                        action="coordinator.person_blocker_restated",
+                        status="blocked",
+                        model=selection.model,
+                        reasoning_effort=selection.effort,
+                        source=selection.source,
+                        override_reason=selection.override_reason,
+                        blocker=person_blocker,
+                        **event_provenance(roadmap, stopped_at),
+                    ),
+                )
 
     snapshot = reconcile(repo, roadmap)
     classifications = snapshot.phases
@@ -9006,19 +9056,22 @@ def _dependency_complete_waves(
     return tuple(filtered)
 
 
-def _latest_blocker_needs_person(repo: Path, roadmap: Path, phase: str | None) -> bool:
-    """Whether ``phase``'s own latest recorded blocker needs a person. The snapshot's
-    ``human_required`` describes the last event of any phase, so it can miss this."""
+def _blocker_for_a_person(repo: Path, roadmap: Path, phase: str | None) -> dict[str, object] | None:
+    """``phase``'s own latest recorded blocker, if it needs a person and nothing has
+    cleared it since. The snapshot's ``human_required`` describes the last event of
+    any phase, so it can miss this."""
     for event in reversed(read_events(repo)):
-        if event.get("action") in DIAGNOSTIC_EVENT_ACTIONS or event.get("status") != "blocked":
-            continue
-        if str(event.get("phase", "")).upper() != phase:
+        if event.get("action") in DIAGNOSTIC_EVENT_ACTIONS or str(event.get("phase", "")).upper() != phase:
             continue
         if not roadmap_paths_match(event.get("repo"), event.get("roadmap"), repo, roadmap)[0]:
             continue
-        if blocker := _event_blocker(event):
-            return bool(blocker["human_required"]) or blocker["blocker_class"] in STICKY_BLOCKER_CLASSES
-    return False
+        if event.get("status") == "complete" or _planned_event_clears_blocker(event):
+            return None
+        if event.get("status") == "blocked" and (blocker := _event_blocker(event)):
+            if blocker["human_required"] or blocker["blocker_class"] in STICKY_BLOCKER_CLASSES:
+                return {**blocker, "human_required": True}
+            return None
+    return None
 
 
 def _relocate_under(worktree: Path, repo: Path, path: Path) -> Path:
