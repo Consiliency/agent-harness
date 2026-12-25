@@ -1,6 +1,6 @@
 # Granular Execution Policy
 
-PROFILEDOC freezes the v8 policy posture: high -> medium -> high. Roadmap and phase planning use high or xhigh-capable heavy profiles, lane execution uses medium effort by default, repair remains medium, and reducer, review, verify, skill-maintenance, and runner-owned closeout guidance use high effort. This document is the operator source of truth until v9 moves lane scheduling into runner-owned work units.
+PROFILEDOC freezes the v8 policy posture: high -> medium -> high. Roadmap and phase planning use high or xhigh-capable heavy profiles, lane execution uses medium effort by default, repair remains medium, and reducer, review, verify, skill-maintenance planning, and runner-owned closeout guidance use high effort. Applying an approved skill plan (`maintain-skills --apply-skill-edits`) uses medium effort. This document is the operator source of truth until v9 moves lane scheduling into runner-owned work units.
 
 ## Default profiles
 
@@ -12,6 +12,9 @@ PROFILEDOC freezes the v8 policy posture: high -> medium -> high. Roadmap and ph
 | `repair` | `repair` | medium repair | `auto` |
 | `review` | `lane_review` | high review | `pro` |
 | `maintain-skills` | `phase_verify` | high reducer/verify | `pro` |
+| `maintain-skills --apply-skill-edits` | `phase_verify` | medium implementation | none (Codex only) |
+
+`maintain-skills` always runs on Codex. Planning uses the `skill-maintenance` profile (heavy model, high effort). `--apply-skill-edits` uses `skill-edit` (implementer model, medium effort), because the approved plan has already decided the edits. An explicit `--model-profile`, `--model` or `--effort` wins in both modes. Rerun edits that still need judgment with `--model-profile skill-maintenance`.
 
 Closeout stays runner-owned. Manual closeout remains the default, commit-only is the bounded preservation mode after verification, and automatic push is not promoted by PROFILEDOC.
 

@@ -220,6 +220,8 @@ INVENTORY: dict[tuple[str, str], tuple[str, str]] = {
         NOT_AGENT, "runner default for the GitHub adapter: gh / git"),
     ("convergence/broker/live.py", "build_github_broker_client"): (
         NOT_AGENT, "runner default for the GitHub adapter: gh / git"),
+    ("pr_review_packet.py", "_requested_pr"): (
+        NOT_AGENT, "runner passed to resolve_broker_repo_identity for git remote get-url origin"),
     ("train_runner.py", "_gh_repo_binding"): (NOT_AGENT, "runner handed to git origin resolution"),
     ("train_runner.py", "_live_post_merge_prune"): (
         NOT_AGENT, "bash running the generated post-merge git prune script"),
