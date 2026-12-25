@@ -26,6 +26,7 @@ launch.json, host request, journal or handoff exists. Two layers hold this:
 from __future__ import annotations
 
 import ast
+import functools
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -110,7 +111,11 @@ def _aliases(tree: ast.AST, known: frozenset[str]) -> dict[str, str]:
 
 
 def _direct_nodes(fn: FunctionNode) -> list[ast.AST]:
-    """Nodes in ``fn``'s own body, not in nested function definitions."""
+    """Nodes in ``fn``'s own body, not in nested function definitions. Kept on ``fn``: the
+    fixpoints below visit every function on each pass."""
+    cached = getattr(fn, "_own_nodes", None)
+    if cached is not None:
+        return cached
     nodes: list[ast.AST] = []
     stack: list[ast.AST] = list(fn.body)
     while stack:
@@ -119,6 +124,7 @@ def _direct_nodes(fn: FunctionNode) -> list[ast.AST]:
             continue
         nodes.append(node)
         stack.extend(ast.iter_child_nodes(node))
+    fn._own_nodes = nodes
     return nodes
 
 
@@ -143,6 +149,10 @@ class _Module:
     aliases: dict[str, str] = field(default_factory=dict)
     parents: dict[ast.AST, ast.AST] = field(default_factory=dict)
 
+    @functools.cached_property
+    def functions(self) -> list[FunctionNode]:
+        return [node for node in ast.walk(self.tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
+
     def canon(self, call: ast.Call) -> str | None:
         raw = _raw_name(call)
         return self.aliases.get(raw, raw)
@@ -163,9 +173,8 @@ def _load(sources: dict[str, str]) -> list[_Module]:
 
 def _functions(modules: list[_Module]):
     for module in modules:
-        for node in ast.walk(module.tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                yield module, node
+        for node in module.functions:
+            yield module, node
 
 
 def _effect_closure(modules: list[_Module]) -> frozenset[str]:
@@ -371,7 +380,10 @@ def _analyse_resolution(module, fn, call, effects, problems, returning, resoluti
 
 def guard_problems(sources: dict[str, str]) -> list[str]:
     modules = _load(sources)
-    effects = _effect_closure(modules)
+    return _module_problems(modules, _effect_closure(modules))
+
+
+def _module_problems(modules: list[_Module], effects: frozenset[str]) -> list[str]:
     resolution = set(RESOLUTION_CALLS)
     while True:
         problems: list[str] = []
@@ -392,8 +404,15 @@ def _repo_sources() -> dict[str, str]:
     return {str(path.relative_to(SRC)): path.read_text(encoding="utf-8") for path in sorted(SRC.rglob("*.py"))}
 
 
-def test_every_executor_resolution_reaches_a_governed_check_before_any_side_effect():
-    problems = guard_problems(_repo_sources())
+@pytest.fixture(scope="module")
+def package() -> tuple[list[_Module], frozenset[str]]:
+    """The package's modules and side-effect closure, solved once for this file."""
+    modules = _load(_repo_sources())
+    return modules, _effect_closure(modules)
+
+
+def test_every_executor_resolution_reaches_a_governed_check_before_any_side_effect(package):
+    problems = _module_problems(*package)
     assert not problems, "\n".join(problems)
 
 
@@ -402,11 +421,10 @@ def _function(module: str, name: str) -> FunctionNode:
     return next(n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == name)
 
 
-def test_entry_points_with_a_caller_supplied_executor_check_it_first():
+def test_entry_points_with_a_caller_supplied_executor_check_it_first(package):
     """An executor passed in (direct lanes) or re-selected from history (resume) is
     checked before the first launch or persistence step in that function."""
-    modules = _load(_repo_sources())
-    effects = _effect_closure(modules)
+    modules, effects = package
     runner = next(m for m in modules if m.name == "runner.py")
     for name in ("launch_harness_lane_work_unit", "resume_work_units"):
         fn = next(f for m, f in _functions([runner]) if f.name == name)
@@ -428,20 +446,17 @@ def test_every_boundary_refuses_before_it_does_anything_else():
         assert not earlier, (module, name, [ast.unparse(c) for c in earlier])
 
 
-def test_every_host_request_validates_the_prepared_executor():
+def test_every_host_request_validates_the_prepared_executor(package):
     """Every ``build_host_request`` / ``prepare_host_request`` call passes an
     ``executor_check`` (the compatibility helper forwards its caller's); the delegated one
     pins the broker-approved executor (the delegation exemption holds across preparation)."""
     calls = []
-    for path in sorted(SRC.rglob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for fn in ast.walk(tree):
-            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            for node in _direct_nodes(fn):
-                if isinstance(node, ast.Call) and _raw_name(node) in {"build_host_request", "prepare_host_request",
-                                                                       "preflight_host_executor"}:
-                    calls.append((path.name, fn.name, node))
+    modules, _effects = package
+    for module, fn in _functions(modules):
+        for node in _direct_nodes(fn):
+            if isinstance(node, ast.Call) and _raw_name(node) in {"build_host_request", "prepare_host_request",
+                                                                   "preflight_host_executor"}:
+                calls.append((Path(module.name).name, fn.name, node))
     assert len(calls) >= 4
     for module, caller, call in calls:
         keywords = {k.arg: k.value for k in call.keywords}
@@ -455,19 +470,19 @@ def test_every_host_request_validates_the_prepared_executor():
             assert ast.dump(pin.args[0]) == ast.dump(keywords["executor"]), (module, call.lineno)
 
 
-def test_checked_wrappers_pass_the_candidate_and_the_runs_mode():
+def test_checked_wrappers_pass_the_candidate_and_the_runs_mode(package):
     """Each wrapper hands its own candidate and a non-constant run mode to the resolver."""
     found = 0
-    for path in sorted(SRC.rglob("*.py")):
-        for fn in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if not (isinstance(fn, ast.FunctionDef) and fn.name in {"_governed_executor_refused", "_governed_lane_refusal"}):
-                continue
-            found += 1
-            inner = [n for n in ast.walk(fn) if isinstance(n, ast.Call) and _raw_name(n) == "governed_executor_refusal"]
-            assert len(inner) == 1, (path.name, fn.name)
-            assert isinstance(inner[0].args[0], ast.Name) and inner[0].args[0].id == fn.args.args[0].arg, (path.name, fn.name)
-            mode = next(k.value for k in inner[0].keywords if k.arg == "run_mode")
-            assert isinstance(mode, ast.Name), (path.name, fn.name)
+    modules, _effects = package
+    for module, fn in _functions(modules):
+        if not (isinstance(fn, ast.FunctionDef) and fn.name in {"_governed_executor_refused", "_governed_lane_refusal"}):
+            continue
+        found += 1
+        inner = [n for n in ast.walk(fn) if isinstance(n, ast.Call) and _raw_name(n) == "governed_executor_refusal"]
+        assert len(inner) == 1, (module.name, fn.name)
+        assert isinstance(inner[0].args[0], ast.Name) and inner[0].args[0].id == fn.args.args[0].arg, (module.name, fn.name)
+        mode = next(k.value for k in inner[0].keywords if k.arg == "run_mode")
+        assert isinstance(mode, ast.Name), (module.name, fn.name)
     assert found == 2
 
 
