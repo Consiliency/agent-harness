@@ -24,11 +24,18 @@ from phase_loop_runtime.governed_bundle import committed_range_diff
 from phase_loop_runtime.governed_premerge import FAB_PROMOTION_ENV, fab_delta_shortcut_enabled
 from phase_loop_runtime.panel_invoker import PanelLegResult, PanelResult
 
+from epoch_scan_once import package_epoch_scan_once
 from test_fab_gate_d import GitRepoTestCase, _STRONG_MANIFEST, _durable_from_seat, _seat
 import pytest
 from test_fab_activation_promotion import TRAIN_2NODE_MD, _make_publish_stub, _reverify_pass
 from test_train_merge import _approval_review_fn
 
+
+
+@pytest.fixture(autouse=True)
+def _package_epoch_scan_once():
+    with package_epoch_scan_once():
+        yield
 
 
 class DeltaShortcutOptInTest(unittest.TestCase):

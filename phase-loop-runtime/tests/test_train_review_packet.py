@@ -13,6 +13,8 @@ from phase_loop_runtime import train_review_packet as packet
 from phase_loop_runtime.train_ledger import LedgerRecord, append_record, read_ledger
 from phase_loop_runtime.train_roadmap import TrainNode, TrainRoadmap
 
+from epoch_scan_once import package_epoch_scan_once
+
 
 def git(repo, *args):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -31,6 +33,12 @@ def commit(repo, message):
 def dump(path, obj):
     path.write_text(json.dumps(obj, sort_keys=True))
     return {"path": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+
+
+@pytest.fixture(autouse=True)
+def _package_epoch_scan_once():
+    with package_epoch_scan_once():
+        yield
 
 
 @pytest.fixture
