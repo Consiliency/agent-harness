@@ -6,12 +6,28 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
-## [0.7.63] - 2026-12-12
+## [0.7.63] - 2026-12-25
 
+- Claude roadmap, planning and review now default to Opus 5.6
+  (`claude-opus-5-6`), including the Anthropic review and president seats.
+  Routine implementation and repair use Sonnet 5.6 at medium effort. Existing `fable`
+  policies and explicit model selections remain supported
+  (Consiliency/agent-harness#2723).
+
+- While offline Pi plan publication is pending, the `phase-loop` commands
+  `status`, `state`, `handoff` and `monitor` exit 2 with inspection guidance.
+  JSON callers receive `pi_plan_publication_pending` and no provisional phase
+  status. A refused poll sends no notification (Consiliency/agent-harness#2700
+  and Consiliency/agent-harness#2702). Before dispatch, `run`, `resume` and
+  `dry-run` now return the same refusal for a pending publication
+  (Consiliency/agent-harness#2705).
 - Thin OpenShell Pi OAuth lanes report upstream usage limits as a typed quota
   refusal, with a bounded retry delay when supplied by the provider. Pi handles
   ordinary rate limits unless the provider requests a wait longer than 60
   seconds (Consiliency/agent-harness#2666).
+- The `skills-parity` workflow runs all four test files in one serial pytest
+  session and still fails if any file collects no tests
+  (Consiliency/agent-harness#2707).
 
 - Default OpenAI heavy, planner, reviewer and board seats to `gpt-6.3-astra`.
   Codex implementation continues to use `gpt-6.2-sol`, and explicit
@@ -20,8 +36,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   The validator verdict vector, agy profile, and seat QCI retain their existing
   identities, so current qualification records and receipts remain valid.
 
-- Check active manifest frozen-input seals against live files, preserve
-  explicitly marked historical seals, and align the HOLD seal with its roadmap
+- Plan manifest lifecycle updates accept a frozen-input seal marked
+  `"historical": true` and keep it. A repository test checks this repository's
+  other active seals against live files, and the HOLD seal matches its roadmap
   (Consiliency/agent-harness#2656).
 
 - The per-seat resource caps notice names missing delegated cgroup controllers
@@ -34,7 +51,43 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   each launch. Registered jails retain their boundary passes and can be warmed
   with `phase-loop seat-sandbox qualify` (Consiliency/agent-harness#2622).
 
+- Claude seats no longer require a minimum Claude Code version. The version is
+  diagnostic, and the installed CLI's own help decides. The details
+  `claude_version_unparseable` and `claude_code_version_below_minimum` are gone
+  (Consiliency/agent-harness#2657).
+
+- A skill evaluation trial is refused when the private copy of its Codex
+  executable does not have the pinned digest (Consiliency/agent-harness#2657).
+
+### Added
+
+- Discover local Claude, Codex and Gemini review transport capabilities against
+  the admitted executable with bounded output and a shared probe deadline.
+  An incompatible transport degrades its own seat. A check that runs out of time
+  is reported as `provider_compatibility_timed_out`. The options the runtime
+  writes in a Claude or `codex exec` review command, whether they take a value,
+  the framing, permission and effort values the help lists, and the Codex
+  features the command names must match the CLI's own help and feature list.
+  Other options and other Codex commands go to the CLI unchecked. The check does
+  not cover every value a CLI may reject, or a Gemini review without stream input
+  (Consiliency/agent-harness#2622, EC-JAILCORE-4).
+
+- A Claude or Codex review that uses the CLI from its installed path makes one
+  private copy, and both the check and the review run that copy. A CLI update
+  during startup cannot make the review run a different build from the one checked.
+  Allow about 330 MB of disk for each such seat while it runs. If no private
+  folder can hold and run the copy, the launch is refused and names
+  `PHASE_LOOP_SANDBOX_STAGING_DIR` (Consiliency/agent-harness#2657).
+
 ### Fixed
+
+- Owned Gemini heartbeat, review profile and concrete jail launches qualify a
+  cold agy image automatically. Credential refresh and launch use the admitted
+  image identity, and a failed image qualification can leave other board seats
+  running (Consiliency/agent-harness#2622).
+
+- Hosted CI installs sandbox prerequisites from Ubuntu archives so third-party
+  apt outages no longer interrupt setup (Consiliency/agent-harness#2672).
 
 - Default Gemini worker execution to Neon High (`gemini-4-neon-high`).
   Explicit model selections retain their existing precedence
@@ -59,11 +112,6 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   passes remain available to historical readers and require first use in the new store.
 
 ### Fixed
-
-- Owned Gemini heartbeat, review profile and concrete jail launches qualify a
-  cold agy image automatically. Credential refresh and launch use the admitted
-  image identity, and a failed image qualification can leave other board seats
-  running (Consiliency/agent-harness#2622).
 
 - Gemini executor and canary launches automatically qualify a newly installed agy
   image on first use and refuse an image that fails qualification

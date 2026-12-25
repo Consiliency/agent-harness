@@ -15,6 +15,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Callable, Mapping
 import contextlib
+import functools
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
 from hashlib import sha256
@@ -524,12 +525,18 @@ def _credentialless_client_failure(
     finished, the adapter is quiescent, and the client's exit is the expected consequence of
     the adapter failure (`_client_exit_expected`). Anything else -- including an abnormal or
     unknown client exit -- is the broker's own failure and is never chained, so a nested
-    refusal cannot stand in for it."""
+    refusal cannot stand in for it. The deadline is no second failure when a provider
+    compatibility check failed: a check ends by the leg's own deadline, which comes first, so
+    only its cleanup outlasted the broker."""
+    from ..seat_provider_compatibility import CompatibilityUnavailable
+
+    late_check = timed_out and isinstance(adapter_failure, CompatibilityUnavailable)
     message = (f"credentialless broker client failed: "
                f"{error[0] if error else 'deadline' if timed_out else returncode}")
     sole = (adapter_failure is not None and len(error) == 1 and error[0] is adapter_failure
             and client_exit_expected
-            and not (timed_out or cancelled or serving or not adapter_quiescent))
+            and not (timed_out and not late_check or cancelled or serving
+                     or not adapter_quiescent))
     if sole:
         failure = CredentiallessAdapterFailure(message)
         failure.__cause__ = adapter_failure
@@ -626,7 +633,9 @@ def _client_exit_expected(wait: "_ClientWait | None", adapter_failure_ns: int | 
     OWN exit, observed before any cleanup signal, with the truncated-response status, after
     the adapter failed. A signal death or any other status, an exit before the adapter
     failed, or no observation at all is an abnormal or unknown exit, which keeps the
-    broker's failure."""
+    broker's failure. A client still waiting at the deadline has not exited at all."""
+    if wait is not None and wait.timed_out and wait.exit_status is None:
+        return adapter_failure_ns is not None
     return (wait is not None and wait.exit_status == _CLIENT_TRUNCATED_EXIT
             and wait.exit_ns is not None and adapter_failure_ns is not None
             and wait.exit_ns >= adapter_failure_ns)
@@ -754,6 +763,26 @@ def _make_broker_root(base: str) -> Path:
             continue
         return Path(root)
     raise FileExistsError("no unused broker root name")
+
+
+def _teardown_failure_first(run):
+    """A provider teardown failure the broker collected ends its client call as that, whatever
+    else then failed: its cancellation, its evidence or its own cleanup."""
+    @functools.wraps(run)
+    def client(self, *args, **kwargs):
+        self._client_errors: list[BaseException] = []
+        try:
+            return run(self, *args, **kwargs)
+        except Exception as exc:
+            from ..panel_invoker import unproven_teardown
+
+            for failure in (exc, *self._client_errors):
+                fatal = unproven_teardown(failure)
+                if fatal is not None:
+                    raise fatal
+            raise
+
+    return client
 
 
 class ParentUnixBroker:
@@ -1116,6 +1145,7 @@ class ParentUnixBroker:
                 json.dumps({"schema":PARENT_UNIX_BROKER_V1,"status":status,"text":text}, separators=(",", ":"), allow_nan=False).encode(),
             )
 
+    @_teardown_failure_first
     def run_credentialless_client(
         self, adapter: _BrokerInferenceAdapter, *, deadline_s: float | None,
         cancel_event: threading.Event | None = None,
@@ -1180,7 +1210,7 @@ class ParentUnixBroker:
         for runtime in ("/lib", "/lib64"):
             if Path(runtime).exists(): runtime_binds.extend(("--ro-bind", runtime, runtime))
         argv = [str(bwrap),"--info-fd","{info_fd}","--block-fd","{block_fd}","--unshare-all","--die-with-parent","--new-session","--clearenv",*runtime_binds,"--dir","/run","--dir","/run/phase-loop-broker","--ro-bind",str(self.path),"/run/phase-loop-broker/intended-inference.sock","--ro-bind",str(self.staged_dir),"/run/phase-loop-review","--tmpfs","/tmp","--proc","/proc","--dev","/dev","--setenv","PATH","/usr/bin","--setenv","PYTHONNOUSERSITE","1","--setenv","PYTHONDONTWRITEBYTECODE","1",str(python),"-I","-S","-c",code]
-        error: list[BaseException] = []
+        error = self._client_errors
         child: list[tuple[subprocess.Popen[bytes], int]] = []
         self._adapter_failure: tuple[BaseException, int] | None = None
         client_wait: _ClientWait | None = None
@@ -1334,10 +1364,6 @@ class ParentUnixBroker:
         )
         if cancelled:
             error.append(_BrokerCancelledError("broker operation cancelled or closed"))
-        from ..panel_invoker import ProviderProcessGroupQuiescenceError
-        for failure in error:
-            if isinstance(failure, ProviderProcessGroupQuiescenceError):
-                raise failure
         serving = thread is not None and thread.is_alive()
         if timed_out or error or serving or not adapter_quiescent or proc.returncode != 0:
             adapter_failure, adapter_failure_ns = self._adapter_failure or (None, None)

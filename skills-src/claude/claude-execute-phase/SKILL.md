@@ -136,9 +136,11 @@ Resolve `CLAUDE_REGULAR_MODEL` from `phase_loop_runtime.capability_registry` bef
 
 | Tier      | Model              | Use for                                                       |
 |-----------|--------------------|---------------------------------------------------------------|
-| frontier  | claude-opus-5      | retry escalation ceiling, highest-stakes lanes                |
+| frontier  | claude-opus-5-6    | retry escalation ceiling, highest-stakes lanes                |
 | strong    | `CLAUDE_REGULAR_MODEL` | contract-authoring (IF-freeze), schema/migration, algorithmic |
 | fast      | claude-haiku-4-5-20251001 | mechanical wiring, small components against frozen types |
+
+When supervising Opus 5.6, verify critical claims against source or tests. Check proposed work against the agreed scope before treating it as required.
 
 This skill's retry-tier ladder is `fast → strong → frontier`. The default `run_mode` is `autonomous`: no panel and
 no `human_required`. Tier-to-model-class mapping and the governed (`--governed` / `PHASE_LOOP_RUN_MODE=governed`) pre-merge

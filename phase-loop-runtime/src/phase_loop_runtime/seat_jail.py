@@ -1693,6 +1693,8 @@ class SeatJail:
     qualification_key: object | None = field(default=None, repr=False, compare=False)
     #: Content-free Claude Code package version resolved from package.json (agent-harness#2170).
     claude_code_version: str = field(default="", compare=False)
+    #: What to run once the seat has ended (removing the copy its provider ran from).
+    at_end: list = field(default_factory=list, repr=False, compare=False)
 
     def redacted_owner(self) -> list[str]:
         """The owner argv with every descriptor number replaced by a placeholder, for

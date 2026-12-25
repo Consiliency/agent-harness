@@ -24,6 +24,10 @@ import pytest
 from phase_loop_runtime import panel_invoker as pi
 from phase_loop_runtime import sandbox_egress, sandbox_policy, seat_jail
 from phase_loop_runtime.executable_dependency import ExecutableDependencyError
+from phase_loop_runtime.seat_provider_compatibility import (
+    CompatibilityTimedOut,
+    CompatibilityUnavailable,
+)
 
 KEY = "gemini:gemini-4-argon:medium:alternative-approach"
 UNKNOWN = "unknown failure; CLI output not retained"
@@ -217,6 +221,27 @@ def test_a_simultaneous_broker_failure_is_never_chained(independent):
     assert _board_detail(pi._exception_failure(failure)) == UNKNOWN
 
 
+@pytest.mark.parametrize("changes", [
+    {}, {"cancelled": True}, {"serving": True}, {"adapter_quiescent": False},
+    {"client_exit_expected": False},
+], ids=["deadline-only", "cancellation", "serve-thread-alive", "adapter-not-quiescent",
+        "client-exit-abnormal"])
+@pytest.mark.parametrize("ended", [
+    CompatibilityTimedOut(15), CompatibilityUnavailable("capability"),
+    CompatibilityUnavailable("subject_changed")], ids=lambda exc: exc.reason)
+def test_a_failed_check_is_the_deadlines_cause_when_only_its_cleanup_is_late(ended, changes):
+    """The check's limit is the leg's own, earlier than the broker's: cleaning up after it can
+    outlast the broker, but starts no second failure. Any other one still counts."""
+    failure = _client_failure([ended], ended, timed_out=True, **changes)
+    if changes:
+        assert type(failure) is ValueError and failure.__cause__ is None
+    else:
+        assert type(failure) is ADAPTER_FAILURE and failure.__cause__ is ended
+    if not changes:
+        detail = _board_detail(pi._exception_failure(failure))
+        assert detail.startswith(f"provider_compatibility_{ended.reason}")
+
+
 @pytest.mark.parametrize("cleanup", [
     OSError(32, "broken pipe"),                    # closing a client pipe
     subprocess.TimeoutExpired(["client"], 2),      # the final client read
@@ -311,14 +336,18 @@ class _FakeClient:
         self.returncode = step["exit"]
         return b"", b"client trace"
 
+    def poll(self):
+        return self.returncode
 
-def _broker_wait(steps, *, deadline_s=10.0, failed_first=False, adapter_fails_later=False):
+
+def _broker_wait(steps, *, deadline_s=10.0, failed_first=False, adapter_fails_later=False,
+                 refusal=None):
     """The broker's own wait and classification -- `_await_client`, `_client_exit_expected`
     and `_credentialless_client_failure`, composed as `run_credentialless_client` composes
     them -- over a fake client and clock. A step marked ``serves`` is where the serve thread
     records the adapter's refusal (the shared error list and the adapter outcome)."""
     clock, error, recorded = _Clock(), [], {}
-    refusal = ExecutableDependencyError(*GATE)
+    refusal = refusal or ExecutableDependencyError(*GATE)
 
     def serve():
         error.append(refusal)
@@ -384,6 +413,17 @@ def test_broker_a_read_completing_just_past_the_deadline_is_a_timeout():
     assert type(failure) is ValueError and failure.__cause__ is None
 
 
+@pytest.mark.parametrize("exit_status", [None, 0, -9])
+def test_broker_a_late_check_is_the_cause_only_while_its_client_waits(exit_status):
+    """The client is still waiting when the broker's deadline passes, and the check, whose
+    own limit came first, finishes its cleanup only then."""
+    step = {"advance": 13.0, **({} if exit_status is None else {"exit": exit_status})}
+    wait, failure, _client = _broker_wait(
+        [step], adapter_fails_later=True, refusal=CompatibilityTimedOut(15))
+    assert wait.timed_out is True and wait.exit_status == exit_status
+    assert type(failure) is (ADAPTER_FAILURE if exit_status is None else ValueError)
+
+
 def test_broker_a_client_exit_before_the_adapter_failed_keeps_the_broker_failure():
     wait, failure, _client = _broker_wait([{"exit": 1}], adapter_fails_later=True)
     assert wait.exit_status == 1
@@ -436,6 +476,11 @@ UNKNOWN_CODE = "fixtureopaquevalue123456789"  # matches the old shape check; not
     (_wrapped(ExecutableDependencyError(UNKNOWN_CODE, "detail")), "ExecutableDependencyError"),
     (_wrapped(KeyError("x")), "KeyError"),
     (type("Foreign", (Exception,), {})("x"), "unclassified"),
+    (_wrapped(CompatibilityUnavailable("capability")), "provider_compatibility_capability "
+     "(report the missing capability in the current provider channel build)"),
+    (CompatibilityTimedOut(15),
+     "provider_compatibility_timed_out (retry the provider compatibility check)"),
+    (CompatibilityUnavailable(UNKNOWN_CODE), "unclassified"),
 ])
 def test_the_refusal_is_closed_and_never_the_message(exc, expected):
     refusal = pi._exec_refusal(exc, pi._exception_failure(exc))
@@ -642,6 +687,39 @@ def _jailed_gemini_spawn(monkeypatch, tmp_path, *, prepare, execute=None, chaine
     records = list(state.rglob("leg-*.json"))
     assert len(records) == 1
     return spawned, json.loads(records[0].read_text())
+
+
+@pytest.mark.parametrize("disposition", ["deadline_exceeded", "operation_cancelled", None])
+@pytest.mark.parametrize("ended", ["timed_out", "capability", "other"])
+@pytest.mark.parametrize("jailed", [True, False])
+def test_a_check_whose_cleanup_outlasts_the_broker_is_still_reported(
+        monkeypatch, tmp_path, jailed, ended, disposition):
+    """The Gemini adapter returns its refusal, so the late broker knows only its own deadline.
+    Any other failure, and a broker that ended for another reason, keeps the broker's."""
+    def late(self, adapter, *, deadline_s, cancel_event=None):
+        assert adapter.invoke() == ("DEGRADED", "")
+        if disposition is not None:
+            self.evidence["broker_failure_disposition"] = disposition
+        raise ValueError("credentialless broker client failed: deadline")
+
+    def run(*args, **kwargs):
+        raise {"timed_out": CompatibilityTimedOut(15),
+               "capability": CompatibilityUnavailable("capability"), "other": OSError("gone")}[ended]
+
+    monkeypatch.setattr(_Broker, "run_credentialless_client", late)
+    monkeypatch.setattr(pi, "_exec_leg", run)
+
+    spawned, record = _jailed_gemini_spawn(monkeypatch, tmp_path, prepare=run, jailed=jailed)
+    assert spawned[0] == "DEGRADED"
+    # The private record keeps the reason too, whatever the broker reported.
+    kept = {"other": "OSError"}.get(ended) or str(pi._typed_refusal_code(
+        CompatibilityTimedOut(15) if ended == "timed_out" else CompatibilityUnavailable(ended)))
+    assert record["refusal"] == kept
+    if ended != "other" and disposition == "deadline_exceeded":
+        reason = "timed_out" if ended == "timed_out" else "capability"
+        assert _spawn_detail(spawned).startswith(f"provider_compatibility_{reason}")
+    else:
+        assert _spawn_detail(spawned) == UNKNOWN
 
 
 def _raising(exc, stage="prepare"):
@@ -905,11 +983,24 @@ def test_a_cancellation_still_propagates_and_reaches_the_board_typed(monkeypatch
     assert record["stage"] == "credential"
 
 
-def test_a_provider_group_quiescence_failure_is_never_a_degraded_leg(monkeypatch, tmp_path):
-    with pytest.raises(pi.ProviderProcessGroupQuiescenceError):
-        _jailed_gemini_spawn(
-            monkeypatch, tmp_path,
-            prepare=_raising(pi.ProviderProcessGroupQuiescenceError("group still alive")))
+@pytest.mark.parametrize("stage", ["prepare", "execute"])
+@pytest.mark.parametrize("masked", [False, True])
+@pytest.mark.parametrize("fatal", [pi.ProviderProcessGroupQuiescenceError,
+                                   pi.gemini_heartbeat.GeminiQuiescenceError])
+def test_a_provider_group_quiescence_failure_is_never_a_degraded_leg(
+        monkeypatch, tmp_path, fatal, masked, stage):
+    def fail(*args, **kwargs):
+        try:
+            raise fatal("group still alive")
+        finally:
+            if masked:
+                raise OSError("image cleanup")
+
+    if masked:  # The leg's own cleanup fails as well.
+        monkeypatch.setattr(pi, "_release_seat_route", lambda *a: (_ for _ in ()).throw(OSError("unlock")))
+    with pytest.raises(pi.ProviderProcessGroupQuiescenceError, match="group still alive"):
+        _jailed_gemini_spawn(monkeypatch, tmp_path, prepare=fail if stage == "prepare" else _seat,
+                             execute=fail if stage == "execute" else None)
 
 
 # ------------------------- the zero-launch reproduction, converted (triage §7 R0)
