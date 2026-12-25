@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -436,3 +437,97 @@ def test_validate_roadmap_preserves_cwd_relative_paths_handles_symlink_loops_and
     assert "not inside a git work tree" in captured.err
     assert "loose-valid.md" in captured.err
     assert str(tmp_path) not in captured.err
+
+
+_V1 = "specs/phase-plans-v1.md"
+_V2 = "specs/phase-plans-v2.md"
+_LINE3 = {
+    "active": "> **Status (2026-10-08): ACTIVE — created this date, nothing executed yet.**",
+    "delivered": "> # DELIVERED — CLOSED (assessed 2026-10-08)",
+}
+
+
+def _status_repo(base: Path, banners: dict[str, str], registry: dict[str, str] | None = None) -> Path:
+    """A repo whose roadmaps are all Git-tracked, with v1 selected in any registry."""
+    repo = _init_repo(base)
+    (repo / "specs").mkdir()
+    for rel, status in banners.items():
+        text = f"# R\n\n{_LINE3[status]}\n\n## Phase A\n"
+        assert roadmap_lint.parse_roadmap_banner_status(text, rel) == status
+        (repo / rel).write_text(text, encoding="utf-8")
+    subprocess.run(["git", "add", "--", "specs"], cwd=repo, check=True, capture_output=True)
+    if registry is not None:
+        (repo / roadmap_lint.ROADMAP_STATUS_REGISTRY_REL).write_text(
+            json.dumps(
+                {
+                    "schema": roadmap_lint.ROADMAP_STATUS_SCHEMA,
+                    "selected_roadmap": _V1,
+                    "roadmaps": [{"path": rel, "status": status} for rel, status in registry.items()],
+                }
+            ),
+            encoding="utf-8",
+        )
+    return repo
+
+
+def _fix_line(exc: BaseException, tmp_path: Path) -> str:
+    message = str(exc)
+    assert str(tmp_path) not in message
+    assert "/proc/self/fd" not in message and "/dev/fd" not in message
+    _, separator, fix = message.partition(" Fix: ")
+    assert separator, message
+    return fix
+
+
+def test_no_sole_active_candidate_has_fix_line(tmp_path: Path) -> None:
+    for name, banners in (
+        ("none", {}),
+        ("no-active", {_V1: "delivered", _V2: "delivered"}),
+        ("two-active", {_V1: "active", _V2: "active"}),
+    ):
+        repo = _status_repo(tmp_path / name, banners)
+        with pytest.raises(roadmap_lint.NonActiveSelectionError) as exc:
+            roadmap_lint.declared_active_roadmap(repo)
+        fix = _fix_line(exc.value, tmp_path)
+        assert "specs/phase-plans-v*.md" in fix
+        assert "--roadmap" in fix
+
+
+def test_two_registered_active_roadmaps_have_fix_line(tmp_path: Path) -> None:
+    repo = _status_repo(tmp_path, {_V1: "active", _V2: "active"}, {_V1: "active", _V2: "active"})
+    with pytest.raises(roadmap_lint.StatusCoherenceError, match="exactly the selected roadmap active") as exc:
+        roadmap_lint.validate_roadmap_status_coherence(repo)
+    fix = _fix_line(exc.value, tmp_path)
+    assert roadmap_lint.ROADMAP_STATUS_REGISTRY_REL in fix
+    assert _V1 in fix
+
+
+def test_registry_path_coverage_drift_has_fix_line(tmp_path: Path) -> None:
+    repo = _status_repo(tmp_path, {_V1: "active", _V2: "delivered"}, {_V1: "active"})
+    with pytest.raises(roadmap_lint.StatusCoherenceError, match="path coverage drift") as exc:
+        roadmap_lint.validate_roadmap_status_coherence(repo)
+    assert _V2 in str(exc.value)
+    assert roadmap_lint.ROADMAP_STATUS_REGISTRY_REL in _fix_line(exc.value, tmp_path)
+
+
+def test_registry_and_banner_disagreement_has_fix_line(tmp_path: Path) -> None:
+    repo = _status_repo(
+        tmp_path, {_V1: "active", _V2: "delivered"}, {_V1: "active", _V2: "superseded"}
+    )
+    with pytest.raises(roadmap_lint.StatusCoherenceError, match="disagrees with") as exc:
+        roadmap_lint.validate_roadmap_status_coherence(repo)
+    fix = _fix_line(exc.value, tmp_path)
+    assert _V2 in fix
+    assert roadmap_lint.ROADMAP_STATUS_REGISTRY_REL in fix
+
+
+def test_snapshot_os_error_hides_raw_text_and_has_fix_line(tmp_path: Path) -> None:
+    # The root vanishing mid-read raises an OSError whose text holds the absolute path.
+    repo = _status_repo(tmp_path, {_V1: "active"}, {_V1: "active"})
+    with pytest.raises(roadmap_lint.MalformedRegistryError, match="snapshot failed") as exc:
+        with roadmap_lint._pinned_roadmap_sources(repo):
+            repo.rename(tmp_path / "moved")
+    assert isinstance(exc.value.__cause__, OSError)
+    assert str(repo) in str(exc.value.__cause__)
+    assert "Errno" not in str(exc.value)
+    assert roadmap_lint.ROADMAP_STATUS_REGISTRY_REL in _fix_line(exc.value, tmp_path)
