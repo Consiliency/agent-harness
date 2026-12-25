@@ -67,9 +67,7 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 - Discover local Claude, Codex and Gemini review transport capabilities against
   the admitted executable with bounded output and a shared probe deadline.
   An incompatible transport degrades its own seat. A check that runs out of time
-  is reported as `provider_compatibility_timed_out`. Other failures end in
-  `_transport`, `_capability`, `_malformed`, `_subject_changed` or `_staging`
-  after the same `provider_compatibility` prefix. The options the runtime
+  is reported as `provider_compatibility_timed_out`. The options the runtime
   writes in a Claude or `codex exec` review command, whether they take a value,
   the framing, permission and effort values the help lists, and the Codex
   features the command names must match the CLI's own help and feature list.
@@ -82,11 +80,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   path makes one private copy and runs it. The Claude and Codex checks run that
   copy too. The Gemini check runs the admitted image, and the copy must match it.
   A CLI update during startup cannot make the review run a different build from
-  the one checked. Allow up to about 380 MB for each such seat while it runs. The
-  copy is on disk, or in memory when no disk folder can run programs. If no
-  private folder can hold and run the copy, the seat is refused with
-  `provider_compatibility_staging`, which names `PHASE_LOOP_SANDBOX_STAGING_DIR`
-  (Consiliency/agent-harness#2657).
+  the one checked. A seat that already runs a verified projection of its CLI,
+  such as a jailed Codex seat, needs no copy. Allow up to about 380 MB for each
+  copy while its seat runs. The copy is on disk, or in memory when no disk folder
+  can run programs. If no private folder can hold and run the copy, the seat is
+  refused with `provider_compatibility_staging`, which names
+  `PHASE_LOOP_SANDBOX_STAGING_DIR` (Consiliency/agent-harness#2657).
 
 ### Fixed
 
@@ -95,10 +94,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   image identity, and a failed image qualification can leave other board seats
   running (Consiliency/agent-harness#2622).
 
-- The `test.yml` jobs install sandbox prerequisites from Ubuntu archives, so
-  third-party apt outages no longer interrupt their setup. `publish-pypi.yml`,
-  `seat-caps-gate.yml` and `seat-portable-qualify.yml` still use every configured
-  apt source (Consiliency/agent-harness#2672).
+- The `test.yml` jobs that need sandbox prerequisites install them from Ubuntu
+  archives, so third-party apt outages no longer interrupt their setup.
+  `publish-pypi.yml`, `seat-caps-gate.yml` and `seat-portable-qualify.yml` still
+  use every configured apt source (Consiliency/agent-harness#2672).
 
 - The release build and the clean-room test may run for 300 minutes instead of
   210, because recent full runs came within minutes of the old limit
