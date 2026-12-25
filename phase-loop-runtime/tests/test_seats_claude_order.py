@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 
@@ -635,11 +636,22 @@ def test_the_seat_module_shares_the_auditors_receipt_schema_and_proof_inputs():
     assert sdk.CONTRACT == ct.SDK_CONTRACT
 
 
-def test_the_real_tree_binds_every_input_and_classifies_every_dependency():
+def _real_tree_reader():
     repo = Path(__file__).resolve().parents[2]
     if not all((repo / rel).is_file() for rel in (*ct.SDK_PROOF_FILES, *ct.SDK_PROOF_REGIONS)):
         pytest.skip("the proof inputs are repository-only files")
-    bindings = ct.sdk_proof_bindings(lambda rel: (repo / rel).read_bytes())
+    return repo, (lambda rel: (repo / rel).read_bytes() if (repo / rel).is_file() else None)
+
+
+@pytest.fixture(scope="module")
+def real_tree():
+    """The checkout, a reader over it, and its bindings, computed once for this file."""
+    repo, read = _real_tree_reader()
+    return repo, read, MappingProxyType(ct.sdk_proof_bindings(read))
+
+
+def test_the_real_tree_binds_every_input_and_classifies_every_dependency(real_tree):
+    _repo, _read, bindings = real_tree
     regions = sum(len(names) for names in ct.SDK_PROOF_REGIONS.values())
     assert len(bindings) == len(ct.SDK_PROOF_FILES) + regions
     for rel, unbound in ct.SDK_PROOF_UNBOUND.items():
@@ -650,23 +662,16 @@ _CAPS = f"{ct.RUNTIME_DIR}/seat_resource_caps.py"
 _CAPS_ENTER = f"{ct.RUNTIME_DIR}/seat_resource_caps_enter.py"
 
 
-def _real_tree_reader():
-    repo = Path(__file__).resolve().parents[2]
-    if not all((repo / rel).is_file() for rel in (*ct.SDK_PROOF_FILES, *ct.SDK_PROOF_REGIONS)):
-        pytest.skip("the proof inputs are repository-only files")
-    return repo, (lambda rel: (repo / rel).read_bytes() if (repo / rel).is_file() else None)
-
-
 def _swap(source: str, old: str, new: str) -> str:
     assert source.count(old) == 1, old
     return source.replace(old, new)
 
 
 @pytest.mark.parametrize("change", ["identity_check", "gate_order", "helper_gate"])
-def test_the_launch_witness_and_its_gate_change_the_proof_bindings(change):
+def test_the_launch_witness_and_its_gate_change_the_proof_bindings(change, real_tree):
     """The worker's completion evidence rests on the caps witness, its gate order and the
     helper's gate; changing any of them changes ``sdk_proof_bindings``."""
-    repo, read = _real_tree_reader()
+    repo, read, baseline = real_tree
     caps = (repo / _CAPS).read_text()
     enter = (repo / _CAPS_ENTER).read_text()
     if change == "identity_check":
@@ -680,7 +685,6 @@ def test_the_launch_witness_and_its_gate_change_the_proof_bindings(change):
     else:
         changed = {_CAPS_ENTER: _swap(enter, "        released = os.read(args.gate_fd, 1)\n",
                                       "        released = b\"1\"\n")}
-    baseline = ct.sdk_proof_bindings(read)
     altered = ct.sdk_proof_bindings(
         lambda rel: changed[rel].encode() if rel in changed else read(rel))
     assert altered != baseline
