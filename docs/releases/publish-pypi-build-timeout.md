@@ -77,17 +77,18 @@ against a sample of tag runs, and record the sample here.
 
 The suite has grown again. Full runs, whole job, in minutes:
 
-| Run | Event | Minutes |
-|---|---|---|
-| `48576148951` | tag `v0.7.61` | 140 |
-| `48783949349` | tag `v0.7.62` | 201 |
-| `51646560471` | branch dispatch | 139 |
-| `51691143716` | branch dispatch | 206 |
+| Run | Job | Event | Minutes |
+|---|---|---|---|
+| `48576148951` | `publish-pypi.yml` build | tag `v0.7.61` | 140 |
+| `48783949349` | `publish-pypi.yml` build | tag `v0.7.62` | 201 |
+| `48944469360` | `test.yml` `clean-room` | branch dispatch | 209 (failed in Gate A) |
+| `51646560471` | `test.yml` `clean-room` | branch dispatch | 139 |
+| `51691143716` | `test.yml` `clean-room` | branch dispatch | 206 |
 
 A run that took a few minutes longer would have been cancelled at 210, so the tag
-and dispatch bound is **300**, about 1.45x the slowest of these and under GitHub's
-360-minute job maximum. `test.yml` `clean-room` uses the same number. The runs fall
-into two groups; the cause of the slower one is not known.
+and dispatch bound is **300**, about 1.43x the slowest of these and under GitHub's
+360-minute job maximum. `test.yml` `clean-room` uses the same number. The
+cause of the slower runs is not known.
 
 **A tag cut before this change cannot be rescued by it.** A tag run executes the
 workflow file at the tagged commit, and a `workflow_dispatch` from a branch makes

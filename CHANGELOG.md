@@ -59,6 +59,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 - A skill evaluation trial is refused when the private copy of its Codex
   executable does not have the pinned digest (Consiliency/agent-harness#2657).
 
+- Claude SDK admission requires a fresh boundary proof, because its recorded
+  inputs changed (Consiliency/agent-harness#2657).
+
 ### Added
 
 - Discover local Claude, Codex and Gemini review transport capabilities against
@@ -69,7 +72,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   the framing, permission and effort values the help lists, and the Codex
   features the command names must match the CLI's own help and feature list.
   Other options and other Codex commands go to the CLI unchecked. The check does
-  not cover every value a CLI may reject, or a Gemini review without stream input
+  not cover every value a CLI may reject, a Gemini review without stream input,
+  or, for a jailed Codex seat, the top-level Codex help
   (Consiliency/agent-harness#2622, EC-JAILCORE-4).
 
 - A Claude or Codex review that uses the CLI from its installed path makes one
@@ -86,8 +90,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   image identity, and a failed image qualification can leave other board seats
   running (Consiliency/agent-harness#2622).
 
-- Hosted CI installs sandbox prerequisites from Ubuntu archives so third-party
-  apt outages no longer interrupt setup (Consiliency/agent-harness#2672).
+- The `test.yml` jobs install sandbox prerequisites from Ubuntu archives, so
+  third-party apt outages no longer interrupt their setup. `publish-pypi.yml`,
+  `seat-caps-gate.yml` and `seat-portable-qualify.yml` still use every configured
+  apt source (Consiliency/agent-harness#2672).
+
+- The release build and the clean-room test may run for 300 minutes instead of
+  210, because recent full runs came within minutes of the old limit
+  (Consiliency/agent-harness#2671).
 
 - Default Gemini worker execution to Neon High (`gemini-4-neon-high`).
   Explicit model selections retain their existing precedence

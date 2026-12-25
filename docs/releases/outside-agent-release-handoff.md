@@ -30,7 +30,7 @@ Changes since `v0.7.62`:
 - Consiliency/agent-harness#2723 defaults Claude roadmap, planning, review and president seats to Opus 5.6, with Sonnet 5.6 at medium effort for routine implementation and repair.
 - Consiliency/agent-harness#2659 defaults OpenAI heavy, planner, reviewer and board seats to `gpt-6.3-astra`.
 - Consiliency/agent-harness#2653 defaults Gemini worker execution to Neon High.
-- Consiliency/agent-harness#2644 qualifies a newly installed agy image on the first use by an owned Gemini review seat.
+- Consiliency/agent-harness#2644 qualifies a newly installed agy image on the first use by an owned Gemini heartbeat, review profile or concrete jail launch.
 - Consiliency/agent-harness#2648 shares typed preflight outcomes across owned seat launches.
 - Consiliency/agent-harness#2657 checks the options, listed values and Codex features the runtime writes in a review command against the installed CLI's own help before the review starts. For Codex this covers `codex exec`. A Claude or Codex seat that uses the CLI from its installed path makes one private copy, about 330 MB of disk for each such seat, and both the check and the review run it. Claude seats have no minimum version. Skill evaluation requires that copy to have its pinned digest.
 - Consiliency/agent-harness#2649 names missing delegated cgroup controllers in the resource caps notice.
