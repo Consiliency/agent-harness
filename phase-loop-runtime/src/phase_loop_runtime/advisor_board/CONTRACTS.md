@@ -1018,12 +1018,44 @@ a landing decision. `tests/test_president_wiring.py`.
 - **Findings → prompt.** `president_findings_from_legs` gives every usable seat's
   finding paragraphs stable positional IDs (`F001: [seat] text`) in seat order;
   whitespace-collapsed duplicates fold into one ID with every contributing seat
-  named, so the same text never earns two rulings.
+  named, so the same text never earns two rulings. A paragraph made only of ATX or
+  Setext headings is joined to the block it introduces, and stacked headings are joined
+  together; a heading with nothing after it stays a finding of its own. A block that
+  quotes a vote or a verdict heading is ambiguous, so it is never joined to its
+  neighbours.
+- **Typed findings (optional).** A reply that is ONLY one `FINDINGS:` block and a final
+  bare `AGREE` contributes one finding per array item, each rendered as one line of JSON
+  that keeps `severity`, `title`, `body` and `location`:
+
+  ````text
+  FINDINGS:
+  ```json
+  [{"severity": "non_blocking", "title": "…", "body": "…", "location": "src/a.py:12"}]
+  ```
+  AGREE
+  ````
+
+  Only identical typed values share a finding ID. Case and whitespace inside fields
+  are significant. The fence is optional and `[]` means no findings.
+  The array uses the strict JSON rules
+  and limits of `panel_reply` (no duplicate keys or non-finite numbers, at most 200
+  items). The complete reply is read as prose instead when it holds any other text, any
+  other verdict (a reason after `AGREE` included), a malformed or oversized block, or a
+  `blocking` item. Review briefs do not ask for this format.
 - **Ruling → result.** A valid ruling lands on `PanelResult.president`
   (`PresidentRuling`) with `PanelResult.president_findings`; `president_finding_rulings`,
   `president_forcing_decision`, and `president_blocks_landing` read it. The board
   itself does NOT apply BLOCKING — applying the ruling to a landing is the governed
   caller's job (the runner refuses the landing; nothing waives it).
+- **No eligible seat → block.** When no seat counts toward landing (usable, source
+  grounded and, for Gemini, from a counted admission), there is no review to rule on and
+  no president rung is asked. The board returns every seat result unchanged, including a
+  dissent, a failure detail and a pending native fill request, with
+  `PanelResult.president=None` and `PanelResult.president_block_reason="no_usable_review"`.
+  An earlier `president.ruling.json` or `president.pending.json` is removed from the
+  stream. The CLI reports `usable: false` with `president_block_reason` and exits 1. A
+  native president request persisted before this rule resumes to the same block when its
+  record shows that no seat counted, and is refused when it cannot show that.
 - **No ruling → refusal.** Every ladder outcome that yields no valid ruling
   (`president_unavailable`, `president_invocation_failed`,
   `president_ruling_format_missing`, `degraded_president_validation_deferred`)
@@ -1068,7 +1100,7 @@ a landing decision. `tests/test_president_wiring.py`.
   substantive_rounds, format_reasks, findings, attempts, refusal) BEFORE it judges
   the board -- on a board refusal or a missing ruling the record still lands with
   the ruling fields null, `refusal` naming the `president_ruling_missing:<code>`
-  detail, and every seam attempt -- and refuses the landing on a non-unanimous
+  detail (or `no_usable_review` when no seat was eligible), and every seam attempt -- and refuses the landing on a non-unanimous
   board, a missing ruling, or any BLOCKING disposition. `implementation-panel.json`
   is written only after those checks pass. A run directory carries exactly ONE
   attempt's records: every prior `implementation-panel*.json` (a landing, a
@@ -1101,6 +1133,17 @@ never through — the review operation `public_board_review.v1`. Frozen falsifie
   terminal `FORCING DECISION: <decision>` (`_valid_president_grammar`); a launched rung's
   turn is complete when its last line is a non-empty `FORCING DECISION:`
   (`_completion_ok(text, "president")`), never a review verdict.
+- **Local grammar repair.** Before spending the re-ask, and again on the re-asked reply and
+  on a native fill, the runtime fixes slips that cannot change a ruling: `**`/`__` around a
+  label, an ID, a disposition or the whole line; `–`, `−` or `--` as the separator; exact
+  duplicate lines; and lines out of order, when no prose follows the first grammar line.
+  It never changes a disposition, an ID, a reason or letter case, never adds or drops a
+  finding, and never chooses between two different statements. An otherwise complete
+  ruling fails with `conflicting_ruling_lines` if a formatted line contradicts it or a
+  finding-like line is too ambiguous to confirm the same disposition and reason.
+  A repair is logged and is not a re-ask
+  (`format_reasks` is unchanged). The brokered Claude TUI session still waits for a plain
+  final `FORCING DECISION:` line.
 - **Authorization.** `backing.prepare_president_isolation_authorization(board, brief)`
   mints `PresidentIsolationAuthorization` (same seal as review isolation;
   `child_credentialless=True`, `child_network_egress=False`, `live_tree_exposed=False`,
@@ -1174,7 +1217,18 @@ never through — the review operation `public_board_review.v1`. Frozen falsifie
   refuses any difference. A new deferral removes any `president.ruling.json` an earlier
   run left in the stream (after its pending request is written); every persisted ruling
   removes any pending request (so an older request cannot later resume over it). The
-  resume and the ruling record resolve the rung through the run's `review_seat_aliases`. The fill is accepted only when that binding matches, the
+  resume and the ruling record resolve the rung through the run's `review_seat_aliases`.
+  Inside the digest-covered seat verdicts, every seat also carries `seat_state`:
+  `monitoring` (its policy, terminal reason and stall notice), `admission` (profile,
+  admission class and image digest; only for a heartbeat Gemini seat, whose vote depends on
+  them) and `native_request` (model, effort, lens and reason of a seat still to be filled).
+  Each is `null` when it does not apply. A resume restores all three, so a seat that did not
+  count stays uncounted, a dissent included, and an unfilled seat returns its complete
+  request with the resuming call's artifact and brief paths. A record without `seat_state`
+  resumes unless it holds a usable review on Gemini or an ambiguous custom route whose
+  eligibility its findings cannot establish. A `DISAGREE` or text quoting
+  "not counted (admission" on such a route is refused with
+  `president_fill_digest_mismatch`, and the board must be run again. The fill is accepted only when that binding matches, the
   stored verdicts are this board's seats in order and re-derive the stored findings, the
   pending rung is this board's natively filled (Claude) rung, the persisted digests
   recompute from the stored findings, the fill's rung and BOTH digests equal them, and the
@@ -1200,6 +1254,7 @@ never through — the review operation `public_board_review.v1`. Frozen falsifie
   *, requires_president)` refuses a `plan`/`production_code` landing carrying
   `requires_president=False` (`requires_president_override_refused`); `invoke_board`
   calls it whenever a `landing_tier` is given. The interim ratification note is EXPIRED.
+  The no-eligible-seat block is not a waiver: no ruling exists and nothing lands.
 - **CLI.** `advisor-board --landing-tier <tier>` runs the board under a tier (a president
   tier binds the seam to the driving process's environment);
   `--native-president FILL.json` resumes a deferred rung against the pending request

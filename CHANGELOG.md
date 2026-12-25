@@ -26,6 +26,27 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   full PR inventory separately from the delta. Use `--pr-metadata FILE` offline.
   The packet grants no approval.
 
+### Changed
+
+- A president-tier review board with no seat that counts toward landing is now blocked
+  with `no_usable_review` and no president is asked. Every seat result, dissent and
+  pending native request is kept.
+- Resuming a native president request restores each seat's admission, monitoring and
+  pending native request, so a Gemini review that did not count toward landing cannot
+  become a vote. Run the board again if an older request cannot establish whether a
+  Gemini or custom seat's dissent counted.
+- President findings keep a heading with the text it introduces, and a review that is only
+  a typed `FINDINGS:` block and a bare `AGREE` is read item by item.
+- President rulings with formatting slips that cannot change their meaning are repaired
+  locally instead of using the one re-ask. A formatted line that contradicts the plain
+  ruling lines is refused.
+- An enabled Tier 3 evidence audit that never sends its judgment request, for example
+  because the endpoint is invalid or a placeholder, now records
+  `tier3_status: not_evaluated` and blocks the closeout. A connection failure counts as a
+  sent request: it uses the budget and stays `uncertain`. To close out without Tier 3,
+  omit `--enable-tier-3`, set `tier3_enabled: false`, or list the phase in
+  `phase_aliases_exclude_tier3`.
+
 ## [0.7.63] - 2026-12-25
 
 - Claude roadmap, planning and review now default to Opus 5.6

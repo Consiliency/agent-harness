@@ -2350,6 +2350,9 @@ def _redact_reask_finding_line(line: str) -> str:
     return _cred_redaction.redact_text(combined)
 
 
+_CONFLICTING_RULING_LINES = "conflicting_ruling_lines"
+
+
 @dataclass(frozen=True)
 class PresidentGrammarDiagnostic:
     """Structured grammar validation diagnostic for a president response (agent-harness#1223)."""
@@ -2404,6 +2407,11 @@ class PresidentGrammarDiagnostic:
         if "malformed_finding_line" in self.reasons:
             details.append(
                 "one or more `FINDING` lines did not match `FINDING <id>: BLOCKING|DEFERRED — <reason>`"
+            )
+        if _CONFLICTING_RULING_LINES in self.reasons:
+            details.append(
+                "one or more formatted lines state a ruling that contradicts or is absent from "
+                "the plain `FINDING`/`FORCING DECISION:` lines; state each ruling exactly once"
             )
         if self.missing_count:
             shown = ", ".join(self.missing_ids) if self.missing_ids else "<truncated>"
@@ -2494,7 +2502,7 @@ def _diagnose_president_grammar(
 
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     forcing = [line for line in lines if line.startswith("FORCING DECISION:")]
-    finding_lines = [line for line in lines if line.startswith("FINDING ")]
+    finding_lines = [line for line in lines if re.match(r"^FINDING\s", line)]
 
     reasons: list[str] = []
     if len(forcing) == 0:
@@ -2608,6 +2616,255 @@ def _valid_president_grammar(text: str, findings: Sequence[str]) -> bool:
     return _diagnose_president_grammar(text, findings).valid
 
 
+# --- local president grammar repair -------------------------------------------------------
+#
+# Formatting slips that cannot change a ruling are fixed here instead of spending a re-ask.
+# A repair never changes a disposition, an ID, a reason or letter case, never supplies a
+# missing line, and never picks between two different statements about the same finding.
+
+_PRESIDENT_MARK = r"\*\*|__"
+#: A finding line whose emphasis markers sit only at the edges of the label, the ID, the
+#: disposition or the separator, with any accepted dash in the separator slot.
+_PRESIDENT_MARKED_FINDING_RE = re.compile(
+    rf"^(?P<o1>{_PRESIDENT_MARK})?FINDING(?P<c1>{_PRESIDENT_MARK})?\s+"
+    rf"(?P<o2>{_PRESIDENT_MARK})?(?P<id>[A-Za-z0-9][A-Za-z0-9.\-]*)(?P<c2>{_PRESIDENT_MARK})?:"
+    rf"(?P<c3>{_PRESIDENT_MARK})?\s+"
+    rf"(?P<o3>{_PRESIDENT_MARK})?(?P<disp>BLOCKING|DEFERRED)(?P<c4>{_PRESIDENT_MARK})?\s+"
+    rf"(?:--|[\u2014\u2013\u2212-])(?P<c5>{_PRESIDENT_MARK})?\s+(?P<reason>.+)$"
+)
+_PRESIDENT_MARKED_DECISION_RE = re.compile(
+    rf"^(?P<o1>{_PRESIDENT_MARK})?FORCING DECISION(?P<c1>{_PRESIDENT_MARK})?:"
+    rf"(?P<c2>{_PRESIDENT_MARK})?(?P<reason>.*)$"
+)
+#: Anything that reads as a ruling or a decision once leading markup is ignored. Used only
+#: to notice a statement the strict grammar would skip, never to interpret one.
+_PRESIDENT_LOOSE_LEAD = r"^[\W_]*(?:\d+[.)][\W_]*)?"
+_PRESIDENT_LOOSE_FINDING_RE = re.compile(
+    _PRESIDENT_LOOSE_LEAD
+    + r"(?i:FINDING)[\W_]+(?P<id>[A-Za-z0-9][A-Za-z0-9.\-]*)(?P<sep>[\W_]+)"
+    r"(?P<disp>(?i:BLOCKING|DEFERRED))(?![A-Za-z0-9])"
+)
+_PRESIDENT_LOOSE_DECISION_RE = re.compile(
+    _PRESIDENT_LOOSE_LEAD + r"(?i:FORCING[\W_]+DECISION)[*_`\s]*:(?P<payload>.*)$"
+)
+
+
+@dataclass(frozen=True)
+class _PresidentLine:
+    """One non-blank ruling line. ``kind`` is ``finding``, ``decision``, ``suspect`` or
+    ``prose``; ``canonical`` is the grammar form of a finding or decision."""
+
+    kind: str
+    canonical: str
+    finding_id: str = ""
+    disposition: str = ""
+    reason: str = ""
+    repairs: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class _PresidentGrammarOutcome:
+    """``text`` is the accepted ruling text, or ``None`` when ``diagnostic`` must drive a
+    re-ask or a refusal."""
+
+    text: str | None
+    diagnostic: PresidentGrammarDiagnostic
+    repairs: tuple[str, ...] = ()
+
+
+def _unwrap_president_line(line: str) -> tuple[str, bool]:
+    """Remove one pair of markers around the whole line. A line that also uses the same
+    marker inside is ambiguous and is returned unchanged."""
+    for mark in ("**", "__"):
+        if line.startswith(mark) and line.endswith(mark) and len(line) > 2 * len(mark):
+            inner = line[len(mark):-len(mark)]
+            if mark not in inner and inner == inner.strip():
+                return inner, True
+    return line, False
+
+
+def _balanced_president_marks(match: re.Match[str], order: Sequence[str]) -> bool:
+    """True when the markers in ``match`` open and close in pairs before the reason."""
+    current: str | None = None
+    used: set[str] = set()
+    for name in order:
+        mark = match.group(name)
+        if mark is None:
+            continue
+        used.add(mark)
+        if name.startswith("o"):
+            if current is not None:
+                return False
+            current = mark
+        elif current != mark:
+            return False
+        else:
+            current = None
+    return current is None and all(match.group("reason").count(mark) % 2 == 0 for mark in used)
+
+
+def _read_president_line(raw: str) -> _PresidentLine:
+    line = raw.strip()
+    strict = _PRESIDENT_FINDING_RE.fullmatch(line)
+    if strict is not None and not strict.group(1).startswith(("**", "__")):
+        return _PresidentLine("finding", line, *strict.groups())
+    if line.startswith(_PRESIDENT_FORCING_PREFIX):
+        return _PresidentLine(
+            "decision", line, reason=line[len(_PRESIDENT_FORCING_PREFIX):].strip()
+        )
+    inner, wrapped = _unwrap_president_line(line)
+    finding = _PRESIDENT_MARKED_FINDING_RE.fullmatch(inner)
+    if finding is not None and _balanced_president_marks(
+        finding, ("o1", "c1", "o2", "c2", "c3", "o3", "c4", "c5")
+    ):
+        finding_id, disposition, reason = finding.group("id", "disp", "reason")
+        marked = wrapped or any(finding.group(n) for n in ("o1", "o2", "o3"))
+        canonical = f"FINDING {finding_id}: {disposition} \u2014 {reason}"
+        plain = _PRESIDENT_FINDING_RE.fullmatch(canonical)
+        if plain is not None and plain.groups() == (finding_id, disposition, reason):
+            dash = re.search(rf"(?:BLOCKING|DEFERRED)(?:{_PRESIDENT_MARK})?\s+(--|\S)", inner)
+            repairs = (("emphasis",) if marked else ()) + (
+                ("dash",) if dash is not None and dash.group(1) not in ("\u2014", "-") else ()
+            )
+            return _PresidentLine(
+                "finding", canonical, finding_id, disposition, reason, repairs
+            )
+    decision = _PRESIDENT_MARKED_DECISION_RE.fullmatch(inner)
+    if decision is not None and _balanced_president_marks(decision, ("o1", "c1", "c2")):
+        payload = decision.group("reason").strip()
+        if payload:
+            return _PresidentLine(
+                "decision", f"{_PRESIDENT_FORCING_PREFIX} {payload}", reason=payload,
+                repairs=("emphasis",),
+            )
+    loose = _PRESIDENT_LOOSE_FINDING_RE.match(line)
+    if loose is not None:
+        # Ordinary prose such as "Finding no blocking defects" has no ruling marker.
+        finding_id, separator, disposition = loose.group("id", "sep", "disp")
+        if disposition.isupper() or ":" in separator or any(c.isdigit() for c in finding_id):
+            return _PresidentLine("suspect", line, finding_id)
+    loose_decision = _PRESIDENT_LOOSE_DECISION_RE.match(line)
+    if loose_decision is not None and loose_decision.group("payload").strip(" \t*_`"):
+        return _PresidentLine(
+            "suspect", line, reason=loose_decision.group("payload").strip(" \t*_`")
+        )
+    if line.startswith("FINDING "):
+        return _PresidentLine("suspect", line)
+    return _PresidentLine("prose", line)
+
+
+def _president_rulings_conflict(lines: Sequence[_PresidentLine]) -> bool:
+    """True when a grammar-valid ruling also states something different in a line the strict
+    grammar does not read. ``lines`` must come from a ruling that passed the diagnostic."""
+    plain = [item for item in lines if not item.repairs]
+    rulings: dict[str, set[tuple[str, str]]] = {}
+    for item in plain:
+        if item.kind == "finding":
+            rulings.setdefault(item.finding_id, set()).add(
+                (item.disposition, item.reason.strip())
+            )
+    decisions = {item.reason for item in plain if item.kind == "decision"}
+    for item in lines:
+        if item.kind == "finding" and item.repairs:
+            if (item.disposition, item.reason.strip()) not in rulings.get(item.finding_id, set()):
+                return True
+        elif item.kind == "decision" and item.repairs:
+            if item.reason not in decisions:
+                return True
+        elif item.kind == "suspect" and item.finding_id:
+            # The loose detector cannot establish agreement on the reason.
+            return True
+        elif item.kind == "suspect" and item.reason not in {
+            decision.strip(" \t*_`") for decision in decisions
+        }:
+            return True
+    return False
+
+
+def _repair_president_grammar(
+    text: str, findings: Sequence[str]
+) -> tuple[str, tuple[str, ...]] | None:
+    """Return the repaired ruling text and the repair kinds, or ``None``.
+
+    Emphasis and dash slips are fixed where they stand. Reordering and removing exact
+    duplicates also require that nothing but grammar lines follows the first grammar line,
+    because moving a line past prose can change what the prose refers to.
+    """
+    raw_lines = text.splitlines()
+    # A blank line reads as empty prose and is kept where it stands.
+    lines = [_read_president_line(line) for line in raw_lines]
+    if any(item.kind == "suspect" for item in lines):
+        return None
+    kinds = list(dict.fromkeys(kind for item in lines for kind in item.repairs))
+    if kinds:
+        in_place = "\n".join(
+            raw if item.kind == "prose" else item.canonical
+            for raw, item in zip(raw_lines, lines, strict=True)
+        )
+        if _diagnose_president_grammar(in_place, findings).valid:
+            return in_place, tuple(kinds)
+    first = next((i for i, item in enumerate(lines) if item.kind != "prose"), None)
+    if first is None:
+        return None
+    stated = [item for item in lines[first:] if item.canonical]
+    if any(item.kind == "prose" for item in stated):
+        return None
+    expected = [finding.split(":", 1)[0].strip() for finding in findings]
+    if len(set(expected)) != len(expected):
+        return None
+    rulings: dict[str, _PresidentLine] = {}
+    decision: _PresidentLine | None = None
+    for item in stated:
+        prior = decision if item.kind == "decision" else rulings.get(item.finding_id)
+        if prior is not None:
+            if (prior.disposition, prior.reason.strip()) != (
+                item.disposition, item.reason.strip()
+            ):
+                return None
+            if "duplicate" not in kinds:
+                kinds.append("duplicate")
+        elif item.kind == "decision":
+            decision = item
+        else:
+            rulings[item.finding_id] = item
+    if decision is None or set(rulings) != set(expected):
+        return None
+    ordered = [rulings[finding_id] for finding_id in expected] + [decision]
+    if ordered != [*rulings.values(), decision] or stated[-1].kind != "decision":
+        kinds.append("order")
+    repaired = "\n".join([*raw_lines[:first], *(item.canonical for item in ordered)])
+    if not _diagnose_president_grammar(repaired, findings).valid:
+        return None
+    return repaired, tuple(kinds)
+
+
+def _accept_president_grammar(text: object, findings: Sequence[str]) -> _PresidentGrammarOutcome:
+    """Validate a ruling, repairing formatting slips that cannot change its meaning.
+
+    A failure keeps the diagnostic of the ORIGINAL text. A ruling that passes the strict
+    diagnostic is still refused when a formatted line in it contradicts the plain lines.
+    """
+    diagnostic = _diagnose_president_grammar(text, findings)
+    if not isinstance(text, str):
+        return _PresidentGrammarOutcome(None, diagnostic)
+    if diagnostic.valid:
+        lines = [_read_president_line(line) for line in text.splitlines() if line.strip()]
+        if _president_rulings_conflict(lines):
+            return _PresidentGrammarOutcome(
+                None, replace(diagnostic, valid=False, reasons=(_CONFLICTING_RULING_LINES,))
+            )
+        return _PresidentGrammarOutcome(text, diagnostic)
+    repaired = _repair_president_grammar(text, findings)
+    if repaired is None:
+        return _PresidentGrammarOutcome(None, diagnostic)
+    logging.getLogger(__name__).info(
+        "president ruling format repaired locally: %s", ", ".join(repaired[1])
+    )
+    return _PresidentGrammarOutcome(
+        repaired[0], _diagnose_president_grammar(repaired[0], findings), repaired[1]
+    )
+
+
 def invoke_president(
     *,
     findings: Sequence[str],
@@ -2632,8 +2889,11 @@ def invoke_president(
             )
         text = response.get("text", "")
         format_reasks = 0
-        initial_diag = _diagnose_president_grammar(text, findings)
-        if not initial_diag.valid:
+        initial = _accept_president_grammar(text, findings)
+        initial_diag = initial.diagnostic
+        if initial.text is not None:
+            text = initial.text
+        else:
             format_reasks = 1
             response = invoke(
                 model,
@@ -2651,14 +2911,14 @@ def invoke_president(
                     f"president {model} format reask failed",
                     diagnostic=initial_diag,
                 )
-            text = response.get("text", "")
-            reask_diag = _diagnose_president_grammar(text, findings)
-            if not reask_diag.valid:
+            reasked = _accept_president_grammar(response.get("text", ""), findings)
+            if reasked.text is None:
                 raise PresidentPolicyError(
                     "president_ruling_format_missing",
                     "president omitted mandatory terminal grammar after one same-session re-ask",
-                    diagnostic=reask_diag,
+                    diagnostic=reasked.diagnostic,
                 )
+            text = reasked.text
             status = response.get("status")
         if status == "degraded" and re.search(
             r"FINDING\s+\S+:\s+DEFERRED\b.*validation", text, re.IGNORECASE
@@ -2816,13 +3076,123 @@ def _persist_president_ruling(
     (Path(stream_dir) / PRESIDENT_PENDING_FILENAME).unlink(missing_ok=True)
 
 
+#: What a pending record keeps of a seat besides its verdict. Metadata only: enough to decide
+#: again whether the seat counts, repeat its notices and ask again for a seat still to be
+#: filled. The rest of a seat's run evidence stays with its run.
+_PENDING_SEAT_STATE = "seat_state"
+_PENDING_MONITORING_FIELDS = (
+    "schema", "invocation", "seat_position", "requested_policy", "effective_policy",
+    "model_deadline_s", "terminal_reason", "stall_notice_s", "progress_notice_count",
+)
+_PENDING_ADMISSION_FIELDS = (
+    "provider_isolation_profile", "provider_admission_class", "provider_image_sha256",
+)
+_PENDING_NATIVE_REQUEST_FIELDS = ("model", "effort", "lens", "reason")
+
+
+def _pending_seat_state(leg: PanelLegResult) -> dict[str, object]:
+    """The seat's monitoring, its admission when that decides whether it counts, and its
+    open native request. Every key is always present, so an absent fact is a recorded one."""
+    from .agy_qualification import _gemini_heartbeat_leg
+
+    monitoring = leg.review_monitoring
+    evidence = leg.harden_isolation_evidence or {}
+    request = leg.needs_native_agent
+    return {
+        "monitoring": None if monitoring is None else {
+            key: monitoring[key] for key in _PENDING_MONITORING_FIELDS if key in monitoring
+        },
+        "admission": {
+            key: evidence[key] for key in _PENDING_ADMISSION_FIELDS
+            if isinstance(evidence.get(key), str)
+        } if _gemini_heartbeat_leg(leg) else None,
+        "native_request": None if request is None else {
+            key: getattr(request, key) for key in _PENDING_NATIVE_REQUEST_FIELDS
+        },
+    }
+
+
+def _restore_pending_seat_state(
+    leg: PanelLegResult,
+    seat: Seat,
+    state: object,
+    native_request: Callable[[Seat, str], NativeAgentLegRequest] | None,
+) -> None:
+    """Put a recorded seat state back on its rebuilt leg. ``ValueError`` when it is malformed
+    or its native request can no longer be asked for exactly as recorded."""
+    from .agy_qualification import _gemini_heartbeat_leg
+
+    if not isinstance(state, dict) or set(state) != {"monitoring", "admission", "native_request"}:
+        raise ValueError("malformed seat state in the pending seat verdicts")
+    monitoring, admission, wanted = (
+        state["monitoring"], state["admission"], state["native_request"]
+    )
+    if monitoring is not None:
+        if (
+            not isinstance(monitoring, dict)
+            or not set(monitoring) <= set(_PENDING_MONITORING_FIELDS)
+            or not all(value is None or isinstance(value, (str, int, float))
+                       for value in monitoring.values())
+            or monitoring.get("effective_policy", "") not in (None, "bounded", "heartbeat_only")
+        ):
+            raise ValueError("malformed seat monitoring in the pending seat verdicts")
+        object.__setattr__(leg, "_review_monitoring", dict(monitoring))
+    if admission is not None:
+        if (
+            not isinstance(admission, dict)
+            or not set(admission) <= set(_PENDING_ADMISSION_FIELDS)
+            or not all(isinstance(value, str) for value in admission.values())
+        ):
+            raise ValueError("malformed seat admission in the pending seat verdicts")
+        attach_harden_isolation_evidence(leg, admission)
+    # Admission is recorded for exactly the seats it decides.
+    if _gemini_heartbeat_leg(leg) is not (admission is not None):
+        raise ValueError("a pending seat's admission does not match its monitoring")
+    if wanted is None:
+        return
+    if (
+        not isinstance(wanted, dict) or set(wanted) != set(_PENDING_NATIVE_REQUEST_FIELDS)
+        or leg.status != "UNAVAILABLE" or leg.text.strip() or native_request is None
+    ):
+        raise ValueError("malformed native seat request in the pending seat verdicts")
+    request = native_request(seat, str(wanted["reason"]))
+    if any(getattr(request, key) != wanted[key] for key in _PENDING_NATIVE_REQUEST_FIELDS):
+        raise ValueError("a pending native seat request does not match this board's seat")
+    attach_native_agent_request(leg, request)
+
+
+def _legacy_seat_may_be_uncounted(seat: Seat, leg: PanelLegResult) -> bool:
+    """True when a record without seat state cannot show that this seat's review counted.
+
+    Only a heartbeat Gemini seat can be usable and uncounted. Its findings settle it for any
+    other verdict, because an uncounted seat contributes "not counted" instead of its text.
+    A ``DISAGREE`` keeps its text either way, and a review may itself quote that phrase.
+    """
+    from .advisor_board.registries import DEFAULT_HARNESS_REGISTRY
+    from .agy_qualification import counts_toward_landing
+
+    # An old record has no provider profile. Only a matching, known non-agy
+    # route can rule out a differently named heartbeat leg by identity alone.
+    harness = str(seat.harness or "").lower()
+    if leg.leg.lower() == harness and seat.vendor_family != "gemini" and any(
+        spec.name == harness and spec.cli != "agy"
+        for spec in DEFAULT_HARNESS_REGISTRY.list_harnesses()
+    ):
+        return False
+    if not _seat_preflight.counts_as_grounded_vote(leg, counts_toward_landing):
+        return False
+    text = _PRESIDENT_WS_RE.sub(" ", leg.text).casefold()
+    return terminal_verdict(leg.text) == "DISAGREE" or "not counted (admission" in text
+
+
 def _president_legs_record(legs: Sequence[PanelLegResult]) -> list[dict[str, object]]:
     # agent-harness#1204: a leg's pointer-brief marks ride inside the digest-covered record,
-    # so a resume restores them (an unmarked leg's record is byte-identical to before).
+    # and so does its seat state, so a resume restores both and an edit to either is refused.
     return [
         {"leg": leg.leg, "status": leg.status, "text": leg.text,
          "detail": leg.detail, "seat_key": leg.seat_key,
-         **_seat_preflight.leg_record_marks(leg)}
+         **_seat_preflight.leg_record_marks(leg),
+         _PENDING_SEAT_STATE: _pending_seat_state(leg)}
         for leg in legs
     ]
 
@@ -2901,6 +3271,40 @@ def _president_brief_digest(mode: str, brief_ref: str | None) -> str:
         return f"unresolvable:{type(exc).__name__}:{uuid.uuid4().hex}"
 
 
+#: Why a president-tier board has no ruling when the ladder never ran.
+NO_USABLE_REVIEW = "no_usable_review"
+
+
+def _no_eligible_review(legs: Sequence[PanelLegResult]) -> bool:
+    """True when no leg counts toward landing: the governed gate's own predicate."""
+    from .agy_qualification import counts_toward_landing
+
+    return not any(
+        _seat_preflight.counts_as_grounded_vote(leg, counts_toward_landing) for leg in legs
+    )
+
+
+def _no_usable_review_result(
+    legs: Sequence[PanelLegResult],
+    findings: Sequence[str],
+    stream_dir: Path | str | None,
+) -> "PanelResult":
+    """Block a president-tier board that has no eligible seat, without asking a president.
+
+    Every seat result is returned as it was, so a dissent, a failure detail and a pending
+    native request all survive. An earlier run's ruling or pending request is removed from
+    the stream, because neither may stand beside this block.
+    """
+    if stream_dir is not None:
+        from .president_operation import PRESIDENT_RULING_FILENAME
+
+        for name in (PRESIDENT_RULING_FILENAME, PRESIDENT_PENDING_FILENAME):
+            (Path(stream_dir) / name).unlink(missing_ok=True)
+    result = PanelResult(legs=tuple(legs), president_findings=tuple(findings))
+    object.__setattr__(result, "_president_block_reason", NO_USABLE_REVIEW)
+    return result
+
+
 def _resolve_native_president(
     board: Board,
     legs: Sequence[PanelLegResult],
@@ -2955,6 +3359,7 @@ def _resume_native_president(
     binding: Mapping[str, object] | None = None,
     ladder: Sequence[str] | None = None,
     seat_aliases: Mapping[str, str] | None = None,
+    native_request: Callable[[Seat, str], NativeAgentLegRequest] | None = None,
 ) -> "PanelResult":
     """RESUME a deferred native president rung against the persisted pending request.
 
@@ -2966,6 +3371,12 @@ def _resume_native_president(
     its text passes the ruling grammar for those findings; otherwise it is refused
     (``president_fill_digest_mismatch`` / ``president_ruling_format_missing``) and
     nothing is persisted.
+
+    Each seat gets back the monitoring and admission the deferral recorded, so a seat that
+    did not count then does not count now. ``native_request`` builds the request of a seat
+    still to be filled from THIS call's artifact and brief paths, whose content the binding
+    has already matched. A record written before seat state was kept is refused when it
+    cannot show that a usable seat counted.
     """
     from .president_operation import PRESIDENT_FILL_DIGEST_MISMATCH, brief_digest, findings_digest
 
@@ -3028,15 +3439,14 @@ def _resume_native_president(
     for key in ("rung", "brief_digest", "findings_digest"):
         if str(fill.get(key, "")) != str(pending.get(key, "")):
             raise refuse(f"native president fill {key} does not match the pending request")
-    raw_text = fill.get("text")
-    fill_diag = _diagnose_president_grammar(raw_text, findings)
-    if not fill_diag.valid:
+    accepted = _accept_president_grammar(fill.get("text"), findings)
+    if accepted.text is None:
         raise PresidentPolicyError(
             "president_ruling_format_missing",
             "the native president fill omitted the mandatory ruling grammar",
-            diagnostic=fill_diag,
+            diagnostic=accepted.diagnostic,
         )
-    text = str(raw_text)
+    text = accepted.text
     legs = tuple(
         PanelLegResult(
             leg=str(item.get("leg", "")), status=str(item.get("status", "")),
@@ -3054,26 +3464,60 @@ def _resume_native_president(
     except ValueError as exc:
         raise refuse(str(exc)) from exc
     attach_seat_preflight_notices(legs, restored)
-    # Consiliency/agent-harness#1227: accept pending records persisted either by the
-    # current extractor or by the pre-#1227 legacy extractor so in-flight
-    # `president.pending.v1` deferrals created before this upgrade still resume cleanly
-    # while tampered findings continue to fail closed.
-    if (
-        president_findings_from_legs(board.seats, legs) != findings
-        and _derive_president_findings_from_legs(
-            board.seats, legs, paragraph_extractor=_legacy_president_finding_paragraphs
+    # Also before the findings re-derive: an uncounted seat's input is "not counted".
+    recorded = [_PENDING_SEAT_STATE in item for item in legs_raw]
+    if any(recorded) and not all(recorded):
+        raise refuse("only some of the pending seat verdicts carry their seat state")
+    try:
+        for seat, leg, item in zip(board.seats, legs, legs_raw, strict=True):
+            if _PENDING_SEAT_STATE in item:
+                _restore_pending_seat_state(leg, seat, item[_PENDING_SEAT_STATE], native_request)
+            elif (
+                native_request is not None and leg.status == "UNAVAILABLE"
+                and not leg.text.strip()
+                and leg.detail == _CLAUDE_LEG_DEFERRED_UNDER_CLAUDE_CODE
+            ):
+                # An older record kept only the typed deferral, which always had a request.
+                attach_native_agent_request(
+                    leg, native_request(seat, _CLAUDE_LEG_DEFERRED_UNDER_CLAUDE_CODE)
+                )
+    except (OSError, ValueError) as exc:
+        raise refuse(str(exc)) from exc
+    # Consiliency/agent-harness#1227: accept pending records persisted by the current
+    # extractor or by either earlier one (before headings were merged and typed findings
+    # read, and before #1227), so in-flight `president.pending.v1` deferrals still resume
+    # after an upgrade while tampered findings continue to fail closed.
+    if not any(
+        _derive_president_findings_from_legs(board.seats, legs, paragraph_extractor=extractor)
+        == findings
+        for extractor in (
+            _president_finding_items,
+            _unmerged_president_finding_paragraphs,
+            _legacy_president_finding_paragraphs,
         )
-        != findings
     ):
         raise refuse("the pending findings do not derive from the pending seat verdicts")
-    ruling = PresidentRuling(model=rung, text=text, substantive_rounds=1, format_reasks=0)
-    # Persisting the ruling also consumes the pending request: it answers exactly once.
-    _persist_president_ruling(stream_dir, board, ruling, findings, ladder, seat_aliases)
-    # The resumed board's seat verdicts ARE the deferred board's: republish them to the
-    # stream through the same per-seat publisher the live pool uses.
+    if not any(recorded) and any(
+        _legacy_seat_may_be_uncounted(seat, leg)
+        for seat, leg in zip(board.seats, legs, strict=True)
+    ):
+        raise refuse(
+            "the pending request does not record whether its possible agy review counts toward "
+            "landing; run the board again without the native president fill"
+        )
+    # A request persisted before the no-eligible-seat rule may still be pending. No seat
+    # verdict in it counts, so its ruling is not recorded and the board is blocked.
+    if _no_eligible_review(legs):
+        result = _no_usable_review_result(legs, findings, stream_dir)
+    else:
+        ruling = PresidentRuling(model=rung, text=text, substantive_rounds=1, format_reasks=0)
+        # Persisting the ruling also consumes the pending request: it answers exactly once.
+        _persist_president_ruling(stream_dir, board, ruling, findings, ladder, seat_aliases)
+        result = PanelResult(legs=legs, president=ruling, president_findings=findings)
+    # Both a ruling and a block must republish the deferred board's seat verdicts.
     for index, leg in enumerate(legs):
         _write_incremental_verdict(Path(stream_dir), index, leg)
-    return PanelResult(legs=legs, president=ruling, president_findings=findings)
+    return result
 
 _PRESIDENT_VERDICT_LINES = frozenset({"AGREE", "PARTIALLY AGREE", "DISAGREE"})
 _PRESIDENT_WS_RE = re.compile(r"\s+")
@@ -4112,7 +4556,39 @@ def _legacy_president_finding_paragraphs(text: str) -> list[str]:
     return paragraphs
 
 
-def _president_finding_paragraphs(text: str) -> list[str]:
+def _unmerged_president_finding_paragraphs(text: str) -> list[str]:
+    """The extractor before heading-only paragraphs were merged into the next block. Kept
+    only so a native president request persisted by it still resumes."""
+    return _president_finding_paragraphs(text, merge_headings=False)
+
+
+class _TypedPresidentFinding(str):
+    """Rendered typed fields need exact equality even when they resemble prose."""
+
+
+def _president_finding_items(text: str) -> list[str]:
+    """A usable seat's findings: its typed ``FINDINGS:`` block when the whole reply is that
+    block and a bare ``AGREE``, else every paragraph of the reply."""
+    from .panel_reply import extract_findings_block
+
+    typed = extract_findings_block(text)
+    if typed is None:
+        return _president_finding_paragraphs(text)
+    if not typed:
+        return ["usable seat reported no findings"]
+    # One JSON object per line keeps every typed field. JSON leaves these three line
+    # separators unescaped, and a raw one would split the positional finding list.
+    return [
+        _TypedPresidentFinding(re.sub(
+            "[\x85\u2028\u2029]",
+            lambda match: f"\\u{ord(match.group()):04x}",
+            json.dumps(finding.model_dump(), ensure_ascii=False),
+        ))
+        for finding in typed
+    ]
+
+
+def _president_finding_paragraphs(text: str, *, merge_headings: bool = True) -> list[str]:
     # Split with `splitlines` semantics for exact pre-#1227 paragraph & `terminal_verdict`
     # parity (including U+2028/U+2029), while classifying CommonMark blocks on strict
     # §2.1 CRLF/LF/CR lines so Unicode separators never fabricate blank lines inside HTML.
@@ -4455,16 +4931,72 @@ def _president_finding_paragraphs(text: str) -> list[str]:
                 hr_cm = _whole_cm_meta(hr_idx)
                 if hr_cm is not None and hr_cm[:2] == ("thematic_break", 0):
                     lines[hr_idx] = ""
+
+    def _is_heading_only(block: Sequence[int]) -> bool:
+        """True when ``block`` is nothing but complete top-level ATX or Setext headings.
+        A Setext title is classified ``paragraph``, so its whole span is matched through
+        its underline. A line that shares a CommonMark line with another never matches."""
+        pos = 0
+        while pos < len(block):
+            meta = _whole_cm_meta(block[pos])
+            if meta is None:
+                return False
+            if meta[:2] == ("atx", 0):
+                pos += 1
+                continue
+            if meta[:3] != ("paragraph", 0, True):
+                return False
+            pos += 1
+            while pos < len(block):
+                meta = _whole_cm_meta(block[pos])
+                if meta is None or meta[:3] != ("paragraph", 0, False):
+                    break
+                pos += 1
+            if pos == len(block) or meta is None or meta[:2] != ("setext_underline", 0):
+                return False
+            pos += 1
+        return True
+
+    def _shows_a_verdict(block: Sequence[int]) -> bool:
+        """True when ``block`` quotes a vote or a verdict heading. Such text is ambiguous
+        between a critique example and a vote, so it is never joined to its neighbours."""
+        title = " ".join(
+            lines[idx].strip()
+            for idx in block
+            if cm_meta[py_to_cm[idx]][0] != "setext_underline"
+        )
+        return _is_orphaned_verdict_heading(title, standalone_paragraph=True) or any(
+            _is_bare_president_verdict_line(lines[idx], in_literal_block=False)
+            or _is_orphaned_verdict_heading(lines[idx], standalone_paragraph=True)
+            for idx in block
+        )
+
+    blocks: list[list[int]] = []
+    open_block = False
+    for idx, line in enumerate(lines):
+        if not line.strip():
+            open_block = False
+        elif open_block:
+            blocks[-1].append(idx)
+        else:
+            blocks.append([idx])
+            open_block = True
+
     paragraphs: list[str] = []
-    current: list[str] = []
-    for line in lines:
-        if line.strip():
-            current.append(_PRESIDENT_WS_RE.sub(" ", line.strip()))
-        elif current:
-            paragraphs.append(" ".join(current))
-            current = []
-    if current:
-        paragraphs.append(" ".join(current))
+    # Headings waiting for the block they introduce. A heading with no such block stays a
+    # finding of its own.
+    headings: list[str] = []
+    for block in blocks:
+        paragraph = " ".join(_PRESIDENT_WS_RE.sub(" ", lines[idx].strip()) for idx in block)
+        if merge_headings and _shows_a_verdict(block):
+            paragraphs.extend([*headings, paragraph])
+            headings = []
+        elif merge_headings and _is_heading_only(block):
+            headings.append(paragraph)
+        else:
+            paragraphs.append(" ".join([*headings, paragraph]))
+            headings = []
+    paragraphs.extend(headings)
     return paragraphs
 
 
@@ -4476,9 +5008,9 @@ def _derive_president_findings_from_legs(
 ) -> tuple[str, ...]:
     if len(seats) != len(legs):
         raise ValueError("seats and legs must correspond positionally")
-    order: list[str] = []
-    texts: dict[str, str] = {}
-    holders: dict[str, list[str]] = {}
+    order: list[tuple[bool, str]] = []
+    texts: dict[tuple[bool, str], str] = {}
+    holders: dict[tuple[bool, str], list[str]] = {}
     for seat, leg in zip(seats, legs, strict=True):
         label = str(leg.seat_key or seat.seat_key)
         from .agy_qualification import president_input_items  # agent-harness#1076 D1
@@ -4496,7 +5028,8 @@ def _derive_president_findings_from_legs(
         else:
             items = [f"unusable ({leg.status})"]
         for item in items:
-            key = _PRESIDENT_WS_RE.sub(" ", item).strip().casefold()
+            typed = isinstance(item, _TypedPresidentFinding)
+            key = (typed, item if typed else _PRESIDENT_WS_RE.sub(" ", item).strip().casefold())
             if key not in texts:
                 order.append(key)
                 texts[key] = item
@@ -4517,14 +5050,17 @@ def president_findings_from_legs(
     ``_valid_president_grammar`` binds ruling lines to findings BY POSITION using
     the text before the first ``:``, so this is deterministic and order-preserving:
     seats in board order, each usable leg contributing its paragraphs minus the
-    trailing verdict line, each unusable leg contributing one synthetic
+    trailing verdict line (a heading-only paragraph is joined to the block it
+    introduces, and a reply that is only a typed ``FINDINGS:`` block contributes one
+    item per typed finding), each unusable leg contributing one synthetic
     ``unusable (<status>)`` finding so the hole is ruled on rather than hidden.
     Paragraphs whose whitespace-collapsed, casefolded text is identical are merged
     into the first occurrence, with the later seat appended to its holder list.
+    Typed findings merge only with other typed findings having identical fields.
     IDs are ``F001``, ``F002``, … and every finding is ``F<n>: [<seats>] <text>``.
     """
     return _derive_president_findings_from_legs(
-        seats, legs, paragraph_extractor=_president_finding_paragraphs
+        seats, legs, paragraph_extractor=_president_finding_items
     )
 _LEG_STATUS_ALIASES: dict[str, str] = {status: status for status in LEG_STATUSES} | {
     status.lower(): status for status in LEG_STATUSES
@@ -5468,9 +6004,12 @@ class PanelResult:
     legs: tuple[PanelLegResult, ...] = ()
     # ah#736: the president's ruling over ``president_findings`` (the exact finding
     # list the ladder was asked to rule on). Both stay at their defaults on every
-    # path whose landing policy has ``requires_president=False``; when the policy
-    # requires one and no valid ruling exists, ``invoke_board`` refuses the whole
-    # board instead of returning ``president=None`` beside usable legs.
+    # path whose landing policy has ``requires_president=False``. When the policy
+    # requires one and the ladder yields no valid ruling, ``invoke_board`` refuses the
+    # whole board instead of returning ``president=None`` beside usable legs. When no
+    # seat counts toward landing the ladder is never asked: the legs are returned as
+    # they were, ``president`` stays ``None`` and ``president_block_reason`` names the
+    # block. A pending native ruling (``needs_native_president``) also has no ruling yet.
     president: PresidentRuling | None = None
     president_findings: tuple[str, ...] = ()
 
@@ -5502,6 +6041,13 @@ class PanelResult:
         """Structured president grammar diagnostic on a president-refusal PanelResult
         (Consiliency/agent-harness#1223). Non-field attribute so golden serializers stay unchanged."""
         return getattr(self, "_president_diagnostic", None)
+
+    @property
+    def president_block_reason(self) -> str | None:
+        """Why this president-tier board is blocked without a president having been asked
+        (``no_usable_review``), else ``None``. Non-field, so golden serializers stay
+        unchanged. A block is never a waiver: nothing may land on it."""
+        return getattr(self, "_president_block_reason", None)
 
     @property
     def native_fill_requests(self) -> tuple["NativeAgentLegRequest", ...]:
@@ -29486,6 +30032,8 @@ def invoke_board(
         if policy is not None and policy.requires_president:
             assert president_invoke is not None
             findings_ = president_findings_from_legs(board.seats, results_)
+            if _no_eligible_review(results_):
+                return _no_usable_review_result(results_, findings_, stream_dir)
             try:
                 ruling_ = invoke_president(
                     findings=findings_, invoke=president_invoke,
@@ -29790,6 +30338,17 @@ def invoke_board(
                         ),
                         ladder=effective_president_ladder(president_invoke),
                         seat_aliases=review_seat_aliases,
+                        native_request=lambda seat, reason: native_agent_leg_request(
+                            leg=(seat.harness or "").lower(), mode=mode,
+                            # The recorded deferral reason, not this host's environment.
+                            env=({"CLAUDECODE": "1"}
+                                 if reason == _CLAUDE_LEG_DEFERRED_UNDER_CLAUDE_CODE else {}),
+                            model=seat.model, seat_key=seat.seat_key, effort=seat.effort,
+                            lens=seat.lens,
+                            artifact_ref=str(artifact_ref) if isinstance(artifact_ref, str) else None,
+                            brief_ref=str(brief_ref) if isinstance(brief_ref, str) else None,
+                            instructions=_resolve_brief(mode, brief_ref),
+                        ),
                     )
                 )
             # Native-host deferral is a typed data result, never a path to host
@@ -29844,11 +30403,11 @@ def invoke_board(
                 if native_leg_fills:
                     deferred = apply_native_leg_fills(deferred, native_leg_fills)
                 attach_seat_preflight_notices(deferred, early_preflight)
-                if native_leg_fills:
-                    # A filled early-deferral board joins the common president tail instead
-                    # of returning before the ruling (plan agent-harness#918 D2).
-                    return review_exit(_finalize_with_president(deferred))
-                return review_exit(PanelResult(tuple(deferred)))
+                # An early-deferral board joins the common president tail instead of
+                # returning before the ruling (plan agent-harness#918 D2). With no seat
+                # filled, a president tier reports the no-eligible-seat block and keeps
+                # each seat's fill request; any other tier returns the legs unchanged.
+                return review_exit(_finalize_with_president(deferred))
             # This validates a host/native pairing before a gateway catalog, support
             # check, or a capability probe can be reached.
             host_seat = enforce_native_host_leg(board, host)
@@ -30603,44 +31162,47 @@ def invoke_board(
             # is non-None here (the policy block refused otherwise).
             assert president_invoke is not None
             findings = president_findings_from_legs(board.seats, results)
-            try:
-                ruling = invoke_president(
-                    findings=findings,
-                    invoke=president_invoke,
-                    max_substantive_rounds=PRESIDENT_MAX_SUBSTANTIVE_ROUNDS,
+            if _no_eligible_review(results):
+                panel_result = _no_usable_review_result(results, findings, stream_dir)
+            else:
+                try:
+                    ruling = invoke_president(
+                        findings=findings,
+                        invoke=president_invoke,
+                        max_substantive_rounds=PRESIDENT_MAX_SUBSTANTIVE_ROUNDS,
+                    )
+                except PresidentNativeFillDeferred as deferred:
+                    return _resolve_native_president(
+                        board, results, findings, deferred,
+                        stream_dir=stream_dir, fill=native_president_fill,
+                        binding=_president_run_binding(
+                            board, authorization_artifact, mode=mode, policy=policy,
+                            landing_tier=landing_tier, brief_sha256=president_brief_sha256,
+                            seat_aliases=review_seat_aliases,
+                            pointer_brief=pointer_brief,
+                            ladder=effective_president_ladder(president_invoke),
+                        ),
+                    )
+                except PresidentPolicyError as exc:
+                    if exc.code not in _PRESIDENT_REFUSAL_CODES:
+                        raise
+                    # No valid ruling exists: refuse every seat so the unadjudicated
+                    # verdicts cannot be read as a landing, keeping the finding list
+                    # the ladder was asked to rule on for the durable record.
+                    refused_panel = replace(
+                        review_refusal(_HarnessCode(f"president_ruling_missing:{exc.code}")),
+                        president_findings=findings,
+                    )
+                    if exc.diagnostic is not None:
+                        object.__setattr__(refused_panel, "_president_diagnostic", exc.diagnostic)
+                    return refused_panel
+                panel_result = PanelResult(
+                    legs=tuple(results), president=ruling, president_findings=findings
                 )
-            except PresidentNativeFillDeferred as deferred:
-                return _resolve_native_president(
-                    board, results, findings, deferred,
-                    stream_dir=stream_dir, fill=native_president_fill,
-                    binding=_president_run_binding(
-                        board, authorization_artifact, mode=mode, policy=policy,
-                        landing_tier=landing_tier, brief_sha256=president_brief_sha256,
-                        seat_aliases=review_seat_aliases,
-                        pointer_brief=pointer_brief,
-                        ladder=effective_president_ladder(president_invoke),
-                    ),
+                _persist_president_ruling(
+                    stream_dir, board, ruling, findings, effective_president_ladder(president_invoke),
+                    review_seat_aliases,
                 )
-            except PresidentPolicyError as exc:
-                if exc.code not in _PRESIDENT_REFUSAL_CODES:
-                    raise
-                # No valid ruling exists: refuse every seat so the unadjudicated
-                # verdicts cannot be read as a landing, keeping the finding list
-                # the ladder was asked to rule on for the durable record.
-                refused_panel = replace(
-                    review_refusal(_HarnessCode(f"president_ruling_missing:{exc.code}")),
-                    president_findings=findings,
-                )
-                if exc.diagnostic is not None:
-                    object.__setattr__(refused_panel, "_president_diagnostic", exc.diagnostic)
-                return refused_panel
-            panel_result = PanelResult(
-                legs=tuple(results), president=ruling, president_findings=findings
-            )
-            _persist_president_ruling(
-                stream_dir, board, ruling, findings, effective_president_ladder(president_invoke),
-                review_seat_aliases,
-            )
         if agy_canary_capture is not None:
             object.__setattr__(panel_result, "_agy_canary_capture", capture_summary(agy_canary_capture))
         return panel_result

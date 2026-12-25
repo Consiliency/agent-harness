@@ -3486,6 +3486,14 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
         usable = any(counts_as_grounded_vote(leg, counts_toward_landing) for leg in result.legs)
     else:
         usable = grounded_count >= FLOOR_SEATS
+    # A president-tier board with no eligible seat is blocked without a ruling, so the seat
+    # floor alone can never make it usable.
+    president_block_reason = getattr(result, "president_block_reason", None)
+    if president_block_reason:
+        usable = False
+        print(f"advisor-board: BLOCKED ({president_block_reason}): no seat returned a review that "
+              "counts toward landing, so no president was asked and nothing may land.",
+              file=sys.stderr)
     exit_code = 0 if usable else 1
     # PRESROUTE: a president-tier board that the president ruled BLOCKING is not a
     # usable landing; say so and exit nonzero.
@@ -3589,6 +3597,8 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
             for entry, leg in zip(payload["legs"], result.legs):
                 entry["source_grounded"] = leg.source_grounded
                 entry["notices"] += [n.as_json() for n in leg.seat_preflight_notices]
+        if president_block_reason:
+            payload["president_block_reason"] = president_block_reason
         if advisory:
             payload.update(_advisory_labels(review_brief, composed_board=board.name))
         if capture is not None:
@@ -3613,7 +3623,7 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
             # byte-for-byte as before.
             capture_payload = {key: value for key, value in payload.items()
                                if key not in ("notices", "seat_modes", "composition",
-                                              "refused_seats")}
+                                              "refused_seats", "president_block_reason")}
             capture_payload["legs"] = [
                 {key: value for key, value in leg.items()
                  if key not in ("notices", "claude_code_version")}
@@ -3697,13 +3707,14 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
     if not usable:
         grounded = (f" ({grounded_count} source-grounded)" if grounded_count != usable_count
                     else "")
-        print(
-            ("advisor-board: no usable source-grounded leg qualified to count for landing."
-             if grounded_tier else
-             f"advisor-board: only {usable_count} usable review leg(s){grounded} < floor {FLOOR_SEATS} "
-             "— below the board's independence floor, not a usable board."),
-            file=sys.stderr,
-        )
+        if not president_block_reason:  # already named above
+            print(
+                ("advisor-board: no usable source-grounded leg qualified to count for landing."
+                 if grounded_tier else
+                 f"advisor-board: only {usable_count} usable review leg(s){grounded} < floor {FLOOR_SEATS} "
+                 "— below the board's independence floor, not a usable board."),
+                file=sys.stderr,
+            )
         # agent-harness#1244: a seat refused before it ran (a route that is not jailed, or
         # no tree to read) is named with its fix, as composition exclusions are.
         for notice in refused_seat_notices(result.legs):

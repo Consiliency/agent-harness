@@ -11354,6 +11354,8 @@ def _run_legible_panel(
         ),
         None,
     )
+    # A board with no eligible seat is blocked before the ladder runs, so no leg names it.
+    refusal = refusal or getattr(result, "president_block_reason", None)
     ruling = None
     if landing_policy is not None and landing_policy.requires_president:
         # The ladder walk is persisted BEFORE any landing decision so a refusal,
@@ -11400,6 +11402,7 @@ def _run_legible_panel(
         if ruling is None:
             raise legible_evidence.LegibleProcessBootstrapError(
                 "mandatory exact-head LEGIBLE implementation board returned no president ruling"
+                + (f" ({refusal})" if refusal else "")
             )
         if president_blocks_landing(ruling):
             raise legible_evidence.LegibleProcessBootstrapError(
