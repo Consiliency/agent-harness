@@ -178,6 +178,7 @@ def test_a_refused_lock_keeps_the_previous_reports(harness) -> None:
         r = run("refused", wait=1)
     assert r.returncode == 1, r.stdout + r.stderr
     assert "refusing to run unlocked" in r.stderr
+    assert "from an earlier run" in r.stderr
     assert intervals("refused") == [], "dagger must not run without the lock"
     assert report.read_text() == "previous run"
 
@@ -190,6 +191,14 @@ def test_a_granted_lock_clears_the_previous_reports_before_the_call(harness) -> 
     assert intervals("granted"), "dagger ran under the lock"
     assert (lock.parent / "granted.log.reports_at_start").read_text() == "absent\n"
     assert sorted(p.name for p in report.parent.iterdir()) == ["verdicts.txt"]
+
+
+def test_the_verdicts_are_printed_before_the_lock_is_released(harness) -> None:
+    # A run queued in the same directory clears the reports as soon as it has the lock.
+    run, _, _, _ = harness
+    r = run("ordered", extra={"DAGGER_STUB_SECONDS": "0"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert r.stdout.index("stub verdicts") < r.stdout.index("offload lock: released")
 
 
 def test_lock_is_released_when_dagger_fails(harness) -> None:
