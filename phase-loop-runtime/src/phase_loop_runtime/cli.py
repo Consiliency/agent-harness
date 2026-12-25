@@ -5716,7 +5716,7 @@ def _reconcile_to_planned_command(
         )
         return 2
 
-    snapshot_before = reconcile(repo, roadmap)
+    snapshot_before = reconcile(repo, roadmap, blocker_for=phase)
     if phase not in snapshot_before.phases:
         print(f"phase-loop reconcile: phase {phase!r} not found in roadmap {roadmap}", file=sys.stderr)
         return 2

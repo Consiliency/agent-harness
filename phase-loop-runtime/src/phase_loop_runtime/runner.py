@@ -2606,6 +2606,10 @@ def run_loop(
                     return (_DispatchOutcome("continue", None), None)
                 return (_DispatchOutcome("break", None), None)
             launch_action = None
+            if status == "blocked" and alias != snapshot.current_phase:
+                # agent-harness#2738: ``--phase`` names a phase other than the current one,
+                # so read that phase's own blocker before deciding on a repair.
+                snapshot = reconcile(repo, roadmap, blocker_for=alias)
             if explicit_product_action == "repair" or status == "blocked":
                 if snapshot.human_required:
                     # BREAKGLASS (#71): a non-empty operator

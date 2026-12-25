@@ -1,0 +1,261 @@
+"""Each blocked phase keeps its own blocker (agent-harness#2738).
+
+``reconcile`` used to keep one blocker for the whole roadmap, so an event of any other
+phase cleared it and the next run started a repair on a phase that needed a person.
+
+Nothing here launches a provider: the runner tests stop at the blocked phase, and the
+first step after the needs-a-person check is replaced by a failure.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from phase_loop_runtime import runner
+from phase_loop_runtime.cli import _reconcile_to_planned_command
+from phase_loop_runtime.events import append_event, read_events
+from phase_loop_runtime.models import LoopEvent, StateSnapshot, utc_now
+from phase_loop_runtime.provenance import event_provenance, snapshot_provenance
+from phase_loop_runtime.reconcile import reconcile
+from phase_loop_runtime.state import write_state
+from phase_loop_test_utils import commit_fixture_paths, make_repo, write_named_roadmap, write_phase_plan
+
+PERSON = {
+    "human_required": True,
+    "blocker_class": "admin_approval",
+    "blocker_summary": "An administrator must approve the release.",
+    "required_human_inputs": ("approval from an administrator",),
+    "access_attempts": ({"target": "release", "result": "denied"},),
+}
+NO_PERSON = {
+    "human_required": False,
+    "blocker_class": "repeated_verification_failure",
+    "blocker_summary": "The phase verification failed twice.",
+    "required_human_inputs": (),
+    "access_attempts": ({"target": "tests", "result": "failed"},),
+}
+NONE = {
+    "human_required": False,
+    "blocker_class": None,
+    "blocker_summary": None,
+    "required_human_inputs": (),
+    "access_attempts": (),
+}
+
+
+@pytest.fixture
+def fixture(tmp_path: Path) -> tuple[Path, Path]:
+    repo = make_repo(tmp_path)
+    roadmap = write_named_roadmap(repo, (("ONE", "One"), ("TWO", "Two"), ("FOUR", "Four")))
+    commit_fixture_paths(repo, "add roadmap", roadmap)
+    return repo, roadmap
+
+
+def _event(repo: Path, roadmap: Path, phase: str, status: str, blocker: dict | None = None, **fields) -> None:
+    append_event(
+        repo,
+        LoopEvent(
+            timestamp=utc_now(),
+            repo=str(repo),
+            roadmap=str(roadmap),
+            phase=phase,
+            action=fields.pop("action", "run"),
+            status=status,
+            model="fixture",
+            reasoning_effort="medium",
+            source="fixture",
+            blocker=blocker,
+            **{**event_provenance(roadmap, phase), **fields},
+        ),
+    )
+
+
+def _save_blocked_one(repo: Path, roadmap: Path, blocker: dict = PERSON) -> StateSnapshot:
+    """A saved state that is the only record of ONE's blocker."""
+    snapshot = StateSnapshot(
+        timestamp=utc_now(),
+        repo=str(repo),
+        roadmap=str(roadmap),
+        phases={"ONE": "blocked", "TWO": "unplanned", "FOUR": "unplanned"},
+        current_phase="ONE",
+        **blocker,
+        **snapshot_provenance(roadmap),
+    )
+    write_state(repo, snapshot)
+    return snapshot
+
+
+def _reported(snapshot: StateSnapshot) -> dict:
+    return {key: getattr(snapshot, key) for key in NONE}
+
+
+@pytest.fixture
+def no_repair(monkeypatch):
+    def fail(*_args, **_kwargs):
+        raise AssertionError("the runner went on to repair a phase that needs a person")
+
+    for step in ("repair_precondition_for_snapshot", "_recover_verified_dirty_closeout", "launch_with_spec"):
+        monkeypatch.setattr(runner, step, fail)
+
+
+@pytest.mark.parametrize("blocker", [PERSON, NO_PERSON], ids=["person", "no_person"])
+def test_another_phase_completing_keeps_the_blocker(fixture, blocker):
+    repo, roadmap = fixture
+    _event(repo, roadmap, "ONE", "blocked", blocker)
+    _event(repo, roadmap, "FOUR", "complete")
+
+    snapshot = reconcile(repo, roadmap)
+
+    assert (snapshot.current_phase, snapshot.phases["ONE"], snapshot.phases["FOUR"]) == ("ONE", "blocked", "complete")
+    assert _reported(snapshot) == blocker
+
+
+def test_run_stops_for_a_person_after_another_phase_completes(fixture, no_repair):
+    repo, roadmap = fixture
+    _event(repo, roadmap, "ONE", "blocked", PERSON)
+    _event(repo, roadmap, "FOUR", "complete")
+    before = read_events(repo)
+
+    snapshot, results = runner.run_loop(repo, roadmap)
+
+    assert results == []
+    assert (snapshot.current_phase, _reported(snapshot)) == ("ONE", PERSON)
+    assert read_events(repo) == before
+
+
+def test_only_the_later_blocked_phase_needs_a_person(fixture):
+    repo, roadmap = fixture
+    _event(repo, roadmap, "ONE", "blocked", NO_PERSON)
+    _event(repo, roadmap, "FOUR", "blocked", PERSON)
+
+    assert _reported(reconcile(repo, roadmap)) == NO_PERSON
+    other = reconcile(repo, roadmap, blocker_for="FOUR")
+    assert (other.current_phase, _reported(other)) == ("ONE", PERSON)
+
+    _event(repo, roadmap, "ONE", "complete")
+    snapshot = reconcile(repo, roadmap)
+    assert (snapshot.current_phase, _reported(snapshot)) == ("FOUR", PERSON)
+
+
+def test_named_phase_is_judged_by_its_own_blocker(fixture, no_repair, capsys):
+    repo, roadmap = fixture
+    _event(repo, roadmap, "ONE", "blocked", NO_PERSON)
+    _event(repo, roadmap, "FOUR", "blocked", PERSON)
+
+    _snapshot, results = runner.run_loop(repo, roadmap, phase="FOUR")
+
+    assert results == []
+    assert _reported(reconcile(repo, roadmap, blocker_for="FOUR")) == PERSON
+    before = read_events(repo)
+    args = argparse.Namespace(reason="try again", force=False, allow_dirty=False, recovery_mode=False)
+    assert _reconcile_to_planned_command(
+        repo=repo, roadmap=roadmap, phase="FOUR", args=args, topology={"clean": True}, as_json=False
+    ) == 2
+    assert "cannot recover sticky blocker admin_approval" in capsys.readouterr().err
+    assert read_events(repo) == before
+
+
+@pytest.mark.parametrize("status", ["executing", "awaiting_phase_closeout", "complete", "blocked"])
+def test_the_same_phase_clears_its_own_blocker(fixture, status):
+    repo, roadmap = fixture
+    _event(repo, roadmap, "ONE", "blocked", PERSON)
+    _event(repo, roadmap, "FOUR", "complete")
+    _event(repo, roadmap, "ONE", status, action="manual")
+
+    snapshot = reconcile(repo, roadmap)
+
+    assert snapshot.phases["ONE"] == status
+    assert _reported(snapshot) == NONE
+
+
+def test_reopening_the_phase_clears_its_blocker(fixture):
+    repo, roadmap = fixture
+    _event(repo, roadmap, "ONE", "blocked", PERSON)
+    _event(repo, roadmap, "FOUR", "complete")
+    _event(repo, roadmap, "ONE", "planned", action="phase_reopen")
+
+    assert _reported(reconcile(repo, roadmap)) == NONE
+
+
+def test_a_saved_blocker_outlives_another_phases_event(fixture):
+    repo, roadmap = fixture
+    _save_blocked_one(repo, roadmap)
+    _event(repo, roadmap, "FOUR", "complete")
+
+    snapshot = reconcile(repo, roadmap)
+    assert (snapshot.current_phase, _reported(snapshot)["blocker_class"]) == ("ONE", "admin_approval")
+    assert snapshot.human_required is True
+
+    # Saving and loading again changes nothing, and ONE's own event still clears it.
+    write_state(repo, snapshot)
+    assert reconcile(repo, roadmap).human_required is True
+    _event(repo, roadmap, "ONE", "executing")
+    assert _reported(reconcile(repo, roadmap)) == NONE
+
+
+def test_a_saved_blocker_with_a_stale_phase_is_dropped(fixture):
+    repo, roadmap = fixture
+    saved = _save_blocked_one(repo, roadmap)
+    write_state(repo, replace(saved, phase_sha256={**saved.phase_sha256, "ONE": "0" * 64}, roadmap_sha256="0" * 64))
+    _event(repo, roadmap, "FOUR", "blocked", NO_PERSON)
+
+    snapshot = reconcile(repo, roadmap)
+
+    assert (snapshot.current_phase, _reported(snapshot)) == ("FOUR", NO_PERSON)
+
+
+def test_self_clearing_one_phase_uncovers_the_next_phases_blocker(fixture):
+    repo, roadmap = fixture
+    _event(repo, roadmap, "ONE", "blocked", {**NO_PERSON, "blocker_class": "merge_conflict"})
+    _event(repo, roadmap, "FOUR", "blocked", PERSON)
+
+    snapshot = reconcile(repo, roadmap)
+
+    assert any(w["reason"] == "blocker_precondition_self_cleared" for w in snapshot.ledger_warnings)
+    assert (snapshot.current_phase, _reported(snapshot)) == ("FOUR", PERSON)
+
+
+def test_a_plan_blocker_replaces_only_its_own_phases_blocker(fixture):
+    repo, roadmap = fixture
+    write_phase_plan(
+        repo,
+        "ONE",
+        roadmap,
+        body=(
+            "```yaml\nautomation:\n  status: blocked\n  human_required: false\n"
+            "  blocker_class: contract_bug\n  blocker_summary: the plan is incomplete\n```\n"
+        ),
+    )
+    _event(repo, roadmap, "FOUR", "blocked", PERSON)
+
+    snapshot = reconcile(repo, roadmap)
+
+    assert (snapshot.current_phase, snapshot.human_required, snapshot.blocker_class) == ("ONE", False, "contract_bug")
+    assert _reported(reconcile(repo, roadmap, blocker_for="FOUR")) == PERSON
+
+
+def test_a_clean_plan_superseding_one_blocker_uncovers_the_next(fixture):
+    repo, roadmap = fixture
+    plan = write_phase_plan(
+        repo,
+        "ONE",
+        roadmap,
+        body=(
+            "### SL-0 - ONE\n- **Owned files**: none\n\n"
+            "```yaml\nautomation:\n  status: planned\n  human_required: false\n```\n"
+        ),
+    )
+    commit_fixture_paths(repo, "add the plan", plan)
+    _event(repo, roadmap, "ONE", "blocked", NO_PERSON)
+    _event(repo, roadmap, "ONE", "planned", action="manual_repair", phase_sha256="stale")
+    _event(repo, roadmap, "FOUR", "blocked", PERSON)
+
+    snapshot = reconcile(repo, roadmap)
+
+    assert any(w["reason"] == "clean_plan_superseded_nonhuman_blocker" for w in snapshot.ledger_warnings)
+    assert (snapshot.phases["ONE"], snapshot.current_phase) == ("planned", "FOUR")
+    assert _reported(snapshot) == PERSON
