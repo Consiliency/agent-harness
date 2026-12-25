@@ -1,0 +1,163 @@
+"""agent-harness#2737: ``--phase-scheduler concurrent`` must not start a phase whose
+dependency is not complete. Every launch here is stubbed."""
+from __future__ import annotations
+
+import itertools
+from unittest.mock import patch
+
+import pytest
+
+from phase_loop_runtime import runner, worker_pool
+from phase_loop_runtime.discovery import select_ready_phase_wave
+from phase_loop_runtime.events import append_event
+from phase_loop_runtime.launcher import AuthPreflightResult, LaunchResult
+from phase_loop_runtime.models import LoopEvent, utc_now
+from phase_loop_runtime.plan_ir import iter_waves
+from phase_loop_runtime.provenance import event_provenance
+from phase_loop_test_utils import build_fake_automation_output, commit_fixture_paths, make_repo, write_phase_plan
+
+
+def _write_roadmap(repo, dependencies):
+    roadmap = repo / "specs" / "phase-plans-v1.md"
+    sections = [
+        f"### Phase {index} - {alias.title()} ({alias})\n**Depends on**\n"
+        + "".join(f"- {item}\n" for item in needs or ("(none)",))
+        for index, (alias, needs) in enumerate(dependencies.items(), 1)
+    ]
+    roadmap.write_text("# Roadmap\n\n" + "\n".join(sections), encoding="utf-8")
+    return roadmap
+
+
+def _record(repo, roadmap, phase, status, *, human_required=False):
+    blocker = {
+        "human_required": human_required,
+        "blocker_class": "admin_approval" if human_required else "stalled_child_observation",
+        "blocker_summary": f"{phase} stopped",
+        "required_human_inputs": ("approve",) if human_required else (),
+        "access_attempts": (),
+    }
+    terminal = {"terminal_status": status, "verification_status": "not_run", "next_action": "none"}
+    append_event(repo, LoopEvent(
+        timestamp=utc_now(), repo=str(repo), roadmap=str(roadmap), phase=phase, action="run",
+        status=status, model="stub", reasoning_effort="medium", source="test",
+        blocker=blocker if status == "blocked" else None, metadata={"terminal_summary": terminal},
+        **event_provenance(roadmap, phase),
+    ))
+
+
+def _run(tmp_path, dependencies, recorded, *, failing=(), full_phase=False):
+    """Run the concurrent loop and return ``(launched phases in order, snapshot)``."""
+    repo = make_repo(tmp_path)
+    roadmap = _write_roadmap(repo, dependencies)
+    plans = {
+        phase: write_phase_plan(repo, phase, roadmap, owned_files=(f"src/{phase.lower()}.py",))
+        for phase in dependencies
+    }
+    commit_fixture_paths(repo, "add plans", roadmap, *plans.values())
+    for phase, status in recorded:
+        _record(repo, roadmap, phase, status.removesuffix("-human"), human_required=status.endswith("-human"))
+    launched = []
+    real_create = runner.create_phase_worktree
+
+    def create(*args, **kwargs):
+        return real_create(*args, workspace_mount=tmp_path / "worktrees", **kwargs)
+
+    def launch(spec, **_kwargs):
+        prompt = spec.prompt_bundle.render_prompt()
+        phase = next(item for item in dependencies if f"phase-plan-v1-{item}.md" in prompt)
+        launched.append(phase)
+        status = {"status": "blocked", "verification_status": "blocked",
+                  "blocker_class": "stalled_child_observation", "blocker_summary": f"{phase} stopped"} if (
+            phase in failing) else {"status": "complete", "verification_status": "passed"}
+        return LaunchResult(
+            command=spec.command, returncode=0, executor=spec.executor,
+            output=build_fake_automation_output(**status, artifact=str(plans[phase]), artifact_state="tracked"),
+        )
+
+    with (
+        patch.object(runner, "run_auth_preflight", return_value=AuthPreflightResult(ok=True, metadata={})),
+        patch.object(runner, "create_phase_worktree", side_effect=create),
+        patch.object(runner, "launch_with_spec", side_effect=launch),
+        patch.object(worker_pool, "launch_with_spec", side_effect=launch),
+        patch("phase_loop_runtime.injection._resolve_pack_skill_dirs", return_value={}),
+    ):
+        snapshot, _results = runner.run_loop(
+            repo, roadmap, phase_scheduler_mode="concurrent", max_phases=1, full_phase=full_phase
+        )
+    return launched, snapshot
+
+
+FAN_OUT = {"ONE": (), "TWO": ("ONE",), "THREE": ("ONE",)}
+
+
+def test_dependents_of_a_phase_that_needs_a_person_do_not_start(tmp_path):
+    launched, snapshot = _run(tmp_path, FAN_OUT, [("ONE", "blocked-human")])
+    assert launched == []
+    assert snapshot.phases["ONE"] == "blocked"
+
+
+def test_blocked_phase_is_repaired_before_its_dependents_start(tmp_path):
+    launched, snapshot = _run(tmp_path, FAN_OUT, [("ONE", "blocked")])
+    assert launched[0] == "ONE"
+    assert sorted(launched[1:]) == ["THREE", "TWO"]
+    assert set(snapshot.phases.values()) == {"complete"}
+
+
+@pytest.mark.parametrize("full_phase", [False, True])
+def test_loop_ends_when_the_blocked_phase_stays_blocked(tmp_path, full_phase):
+    launched, snapshot = _run(
+        tmp_path, FAN_OUT, [("ONE", "blocked")], failing=("ONE",), full_phase=full_phase
+    )
+    assert set(launched) == {"ONE"}
+    assert len(launched) <= len(FAN_OUT)
+    assert snapshot.phases["ONE"] == "blocked"
+
+
+def test_independent_phase_runs_while_another_branch_needs_a_person(tmp_path):
+    # FIVE's own events clear the snapshot's human_required, so this also proves that
+    # the loop then stops instead of relaunching ONE.
+    dependencies = {"ONE": (), "FOUR": (), "TWO": ("ONE",), "FIVE": ("FOUR",)}
+    launched, snapshot = _run(tmp_path, dependencies, [("FOUR", "complete"), ("ONE", "blocked-human")])
+    assert launched == ["FIVE"]
+    assert snapshot.phases["ONE"] == "blocked"
+
+
+def test_independent_phases_in_a_later_wave_run_past_held_dependents(tmp_path):
+    dependencies = {
+        "ONE": (), "FOUR": (), "TWO": ("ONE",), "THREE": ("ONE",), "FIVE": ("FOUR",),
+        "SIX": ("FIVE",), "SEVEN": ("FIVE",),
+    }
+    recorded = [("FOUR", "complete"), ("FIVE", "complete"), ("ONE", "blocked-human")]
+    launched, _snapshot = _run(tmp_path, dependencies, recorded)
+    assert sorted(launched) == ["SEVEN", "SIX"]
+
+
+@pytest.mark.parametrize("status", [
+    "blocked", "unknown", "executing", "executed", "awaiting_phase_closeout", "planned", "unplanned", None,
+])
+def test_only_a_complete_dependency_releases_its_dependents(tmp_path, status):
+    # LATER depends on ONE directly from two waves back; LAST only through MID.
+    roadmap = _write_roadmap(make_repo(tmp_path), {
+        "ONE": (), "OTHER": (), "MID": ("ONE",), "FREE": ("OTHER",), "LATER": ("ONE", "FREE"), "LAST": ("MID",),
+    })
+    classifications = {"OTHER": "complete", "FREE": "complete", "MID": "complete"}
+    if status is not None:
+        classifications["ONE"] = status
+    waves = tuple(iter_waves(roadmap))
+    assert runner._dependency_complete_waves(roadmap, waves, classifications) == (
+        ("ONE", "OTHER"), ("FREE",), ()
+    )
+    assert runner._dependency_complete_waves(roadmap, waves, {**classifications, "ONE": "complete"}) == waves
+
+
+def test_selection_is_unchanged_without_a_blocked_phase(tmp_path):
+    roadmap = _write_roadmap(make_repo(tmp_path), {
+        "ONE": (), "FOUR": (), "TWO": ("ONE",), "FIVE": ("FOUR",), "SIX": ("TWO", "FOUR"), "SEVEN": ("FIVE",),
+    })
+    waves = tuple(iter_waves(roadmap))
+    aliases = [alias for wave in waves for alias in wave]
+    for statuses in itertools.product(("complete", "executing", None), repeat=len(aliases)):
+        classifications = {alias: status for alias, status in zip(aliases, statuses) if status}
+        filtered = runner._dependency_complete_waves(roadmap, waves, classifications)
+        assert select_ready_phase_wave(filtered, classifications, "concurrent") == select_ready_phase_wave(
+            waves, classifications, "concurrent")
