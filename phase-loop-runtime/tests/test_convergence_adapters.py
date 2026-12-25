@@ -174,6 +174,47 @@ def test_blank_expected_version_predicate_is_rejected(tmp_path: Path):
     run_mapped_case("adapters.expected-version-predicate-is-bound", probe=probe, assertion=assertion)
 
 
+@pytest.mark.parametrize("reason, detail", [
+    ("capability", "provider_compatibility_capability "
+     "(report the missing capability in the current provider channel build)"),
+    ("timed_out", "provider_compatibility_timed_out (retry the provider compatibility check)"),
+    (None, "adapter could not be executed"),
+])
+def test_a_review_whose_cli_is_refused_says_why(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason, detail):
+    """The reason and the action are the runtime's own fixed text, never the provider's."""
+    from contextlib import nullcontext
+
+    from phase_loop_runtime import panel_invoker, sandbox_egress, seat_provider_compatibility as compatibility
+
+    def launch(*args, **kwargs):
+        if reason is None:
+            raise OSError("private text")
+        raise (compatibility.CompatibilityTimedOut(1) if reason == "timed_out"
+               else compatibility.CompatibilityUnavailable(reason))
+
+    monkeypatch.setattr(sandbox_egress, "isolated_network", lambda **kwargs: nullcontext(()))
+    monkeypatch.setattr(panel_invoker, "_seat_command_profile", lambda command, **kwargs: nullcontext(
+        (command, panel_invoker.SeatProfile(env={}))))
+    monkeypatch.setattr(panel_invoker, "launch_owned", launch)
+    envelope = run_codex_adapter(_request(("codex", "exec", "--json", "-"), tmp_path, allowed_action="review"))
+    assert (envelope.status, envelope.detail) == (ConvergenceResultStatus.FAILED, detail)
+
+
+def test_a_process_not_proven_gone_is_raised_from_under_a_cleanup_error(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from phase_loop_runtime import panel_invoker
+
+    def launch(*args, **kwargs):
+        try:
+            raise panel_invoker.ProviderProcessGroupQuiescenceError("not proven gone")
+        finally:
+            raise OSError("cleanup failed")
+
+    monkeypatch.setattr(panel_invoker, "launch_owned", launch)
+    with pytest.raises(panel_invoker.ProviderProcessGroupQuiescenceError):
+        run_codex_adapter(_request(("codex", "exec", "--json", "-"), tmp_path))
+
+
 def test_malformed_adapter_output_is_not_reported_as_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Unparseable provider output must never be laundered into ``completed``."""
     _install(tmp_path / "bin", "codex", "printf '%s' 'not json at all'", monkeypatch)

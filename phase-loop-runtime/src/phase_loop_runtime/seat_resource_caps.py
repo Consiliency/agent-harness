@@ -2671,7 +2671,8 @@ def capped_popen(command, *, seat_key: str, before_spawn=None,
                     pass
                 parent = None
             from . import seat_jail
-            if isinstance(exc, seat_jail.SeatSandboxRefused):
+            from .seat_provider_compatibility import CompatibilityUnavailable
+            if isinstance(exc, (seat_jail.SeatSandboxRefused, CompatibilityUnavailable)):
                 _attach_spawn_evidence(exc, _evidence())
                 raise
             if isinstance(exc, CapsUnavailable):

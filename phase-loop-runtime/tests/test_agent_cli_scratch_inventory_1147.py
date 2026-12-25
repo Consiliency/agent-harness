@@ -112,6 +112,10 @@ INVENTORY: dict[tuple[str, str], tuple[str, str]] = {
     # env object).
     ("panel_invoker.py", "_require_jailed_seat_identity"): (
         RELOCATED, "panel_invoker.py:_jail_launch_env:child_scratch_env"),
+    # Consiliency/agent-harness#2622 SL-3: the bounded Claude compatibility probe decides
+    # private scratch itself unless its caller (the jailed helper chain) already did.
+    ("panel_invoker.py", "_capture_compatibility_command"): (
+        RELOCATED, "panel_invoker.py:_capture_compatibility_command:child_scratch_env"),
     ("seat_jail_qualification.py", "_run_probe_in_jail"): (
         RELOCATED, "panel_invoker.py:_jail_launch_env:child_scratch_env"),
     ("claude_bakeoff.py", "launch_capture_twin"): (
@@ -160,6 +164,7 @@ INVENTORY: dict[tuple[str, str], tuple[str, str]] = {
         NOT_AGENT, "the owned seat's final link: execs the chain `launch_owned` hands it, "
                    "with that launch's decided env"),
     ("panel_invoker.py", "_require_seat_identity"): (NOT_AGENT, "/bin/sh namespace probe"),
+    ("panel_invoker.py", "_run_identity_probe"): (NOT_AGENT, "/bin/sh namespace probe"),
     ("sandbox_placement.py", "openshell_route_state"): (
         NOT_AGENT, "imports this package's own panel_invoker module to read a flag; starts no program"),
     ("lane_wave_executor.py", "_verify_laneexec_worktree"): (

@@ -46,6 +46,16 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   each launch. Registered jails retain their boundary passes and can be warmed
   with `phase-loop seat-sandbox qualify` (Consiliency/agent-harness#2622).
 
+### Added
+
+- Discover local Claude, Codex and Gemini review transport capabilities against
+  the admitted executable with bounded output and a shared probe deadline.
+  An incompatible transport degrades its own seat. A check that runs out of time
+  is reported as `provider_compatibility_timed_out`. A CLI update
+  during startup cannot make the review run a different build from the one checked.
+  Claude seats no longer require a minimum version
+  (Consiliency/agent-harness#2622, EC-JAILCORE-4).
+
 ### Fixed
 
 - Hosted CI installs sandbox prerequisites from Ubuntu archives so third-party

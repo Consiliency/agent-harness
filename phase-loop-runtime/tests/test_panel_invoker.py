@@ -626,6 +626,7 @@ def _window_fixture_key(profile_digest="f" * 64, allowlist_digest="b" * 64):
 
 
 def _window_session(events, *, delivered=b'{"token":{"access_token":"fixture","expiry":"2099-01-01T00:00:00+00:00"}}'):
+    from phase_loop_runtime import panel_invoker as pi
     class Session(SimpleNamespace):
         def cleanup(self):
             if not getattr(self, "cleaned", False):
@@ -657,7 +658,7 @@ def _window_session(events, *, delivered=b'{"token":{"access_token":"fixture","e
                                           allowlist_digest="b" * 64),
         prefix=("ns",), paths=paths,
         authorization=SimpleNamespace(staged_tree_sha256="c" * 64),
-        quiescence_latch=SimpleNamespace(is_quiescent=lambda: True),
+        quiescence_latch=pi._ProviderQuiescenceLatch(),
         trace_path=None, cleaned=False, qualification_key=key,
     )
 
@@ -1218,6 +1219,7 @@ def test_seats_firstseat_exec_record_window_launch_uses_fresh_seat_directory(
         review_dir, seat_dir, authorization, seat_id, holder_pid, prompt_parts, egress,
         *, env=None, review_monitor=None, quiescence_latch=None, credential="live",
     ):
+        assert pi._AGY_JAIL_BUDGET.get()[1] is False
         prepared.append(Path(seat_dir))
         return Seat(review_dir=Path(review_dir), seat_dir=Path(seat_dir))
 
@@ -1383,6 +1385,7 @@ def test_seats_firstseat_exec_record_window_board_uses_fresh_gemini_seat(
         prompt_parts, egress, *, env=None, review_monitor=None,
         quiescence_latch=None, credential="live",
     ):
+        assert pi._AGY_JAIL_BUDGET.get()[1] is False
         jail = _gemini_jail(seat_dir.parent / "argv-projection", proxy=egress.proxy_url)
         try:
             _assert_credential_free_gemini_jail(jail, proxy_token)
@@ -2573,6 +2576,65 @@ def test_seats_firstseat_exec_record_window_board_retains_read_receipt(
             seat_window._source_record(name, result.tool_receipt_sha256)
 
 
+def test_an_unproven_teardown_ends_the_window_board(tmp_path, monkeypatch):
+    from phase_loop_runtime import panel_invoker as pi
+    from phase_loop_runtime.advisor_board.fixtures import DEFAULT_BOARD
+    _install_firstseat_supplier_double(monkeypatch)
+    monkeypatch.setattr(
+        "phase_loop_runtime.advisor_board.composition.compose_review_board_report",
+        lambda: SimpleNamespace(board=DEFAULT_BOARD,
+                                policy_outcome=lambda tier: SimpleNamespace(status="admitted")))
+    monkeypatch.setattr("phase_loop_runtime.president_adapter.build_president_invoke",
+                        lambda *a, **k: None)
+    monkeypatch.setattr(pi, "prepare_review_isolation_authorization", lambda *a, **k: object())
+    fatal = pi.ProviderProcessGroupQuiescenceError("not proven gone")
+    finalized = []
+
+    def board(*args, **kwargs):
+        raise fatal
+
+    def close(authorization):
+        raise OSError("cleanup")
+
+    monkeypatch.setattr(pi, "invoke_board", board)
+    monkeypatch.setattr(pi, "close_review_isolation_authorization", close)
+    monkeypatch.setattr(pi._WindowBoardLegRuntime, "finalize_proxy",
+                        lambda self: finalized.append(1))
+    with pytest.raises(pi.ProviderProcessGroupQuiescenceError) as raised:
+        pi.window_board_launch(pi.WindowBoardSpec(
+            qualification_input=SimpleNamespace(repo=tmp_path, layout=SimpleNamespace()),
+            monitoring_policy="bounded"))
+    assert raised.value is fatal and finalized == [1]
+
+
+@pytest.mark.parametrize("leg_fails", [False, True])
+def test_an_unproven_teardown_of_the_auth_probe_is_raised_after_the_record(
+        tmp_path, monkeypatch, leg_fails):
+    from phase_loop_runtime import panel_invoker as pi
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    fatal = pi.ProviderProcessGroupQuiescenceError("not proven gone")
+
+    def runner(*args, **kwargs):
+        raise fatal
+
+    monkeypatch.setattr(pi, "run_provider", runner)
+
+    @pi._retained_leg_exec
+    def run(leg):
+        pi._EXEC_OBSERVATION.get().update(returncode=1, model_turn=False, verdict=False)
+        if leg_fails:
+            raise ValueError("leg failed")
+        return "ERROR", ""
+
+    with pytest.raises(pi.ProviderProcessGroupQuiescenceError) as raised:
+        run("codex")
+    assert raised.value is fatal
+    if leg_fails:
+        assert fatal._leg_exec_metadata["attempt_id"]
+    record = json.loads(next((tmp_path / "state").rglob("leg-*.json")).read_text())
+    assert record["auth_state"] == "unavailable"
+
+
 def test_seats_firstseat_exec_record_window_board_refusal(tmp_path, monkeypatch):
     from phase_loop_runtime import panel_invoker as pi
     _install_firstseat_supplier_double(monkeypatch)
@@ -2980,3 +3042,67 @@ def test_seat_memory_through_jailed_grok_runner(memory_host, tmp_path, monkeypat
     assert result[0] == "OK"
     snapshot = result.leg_exec_metadata["seat_memory"]
     assert (snapshot["peak_bytes"], snapshot["max"], snapshot["state"]) == (456, 1, "final")
+
+
+from test_seat_profiles import operator_home  # noqa: F401, E402
+
+
+def test_review_board_continues_after_provider_compatibility_refusal(tmp_path, monkeypatch, operator_home):  # noqa: F811 - pytest fixture
+    from phase_loop_runtime import panel_invoker
+    from phase_loop_runtime.advisor_board import composition
+
+    monkeypatch.setattr(panel_invoker, "board_preflight_requalify", lambda *a, **kw: None)
+    monkeypatch.setattr(panel_invoker, "_publish_seat_modes", lambda *a, **kw: ())
+    composed = composition.compose_review_board_report(
+        is_available=lambda vendor: True, auth_ok=lambda vendor: True,
+    )
+    provider_starts = []
+    fixture = tmp_path / "claude"
+    fixture.write_text(
+        "#!/usr/bin/python3\n"
+        "import sys\n"
+        "if sys.argv[1:] != ['--help']: sys.exit(2)\n"
+        "print('Usage: claude\\n  --model <name>\\n  transcript-canary')\n"
+    )
+    fixture.chmod(0o700)
+    seen = []
+    original_capture = panel_invoker._capture_compatibility_command
+
+    def capture(prefix, argv, **kwargs):
+        assert argv[-2:] == ["/run/phase-loop-seat/provider", "--help"]
+        assert str(fixture) not in prefix  # Its private copy is what runs.
+        assert Path(prefix[prefix.index(argv[-2]) - 1]).read_bytes() == fixture.read_bytes()
+        seen.append(argv)
+        return original_capture(prefix, argv, **kwargs)
+
+    monkeypatch.setattr(panel_invoker, "_capture_compatibility_command", capture)
+
+    def spawn(leg, artifact, **kwargs):
+        if leg == "claude":
+            command = [str(fixture), "-p", "--output-format", "stream-json"]
+            env = {"HOME": str(operator_home), "PATH": "/usr/bin:/bin"}
+            with panel_invoker._sandbox_egress.isolated_network(required=True) as prefix:
+                token = panel_invoker._EGRESS_LAUNCH_PREFIX.set(tuple(prefix))
+                try:
+                    with panel_invoker._seat_command_profile(command, env=env, cwd=tmp_path) as (owned, profile):
+                        panel_invoker.launch_owned(
+                            owned, role=panel_invoker.SeatLaunchRole.PROVIDER_REVIEW, profile=profile,
+                            cwd=str(tmp_path),
+                        )
+                finally:
+                    panel_invoker._EGRESS_LAUNCH_PREFIX.reset(token)
+        provider_starts.append(leg)
+        return "OK", "AGREE"
+
+    report = invoke_sanctioned_review_transport(
+        composed.board, "fixture", spawn=spawn, base_env=_hermetic_base_env(tmp_path),
+        matrix=_hermetic_matrix(), landing_tier="plan", president_invoke=deferring_president,
+        max_concurrency=1,
+    )
+    assert len(seen) == 1
+    assert set(provider_starts) == {"gemini", "codex", "grok"}
+    incompatible = next(leg for leg in report.legs if leg.leg == "claude")
+    assert incompatible.status == "DEGRADED"
+    assert "provider_compatibility_capability" in incompatible.detail
+    assert "transcript-canary" not in incompatible.detail
+    assert all(leg.status == "OK" for leg in report.legs if leg is not incompatible)

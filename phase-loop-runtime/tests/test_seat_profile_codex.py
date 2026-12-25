@@ -236,10 +236,14 @@ def test_profile_projection_binds_changed_refuses_identity(tmp_path, codex_profi
         _close_built(built)
 
 
-def test_admission_measures_the_prepared_binary_without_resolving_or_closing_it(monkeypatch):
+@pytest.mark.parametrize("outcome", ["ready", "owner_probe_timeout", "owner_preflight_timeout", "identity"])
+def test_admission_measures_the_prepared_binary_without_resolving_or_closing_it(monkeypatch, outcome):
+    import subprocess
+
     from types import SimpleNamespace
     from pathlib import Path
-    from phase_loop_runtime import panel_invoker as pi, seat_codex_credential as credential
+    from phase_loop_runtime import panel_invoker as pi, sandbox_egress, seat_codex_credential as credential
+    from phase_loop_runtime import seat_provider_compatibility
     from test_seat_codex_cli_shape import EXEC_HELP_0_167_0, FEATURES_0_167_0
     from phase_loop_runtime.seat_codex_runtime import CODEX_RUNTIME_DESTINATIONS
     monkeypatch.setattr(credential, "read_auth", lambda env: b"fixture")
@@ -255,11 +259,74 @@ def test_admission_measures_the_prepared_binary_without_resolving_or_closing_it(
         revalidate=lambda: revalidations.append(True),
         entries=[SimpleNamespace(kind="file", destination=p) for p in CODEX_RUNTIME_DESTINATIONS],
         subject_destination=CODEX_RUNTIME_DESTINATIONS[0])
+    discovery = seat_provider_compatibility.Discovery
+
+    class TimedDiscovery(discovery):
+        def __init__(self, **kwargs):
+            assert revalidations == []  # The budget covers every verification of the subject.
+            assert kwargs["timeout_s"] == 60
+            super().__init__(**kwargs)
+
+    monkeypatch.setattr(seat_provider_compatibility, "Discovery", TimedDiscovery)
     seen = []
     def run(cmd, **kwargs):
         seen.append((cmd[0], kwargs.get("dependency")))
+        if outcome == "owner_probe_timeout":
+            raise sandbox_egress.SeatIdentityUnverified("seat_owner_unavailable") from (
+                subprocess.TimeoutExpired("identity probe", 1)
+            )
+        if outcome == "owner_preflight_timeout":
+            kwargs["discovery"].deadline_at = 0
+            raise sandbox_egress.SeatIdentityUnverified("seat_owner_unavailable")
+        if outcome == "identity":
+            raise sandbox_egress.SeatIdentityUnverified("seat_identity_unverified")
         return SimpleNamespace(returncode=0, stdout=EXEC_HELP_0_167_0 if "--help" in cmd else FEATURES_0_167_0)
+
     monkeypatch.setattr(pi, "run_provider", run)
-    assert codex.codex_admission_gate("codex", {}, True, executable=executable, dependency=dependency) is None
-    assert seen == [(str(executable), dependency), (str(executable), dependency)]
+
+    def admit():
+        return codex.codex_admission_gate("codex", {}, True, executable=executable, dependency=dependency)
+
+    if outcome == "identity":
+        with pytest.raises(sandbox_egress.SeatIdentityUnverified, match="seat_identity_unverified"):
+            admit()
+    elif outcome == "ready":
+        assert admit() is None
+        assert seen == [(str(executable), dependency)] * 2
+    else:
+        with pytest.raises(seat_provider_compatibility.CompatibilityTimedOut):
+            admit()
+        assert seen == [(str(executable), dependency)]
     assert len(revalidations) >= 2
+
+
+@pytest.mark.parametrize("window", ["claude", "gemini", "grok"])
+def test_admission_fits_another_providers_window(tmp_path, monkeypatch, window):
+    from pathlib import Path
+    from types import SimpleNamespace
+    from phase_loop_runtime import (
+        panel_invoker as pi, seat_codex_credential as credential, seat_window_supply as supply,
+    )
+    from phase_loop_runtime.seat_codex_runtime import CODEX_RUNTIME_DESTINATIONS
+    from test_seat_codex_cli_shape import EXEC_HELP_0_167_0, FEATURES_0_167_0
+
+    monkeypatch.setattr(credential, "read_auth", lambda env: b"fixture")
+    for name in ("subscription_login_problem", "token_margin_problem", "scope_problem"):
+        monkeypatch.setattr(credential, name, lambda *a, **k: None)
+    executable = Path("/prepared/runtime/bin/codex")
+    dependency = SimpleNamespace(
+        subject_source=str(executable), revalidate=lambda: None,
+        entries=[SimpleNamespace(kind="file", destination=p) for p in CODEX_RUNTIME_DESTINATIONS],
+        subject_destination=CODEX_RUNTIME_DESTINATIONS[0])
+
+    def run(cmd, **kwargs):
+        with supply.provider_start(cmd):
+            return SimpleNamespace(
+                returncode=0, stdout=EXEC_HELP_0_167_0 if "--help" in cmd else FEATURES_0_167_0)
+
+    monkeypatch.setattr(pi, "run_provider", run)
+    ledger = supply.WindowLedger(tmp_path / "ledger.jsonl", supply.required_envelope(window))
+    with supply.ledger_scope(ledger), supply.item_scope("codex_admission_gate"):
+        assert codex.codex_admission_gate(
+            "codex", {}, True, executable=executable, dependency=dependency) is None
+    assert ledger.counts()["codex_admission_gate"] == 2
