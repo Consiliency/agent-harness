@@ -2536,7 +2536,7 @@ def test_harden_producer_derives_live_facts_without_historical_literals() -> Non
 def test_harden_producer_assembles_only_contained_retained_evidence(
     tmp_path: Path,
 ) -> None:
-    _producer_module("assemble")
+    producer = _producer_module("assemble")
 
     for index, (author, red, final) in enumerate(_fixture_variants()):
         with tempfile.TemporaryDirectory(prefix="pl-") as td:
@@ -2587,6 +2587,24 @@ def test_harden_producer_assembles_only_contained_retained_evidence(
         assert message.lower() in diagnostic, f"{name}: {diagnostic}"
         _assert_no_prepare_output(context)
         assert context["registry"].read_bytes() == registry_before
+
+    def reference_rejected(
+        name: str,
+        context: dict[str, Any],
+        mutate: Callable[[dict[str, Any]], None],
+        message: str,
+    ) -> None:
+        """Refuse a malformed reference at `prepare`'s first statement, in process."""
+        attacked = {**context, "manifest": copy.deepcopy(context["manifest"])}
+        mutate(attacked)
+        _persist_manifest(attacked)
+        try:
+            producer._input_manifest(attacked["manifest_path"], attacked["source_root"])
+        except producer.BuildError as refusal:
+            diagnostic = str(refusal).lower()
+        else:
+            pytest.fail(f"{name}: malformed reference was accepted", pytrace=False)
+        assert message.lower() in diagnostic, f"{name}: {diagnostic}"
 
     rejected(
         "wrong-manifest-schema",
@@ -2651,7 +2669,11 @@ def test_harden_producer_assembles_only_contained_retained_evidence(
                 ].__setitem__(group, value),
                 f"{group} must be an object",
             )
+        # Each malformed shape is refused before `prepare` opens any output, so check
+        # every shape in process and one per refusal through the real command.
+        refused_by_command: set[str] = set()
         for name in names:
+            shapes: list[tuple[str, Callable[[dict[str, Any]], None], str]] = []
             for value in (
                 None,
                 [],
@@ -2660,27 +2682,33 @@ def test_harden_producer_assembles_only_contained_retained_evidence(
                 _different_count(0),
                 _different_count(0) + 0.5,
             ):
-                rejected(
-                    f"{name}-ref-wrong-container-{type(value).__name__}",
-                    lambda context, group=group, name=name, value=value: context[
-                        "manifest"
-                    ][group].__setitem__(name, value),
-                    f"{label} reference must be an object",
+                shapes.append(
+                    (
+                        f"{name}-ref-wrong-container-{type(value).__name__}",
+                        lambda context, group=group, name=name, value=value: context[
+                            "manifest"
+                        ][group].__setitem__(name, value),
+                        f"{label} reference must be an object",
+                    )
                 )
-            rejected(
-                f"{name}-ref-empty",
-                lambda context, group=group, name=name: context["manifest"][
-                    group
-                ].__setitem__(name, {}),
-                f"{label} reference fields mismatch",
+            shapes.append(
+                (
+                    f"{name}-ref-empty",
+                    lambda context, group=group, name=name: context["manifest"][
+                        group
+                    ].__setitem__(name, {}),
+                    f"{label} reference fields mismatch",
+                )
             )
             for field in ("path", "sha256"):
-                rejected(
-                    f"{name}-ref-missing-{field}",
-                    lambda context, group=group, name=name, field=field: context[
-                        "manifest"
-                    ][group][name].pop(field),
-                    f"{label} reference fields mismatch",
+                shapes.append(
+                    (
+                        f"{name}-ref-missing-{field}",
+                        lambda context, group=group, name=name, field=field: context[
+                            "manifest"
+                        ][group][name].pop(field),
+                        f"{label} reference fields mismatch",
+                    )
                 )
                 for value in (
                     None,
@@ -2690,20 +2718,33 @@ def test_harden_producer_assembles_only_contained_retained_evidence(
                     _different_count(0),
                     _different_count(0) + 0.5,
                 ):
-                    rejected(
-                        f"{name}-ref-{field}-wrong-type-{type(value).__name__}",
-                        lambda context, group=group, name=name, field=field, value=value: (
-                            context["manifest"][group][name].__setitem__(field, value)
-                        ),
-                        f"{label} reference field type",
+                    shapes.append(
+                        (
+                            f"{name}-ref-{field}-wrong-type-{type(value).__name__}",
+                            lambda context, group=group, name=name, field=field, value=value: (
+                                context["manifest"][group][name].__setitem__(
+                                    field, value
+                                )
+                            ),
+                            f"{label} reference field type",
+                        )
                     )
-            rejected(
-                f"{name}-ref-extra-field",
-                lambda context, group=group, name=name: context["manifest"][group][
-                    name
-                ].__setitem__(os.urandom(16).hex(), True),
-                f"{label} reference fields mismatch",
+            shapes.append(
+                (
+                    f"{name}-ref-extra-field",
+                    lambda context, group=group, name=name: context["manifest"][group][
+                        name
+                    ].__setitem__(os.urandom(16).hex(), True),
+                    f"{label} reference fields mismatch",
+                )
             )
+            pristine = restore_fixture()
+            for attack, mutate, message in shapes:
+                reference_rejected(attack, pristine, mutate, message)
+            for attack, mutate, message in shapes:
+                if message not in refused_by_command:
+                    refused_by_command.add(message)
+                    rejected(attack, mutate, message)
 
     def secret_extra_ref(context: dict[str, Any]) -> None:
         secret = os.urandom(24).hex()
