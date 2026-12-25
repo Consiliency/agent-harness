@@ -13940,15 +13940,17 @@ def _deliver_acceptance(integration: object | None, result: LaunchResult, verdic
 _ACCOUNT_OR_BILLING_FAILURE_RE = re.compile(
     r"(?:\b|(?<=\\[nrt]))(?:"
     # login
-    r"not (?:logged|signed) in|(?:please|must|need to|have to) (?:log ?in|sign in|re-?authenticate)|"
+    r"not (?:logged|signed) in(?:to)?|(?:please|must|need to|have to) (?:log ?in|sign in|re-?authenticate)|"
     r"(?:log|sign) in (?:again|to continue)|(?:login|sign-in) (?:is )?(?:required|expired|failed)|"
     r"run [`'\"]*(?:/login|(?:codex|claude|gemini|grok|opencode)(?: auth)? login)|"
     # authentication
     r"(?:provider)?auth(?:entication)?[ _]?(?:error|failed|failure|required|expired)|"
     r"not authenticated|failed to authenticate|401 unauthorized|please set an auth method|"
+    r"unauthenticated|invalid_grant|authentication (?:has )?timed out|verify your account to continue|"
+    r"oauth authentication is currently not allowed|oauth token does not meet scope|"
     r"(?:invalid|incorrect) api key|api key not valid|token (?:has )?(?:been )?(?:expired|revoked)|"
     # quota, rate and usage limits
-    r"insufficient_quota|quota (?:has been |was )?(?:exceeded|exhausted|reached)|"
+    r"insufficient_quota|resource_exhausted|(?:stop_reason_)?quota[ _](?:has been |was )?(?:exceeded|exhausted|reached)|"
     r"(?:exceeded|exhausted) your (?:current )?quota|429 too many requests|"
     r"(?:rate|usage)[ _]?limit[ _]?(?:has been |was )?(?:exceeded|reached|hit|error)|"
     r"(?:hit|reached|exceeded) (?:your (?:\S{1,30} ){1,4}?|the (?:rate|usage) )(?:limit|cap|budget)|"
