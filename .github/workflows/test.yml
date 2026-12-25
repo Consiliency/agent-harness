@@ -762,6 +762,30 @@ jobs:
           path: ${{ runner.temp }}/junit-py312.xml
           if-no-files-found: error
 
+      - name: Real-kernel provider-tree checks (no skip)
+        # The suite step above runs with a private runtime directory, so the real-kernel cases
+        # of this file skip there. This ephemeral runner has a user manager, so they are
+        # required here. AH_REQUIRE_KERNEL_TESTS=1 makes a missing prerequisite fail, and the
+        # junit check refuses any skip. Gate A has no user bus and must not set the flag.
+        working-directory: phase-loop-runtime
+        env:
+          AH_REQUIRE_KERNEL_TESTS: "1"
+        run: |
+          set -euo pipefail
+          PYTHONPATH=src:tests timeout 600 python -m pytest -p no:cacheprovider -v -rs \
+            --junitxml="$RUNNER_TEMP/junit-provider-tree.xml" \
+            tests/test_provider_tree_proof.py
+          python - "$RUNNER_TEMP/junit-provider-tree.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          cases = ET.parse(sys.argv[1]).getroot().findall(".//testcase")
+          skipped = [c.get("name") for c in cases if c.find("skipped") is not None]
+          if not cases or skipped:
+              raise SystemExit(f"provider-tree kernel checks: {len(cases)} cases, skipped {skipped}")
+          print(f"provider-tree kernel checks: {len(cases)} cases, none skipped")
+          PY
+
       - name: Run repo-local LEGIBLE assumption-probe live arms
         # agent-harness#2024: the standalone step above copies tests/ without .git so
         # _canonical_repo_ready() is False there. Run only the repo-local assumption
