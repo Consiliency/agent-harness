@@ -1,9 +1,11 @@
 """Provider cleanup waits for kernel-confirmed completion of its contained tree
 (agent-harness#1994).
 
-Fake-host tests run everywhere. The real-kernel (``K*``) and real-bwrap (``B1``/``B3``)
-tests probe their prerequisites read-only first and skip with an explicit
-``kernel_prereq:`` reason; ``AH_REQUIRE_KERNEL_TESTS=1`` turns those skips into failures.
+Fake-host tests run everywhere. With the private test runtime, real-kernel and
+real-bwrap tests skip before probing the host. The hosted ``pytest`` job requires them:
+one step runs this file with ``AH_REQUIRE_KERNEL_TESTS=1``, and missing prerequisites then
+fail the check. The same command is the separately authorized manual check elsewhere.
+Existing live lanes retain their prerequisite probes.
 """
 
 from __future__ import annotations
@@ -893,6 +895,10 @@ _MANAGER = Path("/sys/fs/cgroup/user.slice") / f"user-{os.getuid()}.slice" / \
 
 
 def _prereq_problem() -> str | None:
+    import _host_runtime_guard as guard
+
+    if guard.private_runtime is not None and not guard.KERNEL_CHECKS_REQUIRED:
+        return "private runtime (manual kernel check requires AH_REQUIRE_KERNEL_TESTS=1)"
     if not sys.platform.startswith("linux"):
         return "linux"
     for tool in ("/usr/bin/systemd-run", "/usr/bin/systemctl"):

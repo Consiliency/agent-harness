@@ -148,6 +148,7 @@ def test_pytest_process_removes_audit_scratch(tmp_path, args, code):
     )
     assert result.returncode == code, result.stdout + result.stderr
     assert list(scratch.glob("pl-scratch-audit-*")) == []
+    assert list(scratch.glob("pl-test-run-*")) == []
 
 
 def test_live_producer_cannot_be_marked_complete_by_another_process(root):
@@ -169,13 +170,17 @@ def test_fork_exit_preserves_parent_audit_log(request):
     assert conftest is not None
 
     path = conftest._scratch_audit_dir
+    runtime = conftest._host_runtime_guard.private_runtime
     pid = os.fork()
     if pid == 0:
         conftest._cleanup_scratch_audit()
+        conftest._host_runtime_guard.cleanup()
         os._exit(0)
     _, status = os.waitpid(pid, 0)
     assert status == 0
     assert os.path.isdir(path)
+    if runtime is not None:
+        assert runtime.is_dir()
 
 
 def test_xdist_workers_remove_owned_audit_scratch(tmp_path):
@@ -190,6 +195,7 @@ def test_xdist_workers_remove_owned_audit_scratch(tmp_path):
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert list(scratch.glob("pl-scratch-audit-*")) == []
+    assert list(scratch.glob("pl-test-run-*")) == []
 
 
 @pytest.mark.parametrize("ram_backed", [False, True])

@@ -27,6 +27,7 @@ from _outside_agent_canonical import (
     normalized_nodeid,
 )
 from _dotfiles_tree import dotfiles_tree_present
+import _host_runtime_guard
 from _quarantine import deselect_quarantined
 
 
@@ -58,6 +59,8 @@ if _PANEL_INVOKER_HOST:
     _scratch_audit_hook.enabled = True
     _scratch_audit_dir = tempfile.mkdtemp(prefix="pl-scratch-audit-")
     _scratch_audit_hook.log_path = os.path.join(_scratch_audit_dir, "violations.log")
+    # Synthetic tests never touch this host's real seats. Not a fixture: see the module.
+    _host_runtime_guard.install()
 else:
     _scratch_audit_hook = None
     _scratch_audit_dir = None
@@ -117,6 +120,7 @@ atexit.register(_cleanup_scratch_audit)
 def pytest_unconfigure(config):
     # Runs after fixture/report teardown, also on collection failure/interrupt.
     _cleanup_scratch_audit()
+    _host_runtime_guard.cleanup()
 
 
 #: Tests that must exercise the real passwd-home W1 admission directory lookup.
@@ -1651,7 +1655,7 @@ def pytest_runtest_setup(item):
     """Bind the executing item for launch_audit_hook (Consiliency/agent-harness#1306)."""
     from launch_audit_hook import _executing_item
 
-    with _executing_item(item):
+    with _executing_item(item), _host_runtime_guard.kernel_checks(item):
         yield
 
 
@@ -1660,7 +1664,8 @@ def pytest_runtest_call(item):
     """Bind executing item for launch_audit_hook and emit CONFORM timing when enabled."""
     from launch_audit_hook import _executing_item
 
-    with _executing_item(item), _supervised_path_witness(item):
+    with (_executing_item(item), _host_runtime_guard.kernel_checks(item),
+          _supervised_path_witness(item)):
         if not _conform_timing_enabled():
             yield
             return

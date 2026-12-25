@@ -66,7 +66,8 @@ INVENTORY_INPUTS = {
 }
 CI_GUARD_GLOBS = ("tests/test_ci_*.py", "tests/test_*workflow*.py")
 CI_TRIGGERS = (".github/workflows/", "ci/", f"{PKG}/scripts/gate_a_cleanroom.sh")
-FULL_TRIGGERS = (f"{PKG}/tests/conftest.py", f"{PKG}/pyproject.toml", f"{PKG}/tests/phase_loop_test_utils.py")
+FULL_TRIGGERS = (f"{PKG}/tests/conftest.py", f"{PKG}/tests/_host_runtime_guard.py",
+                 f"{PKG}/pyproject.toml", f"{PKG}/tests/phase_loop_test_utils.py")
 # CI never runs these two in the source checkout: it copies tests/ (and the v10 roadmap) to a
 # tree with no .git and runs them there, the installed-consumer posture in which their live
 # GitHub probes skip by design. Running them in the checkout needed a `gh` login and failed in
