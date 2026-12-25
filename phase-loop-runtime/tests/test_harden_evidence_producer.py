@@ -1467,6 +1467,31 @@ def _restorable_raw_fixture(
     return restore
 
 
+def _restorable_prepared_fixture(
+    root: Path,
+) -> Callable[[], tuple[dict[str, Any], dict[str, Any]]]:
+    """Prepare one fixture and restore its prepared bytes between seal attacks."""
+    context = _restorable_raw_fixture(root)()
+    prepared = _prepare_command(context)
+    assert prepared.returncode == 0, prepared.stderr
+    _evidence, request = _assert_prepared(context)
+    canonical = context["repo"] / ".phase-loop/events.jsonl"
+    canonical.parent.mkdir(parents=True, exist_ok=True)
+    canonical.write_bytes(_ledger_bytes(request))
+    snapshot = root / "prepared-snapshot"
+    shutil.copytree(context["root"], snapshot, symlinks=True)
+
+    def restore() -> tuple[dict[str, Any], dict[str, Any]]:
+        shutil.rmtree(context["root"])
+        shutil.copytree(snapshot, context["root"], symlinks=True)
+        return copy.deepcopy(context), copy.deepcopy(request)
+
+    pristine = _path_snapshot(context["root"])
+    restore()
+    assert _path_snapshot(context["root"]) == pristine
+    return restore
+
+
 def _ci_provider_attack(context: dict[str, Any], round_name: str, attack: str) -> None:
     path = context["root"] / "ci-responses.json"
     responses = _strict_json(path)
@@ -4226,20 +4251,17 @@ def test_harden_producer_prepare_then_seal_binds_one_canonical_event(
         }
         _verify_with_shipped_verifier(context, sealed_path, "sealed")
 
-    restore_seal_fixture = _restorable_raw_fixture(tmp_path / "seal-rejected")
+    # The block above seals a freshly prepared fixture. Every attack below starts
+    # from the same prepared bytes, so prepare once and restore them per attack.
+    restore_seal_fixture = _restorable_prepared_fixture(tmp_path / "seal-rejected")
 
     def seal_rejected(
         name: str,
         mutate: Callable[[dict[str, Any], Path, dict[str, Any]], Path],
         message: str,
     ) -> None:
-        context = restore_seal_fixture()
-        prepared = _prepare_command(context)
-        assert prepared.returncode == 0, prepared.stderr
-        _evidence, request = _assert_prepared(context)
+        context, request = restore_seal_fixture()
         canonical = context["repo"] / ".phase-loop/events.jsonl"
-        canonical.parent.mkdir(parents=True, exist_ok=True)
-        canonical.write_bytes(_ledger_bytes(request))
         ledger_argument = mutate(context, canonical, request)
         output = context["root"] / "sealed-evidence.json"
         registry_before = context["registry"].read_bytes()
