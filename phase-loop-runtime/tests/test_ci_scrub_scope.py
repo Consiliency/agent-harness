@@ -150,6 +150,7 @@ def test_the_check_always_runs_on_the_whole_history() -> None:
     triggers = workflow[True]
     assert triggers["push"] == {"branches": ["main"]}
     assert "pull_request" in triggers and not triggers["pull_request"]
+    assert triggers["schedule"] == [{"cron": "41 * * * *"}]
 
     job = workflow["jobs"]["gitleaks"]
     step = _scan_step()
@@ -163,15 +164,18 @@ def test_the_check_always_runs_on_the_whole_history() -> None:
     assert [s["with"] for s in checkouts] == [{"fetch-depth": 0}]
 
 
+@pytest.mark.parametrize("event", ["push", "schedule"])
 @pytest.mark.parametrize(("marked", "code"), [("", 0), ("unrelated", 1), ("base", 1)])
-def test_a_push_scans_every_fetched_ref(checkout: Checkout, marked: str, code: int) -> None:
-    result = checkout.build(marked).scan("push")
+def test_other_events_scan_every_fetched_ref(
+    checkout: Checkout, marked: str, code: int, event: str
+) -> None:
+    result = checkout.build(marked).scan(event)
 
     assert result.returncode == code, result.stderr
     assert checkout.docker_calls() == [_full_scan(checkout.path)]
     count = checkout.git("rev-list", "--count", "--all")
     assert result.stdout.splitlines() == [
-        f"gitleaks scope: event=push range='--full-history --all' commits={count}"
+        f"gitleaks scope: event={event} range='--full-history --all' commits={count}"
     ]
 
 
