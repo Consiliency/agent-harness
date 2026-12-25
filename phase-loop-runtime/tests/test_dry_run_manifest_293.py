@@ -9,6 +9,7 @@ import pytest
 import phase_loop_runtime.plan_manifest as pm
 from phase_loop_runtime.cli import main as cli_main
 from phase_loop_runtime.launcher import LaunchResult
+from phase_loop_runtime.maintenance import MaintenanceOptions, run_maintenance
 from phase_loop_runtime.runner import run_loop
 from phase_loop_test_utils import make_repo, write_phase_plan
 
@@ -57,9 +58,19 @@ def test_dry_run_leaves_the_manifest_untouched(seeded, extra):
 def test_dry_run_command_leaves_the_manifest_untouched(seeded):
     repo, roadmap = seeded
     before = (repo / "plans" / "manifest.json").read_bytes()
-    cli_main(["dry-run", "--repo", str(repo), "--roadmap", str(roadmap), "--phase", "RUNNER"])
+    returncode = cli_main(["dry-run", "--repo", str(repo), "--roadmap", str(roadmap), "--phase", "RUNNER"])
+    assert returncode == 0
     assert (repo / "plans" / "manifest.json").read_bytes() == before
     assert _tracked_changes(repo) == ""
+
+
+def test_maintenance_dry_run_leaves_the_manifest_untouched(seeded):
+    repo, roadmap = seeded
+    before = (repo / "plans" / "manifest.json").read_bytes()
+    with patch("phase_loop_runtime.maintenance.collect_reflection_inventory", return_value={"due": False}):
+        _, results = run_maintenance(repo, roadmap, MaintenanceOptions(), dry_run=True)
+    assert results == []
+    assert (repo / "plans" / "manifest.json").read_bytes() == before
 
 
 def test_dry_run_does_not_create_a_manifest(tmp_path):

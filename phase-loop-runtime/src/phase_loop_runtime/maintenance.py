@@ -689,7 +689,7 @@ def run_maintenance(
     quiet_blocker_seconds: int = 1800,
     heartbeat_enabled: bool = True,
 ) -> tuple[StateSnapshot, list[LaunchResult]]:
-    phases = reconcile(repo, roadmap).phases
+    phases = reconcile(repo, roadmap, read_only=dry_run).phases
     selection = resolve_profile(model_profile or "skill-maintenance", model=model, effort=effort)
     blocker = validate_maintenance_options(options) or active_loop_blocker(repo, desired_mode="skill-maintenance")
     stop = stop_requested(repo)
