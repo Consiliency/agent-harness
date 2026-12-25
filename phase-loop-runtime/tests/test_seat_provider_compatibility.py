@@ -378,7 +378,8 @@ def test_agy_modes_are_the_known_words_in_the_description():
                             ("Default mode (auto).", False), ("(accept-edits, auto )", True),
                             ("(accept-edits, auto, default: auto)", True),
                             ("(auto). Default mode (auto).", True), ("(accept-edits|auto)", True),
-                            ("accept-edits or auto", True), ("accept-edits, auto or plan", False),
+                            ("accept-edits or auto", True), ("(edit/auto/ask)", True), ("(edit; auto; ask)", True),
+                            ("edit or auto or ask", True), ("(edit/auto/plan)", False), ("in auto's own way", False), ("accept-edits, auto or plan", False),
                             ("(accept-edits, auto, plan). Available on (macOS, Linux).", False)):
         changed = compatibility.observed_help(0, help_text.text.replace("(accept-edits, auto, plan)", ending)
                                               .replace(" (local, remote)", ""))

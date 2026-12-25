@@ -214,8 +214,9 @@ _KNOWN_VALUES = {
     "--permission-mode": "acceptEdits auto bypassPermissions manual dontAsk plan".split(),
     "--permission-prompts": "host none".split(),
 }
-# A word that is set apart as a choice, not part of a phrase.
-_SET_APART = r"[(\[{{:=|,\"'`]\s*+{0}(?![\w-])|(?<![\w-]){0}\s*+[)\]}}|,\"'`]"
+# A word that is set apart as a choice, by punctuation or "or", not part of a phrase.
+_SET_APART = (r"(?:[(\[{{<:=|,;/&+\"'`]|\bor\s)\s*+{0}(?![\w-])"
+              r"|(?<![\w-]){0}(?:\s*+[)\]}}>|,;/&+\"`]|'(?!\w)|\s++or\b)")
 
 
 def _framing_choices(option: str, lines: list[str]) -> set[str]:
