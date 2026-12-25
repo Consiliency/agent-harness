@@ -215,10 +215,10 @@ def _bulleted_words(text: str) -> set[str]:
     columns = [len(line) - len(line.lstrip()) for line in lines]
     for number, (line, column) in enumerate(zip(lines, columns)):
         in_brackets = start and masked[start - 1] == "\0"
-        ends = _LIST_ENDS.match(masked[start:start + len(line)])
+        outside = masked[start:start + len(line)]
         start += len(line) + 1
-        bullet = _BULLET.match(line)
-        if line.endswith(":") and not (bullet and max(columns[number + 1:number + 2], default=0) > column):
+        bullet, ends = _BULLET.match(line), _LIST_ENDS.match(outside)
+        if outside.endswith(":") and not (bullet and max(columns[number + 1:number + 2], default=0) > column):
             ends = True
         if not line or in_brackets or (indent is not None and column > indent):
             pass  # It describes a bullet.

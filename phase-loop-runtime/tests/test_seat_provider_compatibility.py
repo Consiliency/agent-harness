@@ -156,6 +156,21 @@ def test_other_layouts_of_the_format_choices_are_read(description):
     compatibility.require_claude(help_text, ["claude", "--output-format", "stream-json"])
 
 
+@pytest.mark.parametrize("brackets", ["()", "[]"])
+@pytest.mark.parametrize("note", [
+    "default:\n          enabled", "Heading: x", "one. Two", "a\n\n          New", "a\n          - Item: x", "a (B: c)",
+])
+@pytest.mark.parametrize("choices", ["(choices: {})", "Choices: {}", "Formats: {}.", "Possible values:\n          - {}"])
+def test_a_note_in_brackets_never_changes_the_choices(choices, note, brackets):
+    separator = "\n          - " if "- {}" in choices else ", "
+    for formats, accepted in ((["text", "json", "stream-json"], True), (["text", "json"], False)):
+        listed = separator.join([f"{formats[0]} {brackets[0]}{note}{brackets[1]}", *formats[1:]])
+        help_text = compatibility.observed_help(0, "  --output-format <format>  " + choices.format(listed))
+        with (contextlib.nullcontext() if accepted
+              else pytest.raises(compatibility.CompatibilityUnavailable, match="transport")):
+            compatibility.require_claude(help_text, ["claude", "--output-format", "stream-json"])
+
+
 @pytest.mark.parametrize("choices", [
     f"(choices: {'a' * 200_000}: text, stream-json)", f"(choices: {'--a' * 60_000}, stream-json)",
     f"(choices: {'( ' * 100_000}, stream-json)", f"Possible values:{chr(10)}{'- ' + chr(10) * 200_000}- stream-json",
