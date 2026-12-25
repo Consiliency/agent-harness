@@ -490,11 +490,16 @@ emit('' if mode in ('empty','denied-empty','empty-timeout') else '<truncated 123
     # qualification worker's candidate measurement; these tests play that worker.
     monkeypatch.setattr(panel, "_measuring_qualification_candidate", lambda: True)
     # The synthetic provider reads its mode and reports through files under tmp_path,
-    # which the sandbox view does not otherwise include; bind that one directory.
+    # which the sandbox view does not otherwise include; bind that one directory. Bind it
+    # before the root goes read-only: only a temp root under /tmp could be created after.
     view = panel._seat_filesystem_view
-    monkeypatch.setattr(panel, "_seat_filesystem_view",
-                        lambda cwd, **kwargs: [*view(cwd, **kwargs),
-                                                "--bind", str(tmp_path), str(tmp_path)])
+
+    def view_with_tmp_path(cwd, **kwargs):
+        args = view(cwd, **kwargs)
+        at = args.index("--remount-ro")
+        return [*args[:at], "--bind", str(tmp_path), str(tmp_path), *args[at:]]
+
+    monkeypatch.setattr(panel, "_seat_filesystem_view", view_with_tmp_path)
     return SimpleNamespace(module=gh, path=cli, attempts=attempts, observation=observation,
                            mode=mode_file, token=token, home=home)
 
@@ -1257,8 +1262,10 @@ def test_other_routes_respect_their_required_launch_capabilities(fixture_cli, tm
         from .brokered_codex_control import use_unregistered_codex_broker
         use_unregistered_codex_broker(monkeypatch)
         cli = fixture_cli.path.with_name("codex")
+        from test_seat_codex_cli_shape import CODEX_DISCOVERY_SCRIPT
         cli.write_text(
             "#!/usr/bin/python3\nimport sys\nfrom pathlib import Path\n"
+            f"{CODEX_DISCOVERY_SCRIPT}"
             "if 'exec' not in sys.argv: raise SystemExit(0)\n"
             "sys.stdin.read()\n"
             "Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text('No blocking findings.\\nAGREE')\n"
@@ -2221,19 +2228,16 @@ def test_the_gemini_seat_probe_leaves_the_profile_descriptors_to_the_launch(fixt
     repo = _fixture_repo(tmp_path)
     monkeypatch.chdir(repo)
     calls: list[tuple[str, list[str]]] = []
-    real_run, real_popen = panel.subprocess.run, panel.subprocess.Popen
-
-    def run(argv, *a, **k):
-        if panel._SEAT_PROBE in argv:
-            calls.append(("probe", list(argv)))
-        return real_run(argv, *a, **k)
+    real_popen = panel.subprocess.Popen
 
     def popen(argv, *a, **k):
+        # ``subprocess.run`` starts its process here too.
+        if panel._SEAT_PROBE in argv:
+            calls.append(("probe", list(argv)))
         if "/dev/phase-loop-agy/agy" in argv:
             calls.append(("launch", list(argv)))
         return real_popen(argv, *a, **k)
 
-    monkeypatch.setattr(panel.subprocess, "run", run)
     monkeypatch.setattr(panel.subprocess, "Popen", popen)
     result = panel.invoke_board(
         gemini_board(), "synthetic review input", monitoring_policy="heartbeat_only",

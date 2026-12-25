@@ -384,6 +384,28 @@ def test_definition_probe_executes_the_owner_prefix(tmp_path, monkeypatch):
     assert _marker_pid(marker) == str(processes[-1].pid)
 
 
+def test_compatibility_observer_executes_the_admin_owner_prefix(tmp_path, monkeypatch):
+    from phase_loop_runtime.seat_provider_compatibility import Discovery
+
+    marker = tmp_path / "COMPATIBILITY_PREFIX"
+    original = panel_invoker._seat_command_profile
+
+    @contextmanager
+    def profile(command, **kwargs):
+        fixture = ["/usr/bin/python3", "-I", "-S", "-c", "import os; print(os.getpid())"]
+        with original(fixture, **kwargs) as owned:
+            yield owned
+
+    monkeypatch.setattr(panel_invoker, "_seat_command_profile", profile)
+    with _filtered_marker(marker, monkeypatch, administrative=True) as processes:
+        observation, = panel_invoker._observe_provider_cli(
+            "/fixture/provider", {}, (("--help",),),
+            discovery=Discovery(), revalidate=lambda: None,
+        )
+    _assert_process_marker(marker, processes)
+    assert observation.text.strip()
+
+
 def test_every_launch_site_has_a_marker_proof_above():
     """Secondary source tripwire; kernel marker tests provide the launch evidence."""
     import ast
@@ -411,5 +433,5 @@ def test_every_launch_site_has_a_marker_proof_above():
     assert sites == {
         "launch_owned", "run_provider", "_refresh_gemini_credential", "_leg_auth_ok",
         "_claude_subscription_auth_ok", "_claude_code_support_status", "_popen",
-        "_parent_auth_state", "probe_grok_tools",
+        "_parent_auth_state", "probe_grok_tools", "invoke",
     }, "add a real caller marker proof for every new launch site"

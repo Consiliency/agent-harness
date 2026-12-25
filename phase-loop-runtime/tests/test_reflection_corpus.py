@@ -1036,7 +1036,8 @@ def test_planner_hands_the_aggregator_the_rule_registry(planner):
 
 @pytest.mark.parametrize("planner", PLANNERS, ids=lambda p: p.parent.name)
 def test_final_plan_template_preserves_gate_and_ladder_decisions(planner):
-    template = planner.read_text().split("```markdown", 1)[1].split("```", 1)[0]
+    templates = re.findall(r"^```markdown\n(.*?)^```$", planner.read_text(), re.MULTILINE | re.DOTALL)
+    (template,) = [body for body in templates if body.startswith(f"---\nfrom: {planner.parent.name}\n")]
     recommendation = template.split("## Recommendations by skill", 1)[1].split("## Cross-cutting recommendations", 1)[0]
     assert "**Ladder level**" in recommendation
     assert "## Rejected themes" in template and "gate" in template.split("## Rejected themes", 1)[1]

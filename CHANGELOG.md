@@ -6,39 +6,25 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
-- Claude roadmap, planning and review now default to Opus 5.6
-  (`claude-opus-5-6`), including the Anthropic review and president seats.
-  Routine implementation and repair use Sonnet 5.6 at medium effort. Existing `fable`
-  policies and explicit model selections remain supported.
+### Added
 
-- While offline Pi plan publication is pending, the `phase-loop` commands
-  `status`, `state`, `handoff` and `monitor` exit 2 with inspection guidance.
-  JSON callers receive `pi_plan_publication_pending` and no provisional phase
-  status. A refused poll sends no notification (Consiliency/agent-harness#2700
-  and Consiliency/agent-harness#2702). Before dispatch, `run`, `resume` and
-  `dry-run` now return the same refusal for a pending publication
-  (Consiliency/agent-harness#2705).
-- Thin OpenShell Pi OAuth lanes report upstream usage limits as a typed quota
-  refusal, with a bounded retry delay when supplied by the provider. Pi handles
-  ordinary rate limits unless the provider requests a wait longer than 60
-  seconds (Consiliency/agent-harness#2666).
-- The `skills-parity` workflow runs all four test files in one serial pytest
-  session and still fails if any file collects no tests.
-
-- Default OpenAI heavy, planner, reviewer and board seats to `gpt-6.3-astra`.
-  Codex implementation continues to use `gpt-6.2-sol`, and explicit
-  `gpt-6.2-astra` seats remain supported (Consiliency/agent-harness#2658).
-  The shared model registry changes the agy validator source-closure test pin.
-  The validator verdict vector, agy profile, and seat QCI retain their existing
-  identities, so current qualification records and receipts remain valid.
-
-- Check active manifest frozen-input seals against live files, preserve
-  explicitly marked historical seals, and align the HOLD seal with its roadmap
-  (Consiliency/agent-harness#2656).
-
-- The per-seat resource caps notice names missing delegated cgroup controllers
-  and points operators to the user manager's `Delegate=` setting in a
-  `user@.service` drop-in (agent-harness#2647).
+- Add `phase-loop skill-closeout`, which checks and writes a skill run's reflection,
+  handoff and `latest.md` from text the session already wrote. The Claude detailed
+  planner, skill editor and skill improvement planner use it instead of launching a
+  frontier agent for close-out. Their handoffs now start with frontmatter and carry
+  the repo, branch and run fields. A failed write keeps the previous `latest.md`.
+- Apply already-decided skill edits on the implementer tier. The Claude skill editor
+  makes one pass per target skill and escalates unresolved edits at most once per
+  skill. `maintain-skills --apply-skill-edits` defaults to `gpt-6.2-sol` at medium
+  effort through the new `skill-edit` profile. Skill planning stays on
+  `gpt-6.3-astra` at high effort, and explicit model options still win.
+- Fix `maintain-skills --allow-skill`, which crashed during argument parsing.
+- Default the Claude lite tier to Haiku 5.5 (`claude-haiku-5-5`). The dated Haiku 4.5
+  model remains available as an explicit selection.
+- Add `phase-loop review-packet <PR> --since <sha>` to prepare a review of
+  changes since a previous commit. It checks the PR identity and records the
+  full PR inventory separately from the delta. Use `--pr-metadata FILE` offline.
+  The packet grants no approval.
 
 ### Changed
 
@@ -60,14 +46,103 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   sent request: it uses the budget and stays `uncertain`. To close out without Tier 3,
   omit `--enable-tier-3`, set `tier3_enabled: false`, or list the phase in
   `phase_aliases_exclude_tier3`.
+
+## [0.7.63] - 2026-12-25
+
+- Claude roadmap, planning and review now default to Opus 5.6
+  (`claude-opus-5-6`), including the Anthropic review and president seats.
+  Routine implementation and repair use Sonnet 5.6 at medium effort. Existing `fable`
+  policies and explicit model selections remain supported
+  (Consiliency/agent-harness#2723).
+
+- While offline Pi plan publication is pending, the `phase-loop` commands
+  `status`, `state`, `handoff` and `monitor` exit 2 with inspection guidance.
+  JSON callers receive `pi_plan_publication_pending` and no provisional phase
+  status. A refused poll sends no notification (Consiliency/agent-harness#2700
+  and Consiliency/agent-harness#2702). Before dispatch, `run`, `resume` and
+  `dry-run` now return the same refusal for a pending publication
+  (Consiliency/agent-harness#2705).
+- Thin OpenShell Pi OAuth lanes report upstream usage limits as a typed quota
+  refusal, with a bounded retry delay when supplied by the provider. Pi handles
+  ordinary rate limits unless the provider requests a wait longer than 60
+  seconds (Consiliency/agent-harness#2666).
+- The `skills-parity` workflow runs all four test files in one serial pytest
+  session and still fails if any file collects no tests
+  (Consiliency/agent-harness#2707).
+
+- Default OpenAI heavy, planner, reviewer and board seats to `gpt-6.3-astra`.
+  Codex implementation continues to use `gpt-6.2-sol`, and explicit
+  `gpt-6.2-astra` seats remain supported (Consiliency/agent-harness#2658).
+  The shared model registry changes the agy validator source-closure test pin.
+  The validator verdict vector, agy profile, and seat QCI retain their existing
+  identities, so current qualification records and receipts remain valid.
+
+- Plan manifest lifecycle updates accept a frozen-input seal marked
+  `"historical": true` and keep it. A repository test checks this repository's
+  other active seals against live files, and the HOLD seal matches its roadmap
+  (Consiliency/agent-harness#2656).
+
+- The per-seat resource caps notice names missing delegated cgroup controllers
+  and points operators to the user manager's `Delegate=` setting in a
+  `user@.service` drop-in (Consiliency/agent-harness#2647).
+
+### Changed
+
 - Owned seat launches share typed preflight outcomes while measuring identity on
   each launch. Registered jails retain their boundary passes and can be warmed
   with `phase-loop seat-sandbox qualify` (Consiliency/agent-harness#2622).
 
+- Claude seats no longer require a minimum Claude Code version. The version is
+  diagnostic, and the installed CLI's own help decides. The details
+  `claude_version_unparseable` and `claude_code_version_below_minimum` are gone
+  (Consiliency/agent-harness#2657).
+
+- A skill evaluation trial is refused when the private copy of its Codex
+  executable does not have the pinned digest (Consiliency/agent-harness#2657).
+
+- Claude SDK admission requires a fresh boundary proof, because its recorded
+  inputs changed (Consiliency/agent-harness#2657).
+
+### Added
+
+- Discover local Claude, Codex and Gemini review transport capabilities against
+  the admitted executable with bounded output and a shared probe deadline.
+  An incompatible transport degrades its own seat. A check that runs out of time
+  is reported as `provider_compatibility_timed_out`. The options the runtime
+  writes in a Claude or `codex exec` review command, whether they take a value,
+  the framing, permission and effort values the help lists, and the Codex
+  features the command names must match the CLI's own help and feature list.
+  Other options and other Codex commands go to the CLI unchecked. The check does
+  not cover every value a CLI may reject, a Gemini review without stream input,
+  or, for a jailed Codex seat, the top-level Codex help
+  (Consiliency/agent-harness#2622, EC-JAILCORE-4).
+
+- A Claude, Codex or jailed Gemini review that uses the CLI from its installed
+  path makes one private copy and runs it. The Claude and Codex checks run that
+  copy too. The Gemini check runs the admitted image, and the copy must match it.
+  A CLI update during startup cannot make the review run a different build from
+  the one checked. A seat that already runs a verified projection of its CLI,
+  such as a jailed Codex seat, needs no copy. Allow up to about 380 MB for each
+  copy while its seat runs. The copy is on disk, or in memory when no disk folder
+  can run programs. If no private folder can hold and run the copy, the seat is
+  refused with `provider_compatibility_staging`, which names
+  `PHASE_LOOP_SANDBOX_STAGING_DIR` (Consiliency/agent-harness#2657).
+
 ### Fixed
 
-- Hosted CI installs sandbox prerequisites from Ubuntu archives so third-party
-  apt outages no longer interrupt setup (Consiliency/agent-harness#2672).
+- Owned Gemini heartbeat, review profile and concrete jail launches qualify a
+  cold agy image automatically. Credential refresh and launch use the admitted
+  image identity, and a failed image qualification can leave other board seats
+  running (Consiliency/agent-harness#2622).
+
+- The `test.yml` jobs that need sandbox prerequisites install them from Ubuntu
+  archives, so third-party apt outages no longer interrupt their setup.
+  `publish-pypi.yml`, `seat-caps-gate.yml` and `seat-portable-qualify.yml` still
+  use every configured apt source (Consiliency/agent-harness#2672).
+
+- The release build and the clean-room test may run for 300 minutes instead of
+  210, because recent full runs came within minutes of the old limit
+  (Consiliency/agent-harness#2671).
 
 - Default Gemini worker execution to Neon High (`gemini-4-neon-high`).
   Explicit model selections retain their existing precedence
@@ -92,11 +167,6 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   passes remain available to historical readers and require first use in the new store.
 
 ### Fixed
-
-- Owned Gemini heartbeat, review profile and concrete jail launches qualify a
-  cold agy image automatically. Credential refresh and launch use the admitted
-  image identity, and a failed image qualification can leave other board seats
-  running (Consiliency/agent-harness#2622).
 
 - Gemini executor and canary launches automatically qualify a newly installed agy
   image on first use and refuse an image that fails qualification
