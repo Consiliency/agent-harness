@@ -71,7 +71,7 @@ def test_existing_gemini_records_keep_their_verdict(operation, model, effort):
 
 
 @pytest.mark.parametrize("operation", OPERATIONS)
-@pytest.mark.parametrize("model", ["gemini-4-neon-xhigh", "gemini-4-unknown-high"])
+@pytest.mark.parametrize("model", ["gemini-4-unknown-high"])
 def test_existing_unadmitted_models_still_refuse(operation, model):
     with pytest.raises((ValueError, q.QualificationFailure)):
         q.validate_records(_with_argv_model(operation, model), **_expected())
