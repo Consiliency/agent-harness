@@ -227,8 +227,9 @@ echo "chronology node: $([ "$CHRONOLOGY" = true ] && echo retained || echo desel
 # defined above; a queue longer than the wait is a scheduling problem the run
 # cannot solve by waiting through its own timeout.
 JUNIT_DIR=./junit-offload
-rm -rf "$JUNIT_DIR"
 offload_lock_acquire
+# Only after the lock: a refused run must leave the previous reports in place.
+rm -rf "$JUNIT_DIR"
 offload_lock_supervise dagger -m "$MODULE" call all --source="$SOURCE" --chronology="$CHRONOLOGY" export --path="$JUNIT_DIR"
 offload_lock_release
 
