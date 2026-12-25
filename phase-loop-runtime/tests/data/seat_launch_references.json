@@ -9192,6 +9192,13 @@
     "role": "operator-out-of-scope"
   },
   {
+    "count": 1,
+    "function": "_dependency_complete_waves",
+    "module": "runner",
+    "primitive": "io.read_text",
+    "role": "host-io"
+  },
+  {
     "count": 3,
     "function": "_detect_dirty_renames",
     "module": "runner",
