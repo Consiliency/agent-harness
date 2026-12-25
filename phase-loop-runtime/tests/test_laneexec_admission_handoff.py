@@ -425,7 +425,7 @@ def test_local_supervisor_observes_capped_cleanup(tmp_path, monkeypatch, observa
     collection_calls = []
 
     def collect(key, *, timeout_s):
-        assert key == seat_key and 0 < timeout_s <= 1
+        assert key == seat_key and 0 < timeout_s <= launch_supervisor.ANSWER_BOUND_S
         collection_calls.append(key)
         if observation == "collector_unavailable":
             raise seat_jail.SeatSandboxRefused("sandbox_placement_capability_unmet", "fixture")
@@ -438,7 +438,7 @@ def test_local_supervisor_observes_capped_cleanup(tmp_path, monkeypatch, observa
 
     def operation_lock(reservation, generation, *, timeout_s):
         assert reservation == handoff.reservation_id and generation == handoff.generation
-        assert 0 < timeout_s <= 1
+        assert 0 < timeout_s <= launch_supervisor.ANSWER_BOUND_S
         return nullcontext(True)
 
     lifecycle = SimpleNamespace(
@@ -449,9 +449,12 @@ def test_local_supervisor_observes_capped_cleanup(tmp_path, monkeypatch, observa
         ),
     )
     monkeypatch.setattr(seat_resource_caps, "kill_and_collect_capped_parent", collect)
+    # Only "populated" waits for its deadline. The others must reach the collector however slow
+    # the machine is.
+    budget_s = 0.1 if observation == "populated" else 60
     try:
         assert launch_supervisor._observe_capped_cleanup(
-            handoff, lifecycle, process, deadline=time.monotonic() + 0.1
+            handoff, lifecycle, process, deadline=time.monotonic() + budget_s
         ) == expected
         calls_expected = observation in {"complete", "collector_unavailable", "different_parent"}
         assert collection_calls == ([seat_key] if calls_expected else [])
