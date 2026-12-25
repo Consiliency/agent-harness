@@ -27,6 +27,8 @@ _CODEX_USAGE_EVENT = json.dumps({
     "repository authority refused",
     "FAILED tests/test_accounting.py::test_total - AssertionError",
     "FAILED tests/test_limits.py::test_quota_exceeded - AssertionError",
+    "FAILED tests/test_api.py: returns 401 for unauthenticated requests",
+    "RESOURCE_EXHAUSTED: Received message larger than max (5000000 vs. 4194304)",
     "blocker_class: one of missing_secret, account_or_billing_setup, admin_approval",
     "logged in using ChatGPT",
 ])
@@ -48,12 +50,14 @@ def test_unrelated_failure_output_is_not_an_account_problem(output):
     "You are not logged into Antigravity.",
     "Error: authentication timed out.",
     "Verify your account to continue using Antigravity.",
+    "Please verify your account in your browser to continue:",
     'oauth2: "invalid_grant" "Bad Request"',
     "code: 401 Unauthenticated",
     "OAuth authentication is currently not allowed for this organization",
     "oauth token does not meet scope requirement",
     # quota, rate and usage limits
     "STOP_REASON_QUOTA_EXHAUSTED",
+    "MODEL_QUOTA_EXHAUSTED",
     "code: 429, RESOURCE_EXHAUSTED",
     "You've hit your usage limit. Try again at 5pm.",
     '{"type":"turn.failed","error":{"message":"The usage limit has been reached"}}',

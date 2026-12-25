@@ -13946,11 +13946,13 @@ _ACCOUNT_OR_BILLING_FAILURE_RE = re.compile(
     # authentication
     r"(?:provider)?auth(?:entication)?[ _]?(?:error|failed|failure|required|expired)|"
     r"not authenticated|failed to authenticate|401 unauthorized|please set an auth method|"
-    r"unauthenticated|invalid_grant|authentication (?:has )?timed out|verify your account to continue|"
+    r"(?:code(?: =|:)(?: 401)?|status\": ?\"|401) ?unauthenticated|invalid_grant|"
+    r"authentication (?:has )?timed out|verify your account (?:in your browser )?to continue|"
     r"oauth authentication is currently not allowed|oauth token does not meet scope|"
     r"(?:invalid|incorrect) api key|api key not valid|token (?:has )?(?:been )?(?:expired|revoked)|"
     # quota, rate and usage limits
-    r"insufficient_quota|resource_exhausted|(?:stop_reason_)?quota[ _](?:has been |was )?(?:exceeded|exhausted|reached)|"
+    r"insufficient_quota|(?:429,? |status\": ?\")resource_exhausted|"
+    r"(?:(?:stop_reason|model|gemini_enterprise_user)_)?quota[ _](?:has been |was )?(?:exceeded|exhausted|reached)|"
     r"(?:exceeded|exhausted) your (?:current )?quota|429 too many requests|"
     r"(?:rate|usage)[ _]?limit[ _]?(?:has been |was )?(?:exceeded|reached|hit|error)|"
     r"(?:hit|reached|exceeded) (?:your (?:\S{1,30} ){1,4}?|the (?:rate|usage) )(?:limit|cap|budget)|"
