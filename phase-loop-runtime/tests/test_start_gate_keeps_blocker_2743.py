@@ -416,6 +416,23 @@ def test_a_stale_pipeline_plan_keeps_the_blocker(loop, action):
     assert loop.needs("ONE") == (True, "admin_approval")
 
 
+@pytest.mark.parametrize("dirty", [OWNED["ONE"], "src/extra.py"], ids=["owned", "unowned"])
+@pytest.mark.parametrize("action", ["execute", "review"])
+def test_break_glass_does_not_close_out_under_a_stale_pipeline_plan(loop, action, dirty):
+    plan = loop.repo / "plans" / "phase-plan-v1-ONE.md"
+    bundle = f"pipeline_mode: pipeline_required\nsource_bundle: missing.json\nsource_bundle_sha256: {'0' * 64}\n"
+    plan.write_text(plan.read_text(encoding="utf-8").replace("phase: ONE\n", f"phase: ONE\n{bundle}"), encoding="utf-8")
+    loop.git("commit", "-qm", "stale plan", str(plan))
+    loop.record("ONE", {**PERSON, "blocker_class": "closeout_scope_violation"}, dirty=dirty)
+    head, before = loop.git("rev-parse", "HEAD"), read_events(loop.repo)
+
+    assert loop.run("ONE", product_action_override=action, allow_unowned_reason="reviewed by hand") == []
+
+    assert loop.git("rev-parse", "HEAD") == head
+    assert loop.needs("ONE") == (True, "closeout_scope_violation")
+    assert [event["status"] for event in read_events(loop.repo)[len(before):] if event["status"] == "complete"] == []
+
+
 def test_a_maintenance_loop_keeps_the_blocker(loop):
     loop.record("ONE", PERSON)
     active = loop.repo / ".phase-loop" / "active-loop.json"

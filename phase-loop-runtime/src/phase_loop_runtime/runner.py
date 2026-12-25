@@ -2698,6 +2698,11 @@ def run_loop(
                         and snapshot.blocker_class == "closeout_scope_violation"
                         and closeout_mode != "manual"
                         and not dry_run
+                        # agent-harness#2749: no closeout under a plan the check above would refuse.
+                        and not (
+                            stale_pipeline_plan is not None
+                            and explicit_product_action in {"execute", "review"}
+                        )
                     ):
                         classifications[alias], closeout_event = _run_deferred_phase_closeout(
                             alias, snapshot, selection
