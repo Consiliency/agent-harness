@@ -1299,3 +1299,31 @@ def test_reap_fallback_kills_adopted_descendants_when_reap_descendants_raises(mo
     executor = lease_supervisor._ForkedExecutor(777)
     assert lease_supervisor._reap(executor) == 1
     assert called == [(int(signal.SIGKILL), 777)]
+
+
+def test_adopted_descendants_reads_a_name_that_is_not_utf8():
+    """agent-harness#1146: an undecodable process name must not hide its subtree."""
+    from phase_loop_runtime.lease_supervisor import LeaseSupervisor
+
+    # The name also holds ") " so that only a split on the last parenthesis is correct.
+    source = textwrap.dedent("""
+        import ctypes, subprocess, sys
+        ctypes.CDLL(None).prctl(15, b"\\xff\\xfe) S 1", 0, 0, 0)  # PR_SET_NAME
+        child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=sys.stdin)
+        print(child.pid, flush=True)
+        child.wait()
+    """)
+    parent = subprocess.Popen([sys.executable, "-c", source], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        child_pid = int(parent.stdout.readline())
+        assert b"(\xff\xfe) S 1)" in Path("/proc", str(parent.pid), "stat").read_bytes()
+        assert LeaseSupervisor._read_proc_stat(parent.pid)[0] == os.getpid()
+        assert {parent.pid, child_pid} <= set(LeaseSupervisor._adopted_descendants())
+    finally:
+        parent.stdin.close()  # the grandchild reads to end of file, then both exit
+        parent.stdout.close()
+        try:
+            parent.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            parent.kill()
+            parent.wait()
