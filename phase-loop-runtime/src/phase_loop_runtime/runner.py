@@ -11,6 +11,7 @@ import os
 import uuid
 import re
 import secrets
+import signal
 import subprocess
 import sys
 import time
@@ -4346,7 +4347,9 @@ def run_loop(
                 validated_closeout=validated_plan_closeout,
             )
             if result.failed:
-                launch_blocker = launch_contract_blocker or _executor_launch_failure_blocker(spec.executor, alias, result.output)
+                launch_blocker = launch_contract_blocker or _executor_launch_failure_blocker(
+                    spec.executor, alias, result.output, returncode=result.returncode
+                )
                 if pi_plan is not None and launch_blocker is None:
                     launch_blocker = {
                         "human_required": False,
@@ -13931,25 +13934,61 @@ def _deliver_acceptance(integration: object | None, result: LaunchResult, verdic
     return None
 
 
-def _executor_launch_failure_blocker(executor: str, phase: str, output: str) -> dict[str, object] | None:
+# Provider failure phrases only (agent-harness#795). The scanned output also holds usage events,
+# CLI help and the child's own text, so bare words such as "usage", "auth" or "account" prove
+# nothing. A phrase may also start right after an escaped newline inside a JSON string.
+_ACCOUNT_OR_BILLING_FAILURE_RE = re.compile(
+    r"(?:\b|(?<=\\[nrt]))(?:"
+    # login
+    r"not (?:logged|signed) in|(?:please|must|need to|have to) (?:log ?in|sign in|re-?authenticate)|"
+    r"(?:log|sign) in (?:again|to continue)|(?:login|sign-in) (?:is )?(?:required|expired|failed)|"
+    r"run [`'\"]*(?:/login|(?:codex|claude|gemini|grok|opencode)(?: auth)? login)|"
+    # authentication
+    r"(?:provider)?auth(?:entication)?[ _]?(?:error|failed|failure|required|expired)|"
+    r"not authenticated|failed to authenticate|401 unauthorized|please set an auth method|"
+    r"(?:invalid|incorrect) api key|api key not valid|token (?:has )?(?:been )?(?:expired|revoked)|"
+    # quota, rate and usage limits
+    r"insufficient_quota|quota (?:has been |was )?(?:exceeded|exhausted|reached)|"
+    r"(?:exceeded|exhausted) your (?:current )?quota|429 too many requests|"
+    r"(?:rate|usage)[ _]?limit[ _]?(?:has been |was )?(?:exceeded|reached|hit|error)|"
+    r"(?:hit|reached|exceeded) (?:your (?:\S{1,30} ){1,4}?|the (?:rate|usage) )(?:limit|cap|budget)|"
+    r"out of (?:extra usage|usage credits|credits|quota)|extra usage is required|"
+    # billing and subscription
+    r"billing[ _](?:error|issue|required|hard[ _]limit)|check your plan and billing|"
+    r"credit balance is too low|insufficient credits|"
+    r"subscription (?:is |has )?(?:required|expired|inactive)|no active subscription|"
+    r"(?:account|organization) (?:is |has been )?(?:disabled|suspended|deactivated)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _signal_name(signum: int) -> str:
+    try:
+        return signal.Signals(signum).name
+    except ValueError:
+        return f"signal {signum}"
+
+
+def _executor_launch_failure_blocker(
+    executor: str, phase: str, output: str, *, returncode: int | None = None
+) -> dict[str, object] | None:
     if executor not in {"codex", "claude", "gemini", "grok", "opencode"}:
         return None
-    lowered = output.lower()
-    auth_markers = (
-        "not logged in",
-        "log in",
-        "login",
-        "subscription",
-        "billing",
-        "quota",
-        "rate limit",
-        "extra usage",
-        "usage",
-        "overage",
-        "account",
-        "auth",
-    )
-    if not any(marker in lowered for marker in auth_markers):
+    if returncode is not None and returncode < 0:
+        # A killed child is not an account problem, whatever it printed first. This is the
+        # class _launch_contract_blocker uses for an interrupted launch.
+        return {
+            "human_required": False,
+            "blocker_class": "repeated_verification_failure",
+            "blocker_summary": (
+                f"{_executor_display_name(executor)} live launch for {phase} was terminated by "
+                f"{_signal_name(-returncode)} (return code {returncode}) before it finished."
+            ),
+            "required_human_inputs": (),
+            "access_attempts": (),
+        }
+    if not _ACCOUNT_OR_BILLING_FAILURE_RE.search(output):
         return None
     # Reuse the shared display-name helper (grok -> "Grok" via its capitalize
     # fallback) rather than a second executor-literal map that would KeyError on any
