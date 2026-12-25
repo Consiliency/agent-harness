@@ -197,6 +197,7 @@ def run_bounded(request: AdapterExecutionRequest, *, provider: str) -> Convergen
     primary_error = cleanup_error = None
     selector = None
     from ... import panel_invoker, sandbox_egress
+    from ...seat_provider_compatibility import CompatibilityUnavailable
     profile_stack = ExitStack()
     try:
         environment = _child_environment()
@@ -224,9 +225,12 @@ def run_bounded(request: AdapterExecutionRequest, *, provider: str) -> Convergen
             stderr=subprocess.PIPE,
             start_new_session=True,
         )
-    except (OSError, sandbox_egress.EgressUnavailable):
+    except (OSError, sandbox_egress.EgressUnavailable) as exc:
         profile_stack.close()
-        return _envelope(ConvergenceResultStatus.FAILED, request.attempt_id, _DETAIL_SPAWN_FAILED)
+        detail = _DETAIL_SPAWN_FAILED
+        if isinstance(exc, CompatibilityUnavailable):  # Our own fixed reason and action.
+            detail = panel_invoker._typed_refusal_code(exc) or detail
+        return _envelope(ConvergenceResultStatus.FAILED, request.attempt_id, detail)
     except BaseException as primary:
         try:
             profile_stack.close()

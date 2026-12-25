@@ -10020,13 +10020,14 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
         agy_stream_argv = None
         if SeatLaunchRole(role) is SeatLaunchRole.PROVIDER_REVIEW and executable is not None:
             from . import seat_window_supply
-            from .seat_provider_compatibility import route_options
+            from .seat_provider_compatibility import codex_exec_index, route_options
 
             discover_cli = False
             if harness == "claude" and _claude_discovery_route(command):
                 discover_cli = True
             elif harness == "codex":
-                discover_cli = "exec" in command and seat_window_supply.active_ledger() is None
+                discover_cli = (codex_exec_index(command) is not None
+                                and seat_window_supply.active_ledger() is None)
             elif (harness == "gemini" and seat_window_supply.active_ledger() is None
                   and not _measuring_qualification_candidate()
                   and ("--input-format", "stream-json") in route_options(command)):
@@ -11123,7 +11124,7 @@ def run_provider(argv, *, child_scratch=_sandbox_policy.CHILD_SCRATCH_RELOCATE,
             process = launch_owned(
                 command, role=SeatLaunchRole.PROVIDER_ADMIN, profile=profile, **kwargs,
             )
-            stack.enter_context(process if discovery is None else _discovery_process(process))
+            process = stack.enter_context(process if discovery is None else _discovery_process(process))
         if discovery is None:
             try:
                 stdout, stderr = process.communicate(input_value, timeout=timeout)
@@ -27954,6 +27955,10 @@ def _default_spawn(
                                     "TIMEOUT",
                                     _LegFailure(template="codex leg deadline exceeded"),
                                 )
+                            elif leg_detail.template == "codex_seat_cli_shape":
+                                # The help check refused before the leg's deadline; only its
+                                # cleanup outlasted the broker.
+                                broker_disposition_result = ("DEGRADED", leg_detail)
                             else:
                                 raise
                         else:

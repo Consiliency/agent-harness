@@ -526,11 +526,11 @@ def _credentialless_client_failure(
     the adapter failure (`_client_exit_expected`). Anything else -- including an abnormal or
     unknown client exit -- is the broker's own failure and is never chained, so a nested
     refusal cannot stand in for it. The deadline is no second failure when a provider
-    compatibility check had already run out of the leg's time, which ends first, and only its
-    cleanup outlasted the broker."""
-    from ..seat_provider_compatibility import CompatibilityTimedOut
+    compatibility check failed: a check ends by the leg's own deadline, which comes first, so
+    only its cleanup outlasted the broker."""
+    from ..seat_provider_compatibility import CompatibilityUnavailable
 
-    late_check = timed_out and isinstance(adapter_failure, CompatibilityTimedOut)
+    late_check = timed_out and isinstance(adapter_failure, CompatibilityUnavailable)
     message = (f"credentialless broker client failed: "
                f"{error[0] if error else 'deadline' if timed_out else returncode}")
     sole = (adapter_failure is not None and len(error) == 1 and error[0] is adapter_failure

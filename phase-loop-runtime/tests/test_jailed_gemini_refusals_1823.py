@@ -226,18 +226,20 @@ def test_a_simultaneous_broker_failure_is_never_chained(independent):
     {"client_exit_expected": False},
 ], ids=["deadline-only", "cancellation", "serve-thread-alive", "adapter-not-quiescent",
         "client-exit-abnormal"])
-def test_a_check_that_ran_out_of_time_first_is_the_deadlines_cause(changes):
+@pytest.mark.parametrize("ended", [
+    CompatibilityTimedOut(15), CompatibilityUnavailable("capability"),
+    CompatibilityUnavailable("subject_changed")], ids=lambda exc: exc.reason)
+def test_a_failed_check_is_the_deadlines_cause_when_only_its_cleanup_is_late(ended, changes):
     """The check's limit is the leg's own, earlier than the broker's: cleaning up after it can
     outlast the broker, but starts no second failure. Any other one still counts."""
-    ended = CompatibilityTimedOut("transport")
     failure = _client_failure([ended], ended, timed_out=True, **changes)
     if changes:
         assert type(failure) is ValueError and failure.__cause__ is None
     else:
         assert type(failure) is ADAPTER_FAILURE and failure.__cause__ is ended
-    # A check that failed for another reason did not end first.
-    other = CompatibilityUnavailable("capability")
-    assert _client_failure([other], other, timed_out=True).__cause__ is None
+    if not changes:
+        detail = _board_detail(pi._exception_failure(failure))
+        assert detail.startswith(f"provider_compatibility_{ended.reason}")
 
 
 @pytest.mark.parametrize("cleanup", [
@@ -417,7 +419,7 @@ def test_broker_a_late_check_is_the_cause_only_while_its_client_waits(exit_statu
     own limit came first, finishes its cleanup only then."""
     step = {"advance": 13.0, **({} if exit_status is None else {"exit": exit_status})}
     wait, failure, _client = _broker_wait(
-        [step], adapter_fails_later=True, refusal=CompatibilityTimedOut("transport"))
+        [step], adapter_fails_later=True, refusal=CompatibilityTimedOut(15))
     assert wait.timed_out is True and wait.exit_status == exit_status
     assert type(failure) is (ADAPTER_FAILURE if exit_status is None else ValueError)
 
@@ -696,7 +698,7 @@ def test_a_check_whose_cleanup_outlasts_the_broker_is_still_reported(
         raise ValueError("credentialless broker client failed: deadline")
 
     def run(*args, **kwargs):
-        raise {"timed_out": CompatibilityTimedOut("transport"),
+        raise {"timed_out": CompatibilityTimedOut(15),
                "capability": CompatibilityUnavailable("capability"), "other": OSError("gone")}[ended]
 
     monkeypatch.setattr(_Broker, "run_credentialless_client", late)

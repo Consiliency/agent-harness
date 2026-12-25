@@ -543,7 +543,7 @@ def test_exec_jailed_codex_records_model_turn_and_verdict_before_post_exit_refus
 
 @pytest.mark.parametrize(
     "case",
-    ["deadline", "prespawn_deadline_latch", "cancel", "cancel_containment", "unrelated", "quiescence_unproven"],
+    ["deadline", "prespawn_deadline_latch", "cancel", "cancel_containment", "late_shape_refusal", "unrelated", "quiescence_unproven"],
 )
 def test_default_spawn_codex_broker_dispositions_and_prespawn_latch_race(tmp_path, monkeypatch, case):
     monkeypatch.setattr(pi, "_gc_stale_panel_scratch", lambda: None)
@@ -577,7 +577,13 @@ def test_default_spawn_codex_broker_dispositions_and_prespawn_latch_race(tmp_pat
     )
     monkeypatch.setattr(pi, "_bind_route_qualification", lambda seat, route: seat)
     fake_seat = SimpleNamespace(notices=[])
-    monkeypatch.setattr(pi, "_prepare_jailed_codex", lambda *a, **k: fake_seat)
+
+    def prepare(*args, **kwargs):
+        if case == "late_shape_refusal":
+            raise pi._seat_jail.SeatSandboxRefused("codex_seat_cli_shape")
+        return fake_seat
+
+    monkeypatch.setattr(pi, "_prepare_jailed_codex", prepare)
 
     def fake_exec(seat, *, failure_detail_sink=None, quiescence_latch=None, **kwargs):
         if case == "prespawn_deadline_latch":
@@ -609,7 +615,7 @@ def test_default_spawn_codex_broker_dispositions_and_prespawn_latch_race(tmp_pat
                 assert (status, text) == ("TIMEOUT", "")
                 self.evidence["broker_failure_disposition"] = "deadline_exceeded"
                 raise ValueError("credentialless broker client failed: deadline")
-            if case in {"deadline", "quiescence_unproven"}:
+            if case in {"deadline", "quiescence_unproven", "late_shape_refusal"}:
                 self._shutdown_disposition = "deadline_exceeded"
                 adapter.invoke()
                 adapter.cancel()
@@ -674,6 +680,10 @@ def test_default_spawn_codex_broker_dispositions_and_prespawn_latch_race(tmp_pat
             assert isinstance(spawned[2], pi._LegFailure)
             assert spawned[2].template == "review_operation_cancelled"
             assert "review_operation_cancelled" not in spawned.seat_notices
+        elif case == "late_shape_refusal":
+            assert spawned[:2] == ("DEGRADED", "")
+            assert spawned[2].template == "codex_seat_cli_shape"
+            assert "codex_seat_cli_shape" in spawned.seat_notices
         elif case == "cancel_containment":
             assert spawned[0] == "DEGRADED"
             assert spawned[1] == ""

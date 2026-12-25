@@ -42,6 +42,9 @@ JAILED_CODEX_EXEC_OPTIONS: tuple[tuple[str, str | None, bool], ...] = (
     ("--model", None, True),
     ("--output-last-message", None, True),
 )
+#: The options the jailed argv passes right before ``exec`` and before ``-``, the prompt. One
+#: that took several values would take that word too.
+_BEFORE_A_WORD = ("--disable", "--output-last-message")
 
 #: The one ``--sandbox`` value the jailed argv passes: the codex inner sandbox is off and
 #: the seat jail is the boundary (OD-4).
@@ -132,11 +135,11 @@ def option_declarations(text: str, pattern: re.Pattern[str]) -> list[tuple[re.Ma
     return declarations
 
 
-def _options(exec_help: str) -> dict[str, tuple[str | None, bool, str]]:
-    """``long name -> (short alias, takes a value, its help block)``."""
-    options: dict[str, tuple[str | None, bool, str]] = {}
+def _options(exec_help: str) -> dict[str, tuple[str | None, str, str]]:
+    """``long name -> (short alias, its value placeholder or "", its help block)``."""
+    options: dict[str, tuple[str | None, str, str]] = {}
     for match, block in option_declarations(exec_help, _OPTION):
-        options.setdefault(match["long"], (match["short"], match["value"] is not None, "\n".join(block)))
+        options.setdefault(match["long"], (match["short"], match["value"] or "", "\n".join(block)))
     return options
 
 
@@ -164,10 +167,12 @@ def codex_cli_shape_problem(exec_help: str, features: str) -> str | None:
         declared_short, declared_value, _block = declared
         if short is not None and declared_short != short:
             problems.append(f"codex exec --help lists no {short} alias for {long}")
-        if declared_value != takes_value:
+        if bool(declared_value) != takes_value:
             problems.append(
                 f"codex exec --help lists {long} "
                 + ("without a value" if takes_value else "with a value"))
+        elif long in _BEFORE_A_WORD and declared_value.endswith("..."):
+            problems.append(f"codex exec --help lists {long} with several values")
     sandbox = options.get("--sandbox")
     if sandbox is not None:
         possible = _POSSIBLE.search(sandbox[2])

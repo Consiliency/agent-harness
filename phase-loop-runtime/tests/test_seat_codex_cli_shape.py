@@ -254,6 +254,10 @@ def test_a_missing_short_alias_is_named():
 @pytest.mark.parametrize("before,after,named", [
     ("  -m, --model <MODEL>", "  -m, --model", "lists --model without a value"),
     ("      --json\n", "      --json <FORMAT>\n", "lists --json with a value"),
+    # Each of these two would take the word after its value: ``exec``, or ``-`` for stdin.
+    ("--disable <FEATURE>", "--disable <FEATURE>...", "lists --disable with several values"),
+    ("--output-last-message <FILE>", "--output-last-message <FILE>...",
+     "lists --output-last-message with several values"),
 ])
 def test_a_changed_value_shape_is_named(before, after, named):
     changed = EXEC_HELP_0_167_0.replace(before, after)

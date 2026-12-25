@@ -66,9 +66,14 @@ For EC-JAILCORE-4, owned review seats discover the command surface of the
 selected executable before starting the review. Claude CLI help covers the
 TUI, print and SDK CLI transports. The SDK worker readiness handshake runs
 independently. Codex exec uses its help, the top-level Codex help and the feature
-listing. A jailed Codex seat does not read the top-level help. A Gemini review with stream input checks its options and stream framing
-from agy help. A Gemini review without stream input is not checked. The checks
-read what the help states and do not cover every value a CLI may reject.
+listing. A jailed Codex seat does not read the top-level help. A Gemini review
+with stream input checks its options and stream framing from agy help. A Gemini
+review without stream input is not checked.
+
+The Claude and Codex checks cover the options the runtime itself writes. Any
+other option, and any Codex command other than `codex exec`, goes to the CLI
+unchecked. The checks read what the help states and do not cover every value a
+CLI may reject.
 The probes use local commands without inference.
 Qualification windows keep their existing launch limits. Claude, Codex and
 Gemini seats add no discovery commands to their approved launches. Separately
@@ -83,6 +88,10 @@ seat is checked with the admitted image, and its private copy must match that
 image. A seat that already runs a verified projection of its CLI needs no copy.
 Making a copy counts against the seat's deadline, not the check's own time
 limit. The copy is removed when the seat ends.
+
+A check that runs out of time is reported as `provider_compatibility_timed_out`,
+even when the seat's own deadline ended it. The seat's deadline message means
+that the review itself ran out of time.
 
 Allow disk space for one copy of the CLI, about 330 MB for current builds, for
 each such seat. It goes in the sandbox staging folder, or, if programs may not

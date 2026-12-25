@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -32,10 +33,11 @@ AGY_HELP = """Usage: agy [flags]
   --print [prompt]
   --print-timeout <duration>
 """
+AGY_STREAM = ["agy", "--input-format", "stream-json", "--output-format", "stream-json"]
 
 
 def test_stream_surface_ignores_version_and_additive_options():
-    argv = ["agy", "--sandbox", "--mode", "plan", "--print=", "--print-timeout", "8s"]
+    argv = [*AGY_STREAM, "--sandbox", "--mode", "plan", "--print=", "--print-timeout", "8s"]
     before = compatibility.observed_help(0, AGY_HELP)
     after = compatibility.observed_help(0, "agy 42.13.9-future\n" + AGY_HELP + "  --added\n")
     compatibility.require_agy(before, argv)
@@ -56,7 +58,7 @@ def test_stream_surface_ignores_version_and_additive_options():
 def test_stream_surface_refusal_contains_only_fixed_reason(help_text, reason):
     with pytest.raises(compatibility.CompatibilityUnavailable) as error:
         observed = compatibility.observed_help(0, help_text)
-        compatibility.require_agy(observed, ["agy", "--sandbox"])
+        compatibility.require_agy(observed, [*AGY_STREAM, "--sandbox"])
     assert error.value.reason == reason
     detail = panel._exception_failure(error.value)
     assert panel._finalize_leg_detail(detail) == detail
@@ -99,7 +101,26 @@ def test_wrapped_and_inline_format_choices():
                                      "text", "stream-json")
   --output-format   Output format for print mode (text, json, stream-json) (default text)
 """)
-    compatibility.require_agy(observation, ["agy"])
+    compatibility.require_agy(observation, AGY_STREAM)
+
+
+@pytest.mark.parametrize("framing, refused", [
+    (["--input-format", "stream-json", "--output-format", "stream-json"], False),
+    (["--input-format=stream-json", "--output-format=stream-json"], False),
+    (["--input-format", "stream-json", "--output-format", "json"], True),
+    (["--input-format", "stream-json", "--output-format=not-a-format"], True),
+    (["--input-format", "stream-json"], True),
+    (["--output-format", "stream-json"], True),
+    (["--input-format", "stream-json", "--output-format", "stream-json", "--output-format", "text"], True),
+])
+def test_agy_framing_is_checked_as_the_command_passes_it(framing, refused):
+    """agy reads streamed messages only when it also writes them."""
+    help_text = compatibility.observed_help(0, """  --input-format   Input format (text, stream-json)
+  --output-format  Output format (text, json, stream-json) (default text)
+""")
+    with (pytest.raises(compatibility.CompatibilityUnavailable, match="transport") if refused
+          else contextlib.nullcontext()):
+        compatibility.require_agy(help_text, ["agy", *framing])
 
 
 @pytest.mark.parametrize("reason", ["timed_out", "capability", "subject_changed"])
@@ -145,6 +166,102 @@ def test_owned_codex_exec_requires_its_selected_surface(tmp_path, monkeypatch, e
         assert profile.compatibility_check is None
 
 
+@pytest.mark.parametrize("words, checked", [
+    (["exec", "--json"], True),
+    (["e", "--json"], True),
+    (["--disable", "apps", "-c", "a=b", "--ask-for-approval=never", "exec", "-"], True),
+    (["--model", "exec", "e", "--json"], True),
+    (["--profile", "work", "exec", "--json"], True),
+    (["-p", "exec", "exec", "--json"], True),
+    (["--image=file", "exec", "--json"], True),
+    (["--image", "file", "--oss", "exec", "--json"], True),
+    # None of these runs exec, so Codex reads it unchecked, as before.
+    (["--cd", "review", "--search"], False),
+    (["--cd", "exec", "--search"], False),
+    (["--search", "--", "exec"], False),
+    (["review", "--uncommitted"], False),
+    (["resume", "exec"], False),
+    (["--profile", "exec", "--search"], False),
+    (["--image", "file", "exec", "--ask-for-approval", "never"], False),  # Two images.
+    (["-i", "exec"], False),
+])
+def test_codex_is_asked_for_help_only_when_the_command_runs_exec(tmp_path, monkeypatch, words, checked):
+    cli = tmp_path / "codex"
+    cli.write_bytes(b"fixture")
+    for name in ("review", "exec"):  # The folders that --cd names.
+        (tmp_path / name).mkdir()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(panel, "_seat_provider_source", lambda *a: ("codex", str(cli)))
+    monkeypatch.setattr(panel, "seat_profile", lambda **kw: contextlib.nullcontext(
+        (str(cli), panel.SeatProfile(env={}))))
+    with panel._seat_command_profile(["codex", *words], env={}, cwd=tmp_path) as (_, profile):
+        assert (profile.compatibility_check is not None) is checked
+
+
+@pytest.mark.parametrize("words", [
+    ["exec", "review", "--uncommitted", "--json"],
+    ["exec", "resume", "--last"],
+    ["exec", "--experimental-json"],  # Codex accepts it but its help does not list it.
+    ["exec", "--color", "never", "a prompt"],
+    ["exec", "--effort", "high", "--name", "x", "--verbose", "-"],  # It writes these for Claude.
+])
+def test_an_option_the_runtime_does_not_write_is_left_to_codex(words):
+    _require_owned_codex(compatibility.observed_help(0, EXEC_HELP_0_167_0),
+                         compatibility.observed_help(0, FEATURES_0_167_0), ["codex", *words])
+
+
+@pytest.mark.parametrize("words, refused", [
+    (["--disable", "apps", "exec", "--json"], True),  # It would take ``exec``.
+    (["--disable", "apps", "--ask-for-approval", "never", "exec", "-"], False),
+    (["--disable=apps", "exec", "--json"], False),
+    (["exec", "--model", "x", "a prompt"], True),
+    (["exec", "-m", "x", "-"], True),
+    (["exec", "-m", "x", "--json", "-"], False),
+])
+def test_a_codex_option_that_came_to_take_the_next_word_is_refused(words, refused):
+    helps = {name: (text, text.replace(option, option + "...")) for name, text, option in (
+        ("top", TOP_HELP_0_180_0, "--disable <FEATURE>"), ("exec", EXEC_HELP_0_167_0, "--model <MODEL>"))}
+    features = compatibility.observed_help(0, FEATURES_0_167_0)
+
+    def check(changed):
+        assert helps["top"][0] != helps["top"][1] and helps["exec"][0] != helps["exec"][1]
+        _require_owned_codex(compatibility.observed_help(0, helps["exec"][changed]), features,
+                             ["codex", *words], helps["top"][changed])
+
+    check(False)
+    with (pytest.raises(compatibility.CompatibilityUnavailable, match="transport") if refused
+          else contextlib.nullcontext()):
+        check(True)
+
+
+@pytest.mark.parametrize("vendor", ["claude", "codex"])
+def test_an_option_that_came_to_need_a_second_value_is_refused(vendor):
+    if vendor == "claude":
+        def check(text):
+            compatibility.require_claude(
+                compatibility.observed_help(0, text), ["claude", "-p", "--model", "x", "--verbose"])
+        text = "  -p, --print\n  --verbose\n  --model <MODEL>  The model\n"
+    else:
+        def check(text):
+            _require_owned_codex(compatibility.observed_help(0, text), compatibility.observed_help(
+                0, FEATURES_0_167_0), ["codex", "exec", "--model", "x", "--json", "-"])
+        text = EXEC_HELP_0_167_0
+    check(text)
+    with pytest.raises(compatibility.CompatibilityUnavailable, match="transport"):
+        check(text.replace("--model <MODEL>", "--model <MODEL> <REVISION>"))
+
+
+def test_agy_mode_values_are_the_list_that_ends_the_description():
+    help_text = compatibility.observed_help(0, """  --input-format   Input format (text, stream-json)
+  --output-format  Output format (text, stream-json)
+  --mode           Mode for a session (local, remote) of the agent (accept-edits, auto, plan)
+""")
+    compatibility.require_agy(help_text, [*AGY_STREAM, "--mode", "plan"])
+    for value in ("local", "bogus"):
+        with pytest.raises(compatibility.CompatibilityUnavailable, match="transport"):
+            compatibility.require_agy(help_text, [*AGY_STREAM, "--mode", value])
+
+
 @pytest.mark.parametrize("names", [
     "--allowedTools, --allowed-tools",
     "--allowed-tools, --allowedTools",
@@ -156,6 +273,11 @@ def test_claude_accepts_comma_separated_long_aliases(names):
 """)
     argv = ["claude", "-p", "--allowedTools", "Read", "--disallowedTools", "Edit"]
     compatibility.require_claude(help_text, argv)
+    # Either spelling is refused when the option stops taking a value.
+    switch = compatibility.observed_help(0, help_text.text.replace(" <tools...>", ""))
+    for flag in ("--allowedTools", "--allowed-tools", "--disallowedTools", "--disallowed-tools"):
+        with pytest.raises(compatibility.CompatibilityUnavailable, match="transport"):
+            compatibility.require_claude(switch, ["claude", "-p", flag, "Read"])
     missing = compatibility.observed_help(0, help_text.text.replace("--allowedTools", "--allowedToolsExtra"))
     with pytest.raises(compatibility.CompatibilityUnavailable, match="capability"):
         compatibility.require_claude(missing, argv)
@@ -206,18 +328,21 @@ def test_every_option_a_review_command_passes_is_required(tmp_path):
         "claude": compatibility.require_claude, "gemini": compatibility.require_agy,
         "codex": lambda help_text, argv: _require_owned_codex(help_text, features, argv),
     }
-    shorts = {"claude": {"-p": "--print"}, "codex": {"-c": "--config"}, "gemini": {}}
+    shorts = {"claude": compatibility._CLAUDE_SHORTS, "codex": compatibility._CODEX_SHORTS, "gemini": {}}
+    written = {"claude": compatibility.CLAUDE_OPTIONS, "codex": compatibility.CODEX_OPTIONS, "gemini": {}}
     for vendor, argv in _review_commands(tmp_path):
         assert vendor != "claude" or panel._claude_discovery_route(argv)
         before = argv[:argv.index("exec")] if vendor == "codex" else []  # See the next test.
         flags = {arg.partition("=")[0] for arg in argv[len(before):] if arg.startswith("--")}
+        if vendor != "gemini":  # Its options are all checked, whatever they are.
+            assert {arg for arg in argv if re.fullmatch("-[A-Za-z]", arg)} <= set(shorts[vendor])
         aliases = {long: short for short, long in shorts[vendor].items() if short in argv}
         flags |= set(aliases)
 
         def help_without(missing, changed=None):
             return compatibility.observed_help(0, "Options:\n" + "".join(
                 f"  {aliases[flag] + ', ' if flag in aliases else ''}{flag}"
-                + (" <value>" if (flag in compatibility._WITH_VALUE) != (flag == changed) else "")
+                + (" <value>" if bool(written[vendor].get(flag)) != (flag == changed) else "")
                 + ("  (choices: text, json, stream-json)" if flag.endswith("-format") else "")
                 + ("  (choices: read-only)" if flag == "--sandbox" and vendor == "codex" else "")
                 + "\n" for flag in sorted(flags - {missing})))
@@ -229,7 +354,7 @@ def test_every_option_a_review_command_passes_is_required(tmp_path):
                 pytest.fail(f"{argv[0]} {flag} is passed but not required")
         if vendor == "gemini":  # agy's help does not say which options take a value.
             continue
-        assert flags <= compatibility._WITH_VALUE | compatibility._WITHOUT_VALUE
+        assert flags <= set(written[vendor])
         for flag in sorted(flags):
             with pytest.raises(compatibility.CompatibilityUnavailable, match="transport"):
                 checks[vendor](help_without(None, changed=flag), argv)
@@ -269,7 +394,7 @@ def test_codex_options_before_exec_are_checked_against_the_top_level_help(tmp_pa
     ("claude", ["-p", "--effort", " High"],
      "--print\n  --effort <level>  Effort level for the current session\n"
      "                    (low, medium, high, xhigh, max)", " high,"),
-    ("gemini", ["--mode", "plan"],
+    ("gemini", [*AGY_STREAM[1:], "--mode", "plan"],
      "--input-format  Input format for print mode (text, stream-json)\n"
      "  --output-format  Output format for print mode (text, json, stream-json) (default text)\n"
      "  --mode  Set the agent execution mode for this session (accept-edits, auto, plan)", ", plan"),
@@ -590,11 +715,11 @@ def test_discovery_budget_covers_sandbox_startup(tmp_path, monkeypatch, vendor, 
                 image = gemini_heartbeat.VerifiedImage.from_bytes(f"fixture {ended_by}".encode())
                 with contextlib.closing(image):
                     panel._require_agy_compatibility(
-                        image, {"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"}, ["agy"], **options)
+                        image, {"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"}, AGY_STREAM, **options)
             elif vendor == "gemini":
                 digest = compatibility.sha256(b"fixture").hexdigest()
                 panel._require_agy_compatibility(
-                    SimpleNamespace(sha256=digest), {}, ["agy"], **options,
+                    SimpleNamespace(sha256=digest), {}, AGY_STREAM, **options,
                     dependency=SimpleNamespace(subject_sha256=digest, subject_source=str(subject),
                                                revalidate=lambda: None))
             else:
@@ -680,7 +805,7 @@ def test_arguments_after_the_separator_are_not_options():
     help_text = compatibility.observed_help(0, "  --model <model>\n")
     compatibility.require_claude(help_text, ["claude", "--model", "m", "--", "-p", "--prompt-text"])
     with pytest.raises(compatibility.CompatibilityUnavailable, match="capability"):
-        compatibility.require_claude(help_text, ["claude", "--prompt-text", "--", "x"])
+        compatibility.require_claude(help_text, ["claude", "--verbose", "--", "x"])
     codex = [compatibility.observed_help(0, text) for text in (EXEC_HELP_0_167_0, FEATURES_0_167_0)]
     _require_owned_codex(*codex, ["codex", "exec", "--json", "--", "-c", "--sandbox"])
 
@@ -726,7 +851,7 @@ def test_direct_gemini_discovery_never_builds_a_namespace(tmp_path, monkeypatch)
     with contextlib.closing(image), pytest.raises(
             compatibility.CompatibilityUnavailable, match="transport"):
         panel._require_agy_compatibility(
-            image, {"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"}, ["agy"])
+            image, {"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"}, AGY_STREAM)
 
 
 def test_owned_review_holds_its_namespace_before_discovery(tmp_path, monkeypatch):
@@ -1596,7 +1721,7 @@ def test_no_dependency_read_starts_once_the_check_has_ended(tmp_path, monkeypatc
                         env, dependency=dependency, cancel=cancel, keep=[].append)
                 else:
                     panel._require_agy_compatibility(
-                        SimpleNamespace(sha256=dependency.subject_sha256), env, ["agy", "--mode", "plan"],
+                        SimpleNamespace(sha256=dependency.subject_sha256), env, [*AGY_STREAM, "--mode", "plan"],
                         dependency=dependency, cancel=cancel)
 
             with pytest.raises(Started):
@@ -1616,7 +1741,7 @@ def test_agy_help_from_one_dependency_never_answers_for_another(monkeypatch):
     memo = {}
     monkeypatch.setattr(agy_qualification, "_HELP_MEMO", memo)
     image = SimpleNamespace(sha256="a" * 64)
-    argv = ["agy", "--input-format", "stream-json", "--output-format", "stream-json", "--mode", "plan"]
+    argv = [*AGY_STREAM, "--mode", "plan"]
     asked = []
 
     def run(command, *, dependency, **kwargs):
@@ -1720,7 +1845,7 @@ def test_how_a_check_ended_decides_what_it_reports(tmp_path, monkeypatch, route,
                 panel._BOARD_CANCEL.reset(token)
         if route.startswith("gemini"):
             return panel._require_agy_compatibility(
-                SimpleNamespace(sha256="a" * 64), {}, ["agy", "--mode", "plan"], cancel=cancel,
+                SimpleNamespace(sha256="a" * 64), {}, [*AGY_STREAM, "--mode", "plan"], cancel=cancel,
                 dependency=dependency if route == "gemini_dependency" else None)
         return panel._discover_review_cli(
             route, "/fixture/cli", ["cli", "exec", "--json"], {}, dependency=dependency,
@@ -1780,7 +1905,7 @@ def test_an_ended_agy_check_reports_that_before_a_changed_image():
 
     def check(**kwargs):
         panel._require_agy_compatibility(
-            SimpleNamespace(sha256="b" * 64), {}, ["agy"], dependency=dependency, **kwargs)
+            SimpleNamespace(sha256="b" * 64), {}, AGY_STREAM, dependency=dependency, **kwargs)
 
     with pytest.raises(compatibility.CompatibilityUnavailable, match="subject_changed"):
         check()
@@ -2022,12 +2147,12 @@ def test_an_agy_check_past_the_deadline_of_its_leg_is_reported_as_timed_out():
     ended.set()
     with compatibility.launch_ended_by(ended, deadline_at=clock - 1):
         with pytest.raises(compatibility.CompatibilityTimedOut) as raised:
-            panel._require_agy_compatibility(image, {}, ["agy"], dependency=dependency)
+            panel._require_agy_compatibility(image, {}, AGY_STREAM, dependency=dependency)
     failure = panel._jailed_gemini_failure(raised.value)
     assert failure.template.startswith("provider_compatibility_timed_out")
     with compatibility.launch_ended_by(ended, deadline_at=clock + 60):
         with pytest.raises(panel._ReviewOperationCancelled):
-            panel._require_agy_compatibility(image, {}, ["agy"], dependency=dependency)
+            panel._require_agy_compatibility(image, {}, AGY_STREAM, dependency=dependency)
 
 
 def test_the_limits_of_nested_operations_all_apply():

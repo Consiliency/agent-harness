@@ -168,21 +168,34 @@ def require_codex(exec_help: Observation, features: Observation) -> None:
 _OPTION_LINE = re.compile(r"^\s+(?:(-\w),?\s+)?(--[\w-]+(?:,\s*--[\w-]+)*)(?=\s|=|$)")
 
 
-# Whether each option in a Claude or Codex review command is written with a value. agy's help
-# does not say which of its options take one, so its commands are not checked for this.
-_WITHOUT_VALUE = frozenset("""
+def _written(without_value: str, with_value: str) -> dict[str, bool]:
+    return {**dict.fromkeys(without_value.split(), False), **dict.fromkeys(with_value.split(), True)}
+
+
+# The options the runtime writes in a Claude or Codex review command, and whether each is
+# written with a value. Any other option is left to the CLI. agy's help does not say which of
+# its options take a value, so its commands are not checked for this.
+CLAUDE_OPTIONS = _written("""
     --print --verbose --dangerously-skip-permissions --ax-screen-reader --safe-mode --no-chrome
     --strict-mcp-config --disable-slash-commands --no-session-persistence
+""", """
+    --input-format --output-format --plugin-dir --settings --setting-sources --agents --mcp-config
+    --tools --allowedTools --allowed-tools --disallowedTools --disallowed-tools --permission-mode
+    --permission-prompts --add-dir --model --effort --json-schema --session-id --name
+""")
+CODEX_OPTIONS = _written("""
     --json --ephemeral --ignore-user-config --ignore-rules --strict-config --skip-git-repo-check
     --dangerously-bypass-approvals-and-sandbox
-""".split())
-_WITH_VALUE = frozenset("""
-    --input-format --output-format --plugin-dir --settings --setting-sources --agents --mcp-config
-    --tools --allowedTools --disallowedTools --permission-mode --permission-prompts --add-dir
-    --model --effort --json-schema --session-id --name
-    --cd --config --sandbox --output-schema --output-last-message --disable --enable
-    --ask-for-approval
-""".split())
+""", """
+    --cd --add-dir --model --config --sandbox --output-schema --output-last-message
+    --disable --enable --ask-for-approval
+""")
+_CLAUDE_SHORTS = {"-p": "--print"}
+_CODEX_SHORTS = {"-c": "--config", "-C": "--cd", "-m": "--model", "-s": "--sandbox",
+                 "-a": "--ask-for-approval", "-o": "--output-last-message"}
+# What else Codex takes a value for before ``exec``, so that the value is not read as a command.
+_CODEX_OTHER_VALUES = frozenset(
+    "--profile -p --remote --remote-auth-token-env --env --local-provider".split())
 
 
 def _choices(lines: list[str]) -> set[str] | None:
@@ -219,18 +232,13 @@ def _framing_choices(lines: list[str]) -> set[str]:
 def _control_choices(lines: list[str]) -> set[str] | None:
     if (choices := _choices(lines)) is not None:
         return choices
-    # agy ends the description with them.
-    inline = re.search(r"\(([\w-]+(?:\s*[,|]\s*[\w-]+)+)\)", " ".join(lines))
-    return set(re.split(r"\s*[,|]\s*", inline[1])) if inline else None
+    # agy ends the description with them. An earlier list may be about something else.
+    inline = re.findall(r"\(([\w-]+(?:\s*[,|]\s*[\w-]+)+)\)", " ".join(lines))
+    return set(re.split(r"\s*[,|]\s*", inline[-1])) if inline else None
 
 
-def require_options(observation: Observation, options, *, framing=(), controls=(),
-                    values=True, alias: tuple[str, str] | None = None) -> None:
-    """Check the ``options`` a command passes against CLI help.
-
-    Every long option, and ``alias``, must be declared. Unless ``values`` is false, each must
-    take a value, or none, as the command writes it. The help must list the value of each
-    ``framing`` option, and of each ``controls`` option if it lists any for that option."""
+def _declared_options(observation: Observation) -> tuple[dict[str, tuple[str, list[str]]], dict[str, str]]:
+    """Each long option with what follows its name and its description, and the short aliases."""
     declarations: dict[str, tuple[str, list[str]]] = {}
     shorts: dict[str, str] = {}
     for match, lines in option_declarations(observation.text, _OPTION_LINE):
@@ -240,20 +248,35 @@ def require_options(observation: Observation, options, *, framing=(), controls=(
             declarations.setdefault(name, declaration)
             if match[1]:
                 shorts.setdefault(match[1], name)
+    return declarations, shorts
+
+
+def require_options(observation: Observation, options, *, framing=(), controls=(),
+                    written: dict[str, bool] | None = None, shorts={}) -> None:
+    """Check the ``options`` a command passes against CLI help.
+
+    Each must be declared, and by the short name it is written with, if ``shorts`` has it. The
+    help must list the value of each ``framing`` option, and of each ``controls`` option if it
+    lists any for that option. With ``written``, only those options are checked, and each must
+    take one value, or none, as the runtime writes it."""
+    declarations, declared_shorts = _declared_options(observation)
     if not declarations:
         raise CompatibilityUnavailable("malformed")
-    if alias and shorts.get(alias[1]) != alias[0]:
+    if any(option in shorts and declared_shorts.get(option) != shorts[option] for option, _ in options):
         raise CompatibilityUnavailable("capability")
     options = [(shorts.get(option, option), value) for option, value in options]
-    if any(option.startswith("--") and option not in declarations for option, _ in options):
+    if written is not None:
+        options = [(option, value) for option, value in options if option in written]
+    if any(option not in declarations for option, _ in options):
         raise CompatibilityUnavailable("capability")
     for option, value in options:
-        placeholder = re.match(r"[ =]?([<\[])", declarations[option][0]) if option in declarations else None
-        if values and option in _WITH_VALUE and not placeholder:
+        placeholder = re.match(r"[ =]?([<\[])", declarations[option][0])
+        takes_value = None if written is None else written[option]
+        if takes_value and (not placeholder or re.match(r"[ =]?<[^>]+> ?<", declarations[option][0])):
             raise CompatibilityUnavailable("transport")
         # An optional value is harmless unless it would take the word that follows.
-        if values and option in _WITHOUT_VALUE and placeholder and (
-                placeholder[1] == "<" or value == "-" or (value and not value.startswith("-"))):
+        if takes_value is False and placeholder and (
+                placeholder[1] == "<" or value == "-" or (value is not None and not value.startswith("-"))):
             raise CompatibilityUnavailable("transport")
         if option in framing and value not in _framing_choices(declarations[option][1]):
             raise CompatibilityUnavailable("transport")
@@ -266,11 +289,14 @@ def require_options(observation: Observation, options, *, framing=(), controls=(
                 raise CompatibilityUnavailable("transport")
 
 
+def _before_separator(argv) -> list[str]:
+    argv = list(argv)
+    return argv[:argv.index("--")] if "--" in argv else argv
+
+
 def route_options(argv) -> list[tuple[str, str | None]]:
     """The options ``argv`` passes, in order, with their values. After ``--`` there are none."""
-    argv = list(argv)
-    if "--" in argv:
-        argv = argv[:argv.index("--")]
+    argv = _before_separator(argv)
     options = []
     for arg, following in zip(argv, [*argv[1:], None]):
         flag, equals, value = arg.partition("=")
@@ -283,11 +309,11 @@ def route_options(argv) -> list[tuple[str, str | None]]:
 
 def require_agy(observation: Observation, argv) -> None:
     # agy's help does not say which options take a value.
+    options = [(flag, value) for flag, value in route_options(argv) if flag.startswith("--")]
     framing = ("--input-format", "--output-format")
-    options = [(flag, value) for flag, value in route_options(argv)
-               if flag.startswith("--") and flag not in framing]
-    require_options(observation, [*options, *((flag, "stream-json") for flag in framing)],
-                    framing=framing, controls=("--mode",), values=False)
+    if any(dict(options).get(flag) != "stream-json" for flag in framing):  # agy needs both.
+        raise CompatibilityUnavailable("transport")
+    require_options(observation, options, framing=framing, controls=("--mode",))
 
 
 def require_claude(observation: Observation, argv) -> None:
@@ -297,7 +323,7 @@ def require_claude(observation: Observation, argv) -> None:
         raise CompatibilityUnavailable("transport")
     require_options(observation, options, framing=framing,
                     controls=("--permission-mode", "--permission-prompts", "--effort"),
-                    alias=("--print", "-p") if "-p" in dict(options) else None)
+                    written=CLAUDE_OPTIONS, shorts=_CLAUDE_SHORTS)
 
 
 ACTIONS = {
@@ -327,16 +353,39 @@ def _named_features(options) -> set[str]:
     return named
 
 
+def codex_exec_index(argv) -> int | None:
+    """Where a Codex command names ``exec`` or its alias, after any options and their values.
+    None for any other command."""
+    index = 1
+    while index < len(argv) and re.match(r"-[-\w]*\w", argv[index]):
+        option = _CODEX_SHORTS.get(argv[index], argv[index])
+        index += 2 if CODEX_OPTIONS.get(option) or option in _CODEX_OTHER_VALUES else 1
+        while option in ("--image", "-i") and index < len(argv) and not re.match(r"-.", argv[index]):
+            index += 1  # Every word up to the next option is an image.
+    return index if index < len(argv) and argv[index] in ("exec", "e") else None
+
+
 def require_owned_codex(top_help: Observation, exec_help: Observation, features: Observation, argv) -> None:
-    # ``codex`` and ``codex exec`` each declare the options written after them.
-    argv = list(argv)
-    split = argv.index("exec") if "exec" in argv else 0
-    before, after = route_options(argv[:split]), route_options(argv[split:])
-    for observation, options in ([(top_help, before)] if before else []) + [(exec_help, after)]:
-        require_options(observation, options, framing=("--sandbox",), controls=("--ask-for-approval",),
-                        alias=("--config", "-c") if "-c" in dict(options) else None)
+    """Check a command for which :func:`codex_exec_index` finds ``exec``. ``codex`` and
+    ``codex exec`` each declare the options written after them."""
+    argv = _before_separator(argv)
+    start = codex_exec_index(argv)
+    passed = []
+    for observation, words in ((top_help, argv[:start + 1]), (exec_help, argv[start:])):
+        options = route_options(words)
+        if options or observation is exec_help:
+            require_options(observation, options, framing=("--sandbox",), controls=("--ask-for-approval",),
+                            written=CODEX_OPTIONS, shorts=_CODEX_SHORTS)
+        passed += options
+        # One that came to take several values would take ``exec`` or the prompt as another.
+        declarations, _ = _declared_options(observation)
+        for option, following in zip(words, words[2:]):
+            option = _CODEX_SHORTS.get(option, option)
+            if (CODEX_OPTIONS.get(option) and not re.match(r"-.", following)
+                    and re.match(r"[ =]?[<\[][^>\]]+[>\]](\.\.\.| \[)", declarations[option][0])):
+                raise CompatibilityUnavailable("transport")
     # Codex refuses a feature it does not list.
-    if not _named_features(before + after) <= _features(features.text):
+    if not _named_features(passed) <= _features(features.text):
         raise CompatibilityUnavailable("capability")
 
 
