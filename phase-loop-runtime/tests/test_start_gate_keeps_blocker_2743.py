@@ -387,3 +387,45 @@ def test_the_gate_still_looks_back_a_limited_way(loop):
         loop.record("TWO", None, status="planned", metadata={})
 
     assert loop.run("TWO") == ["TWO"]
+
+
+@pytest.mark.parametrize("action", ["execute", "review"])
+def test_a_stale_pipeline_plan_keeps_the_blocker(loop, action):
+    """agent-harness#2749: this check used to run before the phase's own blocker was read."""
+    plan = loop.repo / "plans" / "phase-plan-v1-ONE.md"
+    good = plan.read_text(encoding="utf-8")
+    bundle = f"pipeline_mode: pipeline_required\nsource_bundle: missing.json\nsource_bundle_sha256: {'0' * 64}\n"
+    plan.write_text(good.replace("phase: ONE\n", f"phase: ONE\n{bundle}"), encoding="utf-8")
+    loop.git("commit", "-qm", "stale plan", str(plan))
+    loop.record("ONE", PERSON)
+    loop.record("FOUR", NO_PERSON)
+    before = read_events(loop.repo)
+
+    assert loop.run("ONE", product_action_override=action) == []
+    assert (loop.needs("ONE"), read_events(loop.repo)) == ((True, "admin_approval"), before)
+    # A phase that needs no person still gets the refusal.
+    four = loop.repo / "plans" / "phase-plan-v1-FOUR.md"
+    four.write_text(four.read_text(encoding="utf-8").replace("phase: FOUR\n", f"phase: FOUR\n{bundle}"), encoding="utf-8")
+    loop.git("commit", "-qm", "stale plan", str(four))
+    assert loop.run("FOUR", product_action_override=action) == []
+    assert "pipeline_execution_preflight" in read_events(loop.repo)[-1]["metadata"]
+
+    plan.write_text(good, encoding="utf-8")
+    loop.git("commit", "-qm", "good plan", str(plan))
+    assert loop.run("ONE") == []
+    assert loop.needs("ONE") == (True, "admin_approval")
+
+
+def test_a_maintenance_loop_keeps_the_blocker(loop):
+    loop.record("ONE", PERSON)
+    active = loop.repo / ".phase-loop" / "active-loop.json"
+    active.write_text(json.dumps({"mode": "skill-maintenance"}), encoding="utf-8")
+
+    assert loop.run("ONE") == []
+    event = read_events(loop.repo)[-1]
+    assert (event["phase"], event["blocker"]["required_human_inputs"]) == ("ONE", ["wait for active loop to finish"])
+    active.unlink()
+
+    assert loop.needs("ONE") == (True, "admin_approval")
+    assert loop.run() == []
+    assert loop.needs("ONE") == (True, "admin_approval")

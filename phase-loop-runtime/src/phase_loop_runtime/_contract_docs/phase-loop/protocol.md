@@ -666,7 +666,7 @@ record `manual_recovery` for that dirty-state blocker. The terminal summary is
 blocked and the refusal does not launch a child process. A blocked phase that
 needs a person keeps its blocker: the run stops and reports it, and no refusal is
 appended. Replay also ignores a recorded refusal (start gate, dispatch lock,
-invalid rotation options or lane recovery) over such a blocker.
+maintenance loop, invalid rotation options or lane recovery) over such a blocker.
 
 Operators may pass `--allow-cross-phase-dirty <reason>` to `phase-loop run`,
 `phase-loop resume`, or `phase-loop dry-run`. The reason is required and the

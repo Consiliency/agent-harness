@@ -1925,6 +1925,7 @@ def run_loop(
                 source=selection.source,
                 override_reason=selection.override_reason,
                 blocker=blocker.to_json(),
+                metadata={"active_loop": {"status": "blocked"}},
                 **event_provenance(roadmap, selected or "UNKNOWN"),
             ),
         )
@@ -2412,7 +2413,13 @@ def run_loop(
                         next_action="Resolve the pipeline branch governance blocker before dispatch.",
                     )
                     return (_DispatchOutcome("break", None), None)
-            if (status in {"planned", "executed"} or explicit_product_action in {"execute", "review"}) and stale_pipeline_plan is not None:
+            # agent-harness#2749: a phase that waits for a person stops below with its own blocker.
+            waits_for_person = status == "blocked" and snapshot.human_required
+            if (
+                (status in {"planned", "executed"} or explicit_product_action in {"execute", "review"})
+                and stale_pipeline_plan is not None
+                and not waits_for_person
+            ):
                 stale_plan, execution_diagnostic = stale_pipeline_plan
                 classifications[alias] = "blocked"
                 execution_blocker = pipeline_execution_blocker(execution_diagnostic)

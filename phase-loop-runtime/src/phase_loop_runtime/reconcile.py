@@ -2430,9 +2430,9 @@ def _event_only_repeats_status(event: dict) -> bool:
 
 def _event_refused_before_launch(event: dict) -> bool:
     """A blocked event that only says a run could not start: another phase's dirty files, a
-    second runner, invalid rotation options or unfinished lane recovery. The runner writes
-    these before it looks at the phase's own blocker. Lanes that ran and then failed give the
-    same lane reason, but that event has a terminal summary."""
+    second runner, a maintenance loop, invalid rotation options or unfinished lane recovery.
+    The runner writes these before it looks at the phase's own blocker. Lanes that ran and
+    then failed give the same lane reason, but that event has a terminal summary."""
     metadata = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
 
     def reason(key: str) -> object:
@@ -2441,6 +2441,7 @@ def _event_refused_before_launch(event: dict) -> bool:
     return event.get("status") == "blocked" and (
         event.get("action") == "start_gate_refused"
         or "dispatch_lock" in metadata
+        or "active_loop" in metadata
         or reason("rotation") == "invalid_rotation_options"
         or (reason("lane_scheduler") == "lane_recovery_required" and "terminal_summary" not in metadata)
     )
