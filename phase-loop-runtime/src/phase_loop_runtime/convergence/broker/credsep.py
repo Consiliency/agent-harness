@@ -338,7 +338,9 @@ class _GuardedEffectHandle:
 # agent-harness#910, agent-harness#1228: ordered (class, line pattern) pairs for a failed
 # `git push` / `gh pr create`. The class name is the only thing derived from the command
 # output that is ever reported. Patterns are anchored to the line shapes git, ssh and gh
-# write themselves, so a branch name or URL inside such a line cannot select a class.
+# write, so a branch name or URL inside such a line cannot select a class. A local
+# ``pre-push`` hook shares that stderr and can print the same shapes, so the class is a
+# hint for a person and never evidence that a push did or did not land.
 _PUBLICATION_FAILURE_PATTERNS = tuple(
     (name, re.compile(pattern))
     for name, pattern in (
@@ -348,15 +350,16 @@ _PUBLICATION_FAILURE_PATTERNS = tuple(
         ("non_fast_forward", r"^ ! \[(?:remote )?rejected\] .* \((?:non-fast-forward|fetch first)\)$"),
         ("rule_or_hook_declined",
          r"^ ! \[remote rejected\] .* \((?:[\w -]*hook declined|push declined due to [^()]*)\)$"),
-        # Credentials missing, refused, or without access to the repository.
-        ("authentication",
+        ("existing_pr_unreconciled", r'^a pull request for branch "'),
+        # Credentials missing or refused, or valid ones without access to the repository.
+        ("access_denied",
          r"^fatal: (?:Authentication failed for |could not read (?:Username|Password) for )"
          r"|^fatal: unable to access '[^']*': The requested URL returned error: 40[13]\b"
          r"|^error: RPC failed; HTTP 40[13]\b"
          r"|^\S+: Permission denied \(publickey"
          r"|^ERROR: Permission to \S+ denied to "
-         r"|^(?:pull request create failed: )?HTTP 401\b"
-         r"|^(?:pull request create failed: )?(?:GraphQL|HTTP 403): Resource (?:not accessible by|protected by organization SAML) "
+         r"|^(?:pull request create failed: |error checking for existing pull request: )?HTTP 401\b"
+         r"|^(?:pull request create failed: |error checking for existing pull request: )?(?:GraphQL|HTTP 403): Resource (?:not accessible by|protected by organization SAML) "
          r"|^To get started with GitHub CLI, please run: +gh auth login"),
         ("network",
          r"^fatal: unable to access '[^']*': (?:Could not resolve (?:host|proxy)|Failed to connect to "
@@ -366,8 +369,8 @@ _PUBLICATION_FAILURE_PATTERNS = tuple(
          r"|^ssh: (?:Could not resolve hostname|connect to host) "
          r"|^kex_exchange_identification: "
          r"|^error connecting to "
-         r"|^(?:pull request create failed: )?HTTP 50[234]\b"
-         r'|^(?:pull request create failed: )?(?:Get|Post) "[^"]*": (?:dial tcp|read tcp|net/http: TLS handshake timeout)'),
+         r"|^(?:pull request create failed: |error checking for existing pull request: )?HTTP 50[234]\b"
+         r'|^(?:pull request create failed: |error checking for existing pull request: )?(?:Get|Post) "[^"]*": (?:dial tcp|read tcp|net/http: TLS handshake timeout)'),
     )
 )
 
@@ -376,21 +379,24 @@ def classify_publication_failure(stderr: object) -> str:
     """Name the kind of publication failure; the text itself is never returned.
 
     ``remote:`` lines are skipped because their content is chosen by server-side hooks.
-    Anything unrecognized, including localized output, is ``unknown``.
+    The last recognized line wins: a local hook runs before the transfer, so the real
+    failure comes later. Anything unrecognized, including localized output, is ``unknown``.
     """
     if not isinstance(stderr, str):
         return "unknown"
-    lines = [line for line in re.split(r"[\r\n]+", stderr) if not line.startswith("remote:")]
-    for name, pattern in _PUBLICATION_FAILURE_PATTERNS:
-        if any(pattern.search(line) for line in lines):
-            return name
+    for line in reversed(re.split(r"[\r\n]+", stderr)):
+        if line.startswith("remote:"):
+            continue
+        for name, pattern in _PUBLICATION_FAILURE_PATTERNS:
+            if pattern.search(line):
+                return name
     return "unknown"
 
 
 def _log_publication_failure(stage: str, completed) -> None:
     logging.getLogger(__name__).warning(
         "publication-failure stage=%s exit=%d classification=%s",
-        stage, completed.returncode, classify_publication_failure(completed.stderr),
+        stage, completed.returncode, classify_publication_failure(getattr(completed, "stderr", None)),
     )
 
 
