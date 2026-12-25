@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import functools
 import hashlib
 import importlib.util
 import json
@@ -84,6 +85,7 @@ RAW_JUNIT_PAIRS = (
 ROLE_NAMES = ("coordinator", "author", "reviewer")
 
 
+@functools.lru_cache(maxsize=None)
 def _repo_root() -> Path:
     completed = subprocess.run(
         ["git", "rev-parse", "--show-toplevel"],
