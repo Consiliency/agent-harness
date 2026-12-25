@@ -385,6 +385,9 @@ def test_agy_modes_are_the_known_words_in_the_description():
                             ("\n          auto (at once)\n          ask (after each change)", True),
                             ("\n          auto (at once (beta))\n          ask (after each change)", True),
                             ("\n          ask\n          auto\n          edit", True),
+                            ("\n          auto (at once)\n          ask  [after each change]", True),
+                            (" Choices:\n          1. auto\n          2. ask, unlike plan", True),
+                            (" Choices:\n          1. auto\n          2. plan", False),
                             (":\n          - auto runs at once\n          - ask asks first", True),
                             ("(edit/auto/plan)", False), ("in auto's own way", False), ("accept-edits, auto or plan", False),
                             ("(accept-edits, auto, plan). Available on (macOS, Linux).", False)):

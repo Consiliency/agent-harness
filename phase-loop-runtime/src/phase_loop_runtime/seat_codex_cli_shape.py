@@ -139,6 +139,12 @@ def option_declarations(text: str, pattern: re.Pattern[str]) -> list[tuple[re.Ma
     return declarations
 
 
+def _with_bullet(line: str) -> str:
+    """``line`` with the number it begins with, as in ``1. low``, written as a bullet."""
+    number = _NUMBER.match(line, len(line) - len(line.lstrip()))
+    return line if number is None else line[:number.start()] + "-".ljust(len(number[0])) + line[number.end():]
+
+
 def declared_options(text: str) -> tuple[dict[str, tuple[str, list[str]]], dict[str, str]]:
     """Each long option in CLI help, with what follows its name and the lines of its description;
     and the long name of each short alias."""
@@ -146,7 +152,7 @@ def declared_options(text: str) -> tuple[dict[str, tuple[str, list[str]]], dict[
     shorts: dict[str, str] = {}
     for match, lines in option_declarations(text, _OPTION):
         lines = [lines[0][match.end():], *lines[1:]]
-        declaration = "\n".join(lines), [line.rstrip() for line in lines]
+        declaration = "\n".join(lines), [_with_bullet(line.rstrip()) for line in lines]
         for name in re.split(r",\s*", match[2]):
             declarations.setdefault(name, declaration)
             if match[1]:
@@ -157,7 +163,9 @@ def declared_options(text: str) -> tuple[dict[str, tuple[str, list[str]]], dict[
 _REFERENCE = re.compile(r"(?<![\w-])(?:--[\w-]++|-\w(?![\w-]))(?:(?:=|\s++)[\"'`]?\w[\w-]*+)?")
 _WORD = re.compile(r"(?<![\w-])(?!default\s*+:)[\w-]++", re.IGNORECASE)
 _LABEL = re.compile(r"(?:([(\[])\s*+)?\b(?:choices|possible\s++values)\s*+:", re.IGNORECASE)
-_BULLET = re.compile(r"\s*[-*•] +[\"'`]?([\w-]+)")
+MARK = "[-*+•‣▪◦·–—] "  # A bullet. ``declared_options`` writes a list's numbers as one.
+_NUMBER = re.compile(r"(?<!\S)(\d\d?[.)]|[a-z]\))(?= +[\"'`]?[a-z])")
+_BULLET = re.compile(rf"\s*{MARK} *[\"'`]?([\w-]+)")
 # Where a sentence ends: at its mark, at a blank line, or before a capitalised word or a heading that
 # follows a parenthesis and two spaces or begins a line. After a comma the sentence goes on.
 # These patterns read text whose brackets are masked: see ``_masked``.
@@ -165,8 +173,8 @@ _HEADING = r"[A-Z](?:[^\n:\0]|\0++){0,100}+:"
 _BEGINS = rf"(?=[A-Z][a-z ]|{_HEADING})"
 _SENTENCE = re.compile(
     rf"(?<!e\.g)(?<!i\.e)[.?!](?=\s|$)|(?<=\))  ++{_BEGINS}|(?<!,)\n *+{_BEGINS}|\n *\n")
-_BULLET_LINE = re.compile(r"\n *+(?=[-*•] )")
-_LIST_ENDS = re.compile(rf"\s*+(?:[-*•] +)?{_HEADING}")
+_BULLET_LINE = re.compile(rf"\n *+(?={MARK})")
+_LIST_ENDS = re.compile(rf"\s*+(?:{MARK} *)?{_HEADING}")
 
 
 def without_references(text: str) -> str:

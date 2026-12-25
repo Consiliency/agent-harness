@@ -20,7 +20,7 @@ from typing import NamedTuple
 
 from .executable_dependency import checked_reads
 from .seat_codex_cli_shape import (
-    _features, choice_words, codex_cli_shape_problem, declared_options, sentences,
+    MARK, _features, choice_words, codex_cli_shape_problem, declared_options, sentences,
     labelled_choices, value_problem, without_references,
 )
 
@@ -216,15 +216,14 @@ _KNOWN_VALUES = {
     "--permission-prompts": "host none".split(),
 }
 _ORDINARY = r"(?!(?i:or|and)\s)\w"  # How a word begins that does not join two choices.
-_MARKER = r"(?:[-*•+–]|\w\w?[.)]) "  # A bullet.
 # A word that is part of a phrase: "'s" or an ordinary word follows it; or one precedes it, and
 # after it the text, a sentence or a remark in brackets ends, or a bullet or a remark begins.
 _IN_PHRASE = (r"(?<![\w-]){0}(?:'s\b|(?: |\n *+)" + _ORDINARY + r")"
               r"|(?<![\w-])" + _ORDINARY + r"[\w-]*+(?: |\n *+){0}"
-              r"(?=[)\]]|[.?!](?:[\s)\]]|\Z)|\s*+\Z|\n *+" + _MARKER + r"|(?: |\n *+)\()")
+              r"(?=[)\]]|[.?!](?:[\s)\]]|\Z)|\s*+\Z|\n *+" + MARK + r"|(?: |\n *+)\()")
 # How a line begins that lists one choice: with a bullet, or with the choice, alone or before a remark.
-_BULLETED = re.compile(rf"^ *+{_MARKER} *+[\"'`]?([\w-]++)", re.MULTILINE)
-_ROWS = re.compile(r"^ *+([\w-]++)(?: *+$|( [(\[]))", re.MULTILINE)
+_BULLETED = re.compile(rf"^ *+{MARK} *+[\"'`]?([\w-]++)", re.MULTILINE)
+_ROWS = re.compile(r"^ *+([\w-]++)(?: *+$|( ) *+[(\[])", re.MULTILINE)
 
 
 def _in_phrase(word: str, text: str) -> bool:
