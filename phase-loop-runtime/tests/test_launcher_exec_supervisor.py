@@ -1301,29 +1301,21 @@ def test_reap_fallback_kills_adopted_descendants_when_reap_descendants_raises(mo
     assert called == [(int(signal.SIGKILL), 777)]
 
 
-def test_adopted_descendants_reads_a_name_that_is_not_utf8():
-    """agent-harness#1146: an undecodable process name must not hide its subtree."""
-    from phase_loop_runtime.lease_supervisor import LeaseSupervisor
+def test_adopted_descendants_reads_a_name_that_is_not_utf8(monkeypatch, tmp_path):
+    """agent-harness#1146: an undecodable process name must not hide its subtree.
 
-    # The name also holds ") " so that only a split on the last parenthesis is correct.
-    source = textwrap.dedent("""
-        import ctypes, subprocess, sys
-        ctypes.CDLL(None).prctl(15, b"\\xff\\xfe) S 1", 0, 0, 0)  # PR_SET_NAME
-        child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=sys.stdin)
-        print(child.pid, flush=True)
-        child.wait()
-    """)
-    parent = subprocess.Popen([sys.executable, "-c", source], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-    try:
-        child_pid = int(parent.stdout.readline())
-        assert b"(\xff\xfe) S 1)" in Path("/proc", str(parent.pid), "stat").read_bytes()
-        assert LeaseSupervisor._read_proc_stat(parent.pid)[0] == os.getpid()
-        assert {parent.pid, child_pid} <= set(LeaseSupervisor._adopted_descendants())
-    finally:
-        parent.stdin.close()  # the grandchild reads to end of file, then both exit
-        parent.stdout.close()
-        try:
-            parent.wait(timeout=15)
-        except subprocess.TimeoutExpired:
-            parent.kill()
-            parent.wait()
+    Files stand in for ``/proc``: a live process with such a name is visible to every other
+    reader on the host.
+    """
+    from phase_loop_runtime import lease_supervisor
+
+    # The name also holds ") ", so only a split on the last parenthesis finds the fields.
+    for pid, ppid, name in ((2001, os.getpid(), b"\xff\xfe) S 1"), (2002, 2001, b"child")):
+        stat = tmp_path / str(pid) / "stat"
+        stat.parent.mkdir()
+        stat.write_bytes(b"%d (%s) S %d %d %d %s 10001" % (
+            pid, name, ppid, pid, pid, b" ".join([b"0"] * 16)))
+    monkeypatch.setattr(lease_supervisor, "Path", lambda root, *parts: tmp_path.joinpath(*parts))
+    monkeypatch.setattr(lease_supervisor.os, "listdir", lambda path: ["self", "2001", "2002"])
+
+    assert lease_supervisor.LeaseSupervisor._adopted_descendants() == (2001, 2002)
