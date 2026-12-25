@@ -214,10 +214,12 @@ _KNOWN_VALUES = {
     "--permission-mode": "acceptEdits auto bypassPermissions manual dontAsk plan".split(),
     "--permission-prompts": "host none".split(),
 }
-# A word that is part of a phrase: it stands between ordinary words, or begins or ends the text or
-# a sentence. Any other word is set apart as a choice.
-_IN_PHRASE = (r"(?:\A\s*+|(?<![\w-])(?!(?i:or|and)\s)[\w-]++(?: |\n *+)){0}"
-              r"(?=(?: |\n *+)(?!(?i:or|and)\s)[\w(]|'s\b|\.?\s*+\Z|\.\s)")
+# A word that is part of a phrase: it stands between ordinary words, or begins or ends the text, a
+# sentence or a remark in brackets. Any other word is set apart as a choice, and so is one that
+# begins rows such as "low (fast)".
+_IN_PHRASE = (r"(?:\A\s*+|(?<![\w-])(?!(?i:or|and)\s)\w[\w-]*+(?: |\n *+)){0}"
+              r"(?=(?: |\n *+)(?!(?i:or|and)\s)(?:\w|\((?![^()]*+\) *+\n *+[\w-]++ \())|'s\b"
+              r"|\)|[.?!](?:\s|\)|\Z)|\s*+\Z)")
 
 
 def _framing_choices(option: str, lines: list[str]) -> set[str]:

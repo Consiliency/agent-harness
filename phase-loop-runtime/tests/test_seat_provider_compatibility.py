@@ -381,6 +381,8 @@ def test_agy_modes_are_the_known_words_in_the_description():
                             ("accept-edits or auto", True), ("(edit/auto/ask)", True), ("(edit; auto; ask)", True),
                             ("edit or auto or ask", True), ("(edit OR auto OR ask)", True), ("(edit/auto/ask, see --defaults)", True),
                             (":\n          - auto: at once\n          - ask: after each change", True),
+                            (":\n          - auto (at once)\n          - ask (after each change)", True),
+                            ("\n          auto (at once)\n          ask (after each change)", True),
                             ("(edit/auto/plan)", False), ("in auto's own way", False), ("accept-edits, auto or plan", False),
                             ("(accept-edits, auto, plan). Available on (macOS, Linux).", False)):
         changed = compatibility.observed_help(0, help_text.text.replace("(accept-edits, auto, plan)", ending)
@@ -588,6 +590,9 @@ def test_codex_options_before_exec_are_checked_against_the_top_level_help(tmp_pa
 
 @pytest.mark.parametrize("option, value, text", [
     ("--permission-prompts", "none", "Who answers permission prompts on the host"),
+    ("--permission-prompts", "none", "Who answers permission prompts on the host?"),
+    ("--permission-prompts", "none", "Not only the host! See the guide"),
+    ("--permission-prompts", "none", "Who answers permission prompts (on the host)"),
     ("--permission-mode", "dontAsk", "Permission mode (default manual)"),
     ("--permission-mode", "default", "Permission mode (manual, plan)"),
 ])
