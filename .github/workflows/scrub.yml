@@ -23,8 +23,39 @@ jobs:
         with:
           fetch-depth: 0  # scan full history, not just the tip
 
+      # A pull request answers only for its own candidate: every commit in the
+      # ancestry of the checked-out merge commit. A finding on another branch must
+      # not fail it (agent-harness#1014). Every other event keeps the full scan of
+      # all fetched refs. In v8.21.2 a non-empty --log-opts replaces the default
+      # `--full-history --all` (sources/git.go, NewGitLogCmd), so the pull request
+      # range has to name its commit. gitleaks passes an empty range, so an empty or
+      # unknown range is refused here.
       - name: gitleaks (history + working tree)
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
+          set -euo pipefail
+          refuse() { echo "::error::gitleaks scope: $1"; exit 1; }
+
+          log_opts=()
+          range="--full-history --all"
+          if [ "${GITHUB_EVENT_NAME:?}" = "pull_request" ]; then
+            candidate="$(git rev-parse --verify 'HEAD^{commit}')" || refuse "HEAD is not a commit"
+            [ "$candidate" = "${GITHUB_SHA:?}" ] || refuse "HEAD is not the merge candidate of this event"
+            [ "$(git rev-parse --is-shallow-repository)" = "false" ] || refuse "the checkout is shallow"
+            git merge-base --is-ancestor "${PR_HEAD_SHA:?}" "$candidate" \
+              || refuse "the merge candidate does not contain the pull request head"
+            range="--full-history $candidate"
+            log_opts=("--log-opts=$range")
+          fi
+
+          # $range is a list of git arguments, so it is split on purpose.
+          # shellcheck disable=SC2086
+          commits="$(git rev-list --count $range)" || refuse "cannot count the commits in the range"
+          [ "$commits" -gt 0 ] || refuse "the range is empty"
+          echo "gitleaks scope: event=$GITHUB_EVENT_NAME range='$range' commits=$commits"
+
           docker run --rm -v "${GITHUB_WORKSPACE}:/repo" \
             ghcr.io/gitleaks/gitleaks:v8.21.2 \
-            git /repo --config /repo/.gitleaks.toml --no-banner --redact --exit-code 1
+            git /repo --config /repo/.gitleaks.toml --no-banner --redact --exit-code 1 \
+            "${log_opts[@]}"
