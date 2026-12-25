@@ -371,6 +371,8 @@ _PUBLICATION_FAILURE_PATTERNS = tuple(
          r"|^error connecting to "
          r"|^(?:pull request create failed: |error checking for existing pull request: )?HTTP 50[234]\b"
          r'|^(?:pull request create failed: |error checking for existing pull request: )?(?:Get|Post) "[^"]*": (?:dial tcp|read tcp|net/http: TLS handshake timeout)'),
+        # A rejection for any other reason; stop here instead of trusting an earlier line.
+        ("unknown", r"^ ! \[(?:remote )?rejected\] "),
     )
 )
 

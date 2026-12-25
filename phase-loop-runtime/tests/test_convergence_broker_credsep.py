@@ -535,10 +535,11 @@ _WORKFLOW_REJECT = (
     ("remote:  ! [rejected] a -> b (non-fast-forward)\n", "unknown"),
     (f"remote: fatal: Authentication failed for 'x'\n ! [remote rejected] {_HEAD} -> {_BRANCH} (hook declined)\n",
      "rule_or_hook_declined"),
-    ("remote: git@github.com: Permission denied (publickey).\n", "unknown"),
+    ("remote: Permission denied (publickey).\n", "unknown"),
     # A local pre-push hook writes to the same stderr first; the later line is git's own.
     (" ! [rejected] a -> b (fetch first)\nerror: RPC failed; curl 56 Recv failure: Connection reset by peer\n",
      "network"),
+    (" ! [rejected] a -> b (fetch first)\n ! [remote rejected] a -> b (cannot lock ref)\n", "unknown"),
     (f'a pull request for branch "{_BRANCH}" into branch "main" already exists:\nunexpected\n',
      "existing_pr_unreconciled"),
     ("error checking for existing pull request: HTTP 503: service unavailable\n", "network"),

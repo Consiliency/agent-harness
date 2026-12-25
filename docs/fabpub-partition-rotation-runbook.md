@@ -459,6 +459,9 @@ has reviewed the case and established that the push did not land.
 For a clue to the cause, look for `publication-failure` in the first run's
 stderr; a replay does not print it again. Its `classification` is only a hint: a
 local hook can print similar text, so it never shows whether the push landed.
+With `stage=pr-create` the push command had already succeeded, so check the
+remote branch before attesting that nothing landed. An adapter exception prints
+no such line.
 Before any rotation, the human route (`publish_human_invoked_from_worktree`)
 answers such a publication, and every retry of it, with next step
 `adjudicate_publication_by_partition_rotation`: the result's `terminal_state` is
