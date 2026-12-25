@@ -67,7 +67,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 - Discover local Claude, Codex and Gemini review transport capabilities against
   the admitted executable with bounded output and a shared probe deadline.
   An incompatible transport degrades its own seat. A check that runs out of time
-  is reported as `provider_compatibility_timed_out`. The options the runtime
+  is reported as `provider_compatibility_timed_out`. Other failures end in
+  `_transport`, `_capability`, `_malformed`, `_subject_changed` or `_staging`
+  after the same `provider_compatibility` prefix. The options the runtime
   writes in a Claude or `codex exec` review command, whether they take a value,
   the framing, permission and effort values the help lists, and the Codex
   features the command names must match the CLI's own help and feature list.
@@ -76,12 +78,15 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   or, for a jailed Codex seat, the top-level Codex help
   (Consiliency/agent-harness#2622, EC-JAILCORE-4).
 
-- A Claude or Codex review that uses the CLI from its installed path makes one
-  private copy, and both the check and the review run that copy. A CLI update
-  during startup cannot make the review run a different build from the one checked.
-  Allow about 330 MB of disk for each such seat while it runs. If no private
-  folder can hold and run the copy, the launch is refused and names
-  `PHASE_LOOP_SANDBOX_STAGING_DIR` (Consiliency/agent-harness#2657).
+- A Claude, Codex or jailed Gemini review that uses the CLI from its installed
+  path makes one private copy and runs it. The Claude and Codex checks run that
+  copy too. The Gemini check runs the admitted image, and the copy must match it.
+  A CLI update during startup cannot make the review run a different build from
+  the one checked. Allow up to about 380 MB for each such seat while it runs. The
+  copy is on disk, or in memory when no disk folder can run programs. If no
+  private folder can hold and run the copy, the seat is refused with
+  `provider_compatibility_staging`, which names `PHASE_LOOP_SANDBOX_STAGING_DIR`
+  (Consiliency/agent-harness#2657).
 
 ### Fixed
 

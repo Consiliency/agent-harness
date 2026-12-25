@@ -1035,7 +1035,7 @@ jobs:
     # 45908344224 (v0.7.47) was cancelled at the old 150-min stopgap with the suite
     # 88% done (~170 min projected, zero failures; agent-harness#766). Match
     # publish-pypi.yml's Gate A bound (agent-harness#2191, agent-harness#2192), now 300 min
-    # because a branch run took 206 (51691143716);
+    # because a branch run took 209 (48944469360);
     # agent-harness#1345 tracks restoring to 100 once Gate A is back under ~70 min.
     timeout-minutes: 300
     steps:

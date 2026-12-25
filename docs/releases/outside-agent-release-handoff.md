@@ -32,7 +32,7 @@ Changes since `v0.7.62`:
 - Consiliency/agent-harness#2653 defaults Gemini worker execution to Neon High.
 - Consiliency/agent-harness#2644 qualifies a newly installed agy image on the first use by an owned Gemini heartbeat, review profile or concrete jail launch.
 - Consiliency/agent-harness#2648 shares typed preflight outcomes across owned seat launches.
-- Consiliency/agent-harness#2657 checks the options, listed values and Codex features the runtime writes in a review command against the installed CLI's own help before the review starts. For Codex this covers `codex exec`. A Claude or Codex seat that uses the CLI from its installed path makes one private copy, about 330 MB of disk for each such seat, and both the check and the review run it. Claude seats have no minimum version. Skill evaluation requires that copy to have its pinned digest.
+- Consiliency/agent-harness#2657 checks the options, listed values and Codex features the runtime writes in a review command against the installed CLI's own help before the review starts. For Codex this covers `codex exec`. A Claude, Codex or jailed Gemini seat that uses the CLI from its installed path makes one private copy, up to about 380 MB for each such seat, and the review runs it. The Claude and Codex checks run that copy too; the Gemini check runs the admitted image, which the copy must match. Claude seats have no minimum version. Skill evaluation requires its Codex copy to have the pinned digest.
 - Consiliency/agent-harness#2649 names missing delegated cgroup controllers in the resource caps notice.
 - Consiliency/agent-harness#2668 reports thin Pi OAuth usage limits as typed quota refusals.
 - Consiliency/agent-harness#2701, Consiliency/agent-harness#2703 and Consiliency/agent-harness#2706 refuse with inspection guidance while offline Pi plan publication is pending.
@@ -69,6 +69,9 @@ The only changed binding in the 150-entry `agy_validator_v1` source closure
 is `advisor_board.registries:_MODEL_DEFS`. The validator corpus verdict
 vector, agy profile and seat QCI are unchanged. The release workflow still
 verifies catalog provenance and strict conformance.
+
+The seat-window runtime digest, release identity and
+`seat_launch_references.json` also changed.
 
 ## 0.7.62 release preparation
 

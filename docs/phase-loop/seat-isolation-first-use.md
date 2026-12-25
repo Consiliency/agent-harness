@@ -94,11 +94,11 @@ A check that runs out of time is reported as `provider_compatibility_timed_out`,
 even when the seat's own deadline ended it. The seat's deadline message means
 that the review itself ran out of time.
 
-Allow disk space for one copy of the CLI, about 330 MB for current builds, for
-each such seat. It goes in the sandbox staging folder, or, if programs may not
-run there, in the system temp folder or `/dev/shm`. If you set
-`PHASE_LOOP_SANDBOX_STAGING_DIR`, only that folder is used, and programs must be
-allowed to run there.
+Allow disk space for one copy of the CLI, up to about 380 MB for current builds,
+for each such seat, a jailed Gemini seat included. It goes in the sandbox staging
+folder, or, if programs may not run there, in the system temp folder or
+`/dev/shm`. If you set `PHASE_LOOP_SANDBOX_STAGING_DIR`, only that folder is
+used, and programs must be allowed to run there.
 
 A compatibility failure affects that seat. Check the selected transport when
 the CLI does not declare its framing or returns malformed help. Report missing
