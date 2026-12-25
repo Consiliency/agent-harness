@@ -15,9 +15,13 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from hashlib import sha256
+from typing import NamedTuple
 
 from .executable_dependency import checked_reads
-from .seat_codex_cli_shape import _features, codex_cli_shape_problem, option_declarations
+from .seat_codex_cli_shape import (
+    _features, choice_words, codex_cli_shape_problem, declared_options, sentences,
+    labelled_choices, value_problem,
+)
 
 
 class CompatibilityUnavailable(OSError):
@@ -165,9 +169,6 @@ def require_codex(exec_help: Observation, features: Observation) -> None:
         raise CompatibilityUnavailable("capability")
 
 
-_OPTION_LINE = re.compile(r"^\s+(?:(-\w),?\s+)?(--[\w-]+(?:,\s*--[\w-]+)*)(?=\s|=|$)")
-
-
 def _written(without_value: str, with_value: str) -> dict[str, bool]:
     return {**dict.fromkeys(without_value.split(), False), **dict.fromkeys(with_value.split(), True)}
 
@@ -190,6 +191,10 @@ CODEX_OPTIONS = _written("""
     --cd --add-dir --model --config --sandbox --output-schema --output-last-message
     --disable --enable --ask-for-approval
 """)
+# Of these, Claude's help lists several values for each, so a word after the first is one too.
+_LISTS = frozenset("""
+    --tools --allowedTools --allowed-tools --disallowedTools --disallowed-tools --add-dir --mcp-config
+""".split())
 _CLAUDE_SHORTS = {"-p": "--print"}
 _CODEX_SHORTS = {"-c": "--config", "-C": "--cd", "-m": "--model", "-s": "--sandbox",
                  "-a": "--ask-for-approval", "-o": "--output-last-message"}
@@ -198,94 +203,87 @@ _CODEX_OTHER_VALUES = frozenset(
     "--profile -p --remote --remote-auth-token-env --env --local-provider".split())
 
 
-def _choices(lines: list[str]) -> set[str] | None:
-    """The values an option's help lists, or None when it lists none."""
-    block = " ".join(lines)
-    # Claude wraps labelled choices. Codex labels possible values, on one line or one per line.
-    if label := re.search(r"\(choices:|\[possible values:", block):
-        end = block.find(")" if label[0].startswith("(") else "]", label.end())
-        if end == -1:
-            raise CompatibilityUnavailable("transport")
-        return {item.strip(' "') for item in re.split(r"[,|]", block[label.end():end])}
-    if "Possible values:" in lines:
-        listed = lines[lines.index("Possible values:") + 1:]
-        return {item[1] for line in listed if (item := re.match(r"- ([\w-]+)(?::|$)", line))}
-    return None
+# The values we know of options whose help may name them in plain text.
+_KNOWN_VALUES = {
+    "--input-format": "text json stream-json".split(),
+    "--output-format": "text json stream-json".split(),
+    "--sandbox": "read-only workspace-write danger-full-access".split(),
+    "--ask-for-approval": "untrusted on-failure on-request never".split(),
+    "--mode": "accept-edits auto plan".split(),
+    "--effort": "low medium high xhigh max".split(),
+    "--permission-mode": "acceptEdits auto bypassPermissions manual dontAsk plan".split(),
+    "--permission-prompts": "host none".split(),
+}
+# A word that is set apart as a choice, not part of a phrase.
+_SET_APART = r"[(\[{{:=|,\"'`]\s*+{0}(?![\w-])|(?<![\w-]){0}\s*+[)\]}}|,\"'`]"
 
 
-def _framing_choices(lines: list[str]) -> set[str]:
-    if (choices := _choices(lines)) is not None:
+def _framing_choices(option: str, lines: list[str]) -> set[str]:
+    """The choices under a label, or the words of the first sentence that names a value."""
+    if (choices := labelled_choices(lines)) is not None:
         return choices
-    # agy lists formats inline.
-    declaration = re.sub(r"^<[^>]+>\s*", "", lines[0])
-    inline = re.match(
-        r"(?:(?:Input|Output) format(?: for print mode)?\s*)?"
-        r"\(([\w-]+(?:\s*[,|]\s*[\w-]+)*)\)", declaration,
-    )
-    if inline:
-        return set(re.split(r"\s*[,|]\s*", inline[1]))
-    if re.fullmatch(r"[\w-]+(?:\s*[,|]\s*[\w-]+)*", declaration):
-        return set(re.split(r"\s*[,|]\s*", declaration))
-    raise CompatibilityUnavailable("transport")
+    named = (set(choice_words(sentence)) for sentence in sentences("\n".join(lines)))
+    return next((words for words in named if words.intersection(_KNOWN_VALUES[option])), set())
 
 
-def _control_choices(lines: list[str]) -> set[str] | None:
-    if (choices := _choices(lines)) is not None:
-        return choices
-    # agy ends the description with them. An earlier list may be about something else.
-    inline = re.findall(r"\(([\w-]+(?:\s*[,|]\s*[\w-]+)+)\)", " ".join(lines))
-    return set(re.split(r"\s*[,|]\s*", inline[-1])) if inline else None
+def _names(value: str | None, choices) -> bool:
+    # Claude still accepts "default", its older name for "manual", but no longer lists it.
+    return value in choices or (value == "default" and "manual" in choices)
 
 
-def _declared_options(observation: Observation) -> tuple[dict[str, tuple[str, list[str]]], dict[str, str]]:
-    """Each long option with what follows its name and its description, and the short aliases."""
-    declarations: dict[str, tuple[str, list[str]]] = {}
-    shorts: dict[str, str] = {}
-    for match, lines in option_declarations(observation.text, _OPTION_LINE):
-        rest = lines[0][match.end():]
-        declaration = rest, [rest.strip(), *(line.strip() for line in lines[1:])]
-        for name in re.split(r",\s*", match[2]):
-            declarations.setdefault(name, declaration)
-            if match[1]:
-                shorts.setdefault(match[1], name)
-    return declarations, shorts
+def _leaves_out(option: str, value: str | None, lines: list[str]) -> bool:
+    """Whether help names choices for ``option`` without ``value``. Plain text is read only for
+    the words we know, so it may name none."""
+    if (choices := labelled_choices(lines)) is not None:
+        return not _names(value, choices)
+    text = "\n".join(lines)
+    named = [word for word in choice_words(text) if word in _KNOWN_VALUES[option]]
+    if len(named) == 1 and ("default" in text.lower() or not re.search(_SET_APART.format(*named), text)):
+        return False  # It may be only the default, or part of a phrase.
+    return bool(named) and not _names(value, named)
 
 
-def require_options(observation: Observation, options, *, framing=(), controls=(),
+def _changed_value(option: _Option, takes_value: bool, declaration: str) -> bool:
+    following = option.after if takes_value else option.value
+    return value_problem(
+        declaration, takes_value=takes_value, joined=option.joined,
+        before_a_word=_is_word(following) and not (takes_value and option.name in _LISTS)) is not None
+
+
+def _is_word(word: str | None) -> bool:
+    return word is not None and not re.match(r"-.", word)
+
+
+def require_options(observation: Observation, argv, *, framing=(), controls=(),
                     written: dict[str, bool] | None = None, shorts={}) -> None:
-    """Check the ``options`` a command passes against CLI help.
+    """Check the options ``argv`` passes against CLI help.
 
     Each must be declared, and by the short name it is written with, if ``shorts`` has it. The
     help must list the value of each ``framing`` option, and of each ``controls`` option if it
     lists any for that option. With ``written``, only those options are checked, and each must
-    take one value, or none, as the runtime writes it."""
-    declarations, declared_shorts = _declared_options(observation)
+    take one value, or none, as the runtime writes it. Without, every long option is, but not
+    whether it takes a value."""
+    declarations, declared_shorts = declared_options(observation.text)
     if not declarations:
         raise CompatibilityUnavailable("malformed")
-    if any(option in shorts and declared_shorts.get(option) != shorts[option] for option, _ in options):
+    options = _passed(argv)
+    if any(option.name in shorts and declared_shorts.get(option.name) != shorts[option.name] for option in options):
         raise CompatibilityUnavailable("capability")
-    options = [(shorts.get(option, option), value) for option, value in options]
-    if written is not None:
-        options = [(option, value) for option, value in options if option in written]
-    if any(option not in declarations for option, _ in options):
+    options = [option._replace(name=shorts.get(option.name, option.name)) for option in options]
+    options = [option for option in options
+               if (option.name in written if written is not None else option.name.startswith("--"))]
+    if any(option.name not in declarations for option in options):
         raise CompatibilityUnavailable("capability")
-    for option, value in options:
-        placeholder = re.match(r"[ =]?([<\[])", declarations[option][0])
-        takes_value = None if written is None else written[option]
-        if takes_value and (not placeholder or re.match(r"[ =]?<[^>]+> ?<", declarations[option][0])):
+    for passed in options:
+        option, value = passed.name, passed.value
+        if written is not None and _changed_value(passed, written[option], declarations[option][0]):
             raise CompatibilityUnavailable("transport")
-        # An optional value is harmless unless it would take the word that follows.
-        if takes_value is False and placeholder and (
-                placeholder[1] == "<" or value == "-" or (value is not None and not value.startswith("-"))):
+        if option in framing and value not in _framing_choices(option, declarations[option][1]):
             raise CompatibilityUnavailable("transport")
-        if option in framing and value not in _framing_choices(declarations[option][1]):
-            raise CompatibilityUnavailable("transport")
-        if option in controls and (choices := _control_choices(declarations[option][1])) is not None:
-            if "manual" in choices:  # Claude still accepts its older name, but no longer lists it.
-                choices.add("default")
+        if option in controls:
             if option == "--effort" and value:  # Claude ignores its case and spacing.
                 value = value.strip().lower()
-            if value not in choices:
+            if _leaves_out(option, value, declarations[option][1]):
                 raise CompatibilityUnavailable("transport")
 
 
@@ -294,34 +292,46 @@ def _before_separator(argv) -> list[str]:
     return argv[:argv.index("--")] if "--" in argv else argv
 
 
-def route_options(argv) -> list[tuple[str, str | None]]:
-    """The options ``argv`` passes, in order, with their values. After ``--`` there are none."""
+class _Option(NamedTuple):
+    name: str
+    value: str | None  # The word after it, unless ``joined``.
+    joined: bool
+    after: str | None  # The word after a value that is not joined.
+
+
+def _passed(argv) -> list[_Option]:
+    """The options ``argv`` passes, in order. After ``--`` there are none."""
     argv = _before_separator(argv)
     options = []
-    for arg, following in zip(argv, [*argv[1:], None]):
+    for arg, following, after in zip(argv, [*argv[1:], None], [*argv[2:], None, None]):
         flag, equals, value = arg.partition("=")
         if re.fullmatch(r"--[\w-]+|-[A-Za-z]", flag):
-            options.append((flag, value if equals else following))
+            options.append(_Option(flag, value, True, None) if equals else
+                           _Option(flag, following, False, after))
         elif re.match(r"-[A-Za-z]", arg):  # A short option with its value attached.
-            options.append((arg[:2], arg[2:]))
+            options.append(_Option(arg[:2], arg[2:], True, None))
     return options
+
+
+def route_options(argv) -> list[tuple[str, str | None]]:
+    """The options ``argv`` passes, in order, with their values."""
+    return [(option.name, option.value) for option in _passed(argv)]
 
 
 def require_agy(observation: Observation, argv) -> None:
     # agy's help does not say which options take a value.
-    options = [(flag, value) for flag, value in route_options(argv) if flag.startswith("--")]
     framing = ("--input-format", "--output-format")
-    if any(dict(options).get(flag) != "stream-json" for flag in framing):  # agy needs both.
+    if any(dict(route_options(argv)).get(flag) != "stream-json" for flag in framing):  # agy needs both.
         raise CompatibilityUnavailable("transport")
-    require_options(observation, options, framing=framing, controls=("--mode",))
+    require_options(observation, argv, framing=framing, controls=("--mode",))
 
 
 def require_claude(observation: Observation, argv) -> None:
-    options = route_options(argv)
     framing = ("--input-format", "--output-format")
-    if any(flag in framing and value not in {"text", "json", "stream-json"} for flag, value in options):
+    if any(flag in framing and value not in {"text", "json", "stream-json"}
+           for flag, value in route_options(argv)):
         raise CompatibilityUnavailable("transport")
-    require_options(observation, options, framing=framing,
+    require_options(observation, argv, framing=framing,
                     controls=("--permission-mode", "--permission-prompts", "--effort"),
                     written=CLAUDE_OPTIONS, shorts=_CLAUDE_SHORTS)
 
@@ -358,6 +368,8 @@ def codex_exec_index(argv) -> int | None:
     None for any other command."""
     index = 1
     while index < len(argv) and re.match(r"-[-\w]*\w", argv[index]):
+        if re.match(r"--help$|--version$|-[hV]", argv[index]):
+            return None  # Codex prints that and ends, whatever follows.
         option = _CODEX_SHORTS.get(argv[index], argv[index])
         index += 2 if CODEX_OPTIONS.get(option) or option in _CODEX_OTHER_VALUES else 1
         while option in ("--image", "-i") and index < len(argv) and not re.match(r"-.", argv[index]):
@@ -374,16 +386,9 @@ def require_owned_codex(top_help: Observation, exec_help: Observation, features:
     for observation, words in ((top_help, argv[:start + 1]), (exec_help, argv[start:])):
         options = route_options(words)
         if options or observation is exec_help:
-            require_options(observation, options, framing=("--sandbox",), controls=("--ask-for-approval",),
+            require_options(observation, words, framing=("--sandbox",), controls=("--ask-for-approval",),
                             written=CODEX_OPTIONS, shorts=_CODEX_SHORTS)
         passed += options
-        # One that came to take several values would take ``exec`` or the prompt as another.
-        declarations, _ = _declared_options(observation)
-        for option, following in zip(words, words[2:]):
-            option = _CODEX_SHORTS.get(option, option)
-            if (CODEX_OPTIONS.get(option) and not re.match(r"-.", following)
-                    and re.match(r"[ =]?[<\[][^>\]]+[>\]](\.\.\.| \[)", declarations[option][0])):
-                raise CompatibilityUnavailable("transport")
     # Codex refuses a feature it does not list.
     if not _named_features(passed) <= _features(features.text):
         raise CompatibilityUnavailable("capability")

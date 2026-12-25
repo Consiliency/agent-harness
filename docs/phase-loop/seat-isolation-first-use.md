@@ -70,10 +70,11 @@ listing. A jailed Codex seat does not read the top-level help. A Gemini review
 with stream input checks its options and stream framing from agy help. A Gemini
 review without stream input is not checked.
 
-The Claude and Codex checks cover the options the runtime itself writes. Any
-other option, and any Codex command other than `codex exec`, goes to the CLI
-unchecked. The checks read what the help states and do not cover every value a
-CLI may reject.
+The Claude and Codex checks cover the options the runtime itself writes. Codex
+must also list every feature the command turns on or off. Any other option, and
+any Codex command other than `codex exec`, goes to the CLI unchecked. The checks
+read what the help states and do not cover every value a CLI may reject.
+
 The probes use local commands without inference.
 Qualification windows keep their existing launch limits. Claude, Codex and
 Gemini seats add no discovery commands to their approved launches. Separately

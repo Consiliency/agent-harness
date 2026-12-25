@@ -17,6 +17,7 @@ from phase_loop_runtime.seat_codex_cli_shape import (
     JAILED_CODEX_EXEC_OPTIONS,
     JAILED_CODEX_SANDBOX,
     codex_cli_shape_problem,
+    labelled_choices,
 )
 from phase_loop_runtime.seat_route_contract import OD10_CLASSES
 
@@ -258,11 +259,56 @@ def test_a_missing_short_alias_is_named():
     ("--disable <FEATURE>", "--disable <FEATURE>...", "lists --disable with several values"),
     ("--output-last-message <FILE>", "--output-last-message <FILE>...",
      "lists --output-last-message with several values"),
+    ("--output-last-message <FILE>", "--output-last-message <FILE...>",
+     "lists --output-last-message with several values"),
+    ("--model <MODEL>", "--model=<MODEL>", "lists --model with a value only after ="),
+    ("--model <MODEL>", "--model <MODEL> <REVISION>", "lists --model with several values"),
+    ("--model <MODEL>", "--model <MODEL>  <REVISION>", "lists --model with several values"),
+    ("--output-last-message <FILE>", "--output-last-message <FILE>  [REVISION]",
+     "lists --output-last-message with several values"),
+    ("      --json\n", "      --json  [FORMAT\n", "lists --json with a value that cannot be read"),
 ])
 def test_a_changed_value_shape_is_named(before, after, named):
     changed = EXEC_HELP_0_167_0.replace(before, after)
     assert changed != EXEC_HELP_0_167_0
     assert codex_cli_shape_problem(changed, FEATURES_0_167_0) == f"codex exec --help {named}"
+
+
+@pytest.mark.parametrize("before,after", [
+    ("      --json\n", "      --json  [FORMAT]\n"),
+    ("--model <MODEL>", "--model <MODEL>  [REVISION]"),
+    ("--model <MODEL>", "--model  <MODEL>"),
+    ("[possible values: read-only, workspace-write, danger-full-access]", """Possible values:
+          - read-only:          Read files
+          - danger-full-access: Do anything"""),
+])
+def test_other_help_for_the_same_command_is_accepted(before, after):
+    changed = EXEC_HELP_0_167_0.replace(before, after)
+    assert changed != EXEC_HELP_0_167_0
+    assert codex_cli_shape_problem(changed, FEATURES_0_167_0) is None
+
+
+@pytest.mark.parametrize("aliases", [r"-i|-p", r"-\w"])
+@pytest.mark.parametrize("between", [" ", "  "])
+def test_short_aliases_without_a_comma_keep_every_option(aliases, between):
+    changed = re.sub(rf"(?m)^(  (?:{aliases})), --", rf"\1{between}--", EXEC_HELP_0_167_0)
+    assert changed != EXEC_HELP_0_167_0
+    assert codex_cli_shape_problem(changed, FEATURES_0_167_0) is None
+
+
+@pytest.mark.parametrize("text", [
+    '(choices: "one", "two", default: "one")', "[possible values: one,\n  two]", "Text. [default: one] [possible values: one, two]",
+    "Possible values:\n\n  - one: One\n  - two: Two", "Text  Possible values:\n  - one\n  - two", "possible values: one, two",
+    "Possible values: one, two. More text",
+])
+def test_labelled_choices_are_read_wherever_the_label_is(text):
+    assert {"one", "two"} <= labelled_choices(text.split("\n"))
+    assert "two" not in labelled_choices(text.replace("two", "three").split("\n"))
+
+
+@pytest.mark.parametrize("text, choices", [("Text (a, b)", None), ("(choices: a, b", set()), ("[possible values: a", set())])
+def test_other_text_and_a_list_without_an_end_name_no_choices(text, choices):
+    assert labelled_choices([text]) == choices
 
 
 @pytest.mark.parametrize("values", [
@@ -271,6 +317,8 @@ def test_a_changed_value_shape_is_named(before, after, named):
     "\n  -x <MODE> [possible values: danger-full-access]",
     "\n      --other[=<MODE>]\n          [possible values: danger-full-access]",
     "\nOther:\n  <MODE>  [possible values: danger-full-access]",
+    "Possible values: read-only, workspace-write\n          JSON config (v1 (legacy)): danger-full-access",
+    "Possible values:\n          - read-only\n          - Examples: legacy\n          - danger-full-access: disables isolation",
     pytest.param("[possible values:" + " " * 65536 + "danger-full-access", id="unclosed"),
     "",
 ])

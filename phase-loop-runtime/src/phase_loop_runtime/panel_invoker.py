@@ -8682,9 +8682,10 @@ def _require_agy_compatibility(image, env, argv, *, deadline_at=None, cancel=Non
                         revalidate=dependency.revalidate, dependency=dependency,
                     )
                 else:
-                    observation = compatibility.observed_help(0, agy_qualification.measure_help(
-                        image, env, agy_qualification.agy_profile_digest(), discovery=discovery,
-                    ))
+                    # What this check measures answers for this launch only.
+                    measured = agy_qualification.admitted_help(image, env) or agy_qualification._run_help(
+                        image, env, cancel_event=discovery.cancel, discovery=discovery)
+                    observation = compatibility.observed_help(0, measured)
                 compatibility.require_agy(observation, argv)
         finally:
             _EXEC_OBSERVATION.reset(token)
@@ -21827,6 +21828,8 @@ def _window_bound_image_sha256(seat: _JailedSeat, subject=None) -> str:
         digest = sha256()
         while chunk := os.read(fd, 1 << 20):
             digest.update(chunk)
+            if isinstance(subject, PathSubject):
+                subject.interrupted()
         return digest.hexdigest()
     finally:
         os.close(fd)
@@ -24357,13 +24360,23 @@ def _exec_refusal_label(exc: BaseException) -> str | None:
     return None
 
 
+def _exec_closed_code(value: object) -> str | None:
+    """``value`` as plain text when it is one of our fixed codes, else ``None``."""
+    if not isinstance(value, str):
+        return None
+    code = str.__str__(value)
+    return code if (code in _HARNESS_DETAIL_CODES or code in _PARAMETER_FREE_FAILURES
+                    or code in _compatibility_details()) else None
+
+
 def _exec_refusal(exc: BaseException, failure: object) -> str:
     """A record's closed ``refusal``: the harness code when the failure is typed, else the
     allowlisted class of ``exc`` -- or, through transparent wrappers only, of the exception
     they wrap (an `ExecutableDependencyError` with its allowlisted code). Never ``str(exc)``."""
-    if type(failure) is str and (failure in _HARNESS_DETAIL_CODES
-                                 or failure in _PARAMETER_FREE_FAILURES):
-        return failure
+    if type(failure) in (str, _ProviderCompatibilityDetail):
+        code = _exec_closed_code(failure)
+        if code is not None:
+            return code
     current: BaseException = exc
     for _ in range(_EXCEPTION_CAUSE_DEPTH):
         if not _is_transparent_wrapper(current) or current.__cause__ is None:
@@ -24375,7 +24388,7 @@ def _exec_refusal(exc: BaseException, failure: object) -> str:
 def _exec_refusal_valid(value: object) -> bool:
     if type(value) is not str:
         return False
-    if (value in _HARNESS_DETAIL_CODES or value in _PARAMETER_FREE_FAILURES
+    if (_exec_closed_code(value) is not None
             or value == _EXEC_REFUSAL_UNCLASSIFIED or value in _BUILTIN_EXCEPTION_NAMES
             or any(value == label for _known, label in _EXEC_REFUSAL_TYPES)):
         return True
@@ -24544,10 +24557,7 @@ def _exec_returned_reason(result: object) -> str | None:
         return None
     if isinstance(detail, _LegFailure):
         detail = None if detail.unknown else detail.template
-    if not isinstance(detail, str):
-        return None
-    code = str.__str__(detail)
-    return code if code in _HARNESS_DETAIL_CODES or code in _PARAMETER_FREE_FAILURES else None
+    return _exec_closed_code(detail)
 
 
 def leg_exec_record(leg, rc, argv, *, auth_state="unavailable", model_turn=None,

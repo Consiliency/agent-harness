@@ -200,6 +200,21 @@ def test_a_review_whose_cli_is_refused_says_why(tmp_path: Path, monkeypatch: pyt
     assert (envelope.status, envelope.detail) == (ConvergenceResultStatus.FAILED, detail)
 
 
+def test_a_process_not_proven_gone_is_raised_from_under_a_cleanup_error(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from phase_loop_runtime import panel_invoker
+
+    def launch(*args, **kwargs):
+        try:
+            raise panel_invoker.ProviderProcessGroupQuiescenceError("not proven gone")
+        finally:
+            raise OSError("cleanup failed")
+
+    monkeypatch.setattr(panel_invoker, "launch_owned", launch)
+    with pytest.raises(panel_invoker.ProviderProcessGroupQuiescenceError):
+        run_codex_adapter(_request(("codex", "exec", "--json", "-"), tmp_path))
+
+
 def test_malformed_adapter_output_is_not_reported_as_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Unparseable provider output must never be laundered into ``completed``."""
     _install(tmp_path / "bin", "codex", "printf '%s' 'not json at all'", monkeypatch)

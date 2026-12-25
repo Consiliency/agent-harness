@@ -2177,6 +2177,8 @@ def requalify_once(env, *, cancel_event=None, heartbeat=None, subject_path=None,
 # Help measured from a VerifiedImage memfd, per (image digest, runtime identity), so a
 # board's per-leg lookups do not execute ``--help`` again.
 _HELP_MEMO = {}
+#: The environment each kept measurement was made in.
+_HELP_ENVIRONMENTS = {}
 _HELP_LOCK = threading.Lock()
 
 
@@ -2231,39 +2233,36 @@ def _run_help(image, env, *, cancel_event=None, discovery=None):
         admission.close()
 
 
-def measure_help(image, env, profile_digest, *, cancel_event=None, before_start=None,
-                 discovery=None):
+def measure_help(image, env, profile_digest, *, cancel_event=None, before_start=None):
     """The memoized help of ``image``; a cancelled run is not memoized. ``cancel_event`` (the
     hold's) reaches the run's liveness path."""
     key = (image.sha256, profile_digest)
-    if cancel_event is None and discovery is None:
+    if cancel_event is None:
         _HELP_LOCK.acquire()
     else:
         while not _HELP_LOCK.acquire(timeout=0.05):
-            if discovery is not None:
-                discovery.remaining()
             if _cancelled(cancel_event):
                 raise ValueError(CANCELLED)
     try:
-        if discovery is not None:
-            discovery.remaining()
         if _cancelled(cancel_event):
             raise ValueError(CANCELLED)
         if key not in _HELP_MEMO:
             if before_start is not None:
                 before_start()
-            options = {}
-            if cancel_event is not None:
-                options["cancel_event"] = cancel_event
-            if discovery is not None:
-                options.update(discovery=discovery, cancel_event=discovery.cancel)
-            measured = _run_help(image, env, **options)
-            if discovery is not None:
-                discovery.remaining()
+            measured = (_run_help(image, env) if cancel_event is None
+                        else _run_help(image, env, cancel_event=cancel_event))
+            _HELP_ENVIRONMENTS[key] = dict(env)
             _HELP_MEMO[key] = measured
         return _HELP_MEMO[key]
     finally:
         _HELP_LOCK.release()
+
+
+def admitted_help(image, env):
+    """The measurement that admitted ``image``, if it was made in this same environment, which
+    can change what the image prints. Otherwise None."""
+    key = (image.sha256, agy_profile_digest())
+    return _HELP_MEMO.get(key) if _HELP_ENVIRONMENTS.get(key) == dict(env) else None
 
 
 def _host():
@@ -3590,6 +3589,7 @@ def cli_main(args):
         if not args.all:
             removed = store.remove(("failed", "transient"))
             _HELP_MEMO.clear()
+            _HELP_ENVIRONMENTS.clear()
             print(json.dumps({"removed": removed}))
             return 0
         from . import agy_hold
@@ -3603,6 +3603,7 @@ def cli_main(args):
         except Exception as exc:  # noqa: BLE001 - re-raised below, after the cache step
             entry_error, removed = exc, None
         _HELP_MEMO.clear()
+        _HELP_ENVIRONMENTS.clear()
         cleared = agy_hold.clear_held(store)
         output = {"removed": removed, "held_removed": cleared.removed}
         if cleared.not_removed:

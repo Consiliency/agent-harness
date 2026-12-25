@@ -476,6 +476,11 @@ UNKNOWN_CODE = "fixtureopaquevalue123456789"  # matches the old shape check; not
     (_wrapped(ExecutableDependencyError(UNKNOWN_CODE, "detail")), "ExecutableDependencyError"),
     (_wrapped(KeyError("x")), "KeyError"),
     (type("Foreign", (Exception,), {})("x"), "unclassified"),
+    (_wrapped(CompatibilityUnavailable("capability")), "provider_compatibility_capability "
+     "(report the missing capability in the current provider channel build)"),
+    (CompatibilityTimedOut(15),
+     "provider_compatibility_timed_out (retry the provider compatibility check)"),
+    (CompatibilityUnavailable(UNKNOWN_CODE), "unclassified"),
 ])
 def test_the_refusal_is_closed_and_never_the_message(exc, expected):
     refusal = pi._exec_refusal(exc, pi._exception_failure(exc))
@@ -704,8 +709,12 @@ def test_a_check_whose_cleanup_outlasts_the_broker_is_still_reported(
     monkeypatch.setattr(_Broker, "run_credentialless_client", late)
     monkeypatch.setattr(pi, "_exec_leg", run)
 
-    spawned, _record = _jailed_gemini_spawn(monkeypatch, tmp_path, prepare=run, jailed=jailed)
+    spawned, record = _jailed_gemini_spawn(monkeypatch, tmp_path, prepare=run, jailed=jailed)
     assert spawned[0] == "DEGRADED"
+    # The private record keeps the reason too, whatever the broker reported.
+    kept = {"other": "OSError"}.get(ended) or str(pi._typed_refusal_code(
+        CompatibilityTimedOut(15) if ended == "timed_out" else CompatibilityUnavailable(ended)))
+    assert record["refusal"] == kept
     if ended != "other" and disposition == "deadline_exceeded":
         reason = "timed_out" if ended == "timed_out" else "capability"
         assert _spawn_detail(spawned).startswith(f"provider_compatibility_{reason}")

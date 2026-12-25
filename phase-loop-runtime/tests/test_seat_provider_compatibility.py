@@ -82,9 +82,39 @@ def test_claude_stream_and_resume_requirements_follow_selected_cli():
 @pytest.mark.parametrize("description", [
     "(text, json)\nExamples:\n  claude -p --input-format stream-json",
     "(text, json)  See --input-format stream-json",
+    "(text, json, as with --input-format stream-json)",
     "(text, json)\n          This option does not support stream-json",
     "Output format text. Example (stream-json)",
-    "Usage example, stream-json",
+    "Output format text. Usage example, stream-json",
+    '(text, json, as with --input-format "stream-json")',
+    "(text, json, as with --input-format  stream-json)",
+    "(choices: text, json, as with --input-format\n          stream-json)",
+    "( choices: text, json )  See stream-json examples.",
+    "Choices: text, json.\n          - stream-json examples",
+    "Choices: text, json\n          - stream-json examples",
+    "Choices: text, json\n          Examples: stream-json",
+    "Choices: text, json\n          Backward-compatibility notes: stream-json is older",
+    "Choices: text, json\n          The stream-json format was removed",
+    "Choices: text, json\n          JSON input: stream-json",
+    "Choices: text, json\n          JSON input (legacy): stream-json",
+    "(text, json)  JSON input & output, v1.2: stream-json",
+    "(text, json)  JSON input (v1 (old)): stream-json",
+    "(text, json; use --print --input-format stream-json)",
+    "(text, json; use -i stream-json)",
+    "Possible values:\n          - text\n          - json\n          - Examples: older\n          - stream-json: x",
+    "Possible values:\n          - text\n          - json\n          - examples:\n          - stream-json: x",
+    "Possible values:\n          - text\n          - json\n          Examples: older\n          - stream-json: x",
+    "(text, json)  A stream-json example follows.",
+    "(text, json)\n          A stream-json example follows.",
+    "Possible values:\n          - text\n          - json\n          - Examples:\n          - stream-json",
+    "Possible values:\n            - text\n            - json\n          - stream-json is older",
+    "Possible values:\n          - text: plain, unlike stream-json\n          - json",
+    "(text, json)? See stream-json examples.",
+    "(text, json)\n\n          For stream-json output, enable verbose mode.",
+    "Possible values:\n          - text\n          - json\n\n          Examples:\n          - stream-json: output",
+    "Possible values:\n          - text\n          - json\n          Examples:\n          - stream-json: output",
+    "Possible values:\n          - text\n          - json\n          - Examples:\n              - stream-json",
+    "[possible values:\n          - text: plain, unlike stream-json\n          - json]",
     "(text, json)\n  -i <format> (choices: text, stream-json)",
     "(text, json)\n  -1 [possible values: text, stream-json]",
     pytest.param("(choices:" + " " * 65536 + "stream-json", id="unclosed-choices"),
@@ -96,12 +126,75 @@ def test_unrelated_framing_cannot_satisfy_output_format(description):
         compatibility.require_claude(help_text, ["claude", "--output-format", "stream-json"])
 
 
+@pytest.mark.parametrize("description", [
+    "(choices: text (default), stream-json)",
+    "[possible values: text [default], stream-json]",
+    "(text: plain, stream-json: structured)",
+    "Choices: text, stream-json.\n          - Use with --print",
+    "Possible values:\n          - text: plain\n          -  stream-json: structured",
+    'Possible values:\n          - text: plain\n          - "stream-json": structured',
+    "[possible values:\n          - text: plain\n          - stream-json: structured]",
+    "Possible values:\n\n          - text: plain,\n            on one line\n\n          - stream-json: structured",
+    "\n\n          Output format (text, stream-json)",
+    "Output format (text, e.g. for people, or stream-json)",
+    "Output as (newline-delimited) JSON or stream-json.",
+    "Possible values: text (default) OR stream-json.",
+    "Possible values: - text\n          - stream-json",
+    "Set the output format. One of text, json or stream-json.",
+    "Choices: text (for use with\n          Unicode terminals), stream-json",
+    '"text" (default for terminals such as\n          Windows Terminal (WT)), or "stream-json"',
+    "Possible values:\n          - text (on\n          Windows: plain)\n          - stream-json",
+    "Possible values:\n          - text:\n              plain\n          - stream-json:\n              structured",
+    "Possible values:\n          - text: plain (see (a: b))\n          - stream-json",
+    "Choices: text or\n          JSON or stream-json (default: text)",
+    "Choices: text (plain. Without colours), json [for\n          Some tools], stream-json",
+    "Output format for\n          Claude print mode: text,\n          JSON or stream-json",
+    "Possible values:\n          - text: plain\n            Examples:\n              - json\n          - stream-json",
+])
+def test_other_layouts_of_the_format_choices_are_read(description):
+    help_text = compatibility.observed_help(0, "  --output-format <format>  " + description)
+    compatibility.require_claude(help_text, ["claude", "--output-format", "stream-json"])
+
+
+@pytest.mark.parametrize("choices", [
+    f"(choices: {'a' * 200_000}: text, stream-json)", f"(choices: {'--a' * 60_000}, stream-json)",
+    f"(choices: {'( ' * 100_000}, stream-json)", f"Possible values:{chr(10)}{'- ' + chr(10) * 200_000}- stream-json",
+    f"Possible values:{chr(10)}- text{chr(10)}- stream-json{chr(10) * 200_000}More text",
+], ids=["word", "option", "brackets", "blank-bullet", "blank-lines"])
+def test_malformed_choices_are_read_in_linear_time(choices):
+    help_text = compatibility.observed_help(0, "  --output-format <format>  " + choices.replace("\n", "\n          ", 3))
+    started = time.process_time()
+    with contextlib.suppress(compatibility.CompatibilityUnavailable):
+        compatibility.require_claude(help_text, ["claude", "--output-format", "stream-json"])
+    assert time.process_time() - started < 5
+
+
 def test_wrapped_and_inline_format_choices():
     observation = compatibility.observed_help(0, """  --input-format <format> (choices:
                                      "text", "stream-json")
   --output-format   Output format for print mode (text, json, stream-json) (default text)
 """)
     compatibility.require_agy(observation, AGY_STREAM)
+
+
+@pytest.mark.parametrize("description", [
+    "Input format for print mode: (text, stream-json)", "Input format for --print (text, stream-json)",
+    "Input format (text, stream-json )", "Input format (text|stream-json)", "Input format (text or stream-json)",
+    "Input format  (text, stream-json)", "Input format (text,  stream-json)", "Input format (text,\tstream-json)",
+    "Input format (text (default), stream-json)", "Input format (default text) (text, stream-json)", "Input format (text, stream-json; default text)",
+    '"text" (default), "json" (one result), or "stream-json" (as it runs)', "Input format: text or stream-json",
+    "stream-json  | text", "text, json, or stream-json", "text, stream-json (default text)", "(text, stream-json)",
+    "Possible values: text, json, stream-json (default text)", "Possible\n             values: text, stream-json",
+    "text, stream-json", "=<format>  Input format (text, stream-json)", "string   Input format (text, stream-json)",
+    "Input format for print mode (text,\n                   stream-json)",
+    "\n          Input format (text, stream-json)",
+])
+def test_agy_formats_are_found_however_the_description_is_worded(description):
+    text = f"  --input-format{'' if description[0] == '=' else '  '}{description}\n  --output-format  Output format (text, stream-json)\n"
+    compatibility.require_agy(compatibility.observed_help(0, text), AGY_STREAM)
+    gone = compatibility.observed_help(0, text.replace("stream-json", "json", 1) + "  --x  See stream-json\n")
+    with pytest.raises(compatibility.CompatibilityUnavailable, match="transport"):
+        compatibility.require_agy(gone, AGY_STREAM)
 
 
 @pytest.mark.parametrize("framing, refused", [
@@ -184,6 +277,11 @@ def test_owned_codex_exec_requires_its_selected_surface(tmp_path, monkeypatch, e
     (["--profile", "exec", "--search"], False),
     (["--image", "file", "exec", "--ask-for-approval", "never"], False),  # Two images.
     (["-i", "exec"], False),
+    (["--help", "exec", "--ask-for-approval", "never"], False),
+    (["-V", "exec", "--ask-for-approval", "never"], False),
+    (["-hV", "exec", "--ask-for-approval", "never"], False),
+    (["-Vv", "exec", "--ask-for-approval", "never"], False),
+    (["-hmfoo", "exec", "--ask-for-approval", "never"], False),
 ])
 def test_codex_is_asked_for_help_only_when_the_command_runs_exec(tmp_path, monkeypatch, words, checked):
     cli = tmp_path / "codex"
@@ -251,7 +349,7 @@ def test_an_option_that_came_to_need_a_second_value_is_refused(vendor):
         check(text.replace("--model <MODEL>", "--model <MODEL> <REVISION>"))
 
 
-def test_agy_mode_values_are_the_list_that_ends_the_description():
+def test_agy_modes_are_the_known_words_in_the_description():
     help_text = compatibility.observed_help(0, """  --input-format   Input format (text, stream-json)
   --output-format  Output format (text, stream-json)
   --mode           Mode for a session (local, remote) of the agent (accept-edits, auto, plan)
@@ -260,6 +358,18 @@ def test_agy_mode_values_are_the_list_that_ends_the_description():
     for value in ("local", "bogus"):
         with pytest.raises(compatibility.CompatibilityUnavailable, match="transport"):
             compatibility.require_agy(help_text, [*AGY_STREAM, "--mode", value])
+    for ending, refused in (("(auto)", True), ("(plan)", False), ("(accept-edits, plan) (beta)", False),
+                            ("(beta)", False), ("(accept-edits, auto, plan). Default mode (auto).", False),
+                            ("Default mode (auto).", False), ("(accept-edits, auto )", True),
+                            ("(accept-edits, auto, default: auto)", True),
+                            ("(auto). Default mode (auto).", True), ("(accept-edits|auto)", True),
+                            ("accept-edits or auto", True), ("accept-edits, auto or plan", False),
+                            ("(accept-edits, auto, plan). Available on (macOS, Linux).", False)):
+        changed = compatibility.observed_help(0, help_text.text.replace("(accept-edits, auto, plan)", ending)
+                                              .replace(" (local, remote)", ""))
+        with (pytest.raises(compatibility.CompatibilityUnavailable, match="transport") if refused
+              else contextlib.nullcontext()):
+            compatibility.require_agy(changed, [*AGY_STREAM, "--mode", "plan"])
 
 
 @pytest.mark.parametrize("names", [
@@ -297,6 +407,10 @@ def _review_commands(tmp_path):
     yield "claude", launcher.build_claude_command(
         tmp_path, SimpleNamespace(model="fixture", effort="high"), "prompt",
         permission_mode="plan", closeout_schema=schema, bypass_approvals=True)
+    # Here the schema comes right before the prompt.
+    yield "claude", launcher.build_claude_command(
+        tmp_path, SimpleNamespace(model="fixture", effort="high"), "prompt",
+        permission_mode="plan", closeout_schema=schema, bypass_approvals=False)
     yield "claude", panel._claude_tui_command(
         review_dir=tmp_path, repo_dir=tmp_path, model=None, effort=None, env={}, session_name="name")
     yield "claude", panel._broker_claude_tui_command(**seat, env={})
@@ -361,6 +475,79 @@ def test_every_option_a_review_command_passes_is_required(tmp_path):
                 pytest.fail(f"{argv[0]} {flag} changed whether it takes a value")
 
 
+def test_every_change_in_what_an_option_takes_is_judged_by_the_words_after_it(tmp_path):
+    """Each option of each command, against each way help can declare it. A list or an optional
+    value matters only where the next word is not an option."""
+    refused, accepted, after_a_word = True, False, None
+    declared = {
+        True: {" <v>": accepted, "  <v>": accepted, " [v]": accepted, " <v> [default: x]": accepted,
+               " <v>  [default: x]": accepted, " <v>  Text (x)": accepted,
+               "": refused, "  Text": refused, " <v> <w>": refused, " <v>  <w>": refused, "=<v>": refused,
+               "[=<v>]": refused, " <v": refused, " [v": refused, " V": refused,
+               "  <v": refused, "  [v": refused, " [v  Text": refused, " <v> Text": refused,
+               "   <v": refused, "        [v  Text": refused,
+               " <v>  <w": refused, " <v>   <w": refused, " <v>  [env: x,\n   y]": accepted, " <v>  [env: x": refused, " <v> ": accepted,
+               " <v>...": after_a_word, " <v...>": after_a_word, " [v]...": after_a_word,
+               " [v...]": after_a_word, " <v> [w]": after_a_word, " <v>  [w]": after_a_word},
+        False: {"": accepted, "[=<v>]": accepted, "  Text": accepted, " [default: x]": accepted,
+                "  [default: x]": accepted,
+                " <v>": refused, "  <v>": refused, "=<v>": refused, " <v>...": refused, " <v": refused,
+                " [v": refused, " V": refused, "  <v": refused, "  [v": refused, " [v  Text": refused,
+                "  [v  Text": refused, "   <v": refused, "        [v  Text": refused, "    [v": refused, "  [env: x,\n   y]": accepted,
+                "  [v ": refused, "  [v Text": refused, "  [v  Text [default: x]": refused, " ": accepted,
+                " [v]": after_a_word, "  [v]": after_a_word, " [v]...": after_a_word, " [v...]": after_a_word},
+    }
+    lists = {"--tools", "--allowedTools", "--allowed-tools", "--disallowedTools", "--disallowed-tools",
+             "--add-dir", "--mcp-config"}
+    features = compatibility.observed_help(0, "\n".join(
+        f"{name} stable true" for name in panel._BROKER_CODEX_DISABLED_FEATURES))
+    judged = set()
+    for vendor, argv in _review_commands(tmp_path):
+        if vendor == "gemini":  # agy's help does not say which options take a value.
+            continue
+        argv = [str(word) for word in argv]
+        written = getattr(compatibility, vendor.upper() + "_OPTIONS")
+        shorts = getattr(compatibility, f"_{vendor.upper()}_SHORTS")
+        start = argv.index("exec") if vendor == "codex" else 0
+        followed = {}  # Each option, by the help that declares it, and whether a word follows it.
+        for index, word in enumerate(argv):
+            name = shorts.get(word.partition("=")[0], word.partition("=")[0])
+            if name in written:
+                joined = "=" in word  # Written --option=value.
+                after = [] if joined else argv[index + 1 + written[name]:][:1]
+                word_after = bool(after) and not (after[0].startswith("-") and len(after[0]) > 1)
+                key = name, vendor == "codex" and index < start, joined
+                followed[key] = followed.get(key, False) or word_after
+
+        def text(top, changed=None, form=""):
+            return compatibility.observed_help(0, "Options:\n  -z, --other\n" + "".join(
+                f"  {''.join(f'{short}, ' for short, long in shorts.items() if long == name)}{name}"
+                + (form if (name, before, joined) == changed else " <value>" if written[name] else "")
+                + ("  (choices: text, json, stream-json)" if name.endswith("-format") else "")
+                + ("  (choices: read-only)" if name == "--sandbox" else "")
+                + "\n" for name, before, joined in followed if before is top))
+
+        for option, word_after in followed.items():
+            for form, expected in declared[written[option[0]]].items():
+                if expected is after_a_word:
+                    expected = word_after and not (written[option[0]] and option[0] in lists)
+                elif option[2] and form in ("=<v>", "[=<v>]"):
+                    expected = accepted
+                judged.add((expected, option[0]))
+                try:
+                    if vendor == "claude":
+                        compatibility.require_claude(text(False, option, form), argv)
+                    else:
+                        compatibility.require_owned_codex(
+                            text(True, option, form), text(False, option, form), features, argv)
+                    result = accepted
+                except compatibility.CompatibilityUnavailable as exc:
+                    assert exc.reason == "transport"
+                    result = refused
+                assert result is expected, (vendor, option, form, argv)
+    assert {(True, "--json-schema"), (True, "--output-last-message"), (True, "--disable")} <= judged
+
+
 def test_codex_options_before_exec_are_checked_against_the_top_level_help(tmp_path):
     exec_help = compatibility.observed_help(0, EXEC_HELP_0_167_0)
     features = compatibility.observed_help(0, FEATURES_0_167_0)
@@ -369,8 +556,8 @@ def test_codex_options_before_exec_are_checked_against_the_top_level_help(tmp_pa
         before = argv[:argv.index("exec")] if vendor == "codex" else []
         for flag in {arg for arg in before if arg.startswith("--")}:
             checked.add(flag)
-            for changed, reason in ((flag + "-gone", "capability"), (flag + "  ", "transport")):
-                top = TOP_HELP_0_180_0.replace(flag + (" " if changed.endswith(" ") else ""), changed)
+            for changed, reason in ((flag + "-gone <X>", "capability"), (flag, "transport")):
+                top = re.sub(flag + " <[^>]+>", changed, TOP_HELP_0_180_0)
                 assert top != TOP_HELP_0_180_0
                 _require_owned_codex(exec_help, features, argv)
                 with pytest.raises(compatibility.CompatibilityUnavailable, match=reason):
@@ -381,6 +568,26 @@ def test_codex_options_before_exec_are_checked_against_the_top_level_help(tmp_pa
         _require_owned_codex(exec_help, features, ["codex", "exec", "--ask-for-approval", "never", "-"])
 
 
+@pytest.mark.parametrize("option, value, text", [
+    ("--permission-prompts", "none", "Who answers permission prompts on the host"),
+    ("--permission-mode", "dontAsk", "Permission mode (default manual)"),
+    ("--permission-mode", "default", "Permission mode (manual, plan)"),
+])
+def test_plain_help_that_lists_no_choices_is_accepted(option, value, text):
+    help_text = compatibility.observed_help(0, f"  {option} <value>  {text}")
+    compatibility.require_claude(help_text, ["claude", option, value])
+
+
+def test_plain_approval_choices_are_checked():
+    features = compatibility.observed_help(0, FEATURES_0_167_0)
+    exec_help = compatibility.observed_help(0, EXEC_HELP_0_167_0)
+    command = ["codex", "--ask-for-approval", "never", "exec", "-"]
+    text = "  -a, --ask-for-approval <POLICY>  Approval policy (untrusted, on-request, never)"
+    _require_owned_codex(exec_help, features, command, text)
+    with pytest.raises(compatibility.CompatibilityUnavailable, match="transport"):
+        _require_owned_codex(exec_help, features, command, text.replace(", never", ""))
+
+
 @pytest.mark.parametrize("vendor, words, text, removed", [
     ("claude", ["-p", "--permission-prompts", "none"],
      '--print\n  --permission-prompts <target>  Who answers: "host" or "none"\n'
@@ -388,6 +595,10 @@ def test_codex_options_before_exec_are_checked_against_the_top_level_help(tmp_pa
      '                                 "host")', ', "none"'),
     ("claude", ["-p", "--permission-mode", "dontAsk"],
      '--print\n  --permission-mode <mode>  (choices: "manual", "dontAsk")', ', "dontAsk"'),
+    ("claude", ["-p", "--permission-mode", "dontAsk"],
+     "--print\n  --permission-mode <mode>  Permission mode (manual, plan, dontAsk)", ", dontAsk"),
+    ("claude", ["-p", "--permission-prompts", "none"],
+     "--print\n  --permission-prompts <target>  Who answers permission prompts (host, none)", ", none"),
     ("claude", ["-p", "--permission-mode", "default"],
      '--print\n  --permission-mode <mode>  (choices: "manual", "dontAsk")', '"manual", '),
     # Claude would only warn, then run at its default effort.
@@ -1769,6 +1980,35 @@ def test_agy_help_from_one_dependency_never_answers_for_another(monkeypatch):
         check("c" * 64)
 
 
+def test_agy_help_from_one_launch_never_answers_for_another(monkeypatch):
+    """The environment can change what the same image prints."""
+    from phase_loop_runtime import agy_qualification
+
+    measured = []
+
+    def run(image, env, **kwargs):
+        measured.append(env["LANG"])
+        return (AGY_HELP if env["LANG"] == "C" else AGY_HELP.replace("stream-json", "other")).encode()
+
+    monkeypatch.setattr(agy_qualification, "_HELP_MEMO", {})
+    monkeypatch.setattr(agy_qualification, "_HELP_ENVIRONMENTS", {})
+    monkeypatch.setattr(agy_qualification, "_run_help", run)
+    argv = [*AGY_STREAM, "--mode", "plan"]
+    image = SimpleNamespace(sha256="a" * 64)
+    for admitted_in in ("C", "en_US.UTF-8", None):
+        agy_qualification._HELP_MEMO.clear()
+        measured.clear()
+        if admitted_in is not None:
+            agy_qualification.measure_help(image, {"LANG": admitted_in}, agy_qualification.agy_profile_digest())
+        for _ in range(2):
+            panel._require_agy_compatibility(image, {"LANG": "C"}, argv)
+            with pytest.raises(compatibility.CompatibilityUnavailable, match="transport"):
+                panel._require_agy_compatibility(image, {"LANG": "en_US.UTF-8"}, argv)
+        # Only the environment that admitted the image is not measured again.
+        assert measured.count("C") == (1 if admitted_in == "C" else 2)
+        assert measured.count("en_US.UTF-8") == (1 if admitted_in == "en_US.UTF-8" else 2)
+
+
 def test_hashing_the_agy_image_again_stops_with_its_check(monkeypatch):
     image = gemini_heartbeat.VerifiedImage.from_bytes(b"x" * (3 * 1024 * 1024))
     calls = []
@@ -1787,6 +2027,29 @@ def test_hashing_the_agy_image_again_stops_with_its_check(monkeypatch):
         assert (len(calls), len(reads)) == (2, 1)
     finally:
         image.close()
+
+
+def test_hashing_the_held_copy_of_a_jailed_seat_stops_with_its_launch(tmp_path, monkeypatch):
+    cli, cancel, kept = tmp_path / "agy", threading.Event(), []
+    cli.write_bytes(b"x" * (3 * 1024 * 1024))
+    subject = panel._compatibility_subject(str(cli), None, keep=kept.append, cancel=cancel)
+    seat, reads, read = SimpleNamespace(jail=SimpleNamespace(dependency=None)), [], os.read
+    try:
+        assert panel._window_bound_image_sha256(seat, subject) == hashlib.sha256(cli.read_bytes()).hexdigest()
+
+        def cancelled_read(*args):
+            reads.append(args)
+            cancel.set()
+            return read(*args)
+
+        monkeypatch.setattr(panel.os, "read", cancelled_read)
+        with pytest.raises(panel._ReviewOperationCancelled):
+            panel._window_bound_image_sha256(seat, subject)
+        assert len(reads) == 1
+    finally:
+        monkeypatch.undo()
+        for remove in kept:
+            remove()
 
 
 @pytest.mark.parametrize("ending", ["cancelled", "timed_out"])
