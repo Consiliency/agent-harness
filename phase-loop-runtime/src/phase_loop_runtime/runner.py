@@ -1296,9 +1296,15 @@ def _cross_phase_dirty_start_gate(
     }
     scanned_events = 0
     phases_seen: set[str] = set()
-    # Notes that repeat a status say nothing about ownership, so they do not use up the window.
-    for event in [event for event in reversed(events) if not _event_only_repeats_status(event)][:50]:
-        scanned_events += 1
+    for event in reversed(events):
+        # Notes that repeat a status and runs that never started say nothing new about ownership,
+        # so they do not use up the window (agent-harness#2749). A refusal in it is still read.
+        if _event_only_repeats_status(event):
+            continue
+        if scanned_events == 50:
+            break
+        if not _event_refused_before_launch(event):
+            scanned_events += 1
         prior_phase = str(event.get("phase", "")).upper()
         if not prior_phase or prior_phase == current_phase:
             continue
@@ -6182,7 +6188,15 @@ def run_loop(
                                        "blocker_summary": verification.get("blocker_summary") or lane_reason,
                                        "required_human_inputs": ()}
                         dirty_metadata = {}
+                        dirty_summary: dict[str, object] = {}
                         gate_automation = {}
+                        if lane_status == "blocked" and (failed_dirty_paths := _dirty_paths(repo)):
+                            # agent-harness#2749: record what the failed lanes left, so the start
+                            # gate still protects it. This does not change the blocker.
+                            dirty_summary = _classify_dirty_paths(
+                                repo, roadmap, prep.plan, prep.pre_launch_dirty_paths,
+                                failed_dirty_paths, current_phase=alias,
+                            )
                         if lane_status == "complete":
                             # Nonempty automation invokes every ordinary closeout gate;
                             # lane trust alone is not aggregate gate evidence.
@@ -6223,11 +6237,26 @@ def run_loop(
                                 keep_run_tmp=effective_keep_run_tmp,
                             )
                             scratch_finalized = True
+                        # Every phase owns the roadmap and the plan manifest. Holding them for this
+                        # one would refuse all the others.
+                        shared_paths = parse_plan_ownership(repo, roadmap, None).control_paths
                         terminal = build_terminal_summary(
                             terminal_status="complete" if status == "awaiting_phase_closeout" else status,
                             terminal_blocker=blocker,
                             verification_status=("passed" if verification.get("ok") else "not_run") if verification else "not_run",
                             next_action="Inspect lane evidence; phase closeout remains subject to ordinary authority.",
+                            dirty_paths=dirty_summary.get("dirty_paths", ()),
+                            phase_owned_dirty=bool(dirty_summary.get("phase_owned_dirty", False)),
+                            phase_owned_dirty_paths=[
+                                path for path in dirty_summary.get("phase_owned_dirty_paths", ())
+                                if path not in shared_paths
+                            ],
+                            previous_phase_owned_paths=[
+                                path for path in dirty_summary.get("previous_phase_owned_paths", ())
+                                if path not in shared_paths
+                            ],
+                            unowned_dirty_paths=dirty_summary.get("unowned_dirty_paths", ()),
+                            pre_existing_dirty_paths=dirty_summary.get("pre_existing_dirty_paths", ()),
                             run_tmp_cleanup=lane_cleanup,
                         )
                         _persist_terminal_summary(prep.artifacts, terminal)

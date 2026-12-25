@@ -642,7 +642,8 @@ Portal, Greenfield, or any acknowledged Pipeline contract.
 Before `run`, `resume`, or `dry-run` dispatches planning, execution, lane
 scheduling, work-unit mode, repair, closeout, or `launch_with_spec`, the runner
 performs a cross-phase dirty start gate. The gate scans at most the last 50
-ledger events, not counting notes that only repeat a status, ignores malformed
+ledger events, not counting notes that only repeat a status or refusals from
+before a launch (it still reads the refusals it meets), ignores malformed
 events and same-phase evidence, keeps the latest dirty evidence per prior phase,
 and intersects `phase_owned_dirty_paths` plus `previous_phase_owned_paths` with
 current git dirty paths. The paths in a `start_gate_refused` event count for the

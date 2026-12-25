@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from phase_loop_runtime import executor_availability, runner
+from phase_loop_runtime import executor_availability, lane_capacity, lane_wave_executor, runner
 from phase_loop_runtime.cli import main
 from phase_loop_runtime.dispatch_lock import DispatchLock
 from phase_loop_runtime.events import append_event, read_events
@@ -109,9 +109,8 @@ def loop(tmp_path: Path, monkeypatch):
 
     def run(phase: str | None = None, **options) -> list[str]:
         launched.clear()
-        runner.run_loop(
-            repo, roadmap, phase=phase, closeout_mode="commit", executor="codex", disabled_executors=OTHERS, **options
-        )
+        options = {"closeout_mode": "commit", "executor": "codex", "disabled_executors": OTHERS, **options}
+        runner.run_loop(repo, roadmap, phase=phase, **options)
         return list(launched)
 
     def needs(phase: str) -> tuple[bool, str | None]:
@@ -302,3 +301,89 @@ def test_invalid_rotation_options_keep_the_blocker(loop):
     assert snapshot.blocker_class == "contract_bug"
     assert loop.run() == []
     assert loop.needs("ONE") == (True, "admin_approval")
+
+
+def lanes(monkeypatch, status: str, reason: str, change=None) -> None:
+    """ONE's lanes end with this result. Other phases launch as a whole."""
+
+    def execute(*, phase, **_kwargs):
+        if phase != "ONE":
+            return lane_wave_executor.LaneExecutionResult("serial", "off", {})
+        if change:
+            change()
+        return lane_wave_executor.LaneExecutionResult(status, reason, {})
+
+    monkeypatch.setattr(lane_wave_executor, "execute_lane_waves", execute)
+    monkeypatch.setattr(
+        lane_capacity,
+        "memory_capacity",
+        lambda ceiling, budget: lane_capacity.LaneCapacity(ceiling, 2, "available", budget),
+    )
+
+
+def last_lane_reason(loop) -> str | None:
+    event = read_events(loop.repo)[-1]
+    return event["metadata"].get("lane_scheduler", {}).get("reason") if event["phase"] == "ONE" else None
+
+
+@pytest.mark.parametrize("reason", ["lane_recovery_required", "lane_transport_refused"])
+def test_failed_lanes_keep_the_dirty_file(loop, monkeypatch, reason):
+    """agent-harness#2749: the lane summary had no paths, so it hid ONE's older record."""
+    lanes(monkeypatch, "blocked", reason)
+    loop.record("ONE", NO_PERSON, dirty=OWNED["ONE"])
+    assert (loop.run("ONE"), last_lane_reason(loop)) == ([], reason)
+    assert loop.needs("ONE") == (False, "contract_bug")
+
+    assert (loop.run("TWO"), loop.refused()) == ([], ("TWO", "ONE", [OWNED["ONE"]]))
+    assert loop.needs("ONE") == (False, "contract_bug")
+
+
+def test_finished_lanes_keep_the_dirty_file(loop, monkeypatch):
+    lanes(
+        monkeypatch, "complete", "all_lanes_complete",
+        lambda: (loop.repo / OWNED["ONE"]).write_text("ONE done\n", encoding="utf-8"),
+    )
+    assert (loop.run("ONE", closeout_mode="manual"), last_lane_reason(loop)) == ([], "all_lanes_complete")
+    event = read_events(loop.repo)[-1]
+    assert event["status"] == "awaiting_phase_closeout"
+    assert event["metadata"]["completion_dirty_worktree"]["phase_owned_dirty_paths"] == [OWNED["ONE"]]
+
+    assert (loop.run("TWO"), loop.refused()) == ([], ("TWO", "ONE", [OWNED["ONE"]]))
+
+
+@pytest.mark.parametrize("shared", ["roadmap", "manifest"])
+def test_failed_lanes_do_not_hold_a_file_every_phase_owns(loop, monkeypatch, shared):
+    if shared == "roadmap":
+        path = loop.roadmap
+        path.chmod(0o755)  # Dirty for git, with the content the plans were made for.
+    else:
+        path = loop.repo / "plans" / "manifest.json"
+        assert not path.exists()
+        path.write_text("{}\n", encoding="utf-8")
+    name = path.relative_to(loop.repo).as_posix()
+    lanes(monkeypatch, "blocked", "lane_recovery_required")
+    assert (loop.run("ONE"), last_lane_reason(loop)) == ([], "lane_recovery_required")
+    assert name in read_events(loop.repo)[-1]["metadata"]["terminal_summary"]["dirty_paths"]
+
+    assert loop.run("TWO") == ["TWO"]
+
+
+@pytest.mark.parametrize("refused", ["TWO", "ONE"])
+def test_refusals_do_not_push_out_the_owner(loop, refused):
+    """agent-harness#2749: a retry script can be refused more often than the gate looks back."""
+    loop.record("ONE", NO_PERSON, dirty=OWNED["ONE"])
+    for _ in range(50):
+        if refused == "TWO":
+            loop.old_refusal("TWO", "ONE", OWNED["ONE"])
+        else:
+            loop.record("ONE", NO_PERSON, metadata={"rotation": {"reason": "invalid_rotation_options"}})
+
+    assert (loop.run("TWO"), loop.refused()) == ([], ("TWO", "ONE", [OWNED["ONE"]]))
+
+
+def test_the_gate_still_looks_back_a_limited_way(loop):
+    loop.record("ONE", NO_PERSON, dirty=OWNED["ONE"])
+    for _ in range(50):
+        loop.record("TWO", None, status="planned", metadata={})
+
+    assert loop.run("TWO") == ["TWO"]
