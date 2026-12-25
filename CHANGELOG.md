@@ -24,6 +24,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   seconds (Consiliency/agent-harness#2666).
 - The `skills-parity` workflow runs all four test files in one serial pytest
   session and still fails if any file collects no tests.
+- The `gitleaks` check on a pull request scans the full ancestry of its merge
+  candidate instead of every branch, so a finding on an unrelated branch no
+  longer fails it. Pushes to main still scan every ref, and an hourly run now
+  does too (Consiliency/agent-harness#1014).
 
 - Default OpenAI heavy, planner, reviewer and board seats to `gpt-6.3-astra`.
   Codex implementation continues to use `gpt-6.2-sol`, and explicit
