@@ -2380,8 +2380,9 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
         # runner's dispatch lock so existing phase/closeout state is preserved.
         print(render_status(snapshot, as_json=as_json))
         return 2
+    requested_blocker = _requested_phase_blocker(repo, roadmap, snapshot, effective_phase)
     if as_json:
-        print(render_status(snapshot, as_json=True))
+        print(render_status(snapshot, as_json=True, requested_blocker=requested_blocker))
     else:
         for result in results:
             if result.executor:
@@ -2393,8 +2394,8 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
             print("Command:", " ".join(result.command))
             if result.log_path:
                 print("Log:", result.log_path)
-        print(render_status(snapshot, as_json=False))
-    return _run_returncode(snapshot, results)
+        print(render_status(snapshot, as_json=False, requested_blocker=requested_blocker))
+    return _run_returncode(snapshot, results) or (5 if requested_blocker else 0)
 
 
 def _native_agent_request_json(leg: object) -> dict | None:
@@ -4249,6 +4250,24 @@ def _tier_3_history(repo: Path, *, as_json: bool = False, limit: int = 10) -> st
             f"confidence={record['confidence']} cost_usd={cost_text} latency={latency_text}"
         )
     return "\n".join(lines)
+
+
+def _requested_phase_blocker(repo: Path, roadmap: Path, snapshot: StateSnapshot, phase: str | None) -> dict | None:
+    """The blocker that stopped a run of ``--phase`` for a person, when the run's snapshot
+    describes another phase. It is only reported; the saved state keeps the current phase."""
+    alias = str(phase or "").upper()
+    if not alias or alias == snapshot.current_phase or snapshot.phases.get(alias) != "blocked":
+        return None
+    own = reconcile(repo, roadmap, read_only=True, blocker_for=alias)
+    if not own.human_required:
+        return None
+    return {
+        "phase": alias,
+        "human_required": True,
+        "blocker_class": own.blocker_class,
+        "blocker_summary": own.blocker_summary,
+        "required_human_inputs": list(own.required_human_inputs),
+    }
 
 
 def _run_returncode(snapshot: StateSnapshot, results: list) -> int:

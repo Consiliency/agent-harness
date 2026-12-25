@@ -755,8 +755,9 @@ def reconcile(
     """Rebuild the snapshot from the saved state and the event ledger.
 
     Each phase keeps its own blocker until an event of that phase changes it. The
-    snapshot reports the current phase's blocker, or the one of ``blocker_for`` when a
-    caller acts on another phase; every other field still describes the current phase.
+    snapshot reports the current phase's blocker, dirty paths and summaries, or those of
+    ``blocker_for`` when a caller acts on another phase. ``current_phase`` never changes,
+    so do not save a snapshot read with ``blocker_for``.
     """
     observed_timestamp = _reconcile_timestamp(repo, roadmap, read_only=read_only)
     phases = classify_all(repo, roadmap)
@@ -994,7 +995,8 @@ def reconcile(
                     or (status == "blocked" and _event_has_verified_dirty_closeout_recovery(event))
                 )
             )
-            if not preserve_human_blocker and not (status == "blocked" and blocker):
+            keeps_blocker = status == "blocked" and (blocker or _event_only_repeats_status(event))
+            if not preserve_human_blocker and not keeps_blocker:
                 blockers.pop(phase, None)
         blocker = _event_blocker(event)
         if (
@@ -1019,6 +1021,32 @@ def reconcile(
                     "newer_untrusted_terminal_event",
                 )
             )
+    replayed = dict(phases)
+
+    def report(result: StateSnapshot) -> StateSnapshot:
+        named = (blocker_for or "").upper()
+        if not named or named == result.current_phase:
+            return result
+        # A phase that one of the passes below cleared has nothing left to report.
+        unchanged = phases.get(named) == replayed.get(named)
+        dirty = dirty_summary_by_phase.get(named, {}) if unchanged else {}
+        terminal = terminal_summary_by_phase.get(named) if unchanged else None
+        return replace(
+            result,
+            **_phase_blocker(repo, roadmap, phases, named, blockers),
+            **{
+                key: tuple(dirty.get(key, ()))
+                for key in (
+                    "dirty_paths", "phase_owned_dirty_paths", "previous_phase_owned_paths",
+                    "unowned_dirty_paths", "pre_existing_dirty_paths",
+                )
+            },
+            phase_owned_dirty=bool(dirty.get("phase_owned_dirty", False)),
+            terminal_summary={"phase": named, **terminal} if terminal else None,
+            closeout_terminal_status=_optional_text(dirty.get("terminal_status") or (terminal or {}).get("terminal_status")),
+            closeout_summary=closeout_summary_by_phase.get(named) if unchanged else None,
+        )
+
     current = _current_phase(phases)
     if current:
         latest_dirty = dirty_summary_by_phase.get(current, {})
@@ -1095,9 +1123,7 @@ def reconcile(
             ledger_warnings.append(
                 _ledger_warning("event", repaired_phase, "complete", "clean_verified_dirty_closeout_recovery_superseded_nonhuman_blocker")
             )
-            if blocker_for and blocker_for.upper() != current:
-                blocker = _phase_blocker(repo, roadmap, phases, blocker_for.upper(), blockers)
-            return StateSnapshot(
+            return report(StateSnapshot(
                 timestamp=observed_timestamp,
                 repo=str(repo),
                 roadmap=str(roadmap),
@@ -1119,7 +1145,7 @@ def reconcile(
                 ledger_warnings=tuple(ledger_warnings),
                 ledger_duplicates_skipped=tuple(ledger_duplicates_skipped),
                 **snapshot_provenance(roadmap),
-            )
+            ))
         repair_closeout = _clean_manual_repair_complete_supersedes_blocker(
             repo,
             roadmap,
@@ -1196,9 +1222,7 @@ def reconcile(
         )
         current = _current_phase(phases)
         blocker = _phase_blocker(repo, roadmap, phases, current, blockers)
-    if blocker_for and blocker_for.upper() != current:
-        blocker = _phase_blocker(repo, roadmap, phases, blocker_for.upper(), blockers)
-    return StateSnapshot(
+    return report(StateSnapshot(
         timestamp=observed_timestamp,
         repo=str(repo),
         roadmap=str(roadmap),
@@ -1220,7 +1244,7 @@ def reconcile(
         ledger_warnings=tuple(ledger_warnings),
         ledger_duplicates_skipped=tuple(ledger_duplicates_skipped),
         **snapshot_provenance(roadmap),
-    )
+    ))
 
 
 def _manifest_file_phase_key(entry) -> tuple[str, str]:
@@ -2380,6 +2404,20 @@ def _event_terminal_summary(event: dict) -> dict[str, object]:
         "artifact_paths": dict(terminal.get("artifact_paths", {})) if isinstance(terminal.get("artifact_paths"), dict) else {},
     }
     return {key: value for key, value in summary.items() if value is not None}
+
+
+def _event_only_repeats_status(event: dict) -> bool:
+    """A note the runner writes with the phase's status at that moment: an operator stop,
+    a coordinator step, the ``--max-phases`` hint or a dry run. It is not an outcome of the
+    phase, so ``blocked`` with no blocker does not mean the blocker is gone."""
+    action = str(event.get("action") or "")
+    metadata = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
+    return (
+        action == "operator_halt"
+        or action.startswith("coordinator.")
+        or "max_phases_hint" in metadata
+        or metadata.get("dry_run_only") is True
+    )
 
 
 def _event_terminal_summary_is_event_only(event: dict, terminal: dict[str, object]) -> bool:
