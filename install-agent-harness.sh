@@ -248,12 +248,15 @@ if [ -n "$_stage" ]; then
                 ;;
         esac
     fi
-    if [ -e "$_stage" ] ||
+    # The stage has been moved, so its old path is no longer ours. Forget it before git
+    # runs: a failure or signal from here on must not make cleanup remove that path.
+    _moved_stage="$_stage"
+    _stage=""
+    if [ -e "$_moved_stage" ] ||
        [ "$(git -C "$HOME_DIR" rev-parse -q --verify HEAD 2>/dev/null)" != "$RESOLVED" ]; then
         echo "ERROR: ${HOME_DIR} appeared during installation; refusing to replace it." >&2
         exit 1
     fi
-    _stage=""
 fi
 trap - EXIT INT TERM HUP
 say "  ${REF} -> ${RESOLVED}"
