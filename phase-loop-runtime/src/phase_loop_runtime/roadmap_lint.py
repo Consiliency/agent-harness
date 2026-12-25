@@ -2675,8 +2675,7 @@ def declared_active_roadmap(repo: Path) -> Path:
         return active_candidates[0].resolve()
     raise NonActiveSelectionError(
         "cannot determine the sole active roadmap in specs/. "
-        "Fix: give exactly one specs/phase-plans-v*.md roadmap an active line-3 lifecycle banner "
-        "or pass --roadmap."
+        "Fix: give exactly one specs/phase-plans-v*.md roadmap an active line-3 lifecycle banner."
     )
 
 

@@ -490,7 +490,7 @@ def test_no_sole_active_candidate_has_fix_line(tmp_path: Path) -> None:
             roadmap_lint.declared_active_roadmap(repo)
         fix = _fix_line(exc.value, tmp_path)
         assert "specs/phase-plans-v*.md" in fix
-        assert "--roadmap" in fix
+        assert "--roadmap" not in fix  # roadmap_ownership shows this message and has no such option
 
 
 def test_two_registered_active_roadmaps_have_fix_line(tmp_path: Path) -> None:
