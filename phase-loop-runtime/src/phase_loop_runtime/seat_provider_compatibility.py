@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 import tomllib
+from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -214,12 +215,25 @@ _KNOWN_VALUES = {
     "--permission-mode": "acceptEdits auto bypassPermissions manual dontAsk plan".split(),
     "--permission-prompts": "host none".split(),
 }
-# A word that is part of a phrase: it stands between ordinary words, or begins or ends the text, a
-# sentence or a remark in brackets. Any other word is set apart as a choice, and so is one that
-# begins rows such as "low (fast)".
-_IN_PHRASE = (r"(?:\A\s*+|(?<![\w-])(?!(?i:or|and)\s)\w[\w-]*+(?: |\n *+)){0}"
-              r"(?=(?: |\n *+)(?!(?i:or|and)\s)(?:\w|\((?![^()]*+\) *+\n *+[\w-]++ \())|'s\b"
-              r"|\)|[.?!](?:\s|\)|\Z)|\s*+\Z)")
+_ORDINARY = r"(?!(?i:or|and)\s)\w"  # How a word begins that does not join two choices.
+_MARKER = r"(?:[-*•+–]|\w\w?[.)]) "  # A bullet.
+# A word that is part of a phrase: "'s" or an ordinary word follows it; or one precedes it, and
+# after it the text, a sentence or a remark in brackets ends, or a bullet or a remark begins.
+_IN_PHRASE = (r"(?<![\w-]){0}(?:'s\b|(?: |\n *+)" + _ORDINARY + r")"
+              r"|(?<![\w-])" + _ORDINARY + r"[\w-]*+(?: |\n *+){0}"
+              r"(?=[)\]]|[.?!](?:[\s)\]]|\Z)|\s*+\Z|\n *+" + _MARKER + r"|(?: |\n *+)\()")
+# How a line begins that lists one choice: with a bullet, or with the choice, alone or before a remark.
+_BULLETED = re.compile(rf"^ *+{_MARKER} *+[\"'`]?([\w-]++)", re.MULTILINE)
+_ROWS = re.compile(r"^ *+([\w-]++)(?: *+$|( [(\[]))", re.MULTILINE)
+
+
+def _in_phrase(word: str, text: str) -> bool:
+    """Whether ``text`` uses ``word`` in a phrase and does not set it apart as a choice."""
+    rows = _ROWS.findall(text)
+    alike = Counter(remark for _, remark in rows)
+    if word in _BULLETED.findall(text) or any(row == word and alike[remark] > 1 for row, remark in rows):
+        return False
+    return re.search(_IN_PHRASE.format(re.escape(word)), text) is not None
 
 
 def _framing_choices(option: str, lines: list[str]) -> set[str]:
@@ -242,7 +256,7 @@ def _leaves_out(option: str, value: str | None, lines: list[str]) -> bool:
         return not _names(value, choices)
     text = without_references("\n".join(lines))
     named = [word for word in choice_words(text) if word in _KNOWN_VALUES[option]]
-    if len(named) == 1 and ("default" in text.lower() or re.search(_IN_PHRASE.format(*named), text)):
+    if len(named) == 1 and ("default" in text.lower() or _in_phrase(*named, text)):
         return False  # It may be only the default, or part of a phrase.
     return bool(named) and not _names(value, named)
 
