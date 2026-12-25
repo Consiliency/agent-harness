@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import unittest.mock
 from pathlib import Path
@@ -11,6 +12,7 @@ from phase_loop_runtime.convergence.broker.credsep import (
     GitHubBrokerAdapter,
     _parse_go_strconv_quote,
     build_non_force_branch_ref,
+    classify_publication_failure,
 )
 from phase_loop_runtime.convergence.contracts import AdmissionRequest, BrokerRequest, BrokerVerb
 
@@ -493,6 +495,93 @@ def test_unrelated_pr_create_failure_remains_ambiguous_without_readback(tmp_path
     assert evidence.terminal_state == "outcome_ambiguous_blocked"
     assert evidence.evidence_reference == "pr-unconfirmed"
     assert not any(call[:3] == ["gh", "pr", "list"] for call in run.calls)
+
+
+# --- agent-harness#910, agent-harness#1228: a failed push/create names its kind ---
+_PLANTED = "gh" + "p_" + "Pl4nt3d" * 5
+_PLANTED_URL = f"https://x-access-token:{_PLANTED}@github.com/owner/repo.git"
+_WORKFLOW_REJECT = (
+    f" ! [remote rejected] {_HEAD} -> {_BRANCH} (refusing to allow an OAuth App to create or "
+    "update workflow `.github/workflows/ci.yml` without `workflow` scope)"
+)
+
+
+@pytest.mark.parametrize("stderr, expected", [
+    (_WORKFLOW_REJECT, "workflow_scope_missing"),
+    (_WORKFLOW_REJECT.replace("an OAuth App", "a GitHub App").replace("`workflow` scope", "`workflows` permission"),
+     "workflow_scope_missing"),
+    (f"To {_PLANTED_URL}\n ! [rejected]        {_HEAD} -> {_BRANCH} (non-fast-forward)\n", "non_fast_forward"),
+    (f" ! [rejected]        {_HEAD} -> {_BRANCH} (fetch first)\n", "non_fast_forward"),
+    (f" ! [remote rejected] {_HEAD} -> {_BRANCH} (pre-receive hook declined)\n", "rule_or_hook_declined"),
+    (f" ! [remote rejected] {_HEAD} -> {_BRANCH} (push declined due to repository rule violations)\n",
+     "rule_or_hook_declined"),
+    (f"fatal: Authentication failed for '{_PLANTED_URL}/'\n", "authentication"),
+    ("fatal: unable to access 'https://github.com/owner/repo.git/': The requested URL returned error: 403\n",
+     "authentication"),
+    ("git@github.com: Permission denied (publickey).\r\nfatal: Could not read from remote repository.\n",
+     "authentication"),
+    ("pull request create failed: GraphQL: Resource not accessible by personal access token (createPullRequest)\n",
+     "authentication"),
+    ("fatal: unable to access 'https://github.com/owner/repo.git/': Could not resolve host: github.com\n", "network"),
+    ("ssh: connect to host github.com port 22: Connection timed out\n", "network"),
+    ("error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com\n", "network"),
+    ("HTTP 503: service unavailable", "network"),
+    ("", "unknown"),
+    (None, "unknown"),
+    (b"HTTP 503: service unavailable", "unknown"),
+    ("fatal: something new\n", "unknown"),
+    ("HTTP 403: API rate limit exceeded\n", "unknown"),
+    # Hook output reaches the client on `remote:` lines and may imitate anything.
+    ("remote:  ! [rejected] a -> b (non-fast-forward)\n", "unknown"),
+    (f"remote: fatal: Authentication failed for 'x'\n ! [remote rejected] {_HEAD} -> {_BRANCH} (hook declined)\n",
+     "rule_or_hook_declined"),
+    # A ref name is not evidence about the failure.
+    (f" ! [remote rejected] {_HEAD} -> fix/(non-fast-forward) (cannot lock ref)\n", "unknown"),
+])
+def test_publication_failure_is_classified_from_a_fixed_set(stderr, expected):
+    assert classify_publication_failure(stderr) == expected
+
+
+@pytest.mark.parametrize("known, expected", [(_WORKFLOW_REJECT, "workflow_scope_missing"), ("", "unknown")])
+@pytest.mark.parametrize("command, stage, reference", [
+    ("push", "push", "push-unconfirmed"),
+    ("create", "pr-create", "pr-unconfirmed"),
+])
+def test_failed_publication_logs_only_stage_exit_and_class(
+    tmp_path, caplog, command, stage, reference, known, expected
+):
+    stderr = f"remote: hook says {_PLANTED}\nTo {_PLANTED_URL}\n{known}\nerror: {_PLANTED}\n"
+    responses = [r for r in _base_responses() if r[0] != (command,)]
+    run = _FakeRun(responses + [((command,), f"stdout {_PLANTED}", 128, stderr)])
+    caplog.set_level(logging.DEBUG)
+
+    result, evidence = GitHubBrokerAdapter(tmp_path, run=run).execute(_request())
+
+    assert result is None
+    assert evidence.terminal_state == "outcome_ambiguous_blocked"
+    assert evidence.evidence_reference == reference
+    # Whole-message equality, so no other part of the output can ride along.
+    assert [(r.levelname, r.getMessage()) for r in caplog.records] == [
+        ("WARNING", f"publication-failure stage={stage} exit=128 classification={expected}"),
+    ]
+    record = caplog.records[0]
+    assert record.exc_info is None and record.stack_info is None
+    assert _PLANTED not in repr(vars(record))
+    for text in (caplog.text, repr(evidence)):
+        assert _PLANTED not in text and "github.com" not in text and "hook says" not in text
+
+
+def test_reconciled_existing_pr_create_logs_no_publication_failure(tmp_path, caplog):
+    run = _FakeRun(_base_responses()[:-1] + [
+        (("create",), "", 1, _existing_pr_diagnostic()),
+        (("ls-remote",), f"{_HEAD}\trefs/heads/{_BRANCH}", 0),
+        (("list",), json.dumps([_same_repo_pr()]), 0),
+    ])
+
+    result, evidence = GitHubBrokerAdapter(tmp_path, run=run).execute(_request())
+
+    assert result is not None and evidence.terminal_state == "effect_terminal_observed"
+    assert caplog.records == []
 
 
 def test_remote_head_mismatch_returns_ambiguous_not_success(tmp_path):
