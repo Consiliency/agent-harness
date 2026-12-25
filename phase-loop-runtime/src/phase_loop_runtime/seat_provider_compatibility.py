@@ -20,7 +20,7 @@ from typing import NamedTuple
 from .executable_dependency import checked_reads
 from .seat_codex_cli_shape import (
     _features, choice_words, codex_cli_shape_problem, declared_options, sentences,
-    labelled_choices, value_problem,
+    labelled_choices, value_problem, without_references,
 )
 
 
@@ -214,9 +214,10 @@ _KNOWN_VALUES = {
     "--permission-mode": "acceptEdits auto bypassPermissions manual dontAsk plan".split(),
     "--permission-prompts": "host none".split(),
 }
-# A word that is set apart as a choice, by punctuation or "or", not part of a phrase.
-_SET_APART = (r"(?:[(\[{{<:=|,;/&+\"'`]|\bor\s)\s*+{0}(?![\w-])"
-              r"|(?<![\w-]){0}(?:\s*+[)\]}}>|,;/&+\"`]|'(?!\w)|\s++or\b)")
+# A word that is part of a phrase: it stands between ordinary words, or begins or ends the text or
+# a sentence. Any other word is set apart as a choice.
+_IN_PHRASE = (r"(?:\A\s*+|(?<![\w-])(?!(?i:or|and)\s)[\w-]++(?: |\n *+)){0}"
+              r"(?=(?: |\n *+)(?!(?i:or|and)\s)[\w(]|'s\b|\.?\s*+\Z|\.\s)")
 
 
 def _framing_choices(option: str, lines: list[str]) -> set[str]:
@@ -237,9 +238,9 @@ def _leaves_out(option: str, value: str | None, lines: list[str]) -> bool:
     the words we know, so it may name none."""
     if (choices := labelled_choices(lines)) is not None:
         return not _names(value, choices)
-    text = "\n".join(lines)
+    text = without_references("\n".join(lines))
     named = [word for word in choice_words(text) if word in _KNOWN_VALUES[option]]
-    if len(named) == 1 and ("default" in text.lower() or not re.search(_SET_APART.format(*named), text)):
+    if len(named) == 1 and ("default" in text.lower() or re.search(_IN_PHRASE.format(*named), text)):
         return False  # It may be only the default, or part of a phrase.
     return bool(named) and not _names(value, named)
 

@@ -169,10 +169,15 @@ _BULLET_LINE = re.compile(r"\n *+(?=[-*•] )")
 _LIST_ENDS = re.compile(rf"\s*+(?:[-*•] +)?{_HEADING}")
 
 
+def without_references(text: str) -> str:
+    """``text`` without the other options it refers to and their values."""
+    return _REFERENCE.sub(" ", text)
+
+
 def choice_words(text: str) -> list[str]:
     """The words that help could mean as choices: not the label ``default:``, nor another
     option it refers to, with its value."""
-    return _WORD.findall(_REFERENCE.sub(" ", text))
+    return _WORD.findall(without_references(text))
 
 
 def _masked(text: str) -> str:
