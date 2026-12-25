@@ -2202,6 +2202,11 @@ def run_loop(
                         "phase_aliases": list(phase_aliases),
                     },
                 )
+            if classifications.get(alias) in {"awaiting_phase_closeout", "blocked"} and alias != snapshot.current_phase:
+                # agent-harness#2738: this phase is not the current one, so read its own blocker
+                # and paths for the closeout or repair below. Read them before the bypass event,
+                # which records the phase as planned and drops its paths.
+                snapshot = reconcile(repo, roadmap, blocker_for=alias)
             start_gate = _cross_phase_dirty_start_gate(repo, alias, classifications)
             if start_gate is not None and allow_cross_phase_dirty_reason is None:
                 classifications[alias] = "blocked"
@@ -2606,10 +2611,6 @@ def run_loop(
                     return (_DispatchOutcome("continue", None), None)
                 return (_DispatchOutcome("break", None), None)
             launch_action = None
-            if status == "blocked" and alias != snapshot.current_phase:
-                # agent-harness#2738: ``--phase`` names a phase other than the current one,
-                # so read that phase's own blocker before deciding on a repair.
-                snapshot = reconcile(repo, roadmap, blocker_for=alias)
             if explicit_product_action == "repair" or status == "blocked":
                 if snapshot.human_required:
                     # BREAKGLASS (#71): a non-empty operator
@@ -2658,7 +2659,7 @@ def run_loop(
                     append_event(repo, recovered_event)
                     classifications[alias] = recovered_status
                     if recovered_status == "awaiting_phase_closeout" and closeout_mode != "manual":
-                        closeout_snapshot = reconcile(repo, roadmap)
+                        closeout_snapshot = reconcile(repo, roadmap, blocker_for=alias)
                         classifications[alias], closeout_event = _run_deferred_phase_closeout(
                             alias, closeout_snapshot, selection
                         )
@@ -5508,7 +5509,7 @@ def run_loop(
             append_event(repo, event)
             status_after_closeout = status_after_launch
             if will_auto_closeout:
-                closeout_snapshot = reconcile(repo, roadmap)
+                closeout_snapshot = reconcile(repo, roadmap, blocker_for=alias)
                 closeout_ctx = (
                     run_tmp_context(run_scratch.tmp_dir)
                     if run_scratch is not None and run_scratch.tmp_dir.is_dir()
@@ -6197,7 +6198,7 @@ def run_loop(
                                 else contextlib.nullcontext()
                             ):
                                 status, closeout_event = _perform_phase_closeout(
-                                    repo, roadmap, alias, reconcile(repo, roadmap), prep.selection,
+                                    repo, roadmap, alias, reconcile(repo, roadmap, blocker_for=alias), prep.selection,
                                     action=action, closeout_mode=closeout_mode,
                                     allow_unowned_reason=allow_unowned_reason, run_mode=run_mode,
                                 )

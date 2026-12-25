@@ -3,28 +3,38 @@
 ``reconcile`` used to keep one blocker for the whole roadmap, so an event of any other
 phase cleared it and the next run started a repair on a phase that needed a person.
 
-Nothing here launches a provider: the runner tests stop at the blocked phase, and the
-first step after the needs-a-person check is replaced by a failure.
+Nothing here launches a provider: the runner tests either stop at the blocked phase, where
+the first step after the needs-a-person check is replaced by a failure, or replace the
+launch with a function that writes one file.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from phase_loop_runtime import runner
+from phase_loop_runtime import executor_availability, lane_wave_executor, runner
 from phase_loop_runtime.cli import _reconcile_to_planned_command, main
 from phase_loop_runtime.events import append_event, read_events
-from phase_loop_runtime.models import LoopEvent, StateSnapshot, utc_now
+from phase_loop_runtime.launcher import AuthPreflightResult, LaunchResult
+from phase_loop_runtime.models import EXECUTORS, LoopEvent, PromptBundle, StateSnapshot, utc_now
 from phase_loop_runtime.provenance import event_provenance, snapshot_provenance
 from phase_loop_runtime.reconcile import reconcile
 from phase_loop_runtime.runtime_paths import phase_loop_stop_files
 from phase_loop_runtime.state import load_state, write_state
-from phase_loop_test_utils import commit_fixture_paths, make_repo, write_named_roadmap, write_phase_plan
+from phase_loop_test_utils import (
+    build_fake_automation_output,
+    commit_fixture_paths,
+    make_repo,
+    write_named_roadmap,
+    write_phase_plan,
+)
 
 PERSON = {
     "human_required": True,
@@ -377,3 +387,134 @@ def test_a_named_phase_that_was_just_cleared_reports_nothing(fixture):
 
     assert one.phases["ONE"] == "unplanned"
     assert (_reported(one), one.dirty_paths, one.terminal_summary) == (NONE, (), None)
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout
+
+
+@pytest.fixture
+def two_phases(fixture, monkeypatch):
+    """ONE and FOUR each own one tracked file; a launch writes the launched phase's file."""
+    repo, roadmap = fixture
+    owned = {phase: f"src/{phase.lower()}.py" for phase in ("ONE", "FOUR")}
+    plans = {phase: write_phase_plan(repo, phase, roadmap, owned_files=(path,)) for phase, path in owned.items()}
+    (repo / "src").mkdir()
+    for path in owned.values():
+        (repo / path).write_text("start\n", encoding="utf-8")
+    commit_fixture_paths(repo, "add plans", *plans.values(), *(repo / path for path in owned.values()))
+    _git(repo, "checkout", "-q", "-b", "work")
+    launched: list[str] = []
+
+    def launch(spec, **_kwargs):
+        prompt = spec.prompt_bundle.render_prompt()
+        phase = next(item for item, plan in plans.items() if plan.name in prompt)
+        launched.append(phase)
+        (repo / owned[phase]).write_text(f"{phase} done\n", encoding="utf-8")
+        output = build_fake_automation_output(
+            status="complete", verification_status="passed", artifact=str(plans[phase]), artifact_state="tracked"
+        )
+        return LaunchResult(command=spec.command, returncode=0, executor=spec.executor, output=output)
+
+    monkeypatch.setattr(runner, "launch_with_spec", launch)
+    monkeypatch.setattr(runner, "run_auth_preflight", lambda *_a, **_k: AuthPreflightResult(ok=True, metadata={}))
+    monkeypatch.setattr(
+        executor_availability, "_run_probe", lambda command: subprocess.CompletedProcess(command, 1, "", "")
+    )
+    monkeypatch.setattr("phase_loop_runtime.injection._resolve_pack_skill_dirs", lambda *_a, **_k: {})
+
+    def record(phase: str, status: str, *, dirty: bool, **metadata) -> None:
+        path = owned[phase]
+        if dirty:
+            (repo / path).write_text(f"{phase} unfinished\n", encoding="utf-8")
+        summary = {
+            "terminal_status": "blocked" if status == "blocked" else "complete",
+            "verification_status": "not_run",
+            "next_action": f"continue {phase}",
+            "dirty_paths": [path],
+            "phase_owned_dirty_paths": [path],
+            "phase_owned_dirty": True,
+        }
+        blocker = {**NO_PERSON, "blocker_class": "dirty_worktree_conflict"} if status == "blocked" else None
+        _event(repo, roadmap, phase, status, blocker, metadata={"terminal_summary": summary, **metadata})
+
+    def run(phase: str | None = None, **options) -> tuple[list[str], dict, list[str], list[str]]:
+        """What the run launched, the phase statuses, the committed files and the dirty files."""
+        launched.clear()
+        before = _git(repo, "rev-parse", "HEAD").strip()
+        snapshot, _results = runner.run_loop(
+            repo, roadmap, phase=phase, closeout_mode="commit", executor="codex",
+            disabled_executors=tuple(item for item in EXECUTORS if item != "codex"), **options,
+        )
+        return (
+            list(launched),
+            {item: snapshot.phases[item] for item in owned},
+            _git(repo, "diff", "--name-only", before, "HEAD").split(),
+            _git(repo, "diff", "--name-only").split(),
+        )
+
+    return SimpleNamespace(repo=repo, roadmap=roadmap, plans=plans, record=record, run=run)
+
+
+VERIFIED = {
+    "child_automation": {
+        "automation_status": "blocked",
+        "automation_verification_status": "passed",
+        "automation_blocker_class": "dirty_worktree_conflict",
+    }
+}
+
+
+@pytest.mark.parametrize(
+    ("status", "metadata", "launches"),
+    [("blocked", {}, ["FOUR"]), ("blocked", VERIFIED, []), ("awaiting_phase_closeout", {}, [])],
+    ids=["repair", "recovery", "pending_closeout"],
+)
+def test_a_named_phase_is_closed_out_with_its_own_file(two_phases, status, metadata, launches):
+    two_phases.record("ONE", "blocked", dirty=False)
+    two_phases.record("FOUR", status, dirty=True, **metadata)
+
+    assert two_phases.run("FOUR") == (launches, {"ONE": "blocked", "FOUR": "complete"}, ["src/four.py"], [])
+    assert two_phases.run() == (["ONE"], {"ONE": "complete", "FOUR": "complete"}, ["src/one.py"], [])
+
+
+def test_a_named_closeout_leaves_the_other_phases_dirty_file(two_phases):
+    two_phases.record("ONE", "blocked", dirty=True)
+    two_phases.record("FOUR", "awaiting_phase_closeout", dirty=True)
+
+    named = two_phases.run("FOUR", allow_cross_phase_dirty_reason="reviewed")
+
+    assert named == ([], {"ONE": "blocked", "FOUR": "complete"}, ["src/four.py"], ["src/one.py"])
+    assert (two_phases.repo / "src/one.py").read_text(encoding="utf-8") == "ONE unfinished\n"
+    assert two_phases.run() == (["ONE"], {"ONE": "complete", "FOUR": "complete"}, ["src/one.py"], [])
+
+
+@pytest.mark.parametrize("bypass", [None, "reviewed"], ids=["start_gate", "bypassed"])
+def test_a_named_repair_commits_nothing_beside_another_phases_dirty_file(two_phases, bypass):
+    two_phases.record("ONE", "blocked", dirty=True)
+    two_phases.record("FOUR", "blocked", dirty=True)
+
+    launched, phases, committed, dirty = two_phases.run("FOUR", allow_cross_phase_dirty_reason=bypass)
+
+    assert launched == (["FOUR"] if bypass else [])
+    assert (phases, committed) == ({"ONE": "blocked", "FOUR": "blocked"}, [])
+    assert dirty == ["src/four.py", "src/one.py"]
+    assert (two_phases.repo / "src/one.py").read_text(encoding="utf-8") == "ONE unfinished\n"
+
+
+def test_a_named_phases_lanes_are_closed_out_with_its_own_file(two_phases, monkeypatch):
+    two_phases.record("ONE", "blocked", dirty=False)
+
+    def lanes(**_kwargs):
+        (two_phases.repo / "src/four.py").write_text("FOUR done\n", encoding="utf-8")
+        return lane_wave_executor.LaneExecutionResult("complete", "accepted", {})
+
+    monkeypatch.setattr(lane_wave_executor, "execute_lane_waves", lanes)
+    monkeypatch.setattr(runner, "build_prompt", lambda *_a, **_k: PromptBundle("fake", "fixture", "context_file"))
+    monkeypatch.setattr(runner, "_run_execute_verification", lambda **_k: {"ok": True})
+
+    named = two_phases.run(
+        "FOUR", lane_scheduler_mode="concurrent", max_parallel_lanes=2, lane_memory_budget_bytes=1
+    )
+
+    assert named == ([], {"ONE": "blocked", "FOUR": "complete"}, ["src/four.py"], [])
