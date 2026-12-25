@@ -252,6 +252,7 @@ def test_publish_from_worktree_recovers_the_sealed_current_head(tmp_path, monkey
 
     fx = _bootstrap(tmp_path, monkeypatch)
     p = fx.alpha
+    _git(p.repo, "config", "user.email", "fabpub@phase-loop-fixture.dev")
     _git(p.repo, "checkout", "-q", "-b", "feat/sdk")
     _stage(p.repo, "sdk.py", "def sdk():\n    return 1\n")
     root = tmp_path / "coordinator" / "sdk"
@@ -410,6 +411,7 @@ def test_sdk_recovery_after_an_adapter_exception_seals_and_frees_the_branch(tmp_
 
     fx = _bootstrap(tmp_path, monkeypatch)
     p = fx.alpha
+    _git(p.repo, "config", "user.email", "fabpub@phase-loop-fixture.dev")
     _git(p.repo, "checkout", "-q", "-b", "feat/sdk-exc")
     _stage(p.repo, "sdkexc.py", "def sdkexc():\n    return 1\n")
     root = tmp_path / "coordinator" / "sdk-exc"

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import tempfile
@@ -10,6 +11,8 @@ from unittest.mock import patch
 from phase_loop_runtime import panel_invoker as pi
 from phase_loop_runtime import runner as R
 from phase_loop_runtime.convergence.broker.admission import AdmissionRequest
+from phase_loop_runtime.convergence.broker.verbs import BrokerExecutionResult
+from phase_loop_runtime.convergence.contracts import BrokerTerminalEvidence, PublishCommittedBranchResult
 from phase_loop_runtime.git_identity import (
     ALLOW_SYNTHETIC_GIT_IDENTITY_ENV,
     check_git_commit_identity,
@@ -17,7 +20,13 @@ from phase_loop_runtime.git_identity import (
 from phase_loop_runtime.models import StateSnapshot, utc_now
 from phase_loop_runtime.profiles import resolve_profile
 from phase_loop_runtime.provenance import snapshot_provenance
-from phase_loop_runtime.publishing import publish_from_worktree
+from phase_loop_runtime.publishing import (
+    PublishAuthorityPreimages,
+    PublishTransactionState,
+    inspect_publish_resume_candidate,
+    prepare_publish_transaction,
+    publish_from_worktree,
+)
 from phase_loop_test_utils import make_repo, write_phase_plan
 
 
@@ -91,6 +100,86 @@ class _FailBroker:
     def execute(self, request):
         self.calls += 1
         raise AssertionError("broker must not be called when git identity is rejected")
+
+
+class _AcceptBroker:
+    def __init__(self) -> None:
+        self.requests = []
+
+    def execute(self, request):
+        self.requests.append(request)
+        return BrokerExecutionResult(
+            True,
+            BrokerTerminalEvidence(request.admission.transaction_id, "effect_terminal_observed", "test"),
+            PublishCommittedBranchResult(request.branch, request.head_sha, "https://github.com/owner/repo/pull/1"),
+        )
+
+
+#: The value the active publish path used to commit for every operator.
+_PLACEHOLDER = "Phase Loop|phase-loop@example.invalid|Phase Loop|phase-loop@example.invalid"
+_IDENTITY_FORMAT = "--format=%an|%ae|%cn|%ce"
+_BRANCH = "feat/p1-test"
+
+
+class _ActivePublish:
+    """One repository with an owned change, published through the active path."""
+
+    def __init__(self, root: Path, config: dict[str, str]) -> None:
+        self.repo = root / "repo"
+        self.checkpoints = root / "checkpoints"
+        # An empty home keeps the host's own Git configuration out of every case.
+        home = root / "home"
+        home.mkdir()
+        self.env = _clean_git_env(
+            {"HOME": str(home), "XDG_CONFIG_HOME": str(home), "GIT_CONFIG_NOSYSTEM": "1"}
+        )
+        subprocess.run(["git", "init", "-q", "-b", "main", str(self.repo)], check=True)
+        _git(self.repo, "config", "commit.gpgsign", "false")
+        (self.repo / "README.md").write_text("base\n", encoding="utf-8")
+        self.commit_as_fixture("README.md", "base")
+        _git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        _git(self.repo, "checkout", "-qb", _BRANCH)
+        self.configure(config)
+        (self.repo / "owned.py").write_text("x = 1\n", encoding="utf-8")
+        self.base_head = self.head()
+        self.authority = PublishAuthorityPreimages(self.checkpoints, {"node_id": "repo-a"})
+
+    def commit_as_fixture(self, path: str, message: str) -> None:
+        _git(self.repo, "add", "--", path)
+        _git(
+            self.repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@phase-loop-fixture.dev",
+            "commit", "-qm", message,
+        )
+
+    def configure(self, config: dict[str, str]) -> None:
+        for key, value in config.items():
+            _git(self.repo, "config", key, value)
+
+    def head(self) -> str:
+        return _git(self.repo, "rev-parse", "HEAD")
+
+    def identity(self) -> str:
+        return _git(self.repo, "show", "-s", _IDENTITY_FORMAT, "HEAD")
+
+    def candidate(self):
+        return inspect_publish_resume_candidate(
+            self.repo, checkpoint_root=self.checkpoints, node_id="repo-a"
+        )
+
+    def publish(self, broker, *, extra_env: dict[str, str] | None = None, **kwargs):
+        # The envelope builder needs a full train authority, which is not under test.
+        with (
+            patch.dict(os.environ, {**self.env, **(extra_env or {})}, clear=True),
+            patch("phase_loop_runtime.convergence.broker.live.fabpub_capability_active", return_value=True),
+            patch(
+                "phase_loop_runtime.publishing._envelope_from_transaction",
+                lambda transaction, authority, repo: transaction,
+            ),
+        ):
+            return publish_from_worktree(
+                self.repo, ["owned.py"], broker_client=broker,
+                publish_authority=self.authority, checkpoint_root=self.checkpoints, **kwargs,
+            )
 
 
 def _admission() -> AdmissionRequest:
@@ -461,6 +550,130 @@ class PublishableGitIdentityTest(unittest.TestCase):
             self.assertIn("user.email", result["detail"])
             self.assertFalse(result["git_identity"]["publishable"])
             self.assertEqual(result["git_identity"]["invalid_keys"], ["user.email"])
+
+    def _assert_refused_without_effect(self, case: _ActivePublish, broker, result) -> None:
+        self.assertEqual(result["status"], "publication_blocked", result)
+        self.assertEqual(result["reason"], "non_publishable_git_identity")
+        self.assertEqual(case.head(), case.base_head)
+        self.assertEqual(broker.calls, 0)
+        self.assertEqual(list(case.checkpoints.rglob("*.json")), [])
+        self.assertIn("user.email", result["detail"])
+        self.assertIn('git config user.email "<your-verified-email>"', result["detail"])
+
+    def test_active_publish_uses_operator_identity(self):
+        config = {
+            "author.name": "Fixture Author", "author.email": "author@phase-loop-fixture.dev",
+            "committer.name": "Fixture Committer", "committer.email": "committer@phase-loop-fixture.dev",
+        }
+        with tempfile.TemporaryDirectory() as td:
+            case = _ActivePublish(Path(td), config)
+            broker = _AcceptBroker()
+            result = case.publish(broker)
+            self.assertEqual(result["status"], "published", result)
+            self.assertEqual(len(broker.requests), 1)
+            self.assertEqual(result["head_sha"], case.head())
+            self.assertEqual(
+                case.identity(),
+                "Fixture Author|author@phase-loop-fixture.dev|"
+                "Fixture Committer|committer@phase-loop-fixture.dev",
+            )
+            frozen = case.candidate().transaction._payload["construction_inputs"]
+            self.assertEqual(frozen["author_email"], "author@phase-loop-fixture.dev")
+            self.assertEqual(frozen["committer_email"], "committer@phase-loop-fixture.dev")
+            self.assertTrue(result["git_identity"]["publishable"])
+            self.assertEqual(result["git_identity"]["author_sources"]["email_key"], "author.email")
+            reported = json.dumps(result)
+            for value in config.values():
+                self.assertNotIn(value, reported)
+
+    def test_active_publish_refuses_panel_at_local(self):
+        with tempfile.TemporaryDirectory() as td:
+            case = _ActivePublish(Path(td), {"user.name": "panel", "user.email": "panel@local"})
+            broker = _FailBroker()
+            result = case.publish(broker)
+            self._assert_refused_without_effect(case, broker, result)
+            self.assertEqual(result["git_identity"]["invalid_keys"], ["user.email"])
+            self.assertNotIn("panel@local", json.dumps(result))
+
+    def test_active_publish_refuses_missing_identity(self):
+        for opt_in in ({}, {ALLOW_SYNTHETIC_GIT_IDENTITY_ENV: "1"}):
+            with self.subTest(opt_in=opt_in), tempfile.TemporaryDirectory() as td:
+                case = _ActivePublish(Path(td), {"user.useConfigOnly": "true"})
+                broker = _FailBroker()
+                result = case.publish(broker, extra_env=opt_in)
+                self._assert_refused_without_effect(case, broker, result)
+
+    def test_active_publish_refuses_identity_that_is_not_utf8(self):
+        with tempfile.TemporaryDirectory() as td:
+            case = _ActivePublish(Path(td), {"user.email": "author@phase-loop-fixture.dev"})
+            subprocess.run(
+                [b"git", b"-C", os.fsencode(case.repo), b"config", b"user.name", b"Fixture \xe9"], check=True
+            )
+            broker = _FailBroker()
+            result = case.publish(broker, extra_env={ALLOW_SYNTHETIC_GIT_IDENTITY_ENV: "1"})
+            self._assert_refused_without_effect(case, broker, result)
+            self.assertIn("not valid UTF-8", result["detail"])
+
+    def test_active_publish_synthetic_opt_in(self):
+        with tempfile.TemporaryDirectory() as td:
+            case = _ActivePublish(Path(td), {"user.name": "panel", "user.email": "panel@local"})
+            result = case.publish(_AcceptBroker(), extra_env={ALLOW_SYNTHETIC_GIT_IDENTITY_ENV: "1"})
+            self.assertEqual(result["status"], "published", result)
+            self.assertEqual(case.identity(), "panel|panel@local|panel|panel@local")
+            self.assertFalse(result["git_identity"]["publishable"])
+            self.assertTrue(result["git_identity"]["synthetic_identity_allowed"])
+
+    def test_resume_keeps_frozen_identity(self):
+        """A checkpoint written before the fix resumes to its own commit, whatever the config."""
+        with tempfile.TemporaryDirectory() as td:
+            case = _ActivePublish(
+                Path(td), {"user.name": "Fixture", "user.email": "fixture@phase-loop-fixture.dev"}
+            )
+            _git(case.repo, "add", "--", "owned.py")
+            with (
+                patch.dict(os.environ, case.env, clear=True),
+                patch("phase_loop_runtime.publishing._persist_commit_object", side_effect=InterruptedError),
+                self.assertRaises(InterruptedError),
+            ):
+                prepare_publish_transaction(
+                    case.repo, owned_paths=("owned.py",), checkpoint_root=case.checkpoints,
+                    branch=_BRANCH, envelope_authority_preimage={"node_id": "repo-a"}, node_id="repo-a",
+                )
+            transaction = case.candidate().transaction
+            self.assertEqual(transaction.state, PublishTransactionState.PREPARED)
+            name, email = _PLACEHOLDER.split("|")[:2]
+            transaction._payload["construction_inputs"].update(
+                author_name=name, author_email=email, committer_name=name, committer_email=email
+            )
+            transaction._write()
+            message = transaction.final_commit_message_bytes
+            expected = subprocess.run(
+                ["git", "-C", str(case.repo), "commit-tree", transaction.tree_oid, "-p", case.base_head],
+                input=message, capture_output=True, check=True,
+                env={
+                    **case.env,
+                    "GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email,
+                    "GIT_AUTHOR_DATE": "@1750000000 +0000",
+                    "GIT_COMMITTER_NAME": name, "GIT_COMMITTER_EMAIL": email,
+                    "GIT_COMMITTER_DATE": "@1750000000 +0000",
+                },
+            ).stdout.decode("ascii").strip()
+            case.configure({"user.name": "panel", "user.email": "panel@local"})
+            result = case.publish(_AcceptBroker())
+            self.assertEqual(result["status"], "published", result)
+            self.assertEqual(result["head_sha"], expected)
+            self.assertEqual(case.identity(), _PLACEHOLDER)
+
+    def test_active_prebuilt_keeps_commit(self):
+        with tempfile.TemporaryDirectory() as td:
+            case = _ActivePublish(Path(td), {"user.name": "panel", "user.email": "panel@local"})
+            case.commit_as_fixture("owned.py", "prebuilt work")
+            head = case.head()
+            result = case.publish(_AcceptBroker(), prebuilt=True)
+            self.assertEqual(result["status"], "published", result)
+            self.assertEqual(result["head_sha"], head)
+            self.assertEqual(case.head(), head)
+            self.assertNotIn("git_identity", result)
 
 
 if __name__ == "__main__":
