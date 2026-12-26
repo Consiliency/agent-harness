@@ -32,7 +32,7 @@ Plan-location variables are inherited from `claude-plan-phase` so the two skills
 | `PLAN_PHASE_ALIASES` | Built-in alias table | Path to alias-map JSON. |
 | `PLAN_DOC` | `plans/phase-plan-<VERSION>-<PHASE_ALIAS>.md` | Override the resolved plan-doc path directly. |
 | `EXECUTE_MERGE_TARGET` | Current branch at invocation | Branch lanes merge into. |
-| `EXECUTE_MAX_PARALLEL_LANES` | `4` | Max concurrent lane dispatches per wave; `--serial` dispatches one lane per wave. Runner lane waves use `--max-parallel-lanes` / `PHASE_LOOP_MAX_PARALLEL_LANES` instead. Parallel dispatch in a direct session requires user authorization and disjoint ownership; run `validate_plan_doc.py` (check D) before the first wave. Check shared-host capacity and cap inner test workers separately. |
+| `EXECUTE_MAX_PARALLEL_LANES` | `4` | Max concurrent lane dispatches per wave; `--serial` dispatches one lane per wave. Runner lane waves use `--max-parallel-lanes` / `PHASE_LOOP_MAX_PARALLEL_LANES` instead. Parallel execution still requires authorization, machine-verified disjoint ownership and scheduler-owned worktrees. A direct session has no command that provides the last two: dispatch one lane per wave (`--serial`) or hand the phase to the runner. A clean `validate_plan_doc.py` run is not that proof: check D misses, for example, a glob that covers a file which does not exist yet. Check shared-host capacity and cap inner test workers separately. |
 
 ## Expected helpers
 
@@ -55,7 +55,7 @@ On current models `TaskCreate`, `TaskUpdate` and `TaskList` may be absent; start
 ## Teamwork posture (hard rules)
 
 - **Main thread = dispatcher.** Read plan doc + TaskList + git state. Do not Grep/Read source code during execution, except for the Step 7 destructiveness check and file-touch audit.
-- **Parallel-by-default.** Ready lanes dispatch in a single message, every round.
+- **One message per round.** When the parallel-execution requirements above are met, all ready lanes dispatch in a single message; otherwise dispatch one lane per round.
 - **Name every teammate via the allocator.** Bare `lane-<sl-id>` names collide in rapid dispatch.
 - **The state file is the source of truth for lane status.** Update `.claude/claude-execute-phase-state.json` as lanes transition, and mirror it to the `TaskCreate` tasks when those tools are available.
 - **No speculative refactoring.** Lane teammates must stay within their `Owned files` globs; reject their work at gate verification if they wandered. Use the file-touch audit to catch this pre-merge.

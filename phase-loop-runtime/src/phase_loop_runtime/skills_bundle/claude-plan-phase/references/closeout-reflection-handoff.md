@@ -63,6 +63,8 @@ Apart from the fields under `## Run context`, do NOT reference this project, cod
 
 FILE 2 — REPO-SPECIFIC handoff → `<REPO_LOCAL_HANDOFF>` (per-repo slot; overwrites any prior handoff from this skill in the same repo):
 
+Keep `next_command` and `next_phase` in double quotes, and write any double quote inside them as `\"`: an unquoted reason that contains a colon makes the frontmatter invalid.
+
 ```markdown
 ---
 from: claude-plan-phase
@@ -76,8 +78,8 @@ run_id: <RUN_ID>
 artifact: <absolute path to plan doc + reviews if any>
 artifact_state: <staged|tracked|modified|unstaged|blocked>
 next_skill: <claude-execute-phase|none>
-next_command: </claude-execute-phase <plan-doc-path>|none - reason>
-next_phase: <PHASE_ALIAS - execution ready|PHASE_ALIAS - blocked: reason>
+next_command: "</claude-execute-phase <plan-doc-path>|none - reason>"
+next_phase: "<PHASE_ALIAS - execution ready|PHASE_ALIAS - blocked: reason>"
 ---
 <!--
   Consumer validation — before acting on this handoff:

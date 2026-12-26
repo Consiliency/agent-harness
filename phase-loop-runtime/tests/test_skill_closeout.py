@@ -512,3 +512,22 @@ def test_the_editor_prompt_example_reports_one_outcome_per_recommendation():
     assert [item["id"] for item in outcomes] == ["REC-001", "REC-002"]
     fields = {"id", "applied", "needs_decision", "files_modified", "diff_summary", "error"}
     assert all(set(item) == fields for item in outcomes)
+
+
+@pytest.mark.skipif(not is_source_checkout(), reason="reads skills-src/")
+@pytest.mark.parametrize(
+    "path",
+    [
+        "claude-execute-phase/references/closeout-reflection-handoff.md",
+        "claude-phase-roadmap-builder/references/handoff-review-closeout.md",
+        "claude-plan-phase/references/closeout-reflection-handoff.md",
+    ],
+)
+def test_a_blocked_reason_with_a_colon_keeps_the_handoff_template_readable(path):
+    """An unquoted colon makes the YAML invalid, and the reader then sees no fields at all."""
+    text = (REPO_ROOT / "skills-src" / "claude" / path).read_text(encoding="utf-8")
+    template = re.search(r"^---\nfrom: .*?^---$", text, re.MULTILINE | re.DOTALL)
+    assert template is not None
+    filled = re.sub(r"(?m)^(next_command|next_phase): (\"?)<.*>\"?$", r"\1: \2P1 - blocked: no access\2", template[0])
+    front = parse_frontmatter_document(filled + "\n")
+    assert front.get("next_command") == front.get("next_phase") == "P1 - blocked: no access"

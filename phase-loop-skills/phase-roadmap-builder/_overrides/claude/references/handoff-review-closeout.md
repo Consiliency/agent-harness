@@ -89,6 +89,8 @@ Outside `## Run context`, do NOT reference this project, codebase, filenames, or
 
 FILE 2 — REPO-SPECIFIC handoff → write to `<REPO_LOCAL_HANDOFF>` (per-repo slot; overwrites any prior handoff from this skill in the same repo)
 
+Keep `next_command` and `next_phase` in double quotes, and write any double quote inside them as `\"`: an unquoted reason that contains a colon makes the frontmatter invalid.
+
 ```
 ---
 from: claude-phase-roadmap-builder
@@ -102,8 +104,8 @@ run_id: <RUN_ID>
 artifact: <absolute path(s) to roadmap spec + any reviews written>
 artifact_state: <staged|tracked|modified|unstaged|untracked|blocked>
 next_skill: <claude-plan-phase|none>
-next_command: </claude-plan-phase roadmap-path ALIAS|none - reason>
-next_phase: <ALIAS - phase name|none - reason>
+next_command: "</claude-plan-phase roadmap-path ALIAS|none - reason>"
+next_phase: "<ALIAS - phase name|none - reason>"
 ---
 <!--
   Consumer validation — before acting on this handoff:

@@ -133,7 +133,8 @@ Workflow step 6 is the default outcome — under the Git safety invariant in Cor
 First run `phase-loop publication-mode --repo .` in that worktree and read the
 `publication_mode=` value. Ignore its `PUBLICATION_ACTION:` line here: it describes the
 interactive execute-phase route, and on this route only the adapter pushes and opens the PR.
-Never run `git push`, `gh pr create` or `gh pr ready` by hand. If the mode is `none`, or the
+Never run `git push`, `gh pr create` or `gh pr ready` by hand. The adapter
+does not change an existing PR's draft status; a person marks it ready. If the mode is `none`, or the
 command fails or is missing, do not call the adapter; report the work as unpublished. If the
 mode is `draft-only`, always pass `draft=True`.
 Defer entirely if a runner / pipeline owns closeout (a phase-loop-runner-driven or adapter
@@ -181,7 +182,7 @@ and then performs the complete agent-harness#28 flow through the broker-only pri
    never on `main`/a protected branch, and never imply a PR exists.
 2. **Stage + audit.** Stages only owned paths (`git add -- <paths>`, never `git add -A`),
    audits the staged set (rejects a path outside `owned_paths`, and a file whose
-   name marks it as private, secret, credential, key or `.env` unless it is source code that
+   name marks it as private, secret, credential, `.key` or `.env` unless it is source code that
    passes a secret scan; runs `git diff --cached --check`; an untracked ignored path already fails at
    `git add`), and fails closed on any violation. It checks file names only, not directory
    names, and does not recognise raw-data or evidence files, so leave such files out of
@@ -214,7 +215,7 @@ The prune is a later sweep, gated on a SAFE criterion, never a blind delete:
   - MERGED, after a fetch: `git merge-base --is-ancestor <branch> origin/<default-branch>` succeeds, OR `gh pr view <branch> --json state,headRefOid` reports `MERGED` and the local tip equals `headRefOid` or is an ancestor of it. Any other tip means the branch name was reused for new commits: KEEP.
   - CLEAN: `git -C <path> status --porcelain --untracked-files=normal` is empty. Without that option, a Git config that hides untracked files makes a dirty tree look clean.
   - INACTIVE: no worktree, index or HEAD lock, no `.keep` file, no process running inside it, and no activity in the last 24 hours. A new branch with no commits yet also passes the MERGED test, so never skip this check.
-  Then `git worktree remove --force <path>` and `git branch -D <branch>`.
+  Prune with the installed helper, not by hand. It makes these checks itself and deletes a branch only while its tip is still the proven one; `git branch -D` does not check the tip. Run `bash "$(phase-loop skill-paths bundle-root --harness=<harness>)/<harness>-execute-phase/scripts/prune_merged_worktrees.sh"` (`--dry-run` previews). If the helper is missing, prune nothing and report it.
 - **KEEP** — unmerged (no merged PR for this tip, work not on `origin/<default-branch>`), dirty, locked, in use or recently active. This is why the current run's own worktree is kept at closeout.
 
-**Permission-locked fallback (gotcha).** A worktree whose `node_modules`/build output was installed under a **different uid** (CI-offload / rootless-docker) is permission-locked: `git worktree remove --force` and plain `rm -rf` FAIL with `Permission denied`. Fall back only on that error, and only if the resolved path is strictly inside `<root>` from Workflow step 6 and is not the primary checkout: `sudo -n rm -rf -- <path>` (or re-run as the installing uid), then `git worktree prune`, then `git branch -D <branch>`. On any other error, keep the worktree and the branch and report it. A permission-denied removal is still SAFE — do not reclassify it as KEEP.
+**Permission-locked fallback (gotcha).** A worktree whose `node_modules`/build output was installed under a **different uid** (CI-offload / rootless-docker) is permission-locked: `git worktree remove --force` and plain `rm -rf` FAIL with `Permission denied`. On that error only, the helper uses `sudo -n rm -rf` for a path strictly under its approved worktree base (`PHASE_LOOP_WORKTREES_BASE`, by default the parent of the current worktree), then drops the dangling administrative entry. Do not run `sudo rm -rf` or `git branch -D` by hand. If the helper refuses, keep the worktree and the branch and report it. A permission-denied removal is still SAFE — do not reclassify it as KEEP.
