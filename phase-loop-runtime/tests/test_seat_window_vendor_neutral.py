@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Mapping
 
 import pytest
+import tempfile
 
 GOLDEN = Path(__file__).parent / "data" / "seat_window_gemini_k1_golden.json"
 FIXED_NOW = dt.datetime(2026, 11, 4, 12, tzinfo=dt.timezone.utc)
@@ -1529,7 +1530,7 @@ def _gemini_control_world(monkeypatch, tmp_path, *, issued):
                              jail=SimpleNamespace(profile_digest="7" * 64, env={})),
         proxy=SimpleNamespace(allowlist_sha256="6" * 64), prefix=(), paths=SimpleNamespace(),
         authorization=SimpleNamespace(staged_tree_sha256="d" * 64),
-        quiescence_latch=SimpleNamespace(is_quiescent=lambda: True), trace_path=None,
+        quiescence_latch=panel._ProviderQuiescenceLatch(), trace_path=None,
         cleaned=False, cleanup=lambda: None)
 
     @contextlib.contextmanager
@@ -3206,3 +3207,91 @@ def test_legacy_row_reports_boundary_requalification(tmp_path, monkeypatch, fixt
     monkeypatch.setattr(_w_module, "_launch_key", lambda _: older_key)
     world = completed_row_world(tmp_path, monkeypatch)
     assert world.verify()["code"] == "window_boundary_requalification_required"
+
+
+@pytest.mark.parametrize("vendor", ["codex", "gemini"])
+@pytest.mark.parametrize("caught", [False, True])
+def test_a_control_launch_raises_an_unproven_teardown(tmp_path, monkeypatch, fixture_vendor,
+                                                      vendor, caught):
+    """Raised whether it reaches the launch or a step of the launch caught it first."""
+    from phase_loop_runtime import panel_invoker as panel, seat_jail_qualification as jailq
+    fatal = panel.ProviderProcessGroupQuiescenceError("not proven gone")
+
+    def leave_running(*args, **kwargs):
+        kwargs["quiescence_latch"].trip(fatal)
+        raise fatal
+
+    if vendor == "gemini":
+        _gemini_control_world(monkeypatch, tmp_path, issued=[])
+        monkeypatch.setattr(panel, "_run_window_process", lambda session, *a, **k: leave_running(
+            quiescence_latch=session.quiescence_latch))
+        module = jailq
+    else:
+        _codex_open_stubs(monkeypatch, tmp_path)
+        _watch_stub(fixture_vendor, monkeypatch)
+        monkeypatch.setattr(panel, "_run_leg_with_liveness", leave_running)
+        module = fixture_vendor.module
+    if caught:
+        def sentinel(run):
+            with contextlib.suppress(panel.ProviderProcessGroupQuiescenceError):
+                leave_running(quiescence_latch=run.quiescence_latch)
+            return False
+        monkeypatch.setattr(module, "arm_watch", lambda *a, **k: SimpleNamespace(
+            prove_sentinel=sentinel, drain_and_close=lambda quiescent: "watch"))
+    spec = (_codex_spec("measured", tmp_path) if vendor == "codex" else panel.WindowLaunchSpec(
+        kind="help", qualification_input=SimpleNamespace(layout=SimpleNamespace(), commit="2" * 40),
+        model="m", timeout_s=5))
+    with pytest.raises(panel.ProviderProcessGroupQuiescenceError) as raised:
+        panel.window_control_launch(spec)
+    assert raised.value is fatal
+
+
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+@pytest.mark.parametrize("stage", ["tree_control", "board"])
+def test_a_window_starts_nothing_after_an_unproven_teardown(tmp_path, monkeypatch, fixture_vendor,
+                                                            stage, cleanup_fails):
+    from phase_loop_runtime import panel_invoker as panel, president_adapter
+    if cleanup_fails:
+        class Directory(tempfile.TemporaryDirectory):
+            def __exit__(self, *error):
+                super().__exit__(*error)
+                if str(self.name).rpartition("/")[2].startswith("phase-loop-window-"):
+                    raise OSError("removal failed")
+        monkeypatch.setattr(tempfile, "TemporaryDirectory", Directory)
+    world = _row_world(tmp_path, monkeypatch)
+    started = []
+    launchers = {"control": panel.window_control_launch, "board": panel.window_board_launch}
+
+    def launcher(name):
+        def launch(spec):
+            kind = "board" if name == "board" else spec.kind
+            started.append(kind)
+            if kind == stage:
+                raise panel.ProviderProcessGroupQuiescenceError("not proven gone")
+            return launchers[name](spec)
+        return launch
+
+    monkeypatch.setattr(panel, "window_control_launch", launcher("control"))
+    monkeypatch.setattr(panel, "window_board_launch", launcher("board"))
+    with pytest.raises(panel.ProviderProcessGroupQuiescenceError):
+        _run_row(world, monkeypatch)
+    assert started[-1] == stage and started.count(stage) == 1
+    records = [json.loads(path.read_text()) for path in
+               president_adapter.private_record_root().glob("window-complete-*.json")]
+    assert [record["status"] for record in records] == ["aborted"]
+
+
+@pytest.mark.parametrize("primary", [None, ValueError("stage_refused")])
+def test_a_window_teardown_that_is_unproven_outranks_the_launch_error(tmp_path, monkeypatch,
+                                                                      fixture_vendor, primary):
+    from phase_loop_runtime import panel_invoker as panel
+    _codex_open_stubs(monkeypatch, tmp_path)
+
+    def cleanup(seat, **kwargs):
+        raise panel.ProviderProcessGroupQuiescenceError("not proven gone")
+
+    monkeypatch.setattr(panel, "_cleanup_jailed_seat", cleanup)
+    with pytest.raises(panel.ProviderProcessGroupQuiescenceError):
+        with panel._open_window_launch(_codex_spec("measured", tmp_path)):
+            if primary is not None:
+                raise primary

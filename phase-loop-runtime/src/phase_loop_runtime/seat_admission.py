@@ -289,10 +289,19 @@ def _base_verdict(leg: str, env: Mapping[str, str], execute: bool) -> Verdict | 
             panel_invoker.require_grok_admission(["grok", "-p", "doctor"], env)
         except SeatSandboxRefused as exc:
             return _refuses(leg, exc.code)
+    from .seat_provider_compatibility import ACTIONS, CompatibilityUnavailable
+
     for gate in _GATES.get(leg, ()):
         try:
             result = gate(leg, env, execute)
-        except Exception:  # noqa: BLE001
+        except CompatibilityUnavailable as exc:
+            return Verdict(leg, "refuses", f"provider_compatibility_{exc.reason}", ACTIONS[exc.reason])
+        except Exception as exc:  # noqa: BLE001
+            from .panel_invoker import unproven_teardown
+
+            fatal = unproven_teardown(exc)
+            if fatal is not None:
+                raise fatal
             return Verdict(leg, "unknown", reason="inventory_failed")
         if result is not None:
             return result
