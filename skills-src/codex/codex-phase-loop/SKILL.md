@@ -169,7 +169,8 @@ When a phase is `blocked` with `human_required=false`, the runner may launch one
 bounded repair turn for that phase instead of treating the blocker as an
 operator stop. The classes in `phase_loop_runtime.models.STICKY_BLOCKER_CLASSES`
 (such as `missing_secret` and `admin_approval`) always wait for a person, whatever
-the flag says. Repair launch is fail-closed: it requires trusted machine
+the flag says. Once the cause is fixed, that person clears the blocker with
+`codex-phase-loop reopen --phase <ALIAS> --reason <text>`. Repair launch is fail-closed: it requires trusted machine
 context for the current phase, including the current terminal summary and the
 active phase plan artifact. The repair turn must inspect
 `.phase-loop/state.json`, `.phase-loop/events.jsonl`,
@@ -196,7 +197,8 @@ usually means the child returned a proposed plan in prose instead of writing the
 artifact. The TUI handoff and terminal summary are the source of truth for the
 recovery command.
 
-Blocker meanings:
+Stop meanings (`awaiting_phase_closeout` is a phase status and `operator_halt` is an event;
+neither is a valid `blocker_class`):
 
 - `awaiting_phase_closeout`: verified phase-owned dirty output needs explicit `manual`, `commit`, or `push` closeout.
 - `dirty_worktree_conflict`: dirty paths are unowned, pre-existing, or otherwise unsafe for automatic closeout.

@@ -1,6 +1,6 @@
 ---
 name: phase-loop
-description: "Harness CLI bridge for the repo-local phase-loop runner. Use when the user wants phase-loop status, resume, bounded run, dry-run, or monitor flows from Harness."
+description: "Harness bridge for the repo-local phase-loop runner. Use when the user wants phase-loop status, resume, bounded run, dry-run, or monitor flows from Harness."
 ---
 
 # Harness Phase Loop

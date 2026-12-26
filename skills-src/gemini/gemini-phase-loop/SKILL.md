@@ -1,6 +1,6 @@
 ---
 name: gemini-phase-loop
-description: "Gemini CLI bridge for the repo-local phase-loop runner. Use when the user wants phase-loop status, resume, bounded run, dry-run, or monitor flows from Gemini."
+description: "Gemini bridge for the repo-local phase-loop runner. Use when the user wants phase-loop status, resume, bounded run, dry-run, or monitor flows from Gemini."
 ---
 
 # Gemini Phase Loop
