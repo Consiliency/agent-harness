@@ -460,7 +460,7 @@ def _sweep_env(layout: dict[str, Path], tmp_path: Path) -> dict[str, str]:
 
 @pytest.mark.parametrize("case", [
     "fetch_fails", "narrow_refspec", "shallow_remote", "shadowing_branch",
-    "directory_named_origin", "replaced_history", "grafts_file",
+    "directory_named_origin", "origin_without_url", "replaced_history", "grafts_file",
 ])
 def test_prune_never_trusts_a_local_origin_main(worktree_layout, tmp_path: Path, case: str):
     """Consiliency/agent-harness#2827: a local origin/main that holds an unmerged commit
@@ -484,8 +484,10 @@ def test_prune_never_trusts_a_local_origin_main(worktree_layout, tmp_path: Path,
         _git(tmp_path / "peer", "push", "-q", "origin", "main")
         _git(tmp_path, "clone", "-q", "--bare", "--depth=1", origin.as_uri(), "shallow.git")
         _git(primary, "remote", "set-url", "origin", (tmp_path / "shallow.git").as_uri())
-    elif case == "directory_named_origin":
+    elif case in ("directory_named_origin", "origin_without_url"):
         _git(primary, "remote", "remove", "origin")
+        if case == "origin_without_url":
+            _git(primary, "config", "remote.origin.prune", "true")
         _git(primary, "clone", "-q", "--bare", ".", "origin")
         _git(primary / "origin", "update-ref", "refs/heads/main", tip)
     elif case in ("replaced_history", "grafts_file"):
@@ -508,6 +510,27 @@ def test_prune_never_trusts_a_local_origin_main(worktree_layout, tmp_path: Path,
     assert res.returncode == 0, res.stderr
     assert linked.exists(), res.stdout + res.stderr
     assert _git(primary, "rev-parse", "refs/heads/feat/merged").strip() == tip
+
+
+def test_prune_keeps_a_worktree_that_contains_another(worktree_layout, tmp_path: Path):
+    """Removing the outer worktree would delete the inner one, which git status hides when
+    its folder is ignored."""
+    primary, linked = worktree_layout["primary"], worktree_layout["linked"]
+    (primary / ".git" / "info").mkdir(exist_ok=True)
+    (primary / ".git" / "info" / "exclude").write_text(".claude/\n")
+    inner = linked / ".claude" / "worktrees" / "inner"
+    _git(primary, "worktree", "add", "-q", "-b", "feat/inner", str(inner), "main")
+    (inner / "notes.txt").write_text("uncommitted\n")
+    _age_wt(linked)
+    assert not _git(linked, "status", "--porcelain").strip()
+
+    res = subprocess.run(
+        ["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True,
+        env=_sweep_env(worktree_layout, tmp_path),
+    )
+    assert res.returncode == 0, res.stderr
+    assert "contains another worktree" in res.stderr
+    assert (inner / "notes.txt").read_text() == "uncommitted\n"
 
 
 def test_prune_sees_a_merge_that_only_the_remote_has(worktree_layout, tmp_path: Path):

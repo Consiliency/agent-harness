@@ -22,7 +22,8 @@
 #   INACTIVE = no git worktree/index/HEAD lock, no `.keep` pin, no live process with
 #              cwd inside the worktree, and activity mtime (HEAD, index, root dir) is
 #              at least `--min-age-hours` old (default 24; 0 disables the age check).
-# KEEP       = unmerged, reused branch tip, dirty, locked/pinned, live cwd, or recent.
+# KEEP       = unmerged, reused branch tip, dirty, locked/pinned, live cwd, or recent, or
+#              another worktree lives inside it.
 #
 # SAFETY (three independent guards — a linked-worktree invocation must NEVER remove
 # the PRIMARY checkout, which would destroy the shared object store):
@@ -212,13 +213,27 @@ branch_not_in_use_anywhere() {
   return "$rc"
 }
 
+# nested_worktree <path> — prints a registered worktree that lives inside <path>, if any.
+# Removing <path> would delete it too, and `git status` does not show it when its folder
+# is ignored (for example `.claude/worktrees/`).
+nested_worktree() {
+  local path="$1" other
+  while IFS= read -r other; do
+    if path_under_base "$other" "$path"; then
+      printf '%s' "$other"
+      return 0
+    fi
+  done < <(list_worktrees)
+  return 1
+}
+
 # remote_main_oid — prints the commit origin's refs/heads/main points to right now, if
 # that commit is available locally. Fails otherwise, so a failed fetch, a fetch that did
 # not move the tracking ref, or a local ref named `origin/main` can never prove a merge.
-# Without a configured remote, Git would read `origin` as a local directory name.
+# Without a configured URL, Git would read `origin` as a local directory name.
 remote_main_oid() {
   local oid
-  git remote get-url origin >/dev/null 2>&1 || return 1
+  [[ -n "$(git config --get remote.origin.url 2>/dev/null)" ]] || return 1
   oid=$(git ls-remote origin refs/heads/main 2>/dev/null) || return 1
   oid=$(awk '$2 == "refs/heads/main" {print $1; exit}' <<<"$oid")
   [[ "$oid" =~ ^[0-9a-fA-F]{40}$ ]] || return 1
@@ -538,6 +553,11 @@ while IFS= read -r wt; do
   fi
   if [[ -n "$wt_status" ]]; then
     echo "KEEP:  $wt (branch $wt_branch) — dirty tree" >&2
+    KEPT=$((KEPT + 1))
+    continue
+  fi
+  if wt_nested=$(nested_worktree "$wt"); then
+    echo "KEEP:  $wt (branch $wt_branch) — contains another worktree: $wt_nested" >&2
     KEPT=$((KEPT + 1))
     continue
   fi
