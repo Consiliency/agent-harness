@@ -622,8 +622,9 @@ def build_parser() -> argparse.ArgumentParser:
                 "--governed",
                 action="store_true",
                 help="Opt into governed mode: a bounded review of the plan before execution and of "
-                "each implementation phase before it commits (model-routing-v2). Default is "
-                "autonomous (no panel).",
+                "each implementation phase before the runner commits it (model-routing-v2). A phase "
+                "whose executor makes its own commits holds until they are reviewed or accepted. "
+                "Default is autonomous (no panel).",
             )
             # ah#233: --force-replan and --allow-cross-phase-dirty are ALSO declared on
             # the top-level parser (build_parser), which owns the before-subcommand

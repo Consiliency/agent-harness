@@ -4145,6 +4145,27 @@
   },
   {
     "count": 1,
+    "function": "_git_lines",
+    "module": "executor_commits",
+    "primitive": "subprocess.run",
+    "role": "operator-out-of-scope"
+  },
+  {
+    "count": 1,
+    "function": "left_open",
+    "module": "executor_commits",
+    "primitive": "io.glob",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "left_open",
+    "module": "executor_commits",
+    "primitive": "io.read_text",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
     "function": "_cat_file_content_hashes",
     "module": "fab_canonical",
     "primitive": "subprocess.Popen",

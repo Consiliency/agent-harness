@@ -706,7 +706,8 @@ rounds and holds. The pre-merge gate runs **inside the closeout, after `git add`
 the owned paths and before the commit is finalized**, and reviews the **exact staged index**
 (`git diff --cached`) over the paths being committed — so the artifact the panel
 reviews is, by construction, exactly what gets committed (no separately-derived
-path set, no untracked-file omission). Reviewer≠author is the **union** of the
+path set, no untracked-file omission). A phase whose executor made its own commits
+holds until they are reviewed or accepted. Reviewer≠author is the **union** of the
 phase's dispatch `selected_executor` vendors (rotation/repair may have several);
 all are excluded. The gate is **fail-closed** (governed is the opt-in enforcement
 mode): a `block`, a non-conforming/unparseable verdict, or no usable reviewer
@@ -842,10 +843,11 @@ reducer recognizes `action: phase_reopen` and flips the phase back to
 `planned` regardless of plan-artifact existence. Subsequent
 `phase-loop run` invocations re-execute the phase.
 
-Refuses if the phase is not currently `complete` (cannot reopen what isn't
-closed). Refuses if the working tree is dirty (override with `--allow-dirty`)
-so `reopen_commit` references a clean state. The `--reason` field is
-required and recorded on the event for audit.
+Refuses if the phase is neither `complete` nor `blocked`. On a `blocked` phase
+the reopen records that the operator has dealt with the blocker. Refuses if the
+working tree is dirty (override with `--allow-dirty`) so `reopen_commit`
+references a clean state. The `--reason` field is required and recorded on the
+event for audit.
 
 This command exists because the runner trusts the executor's reported
 terminal status by default; if an executor hallucinates completion, the
