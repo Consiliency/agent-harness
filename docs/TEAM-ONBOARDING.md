@@ -93,7 +93,7 @@ version and skills again before use; a package install may already have succeede
 
 Skills are **copies**, expanded for the selected harness. A refresh keeps each
 installed skill's top-level `reflections/` in place and replaces the rest of its
-contents. Back up local edits first. The 0.7.62 installer also replaces
+contents. Back up local edits first. Installers up to 0.7.63 also replace
 reflections. Save them separately before using an installer that lacks this fix.
 
 Use a clean source bundle. If a legacy linked install wrote reflections into
