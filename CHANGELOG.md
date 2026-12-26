@@ -111,6 +111,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   tries to repair them in roadmap order, each at most once, until one stays blocked. Before,
   it started nothing. A phase that needs a person is still not relaunched
   (agent-harness#2783).
+- With `--phase-scheduler concurrent`, a blocked phase is repaired at most once per run, also
+  while other phases wait for it. If its repair corrects only the plan, the phase is executed
+  in the same run only when another phase waits for it. A blocker that only a person can
+  clear, such as a failed sign-in, now holds its phase when the phase's plan also has lane
+  errors, in serial and concurrent runs. A refused start or an older `planned` event no longer
+  replaces it either. Once the cause is resolved, `phase-loop reopen` or `phase-loop reconcile
+  --to-status planned --force` clears it, also when the roadmap changes elsewhere and the
+  phase's plan is renewed afterwards (agent-harness#2785).
 - `phase-loop dry-run` and `maintain-skills --dry-run` no longer rewrite
   `plans/manifest.json` (agent-harness#2747).
 - Errors about which roadmap is active, or about `specs/roadmap-status.json` not matching

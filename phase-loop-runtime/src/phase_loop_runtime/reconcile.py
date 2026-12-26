@@ -24,6 +24,7 @@ from .pi_plan_publication import PendingPublication, Publication, require_settle
 from .models import (
     BLOCKER_CLASSES,
     EPOCH_UTC_ISO,
+    STICKY_BLOCKER_CLASSES,
     WORK_UNIT_STATUSES,
     StateSnapshot,
     WorkUnitIdentity,
@@ -944,7 +945,7 @@ def reconcile(
                 continue
             if (
                 phases.get(phase) == "blocked"
-                and blockers.get(phase, {}).get("human_required")
+                and _needs_person(blockers.get(phase, {}))
                 and _event_refused_before_launch(event)
             ):
                 # agent-harness#2743: nothing ran, so the phase still waits for a person.
@@ -1074,7 +1075,7 @@ def reconcile(
     if (
         current
         and phases.get(current) == "blocked"
-        and not blocker["human_required"]
+        and (not _needs_person(blocker) or _cleared_by_a_person(pending_event_warnings.get(current, ())))
         and _clean_planned_artifact_supersedes_blocker(repo, roadmap, current, pending_event_warnings.get(current, ()))
     ):
         phases[current] = "planned"
@@ -1669,6 +1670,18 @@ def _closeout_allow_unowned_attested(repo: Path, roadmap: Path, phase: str) -> b
             if plan_path is not None and resolved_event_plan != plan_path:
                 continue
         return True
+    return False
+
+
+def _cleared_by_a_person(warnings: list[dict] | tuple[dict, ...]) -> bool:
+    """The last thing recorded about the phase's blocker is ``reopen`` or ``reconcile --to-status
+    planned``. ``warnings`` are the phase's events since its last trusted one, set aside because
+    the roadmap changed. A blocker does not lose its trust that way, so it would come back."""
+    for warning in reversed(warnings):
+        if warning.get("status") == "blocked":
+            return False
+        if warning.get("action") in {"phase_reopen", "manual_recovery"}:
+            return True
     return False
 
 
@@ -2543,17 +2556,25 @@ def _snapshot_blocker_phase(
     return trusted[0] if trusted else None
 
 
+def _needs_person(blocker: dict) -> bool:
+    """The flag says so, or the class is one that only a person can clear. The runner
+    records a failed sign-in without the flag (agent-harness#2785)."""
+    return _truthy(blocker.get("human_required")) or blocker.get("blocker_class") in STICKY_BLOCKER_CLASSES
+
+
 def _phase_blocker(
     repo: Path, roadmap: Path, phases: dict[str, str], phase: str | None, blockers: dict[str, dict]
 ) -> dict:
     """One phase's blocker as the snapshot's five blocker fields, empty when the phase
-    is not stopped. A blocker in the phase's plan replaces a recorded one that does not
-    need a person."""
+    is not stopped. A blocker in the phase's plan replaces a recorded one, unless only the
+    recorded one needs a person."""
     status = phases.get(phase) if phase else None
     recorded = blockers.get(phase, {}) if status in {"blocked", "executed"} else {}
     blocker = recorded
     if status == "blocked" and not recorded.get("human_required"):
-        blocker = _plan_blocker(repo, roadmap, phase) or recorded
+        in_plan = _plan_blocker(repo, roadmap, phase)
+        if in_plan and (_needs_person(in_plan) or not _needs_person(recorded)):
+            blocker = in_plan
     return {
         "human_required": _truthy(blocker.get("human_required")),
         "blocker_class": blocker.get("blocker_class"),

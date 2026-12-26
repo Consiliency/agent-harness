@@ -219,6 +219,7 @@ from .models import (
     PHASE_STATUSES,
     ParentChildRunMetadata,
     PRODUCT_LOOP_ACTIONS,
+    STICKY_BLOCKER_CLASSES,
     StateSnapshot,
     VISUAL_EVIDENCE_OPT_OUT_REASONS,
     derive_visual_observation_or_error,
@@ -1965,6 +1966,12 @@ def run_loop(
     # ahead of independent work (agent-harness#2737) or because no phase was ready
     # (agent-harness#2783).
     serial_turn_taken: set[str] = set()
+    # Phases that were blocked and whose repair was started in this run, and those that were
+    # started again because their blocker no longer applied, for example after a repair of the
+    # plan. The concurrent scheduler repairs a phase at most once per run and starts it again
+    # at most once before and once after that (agent-harness#2785).
+    repaired_this_run: set[str] = set()
+    restarted_this_run: set[str] = set()
     # The phases that were already blocked at this run's first scheduling step.
     blocked_at_start: frozenset[str] | None = None
     # Set per-phase by the concurrent scheduler so _prepare_phase_launch targets
@@ -2795,6 +2802,7 @@ def run_loop(
                     return (_DispatchOutcome("break", None), None)
                 repair_precondition = repair_precondition_for_snapshot(repo, roadmap, alias, plan, snapshot)
                 if repair_precondition["status"] == "cleared":
+                    restarted_this_run.add(alias)
                     status = "planned" if plan is not None else "unplanned"
                     set_phase_status(
                         repo,
@@ -2857,6 +2865,8 @@ def run_loop(
                         )
                         return (_DispatchOutcome("break", None), None)
                     launch_action = "repair"
+                    repaired_this_run.add(alias)
+                    restarted_this_run.discard(alias)
             if launch_action is None:
                 repair_context = None
                 if explicit_product_action in {"roadmap", "plan", "execute", "review"}:
@@ -6510,7 +6520,8 @@ def run_loop(
             wave = select_ready_phase_wave(startable, reconciled, "concurrent")
             # The serial path takes the first blocked phase without checking its
             # dependencies, and stops the run if it needs a person. Fall back to it only
-            # when that choice may run. The snapshot holds that phase's own blocker.
+            # when that choice may run and has not had the same turn in this run. The snapshot
+            # holds that phase's own blocker.
             choice = _select_ready_phase(repo, roadmap, classifications)
             choice_blocked = classifications.get(choice) == "blocked"
             serial_allowed = True
@@ -6523,7 +6534,19 @@ def run_loop(
                     and bool((allow_unowned_reason or "").strip())
                     and closeout_mode != "manual"
                 )
-                serial_allowed = any(choice in item for item in startable) and (break_glass or not needs_person)
+                # What a turn would do: start the phase again, or repair it.
+                cleared = repair_precondition_for_snapshot(
+                    repo, roadmap, choice, find_plan_artifact(repo, choice, roadmap=roadmap), snapshot
+                )["status"] == "cleared"
+                turn_used = choice in (restarted_this_run if cleared else repaired_this_run) and not (
+                    # A verified repair that left files to commit: the turn finishes its closeout
+                    # and launches nothing (_recover_verified_dirty_closeout).
+                    _latest_verified_dirty_child_automation(repo, choice) and _dirty_paths(repo)
+                )
+                # Every branch below asks serial_allowed before it returns "serial".
+                serial_allowed = any(choice in item for item in startable) and (
+                    break_glass or not (needs_person or turn_used)
+                )
             if not ready:
                 # agent-harness#2783: every unfinished phase is blocked. Give the serial
                 # choice one turn if it may be repaired. A phase that became blocked during
@@ -12915,15 +12938,6 @@ def _build_repair_context(
         "artifact_paths": _latest_phase_artifacts(repo, phase),
     }
     return (context if not missing else None), missing
-
-
-STICKY_BLOCKER_CLASSES = frozenset({
-    "missing_secret",
-    "account_or_billing_setup",
-    "admin_approval",
-    "product_decision_missing",
-    "destructive_operation",
-})
 
 
 def repair_precondition_for_snapshot(
