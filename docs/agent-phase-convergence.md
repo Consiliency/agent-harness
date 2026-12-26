@@ -258,6 +258,13 @@ fixed before round one, bound it:
    survives the cap and cannot be removed with its scope halts the change for the operator.
    When each round's fix adds a new falsifiable number, cut the number and keep the rule.
 
+In this repository's governed runs the runtime applies rules 1 and 4 to the planning, closeout
+and train-delta reviews: it asks only the seats with an open dissent, each over its own
+delta, or with no usable verdict, then runs one full board on the exact candidate. Where the
+tier policy is not in force, a `PARTIALLY AGREE` with no blocking finding passes and is not
+asked again. It stops after three rounds per run, phase and stage. That cap ends a loop; it is not a spending limit, because a new run starts a
+new count. Descoping stays your decision.
+
 ## Exceptions, and how to take one
 
 Every rule above has legitimate exceptions, and a rule with no exception path gets violated

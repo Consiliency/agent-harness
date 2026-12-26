@@ -394,6 +394,14 @@ def test_governed_repair_escalation_launch_argv_carries_escalated_high_effort_17
             selected_executor=executor, **event_provenance(roadmap, "CONTRACT"),
         ))
 
+    # The repair now passes through planning review before launch construction.
+    from governed_round_fixtures import ALL_VENDORS, ignore_runtime_state, synthetic_round_patches
+
+    ignore_runtime_state(repo)
+    reviewers = tuple(vendor for vendor in ALL_VENDORS if vendor != executor)
+    for target, name, value in synthetic_round_patches(vendors=reviewers):
+        monkeypatch.setattr(target, name, value)
+
     captured = []
     real_spec = runner.build_launch_spec
 

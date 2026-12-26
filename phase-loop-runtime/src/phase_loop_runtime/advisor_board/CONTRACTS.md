@@ -261,7 +261,8 @@ subprocess I/O (the CLI wait releases the GIL), so wall-clock is `~max(leg)`, no
 
 - **Parallel is the DEFAULT (opt-out, not opt-in).** Both entry points take a single
   `max_concurrency: int | None = None` knob, threaded through the governed gates
-  (`governed_planning_gate` → `run_governed_premerge_loop` → `governed_premerge_for_run`)
+  (`governed_premerge_for_run` → `run_governed_premerge_loop` → `run_review_round` →
+  `governed_board_gate`)
   so a caller CAN request sequential, while the default everywhere stays parallel:
   - `None` (default) → parallel, bounded by `min(len(seats), 8)`.
   - `1` → sequential (the opt-in escape hatch — debugging, a rate-limited / throttled
@@ -2450,6 +2451,89 @@ Not changed: the qualification gate, the review policy, the seat floor, the agy 
 and every seat sandbox profile. Nothing is qualified automatically by composition. `heartbeat_only` runs seat the frozen board and compose nothing; their whole-board
 preflight (`_preflight_gemini_heartbeat`) is still the only path that qualifies an agy build
 on first use.
+
+## GOVROUND — Bound governed review rounds · `review_rounds.py`, `governed_review.governed_board_gate`, `closeout_classifier.derive_review_landing_tier`
+
+The planning gate, the closeout pre-merge review and the train-delta review all run through
+`run_review_round`, which calls `governed_board_gate` with the isolation authorization every
+brokered seat needs. Autonomous mode runs nothing. A governed dry run starts no planning
+review. The train-level review (agent-harness#906) already used that authorization and its
+call is unchanged.
+
+**One bound candidate.** Each route supplies a request that pins its base and candidate:
+
+| Request | Base | Candidate | Seat tree |
+|---|---|---|---|
+| `PlanReview` | `HEAD` | SHA-256 of the plan's bytes | the repository |
+| `CloseoutReview` | the pinned `HEAD` | the staged tree object | the repository |
+| `DeltaReview` | the admitted head | the live head | a private snapshot of the live head |
+
+Review and FAB finalization preserve internal line endings and use the same completeness checks. A binary or suppressed change
+holds, as does a diff that quotes an elision marker. `candidate_tree_manifest` computes the
+review tree digest from the candidate's Git objects. The working tree or snapshot must match
+it before launch, and the authorization must carry the same digest. If the candidate changes
+during review, approval is withdrawn. Unrelated dirty and untracked files hold a closeout.
+Ignored files are excluded. Train reviews use a private snapshot and leave the checkout intact.
+
+**Which executions need a planning review.** Every governed execution or repair needs a
+recorded approval of the exact plan. The run loop starts a review when there is none; earlier
+dispatches do not matter. An approval given before the repository switched to the tier policy
+does not count after the switch. A dry run starts no review.
+Direct lanes, delegated children and resumed execution attempts require an existing matching
+approval and hold without starting a review if it is absent. Host preparation must preserve
+the selected action, execution repository and plan path for execution and repair. The runner checks the digest on the requested plan before dispatch
+and again during lane wave preparation. A missing, empty or unreadable plan holds.
+
+**Tier.** `derive_review_landing_tier` maps raw diff entries to `docs_only`, `tests_only` or
+`production_code`. Unproven changes and protected documents such as `docs/research/spec.md`
+receive `production_code`. A planning review always uses `plan`. Where the repository has
+switched to the tier policy, the board must satisfy that policy.
+
+- `docs_only` and `tests_only` need one seat, below the governed floor of three:
+  `governed_tier_floor_conflict`, before composition.
+- `plan` and `production_code` need exactly `fable`, `sol`, `gemini` and `grok` plus a
+  president. An author from one of those vendors removes a seat, so the round holds with
+  `governed_tier_lineup_unavailable`. In a switched repository, a phase authored by codex,
+  claude, gemini or grok therefore cannot pass a plan or production-code review. A landing
+  needs every required seat to `AGREE` and a ruling with no BLOCKING finding.
+- A repository that has not switched gets the same tierless board as the train-level review.
+  A plan there may pass on one usable reviewer; a closeout or delta needs two.
+
+The gate rechecks author independence and the minimum seat count on the full board before
+selecting any subset of seats for a middle round. A missing or mismatched authorization
+digest blocks a bound review before invocation.
+
+**Rounds.** The record keeps each seat's own latest usable verdict and the candidate it was
+about. After a hold, a middle round asks only the seats with an open dissent, each over the
+delta from its own candidate, and the seats with no usable verdict.
+`governed_board_gate(middle_seats=...)` never promotes and returns no panel. When nothing dissents, a fresh full board reviews the exact candidate, and
+only that board can approve. A seat that failed, timed out or was refused has no standing
+verdict. An unresolved objection survives lost votes, interrupted rounds and changes to the
+board. Only a usable, non-blocking agreement resolves it. Where the tier policy is not in
+force, a `PARTIALLY AGREE` with no blocking finding passes a board, so it opens no dissent. It
+does not resolve an earlier one. Reviewing an approved candidate again withdraws its approval
+until a full board approves it. If the dissenting seat has no independent successor, the
+review holds. A repeated request for the same candidate under the same review conditions
+returns its standing dissent without launching a reviewer.
+
+**Cap.** Three rounds per run, phase and stage, counted before the first launch and never
+refunded. A middle round and its final board are one round. Each train run starts a fresh
+count. Train ledgers and node IDs distinguish review histories even when nodes share a
+checkout. These counts do not limit spending across runs.
+
+**Record.** `<state home>/phase-loop/governed-rounds/<sha256 of the scope>.json`, in a 0700
+directory outside every checkout, locked for the round. It holds reviewer text and plan
+revisions, so treat it as private. A deleted record costs a full board. A corrupt, locked
+or misplaced record, or a directory that fails the private path checks, holds with
+`governed_review_record_unavailable`. An ancestor directory may be group-writable only when
+the user owns it and its group is the user's private group. The hold names the directory and
+the command. If a dissenting seat has no independent successor, only an operator who has
+checked the findings may delete the record.
+
+**Holds.** `GOVERNED_REVIEW_HOLD_REASONS` lists the reasons added for these routes. Author,
+seat-floor and falsifier holds keep their existing reasons. All are non-human
+`review_gate_block` holds; the pre-merge loop and the train report the listed reasons verbatim.
+
 # FIRSTSEAT contracts
 
 IF-0-FIRSTSEAT-3: `leg_exec.v1` records a generated attempt id, vendor, a

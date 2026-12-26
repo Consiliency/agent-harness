@@ -2493,13 +2493,16 @@ def host_identity(path: Path = _MACHINE_ID) -> str | None:
 
 def _account_db():
     """``(operator passwd entry, grp.getgrgid, pwd.getpwall)``, or None without an account
-    database (then no group-writable directory is ever accepted)."""
+    database or an entry for the operator (then no group-writable directory is ever accepted)."""
     try:
         import grp
         import pwd
     except ImportError:
         return None
-    return pwd.getpwuid(os.geteuid()), grp.getgrgid, pwd.getpwall
+    try:
+        return pwd.getpwuid(os.geteuid()), grp.getgrgid, pwd.getpwall
+    except KeyError:
+        return None
 
 
 def _operator_private_group(gid: int) -> bool:

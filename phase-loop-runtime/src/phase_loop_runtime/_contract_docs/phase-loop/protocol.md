@@ -700,9 +700,10 @@ terminal is a non-human `review_gate_block` surfaced in the run-end summary —
 never a synchronous human wait.
 
 Governed mode is **live on the serial dispatch path** (model-routing-v2). The
-plan-stage gate runs on first-attempt plans (not repair re-plans). The pre-merge
-gate runs **inside the closeout, after `git add` stages the owned paths and
-before the commit is finalized**, and reviews the **exact staged index**
+plan-stage gate runs before any execution or repair whose exact plan has no recorded
+approval for the phase. GOVROUND in `advisor_board/CONTRACTS.md` defines binding,
+rounds and holds. The pre-merge gate runs **inside the closeout, after `git add` stages
+the owned paths and before the commit is finalized**, and reviews the **exact staged index**
 (`git diff --cached`) over the paths being committed — so the artifact the panel
 reviews is, by construction, exactly what gets committed (no separately-derived
 path set, no untracked-file omission). Reviewer≠author is the **union** of the
@@ -711,14 +712,14 @@ all are excluded. The gate is **fail-closed** (governed is the opt-in enforcemen
 mode): a `block`, a non-conforming/unparseable verdict, or no usable reviewer
 disjoint from the author HOLDS the merge as a non-human `review_gate_block` — it
 never silently advisory-passes. Verdicts use a strict terminal-line contract (the
-last line begins with `AGREE` / `PARTIALLY AGREE` / `DISAGREE`). The panel spawns
-the codex + gemini subscription CLI legs (the claude leg is `unavailable` pending
-a native-Agent path). The autonomous default is byte-identical — the gate is a
-no-op off the governed path. Governed mode is **EXPERIMENTAL and fail-safe** — it
-may over-block, but never silently passes unreviewed or self-reviewed code. With
-only the codex + gemini legs live, a **multi-vendor** phase (authored by one vendor
-and repaired by the other) has no disjoint reviewer and is HELD with an explicit
-reason until the deferred claude leg lands. Out of scope / remaining threads:
+last line begins with `AGREE` / `PARTIALLY AGREE` / `DISAGREE`). The panel is
+the composed review board without the phase's author vendors. The autonomous default is
+byte-identical — the gate is a no-op off the governed path. Governed mode is **EXPERIMENTAL and fail-safe** — it
+may over-block, but never silently passes unreviewed or self-reviewed code. A phase
+with two author vendors usually leaves fewer than the three seats the board needs and
+is HELD with `below_reviewer_floor`. Where the repository has switched to the tier
+policy, plan and production-code reviews need codex, claude, gemini and grok, so a
+phase authored by any of them is HELD before launch. Out of scope / remaining threads:
 concurrent-wave dispatch is **not** governed yet; a held phase is not auto-repaired
 (the findings-driven executor re-dispatch is the remaining thread); and the
 `model_class` escalation decision is recorded on the dispatch metadata but not
