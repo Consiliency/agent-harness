@@ -148,7 +148,7 @@ Use the skeleton from `references/roadmap-template.md`. Each phase MUST contain:
 - `**Produces**` — `IF-0-<ALIAS>-<N>` entries for freezes this phase publishes.
 - `**Spec closeout policy**` — see Spec Delta Policy below. The validator does not check for it.
 
-Phase heading format: `### Phase N — <Name> (<ALIAS>)`. Alias is short, mnemonic, alphanumeric (`P1`, `P2A`, `P2B`, `P3`, …). It becomes the filename token in `phase-plan-v<N>-<alias>.md`.
+Phase heading format: `### Phase N — <Name> (<ALIAS>)`. Alias is short, mnemonic, alphanumeric (`P1`, `P2A`, `P2B`, `P3`, …). It becomes the filename token, unchanged, in `phase-plan-v<N>-<ALIAS>.md`.
 
 Runner compatibility hard requirement: every `### Phase ...` heading MUST include `(<ALIAS>)`, even when `--output` writes an alternate path such as `planning/**/phase-roadmap.md` instead of `specs/phase-plans-v<N>.md`. Never write prose-only headings like `### Phase 1 — Foundation`; `phase-loop` and `<harness>-plan-phase` use the alias as the stable phase identifier.
 

@@ -24,7 +24,7 @@ After the template: Notes on filling in the template.
 ````markdown
 # <Project Name> — Phase Plan v<N>
 
-> How to use this document: save to `specs/phase-plans-v<N>.md`, then run `/claude-plan-phase specs/phase-plans-v<N>.md <ALIAS>` to produce the lane-level plan for each phase (→ `plans/phase-plan-v<N>-<alias>.md`), then `/claude-execute-phase <plan-doc-path>` to build it.
+> How to use this document: save to `specs/phase-plans-v<N>.md`, then run `/claude-plan-phase specs/phase-plans-v<N>.md <ALIAS>` to produce the lane-level plan for each phase (→ `plans/phase-plan-v<N>-<ALIAS>.md`), then `/claude-execute-phase <plan-doc-path>` to build it.
 
 ---
 
