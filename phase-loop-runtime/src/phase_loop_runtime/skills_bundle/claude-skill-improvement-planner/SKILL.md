@@ -67,13 +67,13 @@ It writes `<dir>/bundle.md` (the aggregator input, grouped by bare skill) and `<
 
 `advisor-panel` reflections count as `advisor-board`. The meta-skills close the self-improvement loop: this planner and the editor write reflections on their own runs, and those must be aggregated here or the meta-skills can never be improved by their own pipeline.
 
-The quality filter collapses exact and near copies of the same recorded run, strips recognized closeout-ledger lines, redacts ledger detail (absolute paths under common roots, URLs, full 40-character SHAs and `repo#N` refs, but not relative paths, short SHAs or bare `#N` refs), drops `Improvements` items holding such a path, URL or ref while keeping generic sibling proposals and usable friction, drops structured reflections with neither friction nor a proposal, excludes reflections over 32 KiB, and keeps the newest three per harness skill, repo and branch. Recurring actionable text from distinct runs is retained. The manifest records every exclusion and every repo-specific or boilerplate drop, but not each stripped ledger line.
+The quality filter collapses exact and near copies of the same recorded run, strips recognized closeout-ledger lines except from `What didn't`, strips boilerplate lines repeated within one repo, redacts credentials, JSON blobs and ledger detail (absolute paths under common roots, URLs, full 40-character SHAs and `repo#N` refs, but not relative paths, short SHAs or bare `#N` refs), drops `Improvements` items holding such a path, URL or ref while keeping generic sibling proposals and usable friction, drops structured reflections with neither friction nor a proposal, excludes reflections over 32 KiB, and keeps the newest three per harness skill, repo and branch. Recurring actionable text from distinct runs is retained. The manifest records every exclusion and every repo-specific or boilerplate drop, but not each stripped ledger line.
 
 If `--target <skill>` is set, limit aggregation to that skill and write a copy of `manifest.json` beside it (for example `manifest-<skill>.json`) whose `reflections_consumed` keeps only the paths of `reflections` entries with that `bare_skill` (`plan-phase`, not `<harness>-plan-phase`). Use the copy as the plan's `corpus_manifest` and copy its `reflections_consumed` into the frontmatter; the original would archive every other ready skill's reflections unread.
 
 ### Step 2 — Read the parse
 
-Each bundle entry carries its manifest id (`R0001`), skill and timestamp, a `Skills read this run` line when the reflection recorded one, and the sections `What worked`, `What didn't` (also headed `What did not`), and `Improvements to SKILL.md`. Entries without those headings are tagged `unstructured`. `What didn't` is the primary friction evidence; a recommendation may rest on it alone.
+Each bundle entry carries its manifest id (`R0001`), skill and timestamp, a `Source` line with opaque repo, branch and run tokens, a `Skills read this run` line when the reflection recorded one, and the sections `What worked`, `What didn't` (also headed `What did not`), and `Improvements to SKILL.md`. Entries without those headings are tagged `unstructured`. `What didn't` is the primary friction evidence; a recommendation may rest on it alone.
 
 ### Step 3 — Gate on minimum
 
@@ -105,7 +105,7 @@ The aggregator prompt (in `assets/aggregator_prompt.md`) instructs the Agent to:
 - Propose concrete SKILL.md edits in directive-only style.
 - Enforce repo-agnostic output — reject or rewrite any recommendation that names a specific project, codebase, domain, or filename.
 - Apply the eight admission gates (durability, specificity, convergence, skill-was-used, existing-skill-first, already-covered, decision-changing, structural-mechanism), checking the last against the registry, and list rejected themes with their gate.
-- Give every recommendation its ladder level; levels 1 to 3 and repeats on a registry row become mechanism candidates, not prose.
+- Give every recommendation its ladder level; levels 1 to 3 and repeats on an `enforced` or `unenforced/gap` registry row become mechanism candidates, not prose.
 - Cite supporting manifest ids per theme.
 
 ### Step 5 — Write the plan file
@@ -270,7 +270,7 @@ reflections_consumed:
 
 ## Archival directive for <harness>-skill-editor
 
-After applying the recommendations above, from the agent-harness checkout root, run `PYTHONPATH=phase-loop-runtime/src python3 -m phase_loop_runtime.reflection_corpus archive --manifest <corpus_manifest>`, adding `--exclude <path>` for each reflection that supports a failed recommendation or whose only themes in this plan were deferred to `## Speculative / low-confidence notes` (by rule 1, `convergence`, or `existing-skill-first`). It moves each remaining file listed under `reflections_consumed` to `<reflections-dir>/<repo_hash>/<branch_slug>/archive/<original-filename>`. This prevents re-aggregating the same feedback next cycle while leaving failed and solely deferred reflections in place so the next planning pass can reconsider them.
+After applying the recommendations above, from the agent-harness checkout root, run `PYTHONPATH=phase-loop-runtime/src python3 -m phase_loop_runtime.reflection_corpus archive --manifest <corpus_manifest>`, adding `--exclude <path>` for each reflection that supports a failed recommendation or whose only themes in this plan were deferred to `## Speculative / low-confidence notes` (by rule 1, `convergence`, or `existing-skill-first`). It moves each remaining file listed under `reflections_consumed` to `<reflections-dir>/<repo_hash>/<branch_slug>/archive/<original-filename>` (reflections in the older flat layouts go under `<reflections-dir>/archive/`). This prevents re-aggregating the same feedback next cycle while leaving failed and solely deferred reflections in place so the next planning pass can reconsider them.
 ```
 
 ## Archive convention

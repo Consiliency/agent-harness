@@ -59,9 +59,9 @@ When invoked by `<harness>-phase-loop maintain-skills`, planner output is the de
    - group recurring themes by skill;
    - separate actionable changes from speculative notes;
    - flag contradictions instead of resolving them silently;
-   - reject repo-specific recommendations unless the target skill is intentionally repo-specific;
+   - reject repo-specific recommendations or rewrite them generically;
    - apply the admission gates and ladder level in `assets/aggregator_prompt.md` (rules 4 and 5): durability, specificity, convergence, skill-was-used, existing-skill-first, already-covered, decision-changing, and structural-mechanism checked against `<dir>/rule_enforcement.md`;
-   - give every recommendation its ladder level; levels 1 to 3 and repeats on a registry row are mechanism candidates, routed to a filed `agent-harness#N` issue (`docs/registers/deferred-findings.md`) instead of skill prose.
+   - give every recommendation its ladder level; levels 1 to 3 and repeats on an `enforced` or `unenforced/gap` registry row are mechanism candidates, routed to a filed `agent-harness#N` issue (`docs/registers/deferred-findings.md`) instead of skill prose.
 5. Produce a plan with:
    - frontmatter listing `corpus_manifest` and the manifest's `reflections_consumed` paths;
    - recommendations by skill;

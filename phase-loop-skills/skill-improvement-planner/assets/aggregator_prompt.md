@@ -97,7 +97,7 @@ A single markdown document in the exact format described at the end of this prom
 
 ## Mechanism candidates
 
-<Themes at ladder level 1–3, and repeats on registry rows. For each: the level and the mechanism (what would refuse the mistake), the skill it relieves, the registry row id and tracking issue if one matched, and the supporting reflections. These route to a filed issue, not a SKILL.md edit.>
+<Themes at ladder level 1–3, and repeats on `enforced` or `unenforced/gap` registry rows. For each: the level and the mechanism (what would refuse the mistake), the skill it relieves, the registry row id and tracking issue if one matched, and the supporting reflections. These route to a filed issue, not a SKILL.md edit.>
 
 (If none, write "None this pass.")
 

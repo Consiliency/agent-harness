@@ -68,7 +68,7 @@ Read the plan file. Extract:
 
 Give every recommendation an ID in plan order: `REC-001`, `REC-002` and so on, per-skill recommendations first, then cross-cutting ones. The same plan always yields the same IDs. A cross-cutting recommendation has one ID, shared by every skill it targets.
 
-Build a per-skill work list in ID order. Each entry: `(id, skill_name, change_text, rationale, supporting_reflection_versions, user_decision)`. `user_decision` holds the user's answer when the plan surfaced a contradiction about it. A recommendation whose contradiction the user has not resolved is not dispatched; mark it failed.
+Build a per-skill work list in ID order. Each entry: `(id, skill_name, change_text, rationale, supporting_reflection_ids, user_decision)`. `user_decision` holds the user's answer when the plan surfaced a contradiction about it. A recommendation whose contradiction the user has not resolved is not dispatched; mark it failed.
 
 ### Step 2 — Validate
 
