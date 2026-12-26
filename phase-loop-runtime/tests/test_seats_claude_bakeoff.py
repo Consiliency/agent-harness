@@ -461,6 +461,237 @@ def test_v7_will_not_derive_when_another_form_could_shadow_the_jail_source(repo,
     assert bk.tui_digests_at(repo, _head(repo)) == frozenset()
 
 
+def _table(directory: Path, heads: dict, **overrides) -> Path:
+    path = bk.tui_digests_path(directory)
+    path.write_bytes(bk.canonical_bytes(
+        {"format": bk.TUI_DIGESTS_FORMAT, "heads": heads, **overrides}))
+    return path
+
+
+def _digests() -> dict[str, str]:
+    from phase_loop_runtime import seat_jail
+
+    return {arch: seat_jail.jail_profile_digest("claude", arch) for arch in bk.ARCHES}
+
+
+@pytest.fixture
+def landed(repo, tmp_path, monkeypatch):
+    """A record and its table entry as a records PR lands them, then a jail change: the
+    validating runtime is a copy of this one with another ``seat_jail.py``. Returns the
+    directory, the W0 head and a switch that makes the change."""
+    head, marker = _runtime_head(repo, tmp_path)
+    _publish(repo)
+    digests = _digests()
+    directory = write(tmp_path / "w0", {**native(repo), "w0_head": head,
+                                        "jail_profile_digest": digests["x86_64"]})
+
+    def change_jail() -> None:
+        changed = tmp_path / "changed-runtime"
+        changed.mkdir()
+        own = Path(bk.__file__).resolve().parent
+        for name in bk.JAIL_PROFILE_SOURCES:
+            (changed / name).write_bytes((own / name).read_bytes())
+        with (changed / "seat_jail.py").open("ab") as handle:
+            handle.write(b"\n# a later jail change\n")
+        monkeypatch.setattr(bk, "__file__", str(changed / "claude_bakeoff.py"))
+        monkeypatch.setattr(bk, "_own_tui_digests",
+                            lambda: {arch: "9" * 64 for arch in bk.ARCHES})
+
+    yield directory, head, change_jail
+    assert not marker.exists(), "V7 must never execute the recorded head"
+
+
+UNDERIVABLE = "the TUI jail profile digest at a W0 head cannot be derived"
+MISMATCH = "a native record's jail_profile_digest is not the TUI's at its W0 head"
+
+
+def test_a_landed_record_survives_a_jail_change_only_through_the_table(repo, landed, capsys):
+    """Without an entry the record that passed at landing fails after the jail change; with
+    the entry the same record passes before and after it."""
+    directory, head, change_jail = landed
+    assert validate(directory, repo) == 0
+    _table(directory, {head: _digests()})
+    assert validate(directory, repo) == 0
+    change_jail()
+    assert validate(directory, repo) == 0
+    bk.tui_digests_path(directory).unlink()
+    capsys.readouterr()
+    assert validate(directory, repo) == 1
+    assert capsys.readouterr().err.splitlines() == [f"claude-bakeoff validate: FAIL: {UNDERIVABLE}"]
+
+
+def test_after_a_jail_change_a_changed_record_or_entry_still_fails(repo, landed):
+    directory, head, change_jail = landed
+    digests = _digests()
+    change_jail()
+    _table(directory, {head: digests})
+    record = next(directory.glob("*.json"))
+    original = record.read_bytes()
+    assert bk.validate_directory(directory, repo=repo) == []
+    changed = {**json.loads(original), "jail_profile_digest": "0" * 64}
+    record.write_bytes(bk.canonical_bytes(changed))
+    assert bk.validate_directory(directory, repo=repo) == [MISMATCH]
+    record.write_bytes(original)
+    _table(directory, {head: {arch: "0" * 64 for arch in bk.ARCHES}})
+    assert bk.validate_directory(directory, repo=repo) == [MISMATCH]
+
+
+@pytest.mark.parametrize("wrong", ["other digest", "architectures swapped"])
+def test_an_entry_v7_can_derive_must_equal_the_derived_digest(repo, landed, wrong):
+    """The PR that lands an entry proves it, even where the record itself would pass."""
+    directory, head, _change = landed
+    digests = _digests()
+    if wrong == "other digest":
+        entry = {**digests, "aarch64": "0" * 64}
+    else:
+        entry = {"x86_64": digests["aarch64"], "aarch64": digests["x86_64"]}
+    _table(directory, {head: entry})
+    problem = "the TUI digest table is not what this runtime derives for a W0 head"
+    assert bk.validate_directory(directory, repo=repo) == [problem]
+    assert problem in bk.validate_directory(directory, repo=repo,
+                                            tui_digest=digests["x86_64"])
+
+
+def test_an_unknown_jail_version_and_an_unused_entry_are_refused(repo, landed):
+    directory, head, change_jail = landed
+    change_jail()
+    _table(directory, {"b" * 40: _digests()})
+    assert bk.validate_directory(directory, repo=repo) == [
+        "the TUI digest table names a head no native record names", UNDERIVABLE]
+
+
+@pytest.mark.parametrize("why", ["shadowed", "link", "unlistable", "unreadable", "own"])
+def test_an_entry_never_vouches_for_a_head_whose_jail_source_is_not_plain(repo, tmp_path, why,
+                                                                          monkeypatch):
+    """The table covers a changed jail source, not one V7 cannot judge."""
+    _runtime_head(repo, tmp_path)
+    package = repo / RUNTIME
+    with (package / "seat_jail.py").open("ab") as handle:
+        handle.write(b"\n# another jail\n")
+    if why == "shadowed":
+        (package / "seat_subject").mkdir()
+        (package / "seat_subject" / "__init__.py").write_text("")
+    if why == "link":
+        (package / "seat_subject.py").unlink()
+        (package / "seat_subject.py").symlink_to("seat_jail.py")
+    _git(repo, "add", "-A")
+    _git(repo, "-c", "commit.gpgsign=false", "commit", "-qm", "other")
+    _publish(repo)
+    digests = _digests()
+    directory = write(tmp_path / "w0", {**native(repo), "jail_profile_digest": digests["x86_64"]})
+    _table(directory, {_head(repo): digests})
+    if why == "unlistable":
+        def fail(*_args, **_kwargs):
+            raise ct.AuditError("the tree cannot be listed")
+        monkeypatch.setattr(ct, "_tree_entries", fail)
+    if why == "unreadable":
+        show = bk._git_show
+        monkeypatch.setattr(bk, "_git_show", lambda repo, rev, path: None
+                            if path.endswith("/seat_jail.py") else show(repo, rev, path))
+    if why == "own":
+        monkeypatch.setattr(bk, "__file__", str(tmp_path / "gone" / "claude_bakeoff.py"))
+    assert bk.validate_directory(directory, repo=repo) == [UNDERIVABLE]
+
+
+def test_a_jail_source_the_w0_head_did_not_have_counts_as_changed(repo, tmp_path):
+    _runtime_head(repo, tmp_path)
+    (repo / RUNTIME / "seat_resource_caps.py").unlink()
+    _git(repo, "add", "-A")
+    _git(repo, "-c", "commit.gpgsign=false", "commit", "-qm", "older jail")
+    _publish(repo)
+    directory = write(tmp_path / "w0", native(repo))
+    assert bk.validate_directory(directory, repo=repo) == [UNDERIVABLE]
+    _table(directory, {_head(repo): {arch: TUI for arch in bk.ARCHES}})
+    assert bk.validate_directory(directory, repo=repo) == []
+
+
+def test_an_underivable_digest_of_an_unchanged_jail_never_falls_back_to_the_table(
+        repo, landed, monkeypatch):
+    directory, head, _change = landed
+    _table(directory, {head: _digests()})
+    monkeypatch.setattr(bk, "_own_tui_digests", lambda: {})
+    assert UNDERIVABLE in bk.validate_directory(directory, repo=repo)
+
+
+@pytest.mark.parametrize("spoil", ["not json", "repeated head", "extra field", "other format",
+                                   "heads a list", "short head", "one architecture",
+                                   "extra architecture", "short digest", "entry a list",
+                                   "not canonical", "link", "directory", "too large"])
+def test_a_malformed_digest_table_fails_v7_and_vouches_for_nothing(repo, landed, spoil):
+    directory, head, change_jail = landed
+    digests = _digests()
+    path = _table(directory, {head: digests})
+    good = path.read_bytes()
+    change_jail()
+    assert bk.validate_directory(directory, repo=repo) == []
+    entry = json.dumps(digests)
+    if spoil == "not json":
+        path.write_bytes(good[:-3])
+    elif spoil == "repeated head":
+        path.write_text(f'{{"format":"{bk.TUI_DIGESTS_FORMAT}","heads":'
+                        f'{{"{head}":{entry},"{head}":{entry}}}}}\n')
+    elif spoil == "extra field":
+        _table(directory, {head: digests}, note="x")
+    elif spoil == "other format":
+        _table(directory, {head: digests}, format="claude-w0-tui-digests.v2")
+    elif spoil == "heads a list":
+        _table(directory, [head])
+    elif spoil == "short head":
+        _table(directory, {head: digests, head[:12]: digests})
+    elif spoil == "one architecture":
+        _table(directory, {head: {"x86_64": digests["x86_64"]}})
+    elif spoil == "extra architecture":
+        _table(directory, {head: {**digests, "riscv64": "0" * 64}})
+    elif spoil == "short digest":
+        _table(directory, {head: {**digests, "aarch64": "0" * 63}})
+    elif spoil == "entry a list":
+        _table(directory, {head: sorted(digests)})
+    elif spoil == "not canonical":
+        path.write_text(json.dumps(json.loads(good), indent=2) + "\n")
+    elif spoil == "link":
+        path.rename(path.with_name("elsewhere.json"))
+        path.symlink_to("elsewhere.json")
+    elif spoil == "directory":
+        path.unlink()
+        path.mkdir()
+    elif spoil == "too large":
+        _table(directory, {head: digests, **{f"{n:040x}": digests for n in range(400)}})
+        assert path.stat().st_size > bk._TUI_DIGESTS_CAP
+    problems = bk.validate_directory(directory, repo=repo)
+    assert len(problems) == 2 and problems[1] == UNDERIVABLE
+    assert problems[0].startswith(f"{path.name}: ")
+
+
+def test_the_digest_table_command_prints_what_v7_accepts(repo, landed, capsys):
+    directory, head, change_jail = landed
+    assert bk.main(["tui-digests", head, "--repo", str(repo)]) == 0
+    bk.tui_digests_path(directory).write_text(capsys.readouterr().out)
+    assert bk.load_tui_digests(directory) == ({head: _digests()}, [])
+    assert validate(directory, repo) == 0
+    capsys.readouterr()
+    for wrong in (head[:12], "b" * 40):
+        assert bk.main(["tui-digests", head, wrong, "--repo", str(repo)]) == 1
+        assert capsys.readouterr().out == ""
+    change_jail()
+    assert validate(directory, repo) == 0
+    capsys.readouterr()
+    assert bk.main(["tui-digests", head, "--repo", str(repo)]) == 1
+    assert capsys.readouterr().out == ""
+
+
+def test_the_digest_table_command_prints_nothing_without_a_digest(repo, landed, monkeypatch,
+                                                                  capsys):
+    _directory, head, _change = landed
+    monkeypatch.setattr(bk, "_own_tui_digests", lambda: {})
+    assert bk.main(["tui-digests", head, "--repo", str(repo)]) == 1
+    assert capsys.readouterr().out == ""
+
+
+def test_the_table_lives_beside_the_shipped_records():
+    assert bk.tui_digests_path(Path(bk.EVIDENCE_DIR)) == (
+        Path.cwd() / "plans/evidence/seat-qualification/claude-w0-tui-digests.json")
+
+
 @pytest.mark.parametrize("name", [
     "seat_profile_codex.py", "seat_codex_cli_shape.py", "seat_admission.py",
     "seat_subject.py", "executable_dependency.py", "executable_dependency_startup.py",

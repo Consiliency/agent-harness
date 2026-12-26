@@ -81,6 +81,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Landed Claude W0 records stay verifiable after a later jail change. `claude_bakeoff
+  validate` reads the digest of an older W0 head from a reviewed table beside the records,
+  and `claude_bakeoff tui-digests` prints that table (agent-harness#1820).
 - The Claude W0 measurement kit reads the CLI version of an npm install, whose image sits in
   the package's `bin` directory. It refused to start there with "the Claude CLI version cannot
   be observed" (agent-harness#1820).

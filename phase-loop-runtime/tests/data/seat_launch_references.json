@@ -1701,6 +1701,13 @@
     "role": "operator-out-of-scope"
   },
   {
+    "count": 1,
+    "function": "_jail_sources_at",
+    "module": "claude_bakeoff",
+    "primitive": "io.read_bytes",
+    "role": "operator-out-of-scope"
+  },
+  {
     "count": 2,
     "function": "_open_pinned_regular",
     "module": "claude_bakeoff",
@@ -1779,6 +1786,20 @@
   },
   {
     "count": 1,
+    "function": "load_tui_digests",
+    "module": "claude_bakeoff",
+    "primitive": "io.lstat",
+    "role": "operator-out-of-scope"
+  },
+  {
+    "count": 1,
+    "function": "load_tui_digests",
+    "module": "claude_bakeoff",
+    "primitive": "io.read_bytes",
+    "role": "operator-out-of-scope"
+  },
+  {
+    "count": 1,
     "function": "main",
     "module": "claude_bakeoff",
     "primitive": "io.read_text",
@@ -1815,13 +1836,6 @@
   {
     "count": 1,
     "function": "sdk_readiness_problems",
-    "module": "claude_bakeoff",
-    "primitive": "io.read_bytes",
-    "role": "operator-out-of-scope"
-  },
-  {
-    "count": 1,
-    "function": "tui_digests_at",
     "module": "claude_bakeoff",
     "primitive": "io.read_bytes",
     "role": "operator-out-of-scope"
