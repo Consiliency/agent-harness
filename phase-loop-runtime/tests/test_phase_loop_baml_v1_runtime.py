@@ -3403,6 +3403,17 @@ def test_async_exception_after_baton_put_does_not_duplicate_the_token():
 # supervisor before it starts only reduces how many reclaimers there are.
 
 
+@pytest.fixture
+def frozen_heap():
+    """Keep ``gc.collect()`` to the objects a test makes: these tests collect hundreds of
+    times, and each collection would otherwise walk everything pytest has collected."""
+    gc.freeze()
+    try:
+        yield
+    finally:
+        gc.unfreeze()
+
+
 def _strand_the_baton(client) -> None:
     client.baton.get_nowait()  # dropped at once: no queue and no thread holds it
     gc.collect()
@@ -3424,7 +3435,7 @@ def _supervisor_up(client) -> bool:
 
 
 @pytest.mark.parametrize("reclaimers", [2, 4, 8, 16])
-def test_concurrent_reclaimers_mint_exactly_one_baton(reclaimers):
+def test_concurrent_reclaimers_mint_exactly_one_baton(reclaimers, frozen_heap):
     """The sweep: N reclaimers against a stranded baton, every one of them past
     its epoch read and live-baton check before any of them tries to mint."""
     client = m._Client(test_mode=True)
@@ -3450,7 +3461,7 @@ def test_concurrent_reclaimers_mint_exactly_one_baton(reclaimers):
 
 
 
-def test_an_interrupted_reclaim_never_strands_the_baton_for_good():
+def test_an_interrupted_reclaim_never_strands_the_baton_for_good(frozen_heap):
     """A reclaimer interrupted at any line after it won its epoch must leave the
     next reclaimer able to mint, and never leave two batons."""
     real = m._Client._reclaim_baton
@@ -3553,7 +3564,7 @@ def _interrupted_reclaim(client, index: int) -> list:
     return fired
 
 
-def test_reclaim_interrupted_anywhere_once_or_twice_stays_one_baton_and_recoverable():
+def test_reclaim_interrupted_anywhere_once_or_twice_stays_one_baton_and_recoverable(frozen_heap):
     """(a) never more than one baton; (b) after any interruptions the next
     uninterrupted reclaim restores exactly one.  Every interruption point of a
     reclaim, and for each, every point of a second, separately interrupted
@@ -3581,7 +3592,7 @@ def test_reclaim_interrupted_anywhere_once_or_twice_stays_one_baton_and_recovera
             assert client.baton.qsize() == 1
 
 
-def test_second_interrupt_after_an_interrupted_claim_does_not_poison_the_epoch():
+def test_second_interrupt_after_an_interrupted_claim_does_not_poison_the_epoch(frozen_heap):
     """codex's round-7 falsifier, adapted.  As filed, its second interruption
     lands on the c_return of ``baton_mints.get`` inside the old cleanup
     ``finally``; that cleanup no longer exists.  The second hook is kept, and
@@ -3872,7 +3883,7 @@ def test_with_no_caller_the_supervisor_recovers_a_strand_after_an_interrupted_re
                 gen.proc.wait(5)
 
 
-def test_a_killed_supervisor_and_a_strand_recover_on_the_next_call():
+def test_a_killed_supervisor_and_a_strand_recover_on_the_next_call(frozen_heap):
     """The supervisor itself interrupted at each of its lines, with the baton
     stranded: the next call takes (reclaims) the baton, succeeds, and its
     owner recreates the supervisor."""
