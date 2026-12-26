@@ -1371,13 +1371,16 @@ Comment by ViperJuice at 2026-10-14T08:19:13Z:
 
 <!-- row:R-030 -->
 ### R-030 — FABPUB: deferred board findings from agent-harness#1627 (recovery-record compat follow-ups)
+
+Audit update (2026-12-26): Ask 2 is fixed by agent-harness#1684 (`5d967502`, runbook §8a). Asks 1, 3 and 4 stay parked.
+
 - **source:** Consiliency/agent-harness#1629
 - **origin:** FABPUB, advisor-board ruling on agent-harness#1627 (agent-harness#1576 ask 1), merge authorized at `b00c3585`
 - **original ruling:** "SA-F4 DEFERRED — the residual (this record → 1550 retry) is a typed refusal before any owner or provider call, no tombstone, cleared by a current-runtime retry, reproduced by me with the real 1550 runtime; 1550 was never tagged and the runbook §8a paragraph documents the remedy; acceptable." — president, F001; SA-F6: "suggestion only"
 - **bound criteria:** none
 - **current-main check:** 8db24571: ask 1 — runbook §8a documents the agent-harness#1550 residual (docs/fabpub-partition-rotation-runbook.md:531-535); ask 3 — the handoff test still raises a faked `RecoveryRecordConflict` (phase-loop-runtime/tests/test_fabpub_recovery_record_compat_1576.py:359); ask 4 — the record path still reaches only the in-process human handoff; ask 5 resolved by agent-harness#1627 (runbook:539); ask 2 is STILL-LIVE and is not part of this row
 - **safety floor:** not floor-class — ask 1 is a typed refusal before any owner or provider call on a runtime that was never released; asks 3 and 4 are test coverage and error-surface visibility
-- **disposition:** PARKED — Asks 1, 3 and 4 only; ask 2 was later fixed by agent-harness#1684 (`5d967502`, runbook §8a), and ask 5 was resolved by agent-harness#1627.
+- **disposition:** PARKED — Asks 1, 3 and 4 only; ask 2 is STILL-LIVE outside this row, so agent-harness#1629 stays open until it is fixed, and ask 5 was resolved by agent-harness#1627.
 - **promotion:** none
 - **finding:**
 

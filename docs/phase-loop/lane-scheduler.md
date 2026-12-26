@@ -37,7 +37,7 @@ operator's `agent-harness.json`, ambiguous ownership, a conflicting executor pin
 unavailable worktrees or specs, and capacity below one block the phase instead. With lane
 placement disabled and `PHASE_LOOP_THIN_OPENSHELL_CONFIG` set, autonomous Pi waves take
 their capacity from the configured gateways' `max_sandboxes`, not from host memory, and
-block when it is zero.
+block when it is zero. A plan without verified lanes still runs as one serial phase.
 
 ## Capacity policy boundary
 

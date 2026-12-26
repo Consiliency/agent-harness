@@ -58,7 +58,7 @@ contract-intake module (`supervised_contracts`); the v2 launch modules do.
 | `project_assignment(root, assignment_digest)` | `ProjectionResult(projection, unknown_attempts, diagnostics)` |
 | `check_projection(projection, root)` | compare a supplied projection with a fresh replay |
 | `attempt_status(root, attempt_id, *, observer=proc_observer)` | the only per-attempt display surface (`AttemptStatus`) |
-| `read_page(root, request_bytes, *, evidence)` | `PageResult(page, next_cursor, diagnostics)` |
+| `read_page(root, request, *, evidence)` | `PageResult(page, next_cursor, diagnostics)` |
 | `check_page(request, page)` / `check_reader_view(view)` | public semantic rules for supplied records |
 | `build_reader_view(row, status, *, work_outcome=None, evidence=None)` | the public `reader_view` |
 | `proc_observer(pid)` | `(identity is not None, identity)` from `process_start_identity` |
