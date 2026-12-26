@@ -12,6 +12,7 @@ from pathlib import Path
 import shutil
 import signal
 import socket
+import tempfile
 import threading
 import time
 from types import SimpleNamespace
@@ -24,6 +25,7 @@ from phase_loop_runtime import sandbox_placement as sp
 from phase_loop_runtime.launch_supervisor import _owner
 from phase_loop_runtime.openshell_artifacts import Refused
 from phase_loop_runtime.openshell_backend import require_laneexec_protocol
+from phase_loop_runtime.placement_bridge import ForwardTcpUnixBridge
 from test_launch_admission import admitted_fixture
 from test_launch_prepare import DIGEST, Env, prepare
 from test_launch_process_contract import implementation_request, remote_pi_request
@@ -89,6 +91,74 @@ class LaunchThread(threading.Thread):
         self.join(timeout=limit)
         assert len(self.returned) == 1, self.describe()
         return self.returned[0]
+
+
+class RenewalsOnDemand:
+    """Runs the real renewal loop when the test asks, on the test's thread (agent-harness#2600).
+
+    ``run_due`` returns once the loop would wait for the clock to move, so how many renewals
+    happened depends on the fake clock alone. The controller's own loop thread ends at once."""
+
+    class _Idle(Exception):
+        pass
+
+    def install(self, patch) -> None:
+        loop, start = lo.RemoteRenewalController._renew_loop, lo.RemoteRenewalController.start
+        on_demand = self
+
+        class Stop(threading.Event):
+            def wait(self, timeout=None):
+                if threading.get_ident() == on_demand._thread:
+                    raise on_demand._Idle
+                return super().wait(timeout)
+
+        def _start(controller):
+            controller.stop = Stop()
+            on_demand._controller = controller
+            start(controller)
+
+        self._loop, self._thread = loop, None
+        patch.setattr(lo.RemoteRenewalController, "start", _start)
+        patch.setattr(lo.RemoteRenewalController, "_renew_loop", lambda _controller: None)
+
+    def run_due(self) -> int:
+        self._thread = threading.get_ident()
+        try:
+            self._loop(self._controller)
+        except self._Idle:
+            pass
+        finally:
+            self._thread = None
+        return self._controller.horizon.renewals
+
+
+class PrivateBridge(ForwardTcpUnixBridge):
+    """Remembers what it opened, so that the test can close it."""
+
+    def __init__(self, root: Path) -> None:
+        super().__init__(root)
+        self.opened = []
+
+    def open(self, *args, **kwargs):
+        handle = super().open(*args, **kwargs)
+        self.opened.append(handle)
+        return handle
+
+
+@pytest.fixture
+def bridge():
+    """A reservation bridge in a folder of this test only (agent-harness#2780).
+
+    The default is one folder per user, and the fixtures' reservation ids repeat, so a leftover
+    there refuses the next bridge. The folder is under /tmp because socket paths are short."""
+    with tempfile.TemporaryDirectory(prefix="osb-test-", dir="/tmp") as folder:
+        private = PrivateBridge(Path(folder) / "b")
+        try:
+            yield private
+        finally:
+            closed = [private.close(handle, cancelled=threading.Event()) for handle in private.opened]
+        assert all(flags.destruction_observed for flags in closed), closed
+        assert [handle.directory for handle in private.opened if os.path.lexists(handle.directory)] == []
 
 
 def _seed_review_runner_pin_evidence(evidence_root: Path) -> dict[str, object]:
@@ -190,7 +260,7 @@ def _openshell_case(
     policy_vector: str = "minimal-with-app",
     ttl_s: int = 60,
     remote_effects: object = None,
-    with_bridge: bool = False,
+    bridge: ForwardTcpUnixBridge | None = None,
     bridge_upstream: str | None = None,
     clock: FakeClock | None = None,
     use_default_clocks: bool = False,
@@ -212,7 +282,7 @@ def _openshell_case(
     helper_path = str(pin_record["helper"]["path"])
     helper_sha = str(pin_record["helper"]["sha256"])
 
-    if with_bridge:
+    if bridge is not None:
         workload = "leg"
         action = "review"
         result_kind = "result"
@@ -228,7 +298,7 @@ def _openshell_case(
             lambda _lease_id, _bound: {"service_name": "credential-proxy", "upstream": upstream_path}
         )
 
-    link_cfg = {"mode": "listen", "guest_port": 17690} if with_bridge else None
+    link_cfg = {"mode": "listen", "guest_port": 17690} if bridge is not None else None
     argv = [
         helper_path,
         "--policy",
@@ -302,7 +372,7 @@ def _openshell_case(
         "deadline_ms": 60000,
         "caller_context": {},
     }
-    rsv_resp = env.lifecycle(client).reserve(
+    rsv_resp = env.lifecycle(client, bridge=bridge).reserve(
         pcontract.decode_request("reserve", json.dumps(rsv_body).encode("utf-8")),
         cancelled=threading.Event(),
     )
@@ -327,7 +397,7 @@ def _openshell_case(
     }
     if clk is not None:
         svc_kwargs["clock"] = clk
-    svc = env.service(client, **svc_kwargs)
+    svc = env.service(client, env.lifecycle(client, bridge=bridge), **svc_kwargs)
     if clk is not None:
         svc.lifecycle.monotonic_clock = clk
     if boot_id_provider is not None:
@@ -1343,22 +1413,14 @@ def test_e2e_openshell_c6_confirmed_renewal_fencing_lifetime_exceeded_and_e8_2_s
     # 1) Confirmed renewals genuinely outlive initial TTL (T=60: 3000 -> 3075 > 3060),
     #    keep stored Reservation byte-identical, and advance renewals >= 2!
     clk = FakeClock(3000.0)
-    renewal_confirmed = threading.Event()
-    renew_once = lo.RemoteRenewalController.renew_once_for_current_window
-
-    def _observe_renewal(controller):
-        confirmed = renew_once(controller)
-        if confirmed:
-            renewal_confirmed.set()
-        return confirmed
+    renewals = RenewalsOnDemand()
+    counts: list[int] = []
 
     def _run_past_ttl(**_kw):
-        # Give the real renewal loop one T/3 window at a time. Keep fake time
-        # fixed until the controller accepts and records the renewal.
+        # One T/3 window at a time, on the fake clock only.
         for target_t in (3021.0, 3042.0):
             clk.set(target_t)
-            assert renewal_confirmed.wait(timeout=10.0), f"renewal not confirmed at {target_t}"
-            renewal_confirmed.clear()
+            counts.append(renewals.run_due())
         clk.set(3075.0)  # Past initial expiry (3060), before the renewed cutoff (3082).
         return lo.ExecOutcome(exit_code=0, termination_reason="completed", result_bytes=b'{"ok":1}')
 
@@ -1367,9 +1429,10 @@ def test_e2e_openshell_c6_confirmed_renewal_fencing_lifetime_exceeded_and_e8_2_s
     res_path = svc.lifecycle._dir("reservations") / f"{req.reservation.reservation_id}.json"
     before_bytes = res_path.read_bytes()
     with monkeypatch.context() as patch:
-        patch.setattr(lo.RemoteRenewalController, "renew_once_for_current_window", _observe_renewal)
+        renewals.install(patch)
         out = svc.launch(req, cancelled=threading.Event())
-    assert out.state == "finished" and out.evidence is not None and out.evidence.renewals >= 2
+    assert counts == [1, 2]
+    assert out.state == "finished" and out.evidence is not None and out.evidence.renewals == 2
     assert clk() == pytest.approx(3075.0)
     assert res_path.read_bytes() == before_bytes  # stored Reservation byte-identical!
 
@@ -1393,10 +1456,10 @@ def test_e2e_openshell_c6_confirmed_renewal_fencing_lifetime_exceeded_and_e8_2_s
         # Hold fake time inside the renewal window until the coordinator has refused one
         # (agent-harness#2600): otherwise this fences without a renewal ever being tried.
         clk2.set(4021.0)
-        assert renewal_rejected.wait(timeout=10.0), "no renewal attempted at 4021"
+        assert renewal_rejected.wait(timeout=LAUNCH_LIMIT_S), "no renewal attempted at 4021"
         assert not fenced.is_set()
         clk2.set(4041.0)  # >= h + 2*60/3 = 4040
-        assert fenced.wait(timeout=10.0)
+        assert fenced.wait(timeout=LAUNCH_LIMIT_S)
         return lo.ExecOutcome(exit_code=137, termination_reason="cancelled", termination_by="harness")
 
     coord_fail = lo.FakeOpenShellCoordinator(
@@ -1416,7 +1479,7 @@ def test_e2e_openshell_c6_confirmed_renewal_fencing_lifetime_exceeded_and_e8_2_s
     def _wait_life_exc(cancelled, **_kw):
         # The refused renewal itself sets ``cancelled``; the timeout only bounds a hang.
         clk3.set(5021.0)
-        assert cancelled.wait(timeout=10.0)
+        assert cancelled.wait(timeout=LAUNCH_LIMIT_S)
         return lo.ExecOutcome(exit_code=124, termination_reason="timed_out", termination_by="harness", lifetime_exceeded=True)
 
     coord_le = lo.FakeOpenShellCoordinator(
@@ -1448,7 +1511,7 @@ def test_e2e_openshell_c6_confirmed_renewal_fencing_lifetime_exceeded_and_e8_2_s
 
     def _hold_exec(**_kw):
         entered.set()
-        release_exec.wait(timeout=5.0)
+        release_exec.wait(timeout=LAUNCH_LIMIT_S)
         return lo.ExecOutcome(exit_code=0, termination_reason="completed", result_bytes=b'{"done":true}')
 
     coord_st = lo.FakeOpenShellCoordinator(coord_clock=clk4, exec_runner=_hold_exec)
@@ -1524,7 +1587,7 @@ def test_e2e_openshell_c6_confirmed_renewal_fencing_lifetime_exceeded_and_e8_2_s
     assert st_pre.launch.code == "sandbox_placement_lost_after_launch"
 
 
-def test_e2e_openshell_c7_bridge_loss_and_e8_3_shipped_default_refusal(tmp_path, monkeypatch):
+def test_e2e_openshell_c7_bridge_loss_and_e8_3_shipped_default_refusal(tmp_path, monkeypatch, bridge):
     clk = FakeClock(6000.0)
     # Start a REAL AF_UNIX upstream server at the exposure path returned by forward_exposure,
     # so bytes travel end-to-end: sandbox -> OpenShellBridgeForwarder -> PLACECLI ForwardTcpUnixBridge
@@ -1598,14 +1661,14 @@ def test_e2e_openshell_c7_bridge_loss_and_e8_3_shipped_default_refusal(tmp_path,
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
                 probe.settimeout(2.0)
                 probe.connect(bridge_forwarder.upstream)
-                assert cancelled.wait(timeout=3.0)
+                assert cancelled.wait(timeout=LAUNCH_LIMIT_S)
             return lo.ExecOutcome(exit_code=143, termination_reason="cancelled", termination_by="harness")
 
         coord = lo.FakeOpenShellCoordinator(coord_clock=clk, exec_runner=_run_with_real_bridge_relay)
         _, svc, req, _, _, _ = _openshell_case(
             tmp_path / "br",
             monkeypatch=monkeypatch,
-            with_bridge=True,
+            bridge=bridge,
             bridge_upstream=str(up_sock_path),
             remote_effects=coord,
             clock=clk,
@@ -2402,7 +2465,7 @@ def test_v3d_c6_fault_matrix_and_c7_cancel_release_reap_on_service_path(tmp_path
 
     def _cancellable_exec(cancelled, **_kw):
         started_ev.set()
-        assert cancelled.wait(timeout=3.0)
+        assert cancelled.wait(timeout=LAUNCH_LIMIT_S)
         return lo.ExecOutcome(
             exit_code=130,
             termination_reason="cancelled",
@@ -2486,7 +2549,7 @@ def test_v3d_c6_fault_matrix_and_c7_cancel_release_reap_on_service_path(tmp_path
     assert svc_r.lifecycle.active_reservation_record(req_r.reservation.reservation_id) is None
 
 
-def test_bridge_lost_and_lifetime_exceeded_withhold_return_without_exit_proof(tmp_path, monkeypatch):
+def test_bridge_lost_and_lifetime_exceeded_withhold_return_without_exit_proof(tmp_path, monkeypatch, bridge):
     """Codex r2 Finding 2A: bridge_lost and lifetime_exceeded MUST return uncertain and
     NEVER publish result.json when teardown fails to prove PID-1 namespace exit."""
 
@@ -2519,7 +2582,7 @@ def test_bridge_lost_and_lifetime_exceeded_withhold_return_without_exit_proof(tm
 
     coord_b = lo.FakeOpenShellCoordinator(coord_clock=clk_b, exec_runner=_run_bridge_lost)
     _, svc_b, req_b, _, _, _ = _openshell_case(
-        tmp_path / "bl", monkeypatch=monkeypatch, ttl_s=60, remote_effects=coord_b, clock=clk_b, with_bridge=True
+        tmp_path / "bl", monkeypatch=monkeypatch, ttl_s=60, remote_effects=coord_b, clock=clk_b, bridge=bridge
     )
     res_b = svc_b.launch(req_b, cancelled=threading.Event())
     assert res_b.state == "uncertain" and res_b.return_ is None
@@ -2726,7 +2789,7 @@ def test_coordinator_bwrap_startup_exception_and_kill_lease_in_flight(monkeypatc
     assert gen4.cleanup_debt is True
 
 
-def test_openshell_bridge_normal_eof_does_not_fire_bridge_loss(tmp_path, monkeypatch):
+def test_openshell_bridge_normal_eof_does_not_fire_bridge_loss(tmp_path, monkeypatch, bridge):
     """PR #2405 P2: closing individual forwarded connections cleanly on EOF MUST NOT fire
     generation-wide bridge_lost; successive short-lived connections succeed and launch finishes."""
     up_dir = tmp_path / "eof_up"
@@ -2789,7 +2852,7 @@ def test_openshell_bridge_normal_eof_does_not_fire_bridge_loss(tmp_path, monkeyp
         ttl_s=60,
         remote_effects=coord,
         clock=clk,
-        with_bridge=True,
+        bridge=bridge,
         bridge_upstream=str(up_sock_path),
     )
     try:
