@@ -2740,8 +2740,8 @@ verified distribution tuples above. The last version recorded here as cleared fo
 as an authoritative validator is `phase-loop-runtime==0.7.27`, using Python 3.12+.
 Governed-pipeline chooses and records its own pin, in its `tools/agent-harness.pin.json`.
 `0.7.27` is the last release whose distribution tuples are recorded here. Later releases, up
-to `0.7.63`, carry the same contract pin; get their hashes from PyPI or from `SHA256SUMS` on
-the GitHub Release.
+to `0.7.63`, carry the same contract pin; get their hashes from PyPI or, from
+`0.7.33`, from `SHA256SUMS` on the GitHub Release.
 Downstream adoption and production enforcement remain maintainer-owned and are not
 claimed by this record. Call:
 

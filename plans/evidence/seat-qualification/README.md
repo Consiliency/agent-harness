@@ -30,8 +30,8 @@ or source-checkout run opens the live gate.
 
 W1 is an owner window, not a source-checkout test. Do not execute it
 until LA-1 host administration and managed release, LA-2 logins under the
-operator account, and the owner's go-ahead for the run (LA-3) are recorded. A signed
-standing policy can give that go-ahead for the windows it covers. Run it once on the designated
+operator account, and the owner's go-ahead for the run (LA-3) are recorded. The runtime accepts
+only the pinned owner grant. It does not support a signed standing policy yet. Run it once on the designated
 standard host under its one operator account (OD-12). All four vendors'
 availability and subscription auth are preflighted under that account before
 board launch. A composition refusal blocks that attempt for LA-2 remediation.
@@ -68,7 +68,7 @@ leaves a neutral `candidate` status and follows OD-10 privately.
 
 No fixture receipt is live evidence. No W1 run or export has been performed.
 
-After explicit owner approval, `qualify` performs preflight and attendance/host-readiness
+After explicit owner approval, `qualify` performs preflight and host-readiness
 checks, builds the nested input, runs help and either plugin validation or the
 `plugin_json` fallback, then the tree/runtime controls. If the frozen definition
 probe requires launch 4, each credentialed control runs exactly once; a no-write

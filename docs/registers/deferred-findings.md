@@ -1372,7 +1372,7 @@ Comment by ViperJuice at 2026-10-14T08:19:13Z:
 <!-- row:R-030 -->
 ### R-030 — FABPUB: deferred board findings from agent-harness#1627 (recovery-record compat follow-ups)
 
-Audit update (2026-12-26): Ask 2 is fixed by agent-harness#1684 (`5d967502`, runbook §8a). Asks 1, 3 and 4 stay parked.
+Audit update (2026-12-26): Ask 2 is fixed by agent-harness#1684 (`5d967502`, runbook §8a), and agent-harness#1629 was closed as not planned on 2026-10-15. Asks 1, 3 and 4 stay parked here.
 
 - **source:** Consiliency/agent-harness#1629
 - **origin:** FABPUB, advisor-board ruling on agent-harness#1627 (agent-harness#1576 ask 1), merge authorized at `b00c3585`

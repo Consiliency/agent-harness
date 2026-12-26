@@ -790,7 +790,7 @@ seat with a staged tree takes the jailed route.
 - **Retrying:** a failed run is not repeated on every seat. The reasons `error`,
   `retry_exhausted` and `prerequisite_missing` are retried after
   `PHASE_LOOP_SEAT_JAIL_QUALIFY_RETRY_S`, limited to at most 5 minutes (30 minutes after three
-  failures in a row). A host or falsifier refusal, such as `uid_switch_denied` or
+  `error` or `retry_exhausted` failures in a row). A host or falsifier refusal, such as `uid_switch_denied` or
   `falsifiers_failed`, stays cached until the jail or the host layout changes, or until you run
   `phase-loop seat-sandbox qualify --leg LEG --force`.
 
