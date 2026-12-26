@@ -26,13 +26,17 @@ evidence, or absolute private paths as runtime evidence.
 Closeout may cite repo-relative spec roots, changed-path categories, SHA-256
 hashes, source-bundle identity, protected-source roles, advisory reason codes,
 and evidence-ref paths. Standalone root `specs/**` changes are advisory
-`unmanaged_spec` future input by default. Managed root mirror and archived spec
-classification comes only from validated source-bundle metadata. Dotfiles emits
+`unmanaged_spec` future input by default; closeout classifies a root `spec/**` the
+same way. Managed root mirror classification
+comes only from validated source-bundle metadata. Archived specs, active canonical
+specs, and mirror or archive manifests are also recognized by path, for example
+`.pipeline/specs/archive/**`; a source-bundle role takes precedence. Dotfiles emits
 `canonical_refresh_recommended` and reason codes as metadata-only hints;
 governed-pipeline decides whether those hints trigger refresh, mirror, archive,
 replan, or block actions.
 
-DFADOPTBRIDGE fixtures apply the same rule to governed-pipeline v11 adoption
+DFADOPTBRIDGE fixtures (in
+`phase-loop-runtime/tests/fixtures/phase_loop_pipeline_bridge/`) apply the same rule to governed-pipeline v11 adoption
 coverage. `dfadoptbridge_unmanaged_spec_input.json` represents root `specs/**`
 as unmanaged spec input metadata, while mirror manifest and archive manifest
 fixtures represent only repo-relative paths, SHA-256 fields, protected-source
