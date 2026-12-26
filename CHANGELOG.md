@@ -67,6 +67,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   omit `--enable-tier-3`, set `tier3_enabled: false`, or list the phase in
   `phase_aliases_exclude_tier3`.
 
+- Thin OpenShell Pi OAuth lanes now pin the agent-toolkit sandbox files at
+  `a02153a805a11ee41ccbd88715633ac0f4664bdf`. `plan.mjs` and `writer-consumer.mjs`
+  changed. A toolkit copy that still has the earlier versions is refused before
+  launch, so update it together with this package.
+
 ## [0.7.63] - 2026-12-25
 
 - Claude roadmap, planning and review now default to Opus 5.6
