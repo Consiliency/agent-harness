@@ -54,8 +54,8 @@ OWNER_W1_APPROVED_UNTIL = "2026-12-04T00:00:00+00:00"
 _EXPIRES = OWNER_W1_APPROVED_UNTIL
 # The shipped matrix is the source of truth for named exceptions and their renewals.
 _NAMED_EXCEPTIONS = {
-    "claude": ("open egress", "2027-01-03T00:00:00+00:00",
-               "plans/amendments/seats-claude-open-egress-renewal-20261124.md"),
+    "claude": ("open egress", "2027-02-02T00:00:00+00:00",
+               "plans/amendments/seats-claude-open-egress-renewal-20261226.md"),
     "codex": ("unconfined", _EXPIRES, None),
     "grok": ("unconfined", _EXPIRES, None),
 }

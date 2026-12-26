@@ -28,6 +28,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Changed
 
+- On 2026-12-26 the owner approved a second renewal of the jailed Claude seat's
+  open-egress exception, through 2027-02-02T00:00Z (exclusive), ending sooner when
+  the allowlist is registered. Installs older than this release refuse that seat from
+  2027-01-03T00:00Z with `seat_route_exception_expired`. The CLAUDENET allowlist
+  remains the permanent fix (agent-harness#1804).
 - Governed planning, closeout and train-delta reviews now run on the authorized
   review board instead of a route whose seats were refused at launch. **Governed
   runs in a repository without the tier policy start real reviewer sessions for
