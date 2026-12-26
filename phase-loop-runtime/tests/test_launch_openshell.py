@@ -55,6 +55,42 @@ class FakeClock:
             return self._now
 
 
+# Bounds a hang only: these waits end as soon as the event is set or the launch ends.
+LAUNCH_LIMIT_S = 60.0
+
+
+class LaunchThread(threading.Thread):
+    """Runs one ``launch`` and says how it stands when a wait for it fails (agent-harness#2782)."""
+
+    def __init__(self, svc, req) -> None:
+        super().__init__(daemon=True)
+        self._svc, self._req = svc, req
+        self.returned: list[object] = []
+        self.raised: BaseException | None = None
+
+    def run(self) -> None:
+        try:
+            self.returned.append(self._svc.launch(self._req, cancelled=threading.Event()))
+        except BaseException as exc:
+            self.raised = exc
+
+    def describe(self) -> str:
+        return f"launch thread alive: {self.is_alive()}; returned: {self.returned}; raised: {self.raised!r}"
+
+    def wait_until(self, event: threading.Event, limit: float = LAUNCH_LIMIT_S) -> None:
+        """Wait for ``event``. Fails at once when the launch ends without setting it."""
+        deadline = time.monotonic() + limit
+        while not event.wait(timeout=0.02):
+            ended = not self.is_alive()
+            if (ended or time.monotonic() >= deadline) and not event.is_set():
+                pytest.fail(f"the launch did not reach its executor; {self.describe()}")
+
+    def result(self, limit: float = LAUNCH_LIMIT_S):
+        self.join(timeout=limit)
+        assert len(self.returned) == 1, self.describe()
+        return self.returned[0]
+
+
 def _seed_review_runner_pin_evidence(evidence_root: Path) -> dict[str, object]:
     """Build a self-contained pinned ``review_runner_pin.v1`` record + trusted evidence tree.
 
@@ -1420,10 +1456,9 @@ def test_e2e_openshell_c6_confirmed_renewal_fencing_lifetime_exceeded_and_e8_2_s
     # Factory must have automatically wired remote_effects.status into lifecycle.remote_status_probe!
     assert svc_st.lifecycle.remote_status_probe is not None
     svc_st._attempt_status = lambda _root, _run_id: journal_state["val"]
-    result_box: list[object] = []
-    t = threading.Thread(target=lambda: result_box.append(svc_st.launch(req_st, cancelled=threading.Event())))
-    t.start()
-    assert entered.wait(timeout=3.0)
+    launch_st = LaunchThread(svc_st, req_st)
+    launch_st.start()
+    launch_st.wait_until(entered)
     from phase_loop_runtime.run_status_projection import AttemptStatus
 
     st_req = wire.StatusRequest("st-1", req_st.reservation.reservation_id, req_st.request_id, {})
@@ -1469,11 +1504,11 @@ def test_e2e_openshell_c6_confirmed_renewal_fencing_lifetime_exceeded_and_e8_2_s
     # With no JOURNAL attempt yet while live owner + active coordinator -> running!
     assert svc_st.status(st_req).state == "running"
     release_exec.set()
-    t.join(timeout=5.0)
-    assert len(result_box) == 1 and result_box[0].state == "finished"
+    result_st = launch_st.result()
+    assert result_st.state == "finished"
     # Settled terminal projects exact settled terminal (never overridden by remote probe)!
     st_settled = svc_st.status(st_req)
-    assert st_settled.state == "finished" and st_settled.launch == result_box[0]
+    assert st_settled.state == "finished" and st_settled.launch == result_st
 
     # Death-after-claim BEFORE remote/<gen>.json is written -> still projects uncertain via factory-wired probe!
     d_pre = tmp_path / "e8_2_pre_remote"
@@ -2386,16 +2421,13 @@ def test_v3d_c6_fault_matrix_and_c7_cancel_release_reap_on_service_path(tmp_path
         remote_effects=coord_c7,
         clock=clk_c7,
     )
-    box: list[object] = []
-    th = threading.Thread(target=lambda: box.append(svc_c7.launch(req_c7, cancelled=threading.Event())))
-    th.start()
-    assert started_ev.wait(timeout=3.0)
+    launch_c7 = LaunchThread(svc_c7, req_c7)
+    launch_c7.start()
+    launch_c7.wait_until(started_ev)
     cancel_req = wire.CancelRequest("c-1", req_c7.reservation.reservation_id, req_c7.request_id, 5000, {})
     cancel_resp = svc_c7.cancel(cancel_req, cancelled=threading.Event())
     assert cancel_resp.state in ("cancelled", "cancel_pending", "already_terminal")
-    th.join(timeout=5.0)
-    assert len(box) == 1
-    cancelled_out = box[0]
+    cancelled_out = launch_c7.result()
     assert cancelled_out.state == "finished"
     assert cancelled_out.termination is not None and cancelled_out.termination.reason == "cancelled"
     assert cancelled_out.return_ is None  # L-S5 null patch on cancel!
