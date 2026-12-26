@@ -1287,8 +1287,10 @@ without that field reduce identically.
 
 Default harness policy is explicit. Simple bounded scheduler-assigned lane
 execution defaults to `executor=pi`. A Pi dispatch whose `--model` starts with
-(ignoring case) `claude` or `anthropic/claude` runs on Claude Code CLI instead, unless a phase
-plan or roadmap policy names an executor. A Claude model set only in a policy
+(ignoring case) `claude` or `anthropic/claude` makes Claude Code CLI the preferred
+executor instead, unless a phase plan or roadmap policy names an executor.
+Dispatch constraints and executor degradation still apply, so another executor
+can be selected or the dispatch can be blocked. A Claude model set only in a policy
 does not move the dispatch off Pi. Record a reason when a policy keeps a Claude
 model on Pi; the runtime does not enforce it. Codex and Gemini fallback routes are
 CLI-based, reason-coded, and must not silently switch to API-key command

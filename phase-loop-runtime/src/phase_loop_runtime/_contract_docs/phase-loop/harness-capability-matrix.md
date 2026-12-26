@@ -120,8 +120,10 @@ DFHARNESSPOLICY freezes harness selection defaults: concurrent lanes in
 `phase-loop run` use the executor resolved for the phase, and Pi Agent is the
 lane default only for the record-only `serialized` scheduler and for direct lane
 launches with lane placement enabled. A Pi dispatch whose `--model` starts with
-(ignoring case) `claude` or `anthropic/claude` runs on Claude Code CLI instead, unless a phase
-plan or roadmap policy names an executor. A Claude model set only in a policy
+(ignoring case) `claude` or `anthropic/claude` makes Claude Code CLI the preferred
+executor instead, unless a phase plan or roadmap policy names an executor.
+Dispatch constraints and executor degradation still apply, so another executor
+can be selected or the dispatch can be blocked. A Claude model set only in a policy
 does not move the dispatch off Pi. Record a reason when a policy keeps a Claude
 model on Pi; the runtime does not enforce it. Codex/Gemini fallback routes remain
 CLI-based and reason-coded. `manual` and generic `command` routes stay

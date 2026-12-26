@@ -383,7 +383,7 @@ class PhaseLoopProtocolContractTest(unittest.TestCase):
             "phase-loop-review-high",
             "Simple bounded scheduler-assigned lane",
             "defaults to `executor=pi`",
-            "`claude` or `anthropic/claude` runs on Claude Code CLI instead, unless a phase\nplan or roadmap policy names an executor",
+            "`claude` or `anthropic/claude` makes Claude Code CLI the preferred\nexecutor instead, unless a phase plan or roadmap policy names an executor",
             "A Claude model set only in a policy\ndoes not move the dispatch off Pi",
             "Codex and Gemini fallback routes are\nCLI-based",
             "Manual handoff: non-default",
