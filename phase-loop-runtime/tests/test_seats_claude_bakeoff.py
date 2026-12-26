@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -21,7 +22,7 @@ import pytest
 
 from phase_loop_runtime import claude_bakeoff as bk
 from phase_loop_runtime import claude_seat_transport as ct
-from phase_loop_runtime import seat_uid
+from phase_loop_runtime import seat_jail, seat_uid
 
 TOKEN = b"fake-w0-credential-" + b"q" * 32
 TUI = "a" * 64
@@ -362,23 +363,19 @@ def test_v7_refuses_anything_but_records_and_the_readme(repo, tmp_path, entry):
     assert validate(directory, repo, "--tui-digest", TUI) == 1
 
 
-def test_v7_derives_the_tui_digest_per_w0_head_when_none_is_given(repo, tmp_path):
-    """V7 as the plan writes it (no --tui-digest) checks every native record against its
-    head's TUI digest; one it cannot derive fails, never passes."""
-    directory = write(tmp_path / "w0", native(repo))
-    seen: list[str] = []
-
-    def derive(_repo, head):
-        seen.append(head)
-        return frozenset({TUI, "b" * 64})
-
-    assert bk.validate_directory(directory, repo=repo, tui_digests=derive) == []
-    assert seen == [_head(repo)]
-    assert bk.validate_directory(directory, repo=repo,
-                                 tui_digests=lambda _r, _h: frozenset({"b" * 64})) != []
-    assert bk.validate_directory(directory, repo=repo,
-                                 tui_digests=lambda _r, _h: frozenset()) != []
-    assert validate(directory, repo) == 1  # this disposable head carries no runtime source
+def test_v7_as_documented_needs_a_table_entry_per_w0_head(repo, tmp_path, capsys):
+    """V7 as the plan writes it (no --tui-digest) never takes a digest from its own host: a
+    native record without its head's entry fails on every host, the W0 host included."""
+    head, _marker = _runtime_head(repo, tmp_path)
+    _publish(repo)
+    directory = write(tmp_path / "w0", {**native(repo), "jail_profile_digest": _digest()})
+    assert validate(directory, repo) == 1
+    assert capsys.readouterr().err.splitlines() == [f"claude-bakeoff validate: FAIL: {NO_ENTRY}"]
+    _table(directory, {head: _entry()})
+    assert validate(directory, repo) == 0
+    record = json.loads((directory / "w0-b1-r1.json").read_text())
+    write(directory, {**record, "jail_profile_digest": "b" * 64})
+    assert bk.validate_directory(directory, repo=repo) == [MISMATCH]
 
 
 RUNTIME = "phase-loop-runtime/src/phase_loop_runtime"
@@ -403,24 +400,59 @@ def _runtime_head(repo: Path, tmp_path: Path, *, jail_source: bytes | None = Non
     return _head(repo), marker
 
 
-def _host_digests() -> frozenset[str]:
-    from phase_loop_runtime import seat_jail
+NO_ENTRY = "the TUI digest table has no entry for a W0 head"
+UNJUDGED = "the jail source at a W0 head cannot be judged"
+UNPROVEN = "the TUI digest table is not what this runtime derives for a W0 head"
+CONTRADICTED = "--tui-digest contradicts the TUI digest table"
+MISMATCH = "a native record's jail_profile_digest is not the TUI's at its W0 head"
 
-    return frozenset(seat_jail.jail_profile_digest("claude", arch) for arch in bk.ARCHES)
+#: Two host layouts: merged ``/usr`` with every path, and plain directories with few.
+MERGED = {"/usr": "bind", "/bin": "usr/bin", "/sbin": "usr/sbin", "/lib": "usr/lib",
+          "/lib32": "usr/lib32", "/lib64": "usr/lib64", "/libx32": "usr/libx32",
+          **{f"/etc/{name}": "bind" for name in seat_jail.ETC_READONLY_SUBSET}}
+SPARSE = {"/usr": "bind", "/bin": "bind", "/sbin": "usr/bin", "/lib": "bind", "/lib64": "usr/lib",
+          "/etc/ssl": "bind", "/etc/passwd": "bind"}
+
+
+def _on_host(monkeypatch, mounts: dict) -> None:
+    """Make this host one with ``mounts``, as ``seat_jail`` itself sees it."""
+    shown = {*seat_jail.SYSTEM_READONLY_PATHS,
+             *(f"/etc/{name}" for name in seat_jail.ETC_READONLY_SUBSET)}
+    real = {name: getattr(os.path, name) for name in ("islink", "isdir", "lexists")}
+    readlink = os.readlink
+
+    def answer(name, mine):
+        monkeypatch.setattr(os.path, name, lambda path: (
+            mine(path) if path in shown else real[name](path)))
+
+    answer("islink", lambda path: mounts.get(path, "bind") != "bind")
+    answer("isdir", lambda path: path in mounts)
+    answer("lexists", lambda path: path in mounts)
+    monkeypatch.setattr(os, "readlink", lambda path, **kw: (
+        mounts[path] if path in shown else readlink(path, **kw)))
+
+
+def _digest() -> str:
+    return seat_jail.jail_profile_digest("claude")
+
+
+def _entry(**changes) -> dict:
+    return {"arch": seat_jail.host_arch(), "digest": _digest(), "mounts": bk._host_mounts(),
+            **changes}
 
 
 def test_v7_through_the_documented_cli_refuses_a_wrong_but_consistent_digest(repo, tmp_path):
     """The exact V7 command (no --tui-digest) on records at a head on main whose jail source
-    is this runtime's: the digest it derives is accepted, a uniformly wrong one is refused,
-    and nothing of that head runs."""
+    is this runtime's: a digest it can derive is accepted, one that record and entry only agree
+    on is refused, and nothing of that head runs."""
     head, marker = _runtime_head(repo, tmp_path)
     _publish(repo)
-    assert bk.tui_digests_at(repo, head) == _host_digests()
-    right = sorted(_host_digests())[0]
-    for digest, expected in ((right, 0), ("0" * 64, 1)):
+    for digest, expected in ((_digest(), 0), ("0" * 64, 1)):
         record = {**native(repo), "w0_head": head, "jail_profile_digest": digest}
-        directory = write(tmp_path / f"w0-{expected}", record)
+        directory = write(tmp_path / f"case-{expected}" / "w0", record)
+        _table(directory, {head: _entry(digest=digest)})
         assert bk.main(["validate", str(directory), "--repo", str(repo)]) == expected
+    assert bk.validate_directory(directory, repo=repo) == [UNPROVEN]
     assert not marker.exists()
 
 
@@ -428,8 +460,9 @@ def test_v7_refuses_a_head_off_main_and_runs_none_of_its_code(repo, tmp_path):
     """A record naming a commit that is not on main, whose own jail source would vouch for
     the record's digest, fails V7, with or without --tui-digest; that commit never runs."""
     head, marker = _runtime_head(repo, tmp_path)
-    record = {**native(repo), "w0_head": head, "jail_profile_digest": sorted(_host_digests())[0]}
+    record = {**native(repo), "w0_head": head, "jail_profile_digest": _digest()}
     directory = write(tmp_path / "w0", record)
+    _table(directory, {head: _entry()})
     problems = bk.validate_directory(directory, repo=repo)
     assert "a record's W0 head is not on main" in problems
     assert validate(directory, repo) == 1
@@ -437,28 +470,37 @@ def test_v7_refuses_a_head_off_main_and_runs_none_of_its_code(repo, tmp_path):
     assert not marker.exists()
 
 
-def test_v7_will_not_derive_from_a_head_whose_jail_source_differs(repo, tmp_path):
-    """On main, but with a jail source other than this runtime's: V7 cannot derive the digest
-    without running that head, so it fails; --tui-digest remains the no-execution path."""
+def test_v7_judges_the_jail_source_of_a_head_and_runs_none_of_it(repo, tmp_path):
     own = Path(bk.__file__).with_name("seat_jail.py").read_bytes()
-    head, marker = _runtime_head(repo, tmp_path, jail_source=own + b"\n# changed\n")
-    _publish(repo)
-    assert bk.tui_digests_at(repo, head) == frozenset()
-    record = {**native(repo), "w0_head": head, "jail_profile_digest": TUI}
-    directory = write(tmp_path / "w0", record)
-    assert validate(directory, repo) == 1
-    assert validate(directory, repo, "--tui-digest", TUI) == 0
-    assert not marker.exists()
-
-
-def test_v7_will_not_derive_when_another_form_could_shadow_the_jail_source(repo, tmp_path):
-    head, _marker = _runtime_head(repo, tmp_path)
+    head, marker = _runtime_head(repo, tmp_path)
+    assert bk._jail_sources_at(repo, head) == "same"
+    changed, marker = _runtime_head(repo, tmp_path, jail_source=own + b"\n# changed\n")
+    assert bk._jail_sources_at(repo, changed) == "changed"
+    # The executable bit changes no byte and shadows nothing.
+    _git(repo, "update-index", "--chmod=+x", f"{RUNTIME}/seat_subject.py")
+    _git(repo, "-c", "commit.gpgsign=false", "commit", "-qm", "executable")
+    assert bk._jail_sources_at(repo, _head(repo)) == "changed"
+    _git(repo, "checkout", "-q", head, "--", f"{RUNTIME}/seat_jail.py")
+    _git(repo, "-c", "commit.gpgsign=false", "commit", "-qm", "back")
+    assert _git(repo, "ls-tree", "HEAD", f"{RUNTIME}/seat_subject.py").startswith("100755 ")
+    assert bk._jail_sources_at(repo, _head(repo)) == "same"
     (repo / RUNTIME / "seat_jail").mkdir()
     (repo / RUNTIME / "seat_jail" / "__init__.py").write_text("")
     _git(repo, "add", "-A")
     _git(repo, "-c", "commit.gpgsign=false", "commit", "-qm", "package")
+    assert bk._jail_sources_at(repo, _head(repo)) == "unusable"
+    assert not marker.exists()
+
+
+def test_a_head_without_an_entry_still_passes_with_a_reviewed_tui_digest(repo, tmp_path):
+    """--tui-digest stays the no-execution path when no table is at hand."""
+    own = Path(bk.__file__).with_name("seat_jail.py").read_bytes()
+    _head_, marker = _runtime_head(repo, tmp_path, jail_source=own + b"\n# changed\n")
     _publish(repo)
-    assert bk.tui_digests_at(repo, _head(repo)) == frozenset()
+    directory = write(tmp_path / "w0", native(repo))
+    assert bk.validate_directory(directory, repo=repo) == [NO_ENTRY]
+    assert validate(directory, repo, "--tui-digest", TUI) == 0
+    assert not marker.exists()
 
 
 def _table(directory: Path, heads: dict, **overrides) -> Path:
@@ -468,22 +510,15 @@ def _table(directory: Path, heads: dict, **overrides) -> Path:
     return path
 
 
-def _digests() -> dict[str, str]:
-    from phase_loop_runtime import seat_jail
-
-    return {arch: seat_jail.jail_profile_digest("claude", arch) for arch in bk.ARCHES}
-
-
 @pytest.fixture
 def landed(repo, tmp_path, monkeypatch):
-    """A record and its table entry as a records PR lands them, then a jail change: the
-    validating runtime is a copy of this one with another ``seat_jail.py``. Returns the
-    directory, the W0 head and a switch that makes the change."""
+    """A record as a records PR lands it, then a jail change: the validating runtime is a copy
+    of this one with another ``seat_jail.py``. Returns the directory, the W0 head and a switch
+    that makes the change."""
     head, marker = _runtime_head(repo, tmp_path)
     _publish(repo)
-    digests = _digests()
     directory = write(tmp_path / "w0", {**native(repo), "w0_head": head,
-                                        "jail_profile_digest": digests["x86_64"]})
+                                        "jail_profile_digest": _digest()})
 
     def change_jail() -> None:
         changed = tmp_path / "changed-runtime"
@@ -494,37 +529,90 @@ def landed(repo, tmp_path, monkeypatch):
         with (changed / "seat_jail.py").open("ab") as handle:
             handle.write(b"\n# a later jail change\n")
         monkeypatch.setattr(bk, "__file__", str(changed / "claude_bakeoff.py"))
-        monkeypatch.setattr(bk, "_own_tui_digests",
-                            lambda: {arch: "9" * 64 for arch in bk.ARCHES})
+        monkeypatch.setattr(bk, "_tui_digest", lambda _arch, _mounts: "9" * 64)
 
     yield directory, head, change_jail
     assert not marker.exists(), "V7 must never execute the recorded head"
 
 
-UNDERIVABLE = "the TUI jail profile digest at a W0 head cannot be derived"
-MISMATCH = "a native record's jail_profile_digest is not the TUI's at its W0 head"
-
-
 def test_a_landed_record_survives_a_jail_change_only_through_the_table(repo, landed, capsys):
-    """Without an entry the record that passed at landing fails after the jail change; with
-    the entry the same record passes before and after it."""
+    """With its entry the same record passes before and after the jail change; without one it
+    fails."""
     directory, head, change_jail = landed
-    assert validate(directory, repo) == 0
-    _table(directory, {head: _digests()})
+    _table(directory, {head: _entry()})
     assert validate(directory, repo) == 0
     change_jail()
     assert validate(directory, repo) == 0
     bk.tui_digests_path(directory).unlink()
     capsys.readouterr()
     assert validate(directory, repo) == 1
-    assert capsys.readouterr().err.splitlines() == [f"claude-bakeoff validate: FAIL: {UNDERIVABLE}"]
+    assert capsys.readouterr().err.splitlines() == [f"claude-bakeoff validate: FAIL: {NO_ENTRY}"]
+
+
+@pytest.mark.parametrize("w0_host, validating_host", [(MERGED, SPARSE), (SPARSE, MERGED)])
+@pytest.mark.parametrize("jail_changed", [False, True])
+def test_the_validating_host_may_have_another_layout(repo, landed, monkeypatch, w0_host,
+                                                     validating_host, jail_changed):
+    """The jail digest covers which system paths the W0 host has. A true record and its entry
+    pass on a host with others; without the entry the record fails on both hosts alike."""
+    directory, head, change_jail = landed
+    with monkeypatch.context() as there:
+        _on_host(there, w0_host)
+        entry = _entry()
+        assert entry["mounts"] == w0_host
+        record = json.loads((directory / "w0-b1-r1.json").read_text())
+        write(directory, {**record, "jail_profile_digest": entry["digest"]})
+        assert bk.validate_directory(directory, repo=repo) == [NO_ENTRY]
+        _table(directory, {head: entry})
+        assert bk.validate_directory(directory, repo=repo) == []
+    _on_host(monkeypatch, validating_host)
+    assert _digest() != entry["digest"]
+    if jail_changed:
+        change_jail()
+    assert bk.validate_directory(directory, repo=repo) == []
+    bk.tui_digests_path(directory).unlink()
+    assert bk.validate_directory(directory, repo=repo) == [NO_ENTRY]
+
+
+@pytest.mark.parametrize("mounts", [MERGED, SPARSE])
+@pytest.mark.parametrize("arch", bk.ARCHES)
+def test_the_derived_digest_is_the_jails_own_on_a_host_with_those_mounts(monkeypatch, mounts,
+                                                                       arch):
+    here = seat_jail._system_mounts
+    derived = bk._tui_digest(arch, mounts)
+    assert seat_jail._system_mounts is here
+    _on_host(monkeypatch, mounts)
+    assert bk._host_mounts() == mounts
+    assert bk._mount_args(mounts) == seat_jail._system_mounts()
+    assert derived == seat_jail.jail_profile_digest("claude", arch)
+
+
+@pytest.mark.parametrize("change", [
+    {"/opt": "bind"}, {"/etc/shadow": "bind"}, {"/bin": "usr/local"}, {"/usr": "usr/lib"},
+    {"/usr": None}, {"/etc/ssl": "usr/lib"}])
+def test_an_entry_with_a_mount_the_jail_never_makes_is_refused(repo, landed, change):
+    """Invented mounts cannot carry an invented digest: only the jail's own closed paths and
+    links derive one, and then it is the real jail's on such a host."""
+    directory, head, _change = landed
+    mounts = {path: how for path, how in {**MERGED, **change}.items() if how is not None}
+    assert bk._tui_digest("x86_64", mounts) is None
+    _table(directory, {head: _entry(mounts=mounts)})
+    assert bk.validate_directory(directory, repo=repo) == [UNPROVEN]
+
+
+def test_after_a_jail_change_an_entry_may_name_paths_the_new_jail_no_longer_lists(repo, landed):
+    directory, head, change_jail = landed
+    _table(directory, {head: _entry(mounts={**MERGED, "/lib128": "usr/lib128"})})
+    assert bk.validate_directory(directory, repo=repo) == [UNPROVEN]
+    change_jail()
+    assert bk.validate_directory(directory, repo=repo) == []
 
 
 def test_after_a_jail_change_a_changed_record_or_entry_still_fails(repo, landed):
     directory, head, change_jail = landed
-    digests = _digests()
+    entry = _entry()
     change_jail()
-    _table(directory, {head: digests})
+    _table(directory, {head: entry})
     record = next(directory.glob("*.json"))
     original = record.read_bytes()
     assert bk.validate_directory(directory, repo=repo) == []
@@ -532,38 +620,51 @@ def test_after_a_jail_change_a_changed_record_or_entry_still_fails(repo, landed)
     record.write_bytes(bk.canonical_bytes(changed))
     assert bk.validate_directory(directory, repo=repo) == [MISMATCH]
     record.write_bytes(original)
-    _table(directory, {head: {arch: "0" * 64 for arch in bk.ARCHES}})
+    _table(directory, {head: {**entry, "digest": "0" * 64}})
     assert bk.validate_directory(directory, repo=repo) == [MISMATCH]
 
 
-@pytest.mark.parametrize("wrong", ["other digest", "architectures swapped"])
+@pytest.mark.parametrize("wrong", ["other digest", "other architecture", "other mounts"])
 def test_an_entry_v7_can_derive_must_equal_the_derived_digest(repo, landed, wrong):
-    """The PR that lands an entry proves it, even where the record itself would pass."""
+    """The PR that lands an entry proves it, even where --tui-digest vouches for the record."""
     directory, head, _change = landed
-    digests = _digests()
-    if wrong == "other digest":
-        entry = {**digests, "aarch64": "0" * 64}
-    else:
-        entry = {"x86_64": digests["aarch64"], "aarch64": digests["x86_64"]}
+    entry = _entry()
+    other = next(arch for arch in bk.ARCHES if arch != entry["arch"])
+    _table(directory, {head: {**entry, **{
+        "other digest": {"digest": "0" * 64}, "other architecture": {"arch": other},
+        "other mounts": {"mounts": SPARSE}}[wrong]}})
+    problems = [UNPROVEN, MISMATCH] if wrong == "other digest" else [UNPROVEN]
+    assert bk.validate_directory(directory, repo=repo) == problems
+    assert UNPROVEN in bk.validate_directory(directory, repo=repo, tui_digest=entry["digest"])
+
+
+@pytest.mark.parametrize("jail_changed", [False, True])
+def test_a_given_digest_that_contradicts_the_table_is_reported(repo, landed, jail_changed):
+    directory, head, change_jail = landed
+    entry = _entry()
     _table(directory, {head: entry})
-    problem = "the TUI digest table is not what this runtime derives for a W0 head"
-    assert bk.validate_directory(directory, repo=repo) == [problem]
-    assert problem in bk.validate_directory(directory, repo=repo,
-                                            tui_digest=digests["x86_64"])
+    if jail_changed:
+        change_jail()
+    assert bk.validate_directory(directory, repo=repo, tui_digest=entry["digest"]) == []
+    record = json.loads((directory / "w0-b1-r1.json").read_text())
+    write(directory, {**record, "jail_profile_digest": "0" * 64})
+    assert bk.validate_directory(directory, repo=repo, tui_digest="0" * 64) == [CONTRADICTED]
 
 
 def test_an_unknown_jail_version_and_an_unused_entry_are_refused(repo, landed):
     directory, head, change_jail = landed
+    entry = _entry()
     change_jail()
-    _table(directory, {"b" * 40: _digests()})
+    _table(directory, {"b" * 40: entry})
     assert bk.validate_directory(directory, repo=repo) == [
-        "the TUI digest table names a head no native record names", UNDERIVABLE]
+        "the TUI digest table names a head no native record names", NO_ENTRY]
 
 
-@pytest.mark.parametrize("why", ["shadowed", "link", "unlistable", "unreadable", "own"])
+@pytest.mark.parametrize("why", ["shadowed", "link", "unlistable", "unreadable", "own", "none"])
 def test_an_entry_never_vouches_for_a_head_whose_jail_source_is_not_plain(repo, tmp_path, why,
                                                                           monkeypatch):
-    """The table covers a changed jail source, not one V7 cannot judge."""
+    """The table covers a changed jail source, not one V7 cannot judge, nor a head without
+    any."""
     _runtime_head(repo, tmp_path)
     package = repo / RUNTIME
     with (package / "seat_jail.py").open("ab") as handle:
@@ -574,12 +675,15 @@ def test_an_entry_never_vouches_for_a_head_whose_jail_source_is_not_plain(repo, 
     if why == "link":
         (package / "seat_subject.py").unlink()
         (package / "seat_subject.py").symlink_to("seat_jail.py")
+    if why == "none":
+        for name in bk.JAIL_PROFILE_SOURCES:
+            (package / name).unlink()
     _git(repo, "add", "-A")
     _git(repo, "-c", "commit.gpgsign=false", "commit", "-qm", "other")
     _publish(repo)
-    digests = _digests()
-    directory = write(tmp_path / "w0", {**native(repo), "jail_profile_digest": digests["x86_64"]})
-    _table(directory, {_head(repo): digests})
+    entry = _entry()
+    directory = write(tmp_path / "w0", {**native(repo), "jail_profile_digest": entry["digest"]})
+    _table(directory, {_head(repo): entry})
     if why == "unlistable":
         def fail(*_args, **_kwargs):
             raise ct.AuditError("the tree cannot be listed")
@@ -590,7 +694,21 @@ def test_an_entry_never_vouches_for_a_head_whose_jail_source_is_not_plain(repo, 
                             if path.endswith("/seat_jail.py") else show(repo, rev, path))
     if why == "own":
         monkeypatch.setattr(bk, "__file__", str(tmp_path / "gone" / "claude_bakeoff.py"))
-    assert bk.validate_directory(directory, repo=repo) == [UNDERIVABLE]
+    assert bk.validate_directory(directory, repo=repo) == [UNJUDGED]
+
+
+def test_from_a_subdirectory_v7_still_proves_the_entry(repo, landed):
+    """``git ls-tree`` reads paths from the current directory unless told otherwise; an empty
+    listing must never turn an unchanged jail into a changed one."""
+    directory, head, _change = landed
+    below = repo / "phase-loop-runtime"
+    assert bk._jail_sources_at(below, head) == "same"
+    _table(directory, {head: _entry()})
+    assert bk.validate_directory(directory, repo=below, record_text=b"") == []
+    record = json.loads((directory / "w0-b1-r1.json").read_text())
+    write(directory, {**record, "jail_profile_digest": "0" * 64})
+    _table(directory, {head: _entry(digest="0" * 64)})
+    assert bk.validate_directory(directory, repo=below, record_text=b"") == [UNPROVEN]
 
 
 def test_a_jail_source_the_w0_head_did_not_have_counts_as_changed(repo, tmp_path):
@@ -600,52 +718,57 @@ def test_a_jail_source_the_w0_head_did_not_have_counts_as_changed(repo, tmp_path
     _git(repo, "-c", "commit.gpgsign=false", "commit", "-qm", "older jail")
     _publish(repo)
     directory = write(tmp_path / "w0", native(repo))
-    assert bk.validate_directory(directory, repo=repo) == [UNDERIVABLE]
-    _table(directory, {_head(repo): {arch: TUI for arch in bk.ARCHES}})
+    assert bk.validate_directory(directory, repo=repo) == [NO_ENTRY]
+    _table(directory, {_head(repo): _entry(digest=TUI)})
     assert bk.validate_directory(directory, repo=repo) == []
 
 
-def test_an_underivable_digest_of_an_unchanged_jail_never_falls_back_to_the_table(
-        repo, landed, monkeypatch):
+def test_an_underivable_digest_of_an_unchanged_jail_fails(repo, landed, monkeypatch):
     directory, head, _change = landed
-    _table(directory, {head: _digests()})
-    monkeypatch.setattr(bk, "_own_tui_digests", lambda: {})
-    assert UNDERIVABLE in bk.validate_directory(directory, repo=repo)
+    _table(directory, {head: _entry()})
+    monkeypatch.setattr(bk, "_tui_digest", lambda _arch, _mounts: None)
+    assert bk.validate_directory(directory, repo=repo) == [UNPROVEN]
 
 
 @pytest.mark.parametrize("spoil", ["not json", "repeated head", "extra field", "other format",
-                                   "heads a list", "short head", "one architecture",
-                                   "extra architecture", "short digest", "entry a list",
+                                   "heads a list", "short head", "no mounts", "extra entry field",
+                                   "other architecture", "short digest", "entry a list",
+                                   "mounts a list", "mount path", "mount target", "mount number",
                                    "not canonical", "link", "directory", "too large"])
 def test_a_malformed_digest_table_fails_v7_and_vouches_for_nothing(repo, landed, spoil):
     directory, head, change_jail = landed
-    digests = _digests()
-    path = _table(directory, {head: digests})
+    entry = _entry()
+    path = _table(directory, {head: entry})
     good = path.read_bytes()
     change_jail()
     assert bk.validate_directory(directory, repo=repo) == []
-    entry = json.dumps(digests)
-    if spoil == "not json":
+    text = json.dumps(entry)
+    entries = {
+        "no mounts": {k: v for k, v in entry.items() if k != "mounts"},
+        "extra entry field": {**entry, "note": "x"},
+        "other architecture": {**entry, "arch": "riscv64"},
+        "short digest": {**entry, "digest": "0" * 63},
+        "entry a list": sorted(entry),
+        "mounts a list": {**entry, "mounts": sorted(entry["mounts"])},
+        "mount path": {**entry, "mounts": {**entry["mounts"], "/home/someone": "bind"}},
+        "mount target": {**entry, "mounts": {**entry["mounts"], "/bin": "/srv/bin"}},
+        "mount number": {**entry, "mounts": {**entry["mounts"], "/bin": 1}},
+    }
+    if spoil in entries:
+        _table(directory, {head: entries[spoil]})
+    elif spoil == "not json":
         path.write_bytes(good[:-3])
     elif spoil == "repeated head":
         path.write_text(f'{{"format":"{bk.TUI_DIGESTS_FORMAT}","heads":'
-                        f'{{"{head}":{entry},"{head}":{entry}}}}}\n')
+                        f'{{"{head}":{text},"{head}":{text}}}}}\n')
     elif spoil == "extra field":
-        _table(directory, {head: digests}, note="x")
+        _table(directory, {head: entry}, note="x")
     elif spoil == "other format":
-        _table(directory, {head: digests}, format="claude-w0-tui-digests.v2")
+        _table(directory, {head: entry}, format="claude-w0-tui-digests.v2")
     elif spoil == "heads a list":
         _table(directory, [head])
     elif spoil == "short head":
-        _table(directory, {head: digests, head[:12]: digests})
-    elif spoil == "one architecture":
-        _table(directory, {head: {"x86_64": digests["x86_64"]}})
-    elif spoil == "extra architecture":
-        _table(directory, {head: {**digests, "riscv64": "0" * 64}})
-    elif spoil == "short digest":
-        _table(directory, {head: {**digests, "aarch64": "0" * 63}})
-    elif spoil == "entry a list":
-        _table(directory, {head: sorted(digests)})
+        _table(directory, {head: entry, head[:12]: entry})
     elif spoil == "not canonical":
         path.write_text(json.dumps(json.loads(good), indent=2) + "\n")
     elif spoil == "link":
@@ -655,35 +778,63 @@ def test_a_malformed_digest_table_fails_v7_and_vouches_for_nothing(repo, landed,
         path.unlink()
         path.mkdir()
     elif spoil == "too large":
-        _table(directory, {head: digests, **{f"{n:040x}": digests for n in range(400)}})
+        _table(directory, {head: entry, **{f"{n:040x}": entry for n in range(400)}})
         assert path.stat().st_size > bk._TUI_DIGESTS_CAP
     problems = bk.validate_directory(directory, repo=repo)
-    assert len(problems) == 2 and problems[1] == UNDERIVABLE
+    assert len(problems) == 2 and problems[1] == NO_ENTRY
     assert problems[0].startswith(f"{path.name}: ")
 
 
 def test_the_digest_table_command_prints_what_v7_accepts(repo, landed, capsys):
     directory, head, change_jail = landed
-    assert bk.main(["tui-digests", head, "--repo", str(repo)]) == 0
-    bk.tui_digests_path(directory).write_text(capsys.readouterr().out)
-    assert bk.load_tui_digests(directory) == ({head: _digests()}, [])
+    command = ["--repo", str(repo), "--directory", str(directory)]
+    assert bk.main(["tui-digests", head, *command]) == 0
+    printed = capsys.readouterr().out
+    bk.tui_digests_path(directory).write_text(printed)
+    assert bk.load_tui_digests(directory) == ({head: _entry()}, [])
     assert validate(directory, repo) == 0
     capsys.readouterr()
+    assert bk.main(["tui-digests", head, *command]) == 0
+    assert capsys.readouterr().out == printed
     for wrong in (head[:12], "b" * 40):
-        assert bk.main(["tui-digests", head, wrong, "--repo", str(repo)]) == 1
+        assert bk.main(["tui-digests", wrong, *command]) == 1
         assert capsys.readouterr().out == ""
     change_jail()
     assert validate(directory, repo) == 0
     capsys.readouterr()
+    assert bk.main(["tui-digests", head, *command]) == 1
+    assert capsys.readouterr().out == ""
+
+
+def test_the_digest_table_command_extends_the_table_it_finds(repo, landed, capsys):
+    """After a jail change the older entry can only be carried over, so the command does it."""
+    directory, head, _change = landed
+    default = repo / bk.EVIDENCE_DIR
+    default.parent.mkdir(parents=True)
+    older = _entry(digest="a" * 64)
+    _table(default, {"a" * 40: older})
+    assert bk.main(["tui-digests", head, "--repo", str(repo)]) == 0
+    assert json.loads(capsys.readouterr().out)["heads"] == {"a" * 40: older, head: _entry()}
+    _table(default, {head: older})
+    assert bk.main(["tui-digests", head, "--repo", str(repo)]) == 1
+    assert capsys.readouterr().out == ""
+    bk.tui_digests_path(default).write_text("")
     assert bk.main(["tui-digests", head, "--repo", str(repo)]) == 1
     assert capsys.readouterr().out == ""
 
 
-def test_the_digest_table_command_prints_nothing_without_a_digest(repo, landed, monkeypatch,
-                                                                  capsys):
-    _directory, head, _change = landed
-    monkeypatch.setattr(bk, "_own_tui_digests", lambda: {})
-    assert bk.main(["tui-digests", head, "--repo", str(repo)]) == 1
+@pytest.mark.parametrize("why", ["underivable", "not the jail's", "another link"])
+def test_the_digest_table_command_prints_nothing_without_a_true_digest(repo, landed, monkeypatch,
+                                                                       capsys, why):
+    directory, head, _change = landed
+    if why == "underivable":
+        monkeypatch.setattr(bk, "_tui_digest", lambda _arch, _mounts: None)
+    elif why == "not the jail's":
+        monkeypatch.setattr(bk, "_host_mounts", lambda: SPARSE)
+        assert bk._tui_digest("x86_64", SPARSE) != _digest()
+    else:
+        _on_host(monkeypatch, {**MERGED, "/bin": "/srv/bin"})
+    assert bk.main(["tui-digests", head, "--repo", str(repo), "--directory", str(directory)]) == 1
     assert capsys.readouterr().out == ""
 
 
@@ -703,7 +854,7 @@ def test_v7_pins_each_source_loaded_by_codex_registration(repo, tmp_path, name):
     _git(repo, "add", "-A")
     _git(repo, "-c", "commit.gpgsign=false", "commit", "-qm", "changed dependency")
     _publish(repo)
-    assert bk.tui_digests_at(repo, _head(repo)) == frozenset()
+    assert bk._jail_sources_at(repo, _head(repo)) == "changed"
     assert not marker.exists(), "derivation must never execute the recorded head"
 
 

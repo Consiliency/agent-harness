@@ -8,10 +8,9 @@ request captures stay in the operator's private storage, and a record carries th
 digests. `python -m phase_loop_runtime.claude_bakeoff validate` is the shape check (V7);
 `python -m phase_loop_runtime.claude_bakeoff digest --through-session N` is the evidence
 digest an OD-3b section naming sessions 1 to N cites (see "Sessions"). V7 never runs a W0 head's code: each record's head must be on `main`, and
-the TUI jail digest is computed by the validating runtime itself, for a head whose jail
-source is byte-identical to its own. For a head whose jail source has changed since, V7 reads
-the digest from `claude-w0-tui-digests.json` beside this directory (see "Digest table"). For
-any other head, validate from a checkout at that head or pass `--tui-digest`. Native observations travel only over the launching parent's
+each native record must carry the TUI jail digest that `claude-w0-tui-digests.json` beside this
+directory holds for its head (see "Digest table"). `--tui-digest` replaces the table for one
+check. Native observations travel only over the launching parent's
 inherited descriptor, and capture-twin descendants are gone before a native run begins. That
 boundary is against the jailed seat: a process of the owner's own uid stays outside it, so an
 observation is sound only if no such process misbehaved in the window, and a record names its
@@ -20,21 +19,33 @@ No record is here until W0 runs.
 
 ## Digest table
 
-A later jail change must not turn landed records into failures. Each records PR therefore adds
-its W0 head to `plans/evidence/seat-qualification/claude-w0-tui-digests.json`. From a checkout
-at that head, this prints the table for every head named:
+The TUI jail digest covers the jail's source and the system paths the W0 host has (`/lib32`,
+`/etc/alternatives` and so on). So V7 never takes the digest from the host it runs on, and a
+later jail change must not turn landed records into failures. **Every records PR adds its W0
+head to `plans/evidence/seat-qualification/claude-w0-tui-digests.json`.** Without that entry the
+records fail on every host. On the W0 host, from a checkout at the W0 head:
 
 ```
-python -m phase_loop_runtime.claude_bakeoff tui-digests HEAD [HEAD ...]
+python -m phase_loop_runtime.claude_bakeoff tui-digests HEAD --directory RECORDS > new-table.json
 ```
 
-- It holds one TUI digest per architecture for each head. The schema is closed, the JSON is
-  canonical, and a head that no native record names is refused.
-- While V7 can derive a head's digest itself, the entry must equal it. So the PR that adds an
-  entry is checked by V7 if it lands before the next jail change. If a jail change lands first,
-  V7 cannot check the new entry: reproduce it from a checkout at the head during review.
-- V7 uses an entry only when the head's jail source is readable, plain and different from its
-  own. A record that does not match its head's entry fails, and so does a head with no entry.
+`RECORDS` is this directory in the records PR's checkout. The command prints the table found
+there with the new entry added, so older entries need no merge by hand. Write to another file
+first and then move it: redirecting onto the table empties it before it is read. If two records
+PRs are open, the second one runs the command again after the first has landed.
+
+- An entry holds the W0 host's architecture, its digest and its system paths, each bound or
+  with its link target. The schema is closed, the JSON is canonical, and a head that no native
+  record names is refused.
+- While V7 has the head's own jail source, it derives the digest from the entry's architecture
+  and paths, on any host, and the entry must equal it. The paths must come from the jail's own
+  lists. So a passing entry is always the digest of that head's real jail on a possible host. V7
+  cannot see whether the W0 host really had those paths.
+- Once the jail source has changed, V7 uses the entry as it stands. The PR that adds an entry is
+  therefore proved by V7 only if it lands before the next jail change. If it lands later, or
+  changes the jail itself, the reviewer runs `claude_bakeoff validate` on the new files from a
+  checkout at the W0 head. Any host will do.
+- A head whose jail source V7 cannot read, or that has none, fails even with an entry.
 
 ## Sessions
 

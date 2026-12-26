@@ -13,8 +13,8 @@ set. :func:`evidence_digest` is what an OD-3b section cites.
 
 * ``validate DIR`` -- V7, the shape check of every record in ``DIR`` and across them;
 * ``digest DIR`` -- the order-independent evidence digest;
-* ``tui-digests HEAD...`` -- the TUI digest table V7 reads for a W0 head whose jail sources
-  this runtime no longer has;
+* ``tui-digests HEAD`` -- the TUI digest table V7 reads, with ``HEAD``'s entry added on its
+  W0 host;
 * ``run --plan PLAN --session 1|2`` -- the W0 kit (an owner action, LA-3), one of the two
   sessions OQ-4 fixes: session 1 is blocks 1-2 (print, control), session 2 blocks 3-6 and only
   once ``sdk`` is admitted and session 1's records are present. It refuses a run plan that
@@ -48,6 +48,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Iterable, Iterator, Mapping, Sequence
@@ -426,7 +427,7 @@ _OD3B_SESSIONS = re.compile(r"^\*\*W0 sessions:\*\* (?P<sessions>1|1 and 2)[ \t]
 _OD3B_HEADING = re.compile(r"## 4[c-z]\. .*\bOD-3b\b")
 
 
-#: The architectures a W0 host may run; a W0 head's TUI digest is one per architecture.
+#: The architectures a W0 host may run.
 ARCHES = ("x86_64", "aarch64")
 
 
@@ -453,14 +454,15 @@ _RUNTIME_DIR = "phase-loop-runtime/src/phase_loop_runtime"
 def _jail_sources_at(repo: Path, head: str) -> str:
     """How ``head``'s copies of :data:`JAIL_PROFILE_SOURCES` compare with this runtime's:
     ``same`` (byte-identical), ``changed`` (at least one differs or is absent), or
-    ``unusable`` when they cannot be read or a source has any form but one regular file (a
-    package, a link or a compiled file could shadow it). No code of ``head`` runs."""
+    ``unusable`` when they cannot be read, when there is none at all, or when a source has any
+    form but one regular file (a package, a link or a compiled file could shadow it). No code
+    of ``head`` runs."""
     own = Path(__file__).resolve().parent
     try:
         entries = _transport._tree_entries(repo, head, f"{_RUNTIME_DIR}/", recursive=False)
     except _transport.AuditError:
         return "unusable"
-    state = "same"
+    state, found = "same", False
     for name in JAIL_PROFILE_SOURCES:
         stem = name[:-3]
         forms = [(mode, path.rsplit("/", 1)[-1]) for mode, _obj, path in entries
@@ -469,7 +471,7 @@ def _jail_sources_at(repo: Path, head: str) -> str:
         if not forms:
             state = "changed"
             continue
-        if forms != [("100644", name)]:
+        if forms not in ([("100644", name)], [("100755", name)]):
             return "unusable"
         theirs = _git_show(repo, head, f"{_RUNTIME_DIR}/{name}")
         try:
@@ -480,39 +482,82 @@ def _jail_sources_at(repo: Path, head: str) -> str:
             return "unusable"
         if theirs != mine:
             state = "changed"
-    return state
+        found = True
+    return state if found else "unusable"
 
 
-def _own_tui_digests() -> dict[str, str]:
-    """This runtime's TUI jail profile digest per architecture; empty when one cannot be
-    computed (an underivable digest fails V7, never passes it)."""
+_BOUND = "bind"
+
+
+def _host_mounts() -> dict[str, str]:
+    """The system paths the jail takes from this host (``seat_jail._system_mounts``): each
+    path's link target, or :data:`_BOUND`."""
+    from . import seat_jail
+
+    mounts = {path: os.readlink(path) if os.path.islink(path) else _BOUND
+              for path in seat_jail.SYSTEM_READONLY_PATHS
+              if os.path.islink(path) or os.path.isdir(path)}
+    return mounts | {f"/etc/{name}": _BOUND for name in seat_jail.ETC_READONLY_SUBSET
+                     if os.path.lexists(f"/etc/{name}")}
+
+
+def _mount_args(mounts: Mapping[str, str]) -> list[str] | None:
+    """``mounts`` as the argv ``seat_jail._system_mounts`` builds on a host that has them;
+    None for anything outside the jail's own closed lists: another path, a link out of
+    ``/usr``, or no ``/usr`` directory."""
+    from . import seat_jail
+
+    left = dict(mounts)
+    targets = {f"usr{path}" for path in seat_jail.SYSTEM_READONLY_PATHS if path != "/usr"}
+    if left.get("/usr") != _BOUND:
+        return None
+    args: list[str] = []
+    for path in seat_jail.SYSTEM_READONLY_PATHS:
+        how = left.pop(path, None)
+        if how == _BOUND:
+            args += ["--ro-bind", path, path]
+        elif how in targets:
+            args += ["--symlink", how, path]
+        elif how is not None:
+            return None
+    args += ["--perms", "0755", "--dir", "/etc"]
+    for name in seat_jail.ETC_READONLY_SUBSET:
+        how = left.pop(f"/etc/{name}", None)
+        if how == _BOUND:
+            args += ["--ro-bind", f"/etc/{name}", f"/etc/{name}"]
+        elif how is not None:
+            return None
+    return None if left else args
+
+
+def _tui_digest(arch: str, mounts: Mapping[str, str]) -> str | None:
+    """This runtime's TUI jail profile digest on a host of ``arch`` with ``mounts``; None when
+    it cannot be computed. The jail's own two functions run with that mount list in place of
+    this host's, so nothing of the validating host enters the digest."""
     from . import seat_jail
 
     try:
-        digests = {arch: seat_jail.jail_profile_digest("claude", arch) for arch in ARCHES}
-    except Exception:
-        return {}
-    if not all(isinstance(d, str) and _HEX64.fullmatch(d) for d in digests.values()):
-        return {}
-    return digests
+        args = _mount_args(mounts)
+        if args is None:
+            return None
+        scope = {**vars(seat_jail), "_system_mounts": lambda: list(args)}
+        for name in ("_owner_argv", "jail_profile_digest"):
+            own = getattr(seat_jail, name)
+            scope[name] = types.FunctionType(own.__code__, scope, name, own.__defaults__)
+            scope[name].__kwdefaults__ = own.__kwdefaults__
+        digest = scope["jail_profile_digest"]("claude", arch)
+    except Exception:  # an underivable digest fails V7, never passes it
+        return None
+    return digest if isinstance(digest, str) and _HEX64.fullmatch(digest) else None
 
 
-def tui_digests_at(repo: Path, head: str) -> frozenset[str]:
-    """The TUI jail profile digests of ``head`` (one per architecture), with no code of
-    ``head`` executed: this runtime computes them with its own copy of
-    :data:`JAIL_PROFILE_SOURCES`, and only when ``head``'s copy of each is byte-identical to
-    this one's and has no other importable form. Empty when they cannot be derived that
-    way; V7 then needs ``head``'s entry in the digest table (:func:`load_tui_digests`), a
-    checkout at ``head`` or ``--tui-digest``."""
-    if _jail_sources_at(repo, head) != "same":
-        return frozenset()
-    return frozenset(_own_tui_digests().values())
-
-
-#: The reviewed TUI digests of the W0 heads, one file beside the records directory. V7 needs
-#: a head's entry once this runtime's jail sources differ from that head's.
+#: The reviewed TUI digests of the W0 heads, one file beside the records directory:
+#: ``{W0 head: {arch, digest, mounts}}`` of the host that ran it. The digest covers which
+#: system paths that host has, so V7 never takes them from the validating host.
 TUI_DIGESTS_FORMAT = "claude-w0-tui-digests.v1"
 _TUI_DIGESTS_CAP = 1 << 16
+_MOUNT_PATH = re.compile(r"/(?:etc/)?[A-Za-z0-9_.-]{1,40}")
+_MOUNT_HOW = re.compile(r"bind|usr/[A-Za-z0-9_]{1,40}")
 
 
 def tui_digests_path(directory: Path) -> Path:
@@ -520,9 +565,21 @@ def tui_digests_path(directory: Path) -> Path:
     return absolute.parent / f"{absolute.name}-tui-digests.json"
 
 
-def load_tui_digests(directory: Path) -> tuple[dict[str, dict[str, str]], list[str]]:
-    """The table beside ``directory`` as ``{W0 head: {architecture: digest}}``, and its
-    problems. An absent table is empty. A table with any problem vouches for no head."""
+def _tui_entry_shaped(entry: object) -> bool:
+    """The entry's form only. Whether its paths are the jail's is :func:`_mount_args`' check,
+    made where the digest is derived: a later jail may list other paths than this head's."""
+    if not isinstance(entry, dict) or set(entry) != {"arch", "digest", "mounts"}:
+        return False
+    digest, mounts = entry["digest"], entry["mounts"]
+    return (entry["arch"] in ARCHES and isinstance(digest, str)
+            and _HEX64.fullmatch(digest) is not None and isinstance(mounts, dict)
+            and all(isinstance(how, str) and _MOUNT_PATH.fullmatch(path)
+                    and _MOUNT_HOW.fullmatch(how) for path, how in mounts.items()))
+
+
+def load_tui_digests(directory: Path) -> tuple[dict[str, dict], list[str]]:
+    """The table beside ``directory`` as ``{W0 head: entry}``, and its problems. An absent
+    table is empty. A table with any problem vouches for no head."""
     path = tui_digests_path(directory)
     try:
         info = os.lstat(path)
@@ -539,11 +596,9 @@ def load_tui_digests(directory: Path) -> tuple[dict[str, dict[str, str]], list[s
             or table["format"] != TUI_DIGESTS_FORMAT or not isinstance(table["heads"], dict)):
         return {}, [f"{path.name}: not a {TUI_DIGESTS_FORMAT} table"]
     for head, entry in table["heads"].items():
-        if (not _HEX40.fullmatch(head) or not isinstance(entry, dict)
-                or set(entry) != set(ARCHES)
-                or not all(isinstance(d, str) and _HEX64.fullmatch(d) for d in entry.values())):
-            return {}, [f"{path.name}: an entry is not a 40-hex head with one sha256 per "
-                        "architecture"]
+        if not _HEX40.fullmatch(head) or not _tui_entry_shaped(entry):
+            return {}, [f"{path.name}: an entry is not a 40-hex head with an architecture, a "
+                        "sha256 and the host's system mounts"]
     if raw != canonical_bytes(table):
         return {}, [f"{path.name}: not canonical JSON"]
     return table["heads"], []
@@ -574,17 +629,16 @@ def heads_on(records: Sequence[Mapping[str, object]]) -> list[str]:
 
 def validate_directory(directory: Path | str, *, repo: Path | str = ".",
                        record_text: bytes | None = None,
-                       tui_digest: str | None = None,
-                       tui_digests: Callable[[Path, str], frozenset[str]] | None = None
+                       tui_digest: str | None = None
                        ) -> list[str]:
     """V7: every record's shape, then the rules across records. ``record_text`` is the
     decision record as of now (default: the working tree's) for the OD-3b citation rule.
     Every record's W0 head must be on ``main`` (an ancestor of ``origin/main`` in ``repo``).
     Every native record must carry its W0 head's TUI jail profile digest: ``tui_digest``
-    when given, else the digests :func:`tui_digests_at` derives without running that head's
-    code, else, only for a head whose jail sources differ from this runtime's, its entry in
-    the reviewed table (:func:`load_tui_digests`). A head with none of them fails, and so
-    does an entry that differs from a digest this runtime can derive."""
+    when given, else that head's entry in the reviewed table (:func:`load_tui_digests`). While
+    this runtime's jail sources are the head's, V7 derives the digest itself, from the entry's
+    architecture and mounts and with no code of the head executed, and the entry must equal
+    it. A head with neither fails, on every host alike."""
     directory, repo = Path(directory), Path(repo)
     records, problems = load_records(directory)
     gaps = coverage_gaps(records)
@@ -619,20 +673,24 @@ def validate_directory(directory: Path | str, *, repo: Path | str = ".",
     problems += table_problems
     if set(table) - set(native):
         problems.append("the TUI digest table names a head no native record names")
-    derive = tui_digests or tui_digests_at
     for head, digests in sorted(native.items()):
         if head in off_main:
             continue
-        entry = table.get(head)
-        sources = _jail_sources_at(repo, head) if entry is not None else None
-        if sources == "same" and entry != _own_tui_digests():
-            problems.append("the TUI digest table is not what this runtime derives for a W0 head")
-        expected = frozenset({tui_digest}) if tui_digest is not None else derive(repo, head)
-        if not expected and sources == "changed":
-            expected = frozenset(entry.values())
-        if not expected:
-            problems.append("the TUI jail profile digest at a W0 head cannot be derived")
-        elif len(digests) > 1 or not digests <= expected:
+        entry, sources = table.get(head), _jail_sources_at(repo, head)
+        expected = tui_digest
+        if entry is not None:
+            if sources == "same" and entry["digest"] != _tui_digest(entry["arch"],
+                                                                    entry["mounts"]):
+                problems.append("the TUI digest table is not what this runtime derives for a "
+                                "W0 head")
+            if tui_digest not in (None, entry["digest"]):
+                problems.append("--tui-digest contradicts the TUI digest table")
+            if expected is None and sources != "unusable":
+                expected = entry["digest"]
+        if expected is None:
+            problems.append("the TUI digest table has no entry for a W0 head" if entry is None
+                            else "the jail source at a W0 head cannot be judged")
+        elif digests != {expected}:
             problems.append("a native record's jail_profile_digest is not the TUI's at its W0 head")
     for obj in records:
         if obj["arm"] not in NATIVE_ARMS or obj["w0_head"] in off_main:
@@ -2435,17 +2493,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     validate.add_argument("directory", nargs="?", default=EVIDENCE_DIR)
     validate.add_argument("--repo", default=".")
     validate.add_argument("--tui-digest", default=None,
-                          help="the TUI digest to require (default: derived per W0 head "
-                               "without running its code)")
+                          help="the TUI digest to require (default: each W0 head's entry in "
+                               "the TUI digest table)")
     digest = sub.add_parser("digest", help="the W0 evidence digest an OD-3b section cites")
     digest.add_argument("directory", nargs="?", default=EVIDENCE_DIR)
     digest.add_argument("--through-session", type=int, choices=SESSIONS, default=None,
                         help="digest only the records of sessions 1 to N (what an OD-3b "
                              "section naming those sessions cites)")
-    table = sub.add_parser("tui-digests", help="print the TUI digest table for W0 heads, from "
-                                               "a checkout whose jail sources are theirs")
-    table.add_argument("heads", nargs="+", metavar="HEAD", help="a full W0 commit id")
+    table = sub.add_parser("tui-digests", help="on the W0 host, from a checkout at HEAD: print "
+                                               "the TUI digest table with HEAD's entry added")
+    table.add_argument("head", metavar="HEAD", help="the full W0 commit id")
     table.add_argument("--repo", default=".")
+    table.add_argument("--directory", default=None,
+                       help=f"the records directory whose table to extend (default: the "
+                            f"repository's {EVIDENCE_DIR})")
     run = sub.add_parser("run", help="run W0 (an owner action)")
     run.add_argument("--plan", required=True)
     run.add_argument("--repo", default=".")
@@ -2475,16 +2536,26 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"claude-bakeoff digest: note: {note.removeprefix('; ')}", file=sys.stderr)
         return 0
     if args.command == "tui-digests":
-        digests = _own_tui_digests()
-        for head in args.heads:
-            if not _HEX40.fullmatch(head) or not digests or (
-                    _jail_sources_at(Path(args.repo), head) != "same"):
-                print("claude-bakeoff tui-digests: FAIL: a head is not a full commit id whose "
-                      "jail sources are this runtime's; use a checkout at that head",
-                      file=sys.stderr)
-                return 1
-        sys.stdout.write(canonical_bytes({"format": TUI_DIGESTS_FORMAT, "heads": {
-            head: digests for head in args.heads}}).decode())
+        from . import seat_jail
+
+        mounts, arch = _host_mounts(), seat_jail.host_arch()
+        digest = _tui_digest(arch, mounts)
+        heads, problems = load_tui_digests(Path(args.directory or Path(args.repo) / EVIDENCE_DIR))
+        entry = {"arch": arch, "digest": digest, "mounts": mounts}
+        if not _HEX40.fullmatch(args.head) or _jail_sources_at(
+                Path(args.repo), args.head) != "same":
+            problems.append("HEAD is not a full commit id whose jail sources are this runtime's; "
+                            "use a checkout at that head")
+        if digest is None or digest != seat_jail.jail_profile_digest("claude"):
+            problems.append("this host's system paths are not a layout the table can hold")
+        if heads.get(args.head, entry) != entry:
+            problems.append("the table already holds another entry for HEAD")
+        for problem in problems:
+            print(f"claude-bakeoff tui-digests: FAIL: {problem}", file=sys.stderr)
+        if problems:
+            return 1
+        sys.stdout.write(canonical_bytes({"format": TUI_DIGESTS_FORMAT,
+                                          "heads": {**heads, args.head: entry}}).decode())
         return 0
     plan = _loads_strict_json(Path(args.plan).read_text(encoding="utf-8"))
     if not isinstance(plan, dict):
