@@ -138,6 +138,14 @@ from .capability_registry import (
     resolve_dispatch_decision,
 )
 from .default_executor_resolver import DefaultResolutionContext, resolve_default_executor
+from .executor_commits import (
+    MARKER as EXECUTOR_COMMITS_MARKER,
+    close_launches,
+    executor_commit_hold,
+    left_open,
+    open_launch,
+    standing_executor_commit_hold,
+)
 from .closeout_evidence_audit import audit_closeout_evidence
 from .closeout import build_phase_loop_closeout, phase_loop_closeout_diagnostic
 from .closeout_validators import resolve_review_mode
@@ -2064,6 +2072,14 @@ def run_loop(
                     blocker=recovery, metadata={"lane_scheduler": {"reason": "lane_recovery_required", **recovery_details}},
                     **event_provenance(roadmap, alias),
                 ))
+                return (_DispatchOutcome("break", None), None)
+            if run_mode == "governed" and not dry_run and (standing := standing_executor_commit_hold(
+                repo, roadmap, alias, read_events(repo),
+            )) is not None:
+                # An earlier launch committed its own work and nothing has reviewed it since.
+                classifications[alias] = "blocked"
+                append_event(repo, _executor_commit_event(repo, roadmap, alias, selection, action, standing))
+                close_launches(left_open(repo, roadmap, alias))
                 return (_DispatchOutcome("break", None), None)
             # #145: the fresh, injected operator-approval metadata for a release-dispatch
             # launch (None for non-release or when the gate fail-closed above).
@@ -4317,6 +4333,7 @@ def run_loop(
                         next_action=str(reduction_blocker["blocker_summary"]),
                         artifact_paths={key: str(value) for key, value in artifacts.items()} if artifacts else {},
                         run_tmp_cleanup=reduction_cleanup,
+                        **_left_uncommitted(repo, roadmap, alias, reduction_blocker),
                     ),
                 )
                 append_event(
@@ -4988,7 +5005,9 @@ def run_loop(
                                     delegated_child_blocker_kept = True
                                 if delegated_outcome is not None:
                                     child_automation["delegated_child"] = delegated_outcome
-                                    if delegated_outcome.get("governed_planning"):
+                                    if delegated_outcome.get("governed_planning") or delegated_outcome.get(
+                                        EXECUTOR_COMMITS_MARKER
+                                    ):
                                         delegated_child_blocker_kept = True
                                     closeout = (
                                         delegated_outcome.get("launch_metadata", {})
@@ -6321,6 +6340,9 @@ def run_loop(
                     launch_callable = launch_with_spec if pi_plan is None else functools.partial(
                         pi_plan.launch, artifacts=prep.artifacts,
                     )
+                    governed_launch = _open_governed_launch(
+                        repo, roadmap, alias, run_mode, dry_run, prep.launch_action,
+                    )
                     result = launch_jevdrill(
                         jevdrill_adapter, launch_callable, prep.spec,
                         run_mode=run_mode,
@@ -6343,7 +6365,9 @@ def run_loop(
                     try:
                         final_outcome = _finalize_phase_launch(
                             prep, result, validated_plan_closeout=validated_plan_closeout,
+                            reduction_blocker=_launch_commit_hold(repo, alias, governed_launch),
                         )
+                        close_launches([governed_launch])
                     except BaseException as failure:
                         if pi_plan is not None and not pi_plan.committed:
                             _recover_pi_plan_acceptance(prep.artifacts, pi_plan, failure)
@@ -7209,6 +7233,9 @@ def launch_delegated_child(
             if delegation_scratch is not None
             else contextlib.nullcontext()
         ):
+            governed_launch = _open_governed_launch(
+                repo, roadmap, parent_phase, active_run_mode(), dry_run, request.product_action,
+            )
             result = launch_jevdrill(
                 jevdrill_adapter, launch_with_spec, spec,
                 dry_run=dry_run,
@@ -7221,6 +7248,15 @@ def launch_delegated_child(
             )
         child_automation = _parsed_child_automation(result, spec)
         terminal_status = "planned" if dry_run else ("unknown" if result.failed else "executed")
+        commit_hold = _launch_commit_hold(repo, parent_phase.upper(), governed_launch)
+        if commit_hold is not None:
+            # The child's own closeout cannot complete work that nothing has reviewed.
+            child_automation, terminal_status = {}, "blocked"
+            append_event(repo, _executor_commit_event(
+                repo, roadmap, parent_phase.upper(), selection, request.product_action, commit_hold,
+                executor=spec.executor,
+            ))
+            close_launches([governed_launch])
         preliminary_summary = {
             "terminal_status": terminal_status,
             "verification_status": "failed" if result.failed else ("not_run" if not dry_run else "passed"),
@@ -7249,7 +7285,7 @@ def launch_delegated_child(
             artifacts,
             build_terminal_summary(
                 terminal_status=terminal_status,
-                terminal_blocker=None if not result.failed else {"human_required": False, "blocker_summary": "Delegated child launch failed."},
+                terminal_blocker=commit_hold or (None if not result.failed else {"human_required": False, "blocker_summary": "Delegated child launch failed."}),
                 verification_status="failed" if result.failed else ("not_run" if not dry_run else "passed"),
                 next_action=(
                     "Inspect the delegated child log and lineage metadata before retrying."
@@ -7303,6 +7339,7 @@ def launch_delegated_child(
             "artifacts": {key: str(value) for key, value in artifacts.items()},
             "launch_metadata": launch_metadata,
             "terminal_summary": terminal_summary,
+            **({EXECUTOR_COMMITS_MARKER: commit_hold[EXECUTOR_COMMITS_MARKER]} if commit_hold else {}),
         }
     finally:
         if delegation_scratch is not None and not delegation_scratch_finalized:
@@ -8654,6 +8691,10 @@ def launch_harness_lane_work_unit(
             if work_unit_scratch is not None
             else contextlib.nullcontext()
         ):
+            governed_launch = _open_governed_launch(
+                repo, roadmap, assignment.phase, effective_run_mode, dry_run, action,
+                unit_kind=assignment.work_unit_kind,
+            )
             result = launch_jevdrill(jevdrill_adapter, launch_with_spec, spec, run_mode=effective_run_mode,
                                     dry_run=dry_run, log_path=artifacts.get("log"))
         wu_automation = _parsed_child_automation(result, spec)
@@ -8665,15 +8706,24 @@ def launch_harness_lane_work_unit(
             and wu_status not in {"blocked", "unknown"}
             and wu_verif not in {"failed", "blocked", "error"}
         )
+        commit_hold = _launch_commit_hold(repo, assignment.phase, governed_launch)
+        if commit_hold is not None:
+            wu_succeeded = False
+            append_event(repo, _executor_commit_event(
+                repo, roadmap, assignment.phase, selection, action, commit_hold, executor=spec.executor,
+            ))
+            close_launches([governed_launch])
         wu_cleanup = cleanup_run_tmp(
             work_unit_scratch, succeeded=wu_succeeded, keep_run_tmp=work_unit_keep_tmp
         )
         work_unit_scratch_finalized = True
         terminal_summary = build_terminal_summary(
-            terminal_status="complete" if dry_run else "executing",
-            terminal_blocker=None,
+            terminal_status="complete" if dry_run else ("blocked" if commit_hold else "executing"),
+            terminal_blocker=commit_hold,
             verification_status="passed" if dry_run else "not_run",
-            next_action="Dry-run fake harness lane launch recorded." if dry_run else "Await harness lane closeout.",
+            next_action="Dry-run fake harness lane launch recorded." if dry_run else (
+                str(commit_hold["blocker_summary"]) if commit_hold else "Await harness lane closeout."
+            ),
             artifact_paths=artifacts_str,
             work_unit=state.to_json(),
             run_tmp_cleanup=wu_cleanup,
@@ -15975,6 +16025,51 @@ def _governed_plan_changed(repo, roadmap, alias, plan, selection, action, expect
         "governed_plan_changed",
         "the plan the executor would read is not the exact plan that was approved",
     ))
+
+
+def _open_governed_launch(repo, roadmap, phase, run_mode, dry_run, action, *, unit_kind=None):
+    """Save where a governed execution launch begins. ``None`` for a launch that is not checked."""
+    if run_mode != "governed" or dry_run or not (
+        action in _DISPATCH_ACTIONS or unit_kind in _PLAN_EXECUTING_UNITS
+    ):
+        return None
+    return open_launch(repo, roadmap, phase, _current_head(repo) or "", _dirty_paths(repo))
+
+
+def _launch_commit_hold(repo, phase, launch) -> dict[str, object] | None:
+    """The hold for a launch that just ended. The caller closes the launch once it is recorded.
+    With nothing to hold it closes here, before the runner makes its own closeout commit."""
+    hold = None if launch is None else executor_commit_hold(repo, phase, launch, read_events(repo))
+    if hold is None:
+        close_launches([launch])
+    return hold
+
+
+def _left_uncommitted(repo, roadmap, phase, blocker) -> dict[str, list[str]]:
+    """The phase's own files that a held launch left uncommitted. Recording them lets the run
+    after a reopen take them into its closeout, instead of refusing them as someone else's."""
+    before = (blocker.get(EXECUTOR_COMMITS_MARKER) or {}).get("dirty")
+    if before is None:
+        return {}
+    dirty = _dirty_paths(repo)
+    owns = parse_plan_ownership(repo, roadmap, find_plan_artifact(repo, phase, roadmap=roadmap)).matches_dirty_output
+    return {"dirty_paths": dirty, "phase_owned_dirty_paths": [p for p in dirty if p not in before and owns(p)]}
+
+
+def _executor_commit_event(repo, roadmap, phase, selection, action, blocker, *, executor=None) -> LoopEvent:
+    """``executor`` names the author when the event records a launch."""
+    return LoopEvent(
+        timestamp=utc_now(), repo=str(repo), roadmap=str(roadmap), phase=phase, action=action,
+        status="blocked", model=selection.model, reasoning_effort=selection.effort,
+        source=selection.source, override_reason=selection.override_reason, blocker=blocker,
+        metadata={"terminal_summary": build_terminal_summary(
+            terminal_status="blocked", terminal_blocker=blocker, verification_status="blocked",
+            next_action=str(blocker["blocker_summary"]),
+            **_left_uncommitted(repo, roadmap, phase, blocker),
+        )},
+        selected_executor=executor,
+        **event_provenance(roadmap, phase),
+    )
 
 
 def _planning_hold_blocker(alias, result) -> dict[str, object]:

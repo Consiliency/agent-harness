@@ -37,6 +37,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 - Each of those reviews is bound to one exact base and candidate. A governed
   closeout now holds on a binary change, an unrelated dirty or untracked file, or
   a missing plan, and a plan edited after its approval is not executed.
+- In governed mode, a phase whose executor makes its own commits now holds with
+  `governed_executor_committed` until those commits are reviewed or an operator accepts them.
+  The hold gives a `git reset --soft` command that sends the work to the closeout review when
+  one reset undoes exactly those commits, and otherwise says why there is none. It also names
+  the `phase-loop reopen` command that accepts them without a review. A launch whose runner
+  stopped is checked by the next run. Commits that a fetch recorded and a fast-forward pull
+  brought in do not hold, nor do the runner's own commits. Autonomous runs are unchanged.
 - In governed mode, direct lanes, delegated children and resumed work units launch only
   a plan with a recorded approval. An approved plan is not reviewed again when a run
   stops before launch.

@@ -2484,6 +2484,39 @@ approval and hold without starting a review if it is absent. Host preparation mu
 the selected action, execution repository and plan path for execution and repair. The runner checks the digest on the requested plan before dispatch
 and again during lane wave preparation. A missing, empty or unreadable plan holds.
 
+**Commits the executor makes.** The closeout review covers the change the runner is about to
+commit. A governed execute or repair launch that adds commits to `HEAD` therefore holds the
+phase with `governed_executor_committed` (`executor_commits.py`). This covers the run loop's
+own launch, delegated children and direct lanes. Work from concurrent lanes and phases reaches
+the closeout as uncommitted changes, whether or not a child committed it. This check covers
+ordinary executor behaviour.
+
+- *What counts.* A commit after the launch's starting commit counts unless the runner recorded
+  it as its own closeout commit, or the reflog of a remote-tracking branch shows that a fetch or
+  pull brought it in. A clone records only the remote's default branch, so a fast-forward to a
+  commit known only from the clone holds on any other branch. A commit that this
+  worktree's `HEAD` reflog shows was made here since the launch counts even when a later fetch
+  contains it.
+  A pull that creates a merge commit adds a commit, so it holds. If the `HEAD` reflog is
+  unavailable, commits on a remote-tracking branch are treated as pulled.
+- *A runner that stops.* The start of each launch is saved under `.phase-loop/governed-launches`
+  until its outcome is recorded. The next governed run of the phase checks a launch that never
+  reported, then holds or clears it.
+- *Later runs* hold before launching while a commit still counts, even after a rebase.
+- *Two ways forward.* The hold gives a `git reset --soft` command only when `HEAD` is on the
+  branch the launch began on, the starting commit is in its history, and the commits it undoes
+  are exactly those the phase's launches are shown to have made. The command does nothing once
+  `HEAD` has moved. In every other case the hold gives no command and says why. The work then
+  goes through the closeout review. `phase-loop reopen` instead accepts the commits without a
+  review and records a reason. That is the operator's decision, not the agent's. The runner never
+  changes the commits.
+- *Outside this check.* A commit that the remote squashes or rebases on merge comes back as a
+  different commit, and a pull that brings it in does not hold. A commit left on another branch does not
+  hold either: the phase then completes without that work on its branch. Nor does a commit made in
+  another worktree once a fetch brings it back, or the removal of a reviewed commit. Autonomous and
+  dry runs are not checked. Neither are planning launches, or work units that something outside the
+  runner executes.
+
 **Tier.** `derive_review_landing_tier` maps raw diff entries to `docs_only`, `tests_only` or
 `production_code`. Unproven changes and protected documents such as `docs/research/spec.md`
 receive `production_code`. A planning review always uses `plan`. Where the repository has
@@ -2533,6 +2566,7 @@ checked the findings may delete the record.
 **Holds.** `GOVERNED_REVIEW_HOLD_REASONS` lists the reasons added for these routes. Author,
 seat-floor and falsifier holds keep their existing reasons. All are non-human
 `review_gate_block` holds; the pre-merge loop and the train report the listed reasons verbatim.
+The runner itself raises `governed_executor_committed`, also as a `review_gate_block`.
 
 # FIRSTSEAT contracts
 
