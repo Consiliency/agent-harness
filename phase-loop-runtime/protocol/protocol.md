@@ -1289,9 +1289,9 @@ execution defaults to `executor=pi`; Claude or Anthropic model lanes default to
 Claude Code CLI unless a policy explicitly selects a Pi-wrapped Claude route
 and records the override reason. The runtime does not enforce the reason: a
 policy that sets only `executor=pi` also keeps the lane on Pi, while a bare
-`--executor pi` does not. Codex and Gemini fallback routes are CLI-based,
-reason-coded, and must not silently switch to API-key command adapters. The Pi
-lane default applies to the record-only `serialized` scheduler and to direct lane
+`--executor pi` does not. Codex and Gemini fallback routes are
+CLI-based, reason-coded, and must not silently switch to API-key command
+adapters. The Pi lane default applies to the record-only `serialized` scheduler and to direct lane
 launches with lane placement enabled; concurrent lanes in `phase-loop run` use
 the executor resolved for the phase.
 
