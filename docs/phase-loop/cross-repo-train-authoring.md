@@ -337,6 +337,213 @@ phase-loop run-train --train train.md \
 The coordinator is crash-resumable: nodes already merged are skipped; blocked
 nodes are retried. Use the same `--train` file on every run.
 
+## Read-only status export
+
+```sh
+phase-loop train-status --train ./add-feature-x.md --json
+phase-loop train-status --train ./add-feature-x.md --ledger-dir /srv/train-ledger --json
+```
+
+`train-status` reads the roadmap and the ledger at
+`<ledger-dir>/train-<train_id>.ledger.jsonl`. The default ledger directory is
+`.train-ledger/` beside the train file, the same one `run-train` uses. It writes
+nothing, opens no PR and contacts no remote. The human text is unchanged.
+
+The JSON output keeps `ledger_path` and `nodes` first, and each row keeps the six
+legacy keys `node_id`, `status`, `branch`, `pr_url`, `merge_order` and
+`merged_sha` with their old values and order. Rows use the roadmap's topo order,
+then any ledger entries the roadmap does not declare. The export appends these
+top-level fields.
+
+| Field | Meaning |
+|-------|---------|
+| `train_status_schema` | `"1"`. |
+| `train_id` | The train file stem, the same name `run-train` uses for the ledger. |
+| `roadmap_path` | The `--train` argument exactly as given, including any `./` prefix. |
+| `roadmap_status` | `"parsed"` when the roadmap parses and topo-sorts. Otherwise `"unparseable"`, rows use ledger order, and no roadmap metadata is exported. |
+| `review` | Historical train-level review evidence, or `null` when the ledger has no review record. |
+
+Each row then gains these fields.
+
+| Field | Meaning |
+|-------|---------|
+| `kind` | `"node"` for a declared node, `"train_review"` for the `_train_review_` ledger record, `"ledger_only"` for any other ledger entry. |
+| `repo`, `plan_path`, `mode` | The node's declared repo, plan path and mode. `null` on other rows. |
+| `depends_on` | Direct upstream node IDs in first-seen order without duplicates. `[]` for a root and `null` on other rows. |
+| `ledger_status` | Status of the latest ledger record. `null` when the node has no record and on the `train_review` row. |
+| `admitted_head_sha` | Latest nonblank admitted head on a `pr_open` or `merged` record. `null` otherwise. |
+| `pr_number` | Integer from a canonical `https://github.com/<owner>/<repo>/pull/<n>` URL. `null` for any other value. |
+
+A `null` value means the data is unavailable or does not apply. Consumers treat
+it as unknown. The legacy `status` still reports `pending` for a declared node
+with no record, and `ledger_status` stays `null` there. Node IDs are opaque.
+The export never splits them to derive metadata, and it omits the node
+workspace override. Check ledger and roadmap paths for private information
+before sharing any output.
+
+`admitted_head_sha` is historical ledger data. It reports the draft head at
+admission. Use separate evidence for the merge SHA or current PR head. A
+readmission appends a new `pr_open` record, so the latest admission wins. A
+later `blocked` record leaves the field `null`. `pr_url` stays untouched.
+
+The `review` object has `ledger_node_id` (`"_train_review_"`), `scope`
+(`"train"`), `recorded_status`, `evaluated_against_current_heads` (always
+`false`), `review_packet_sha256`, `usable_reviewers`, `review_policy_version` and
+`recorded_at`. A missing, blank or wrongly typed value is `null`. It records the
+last train-level review only. A readmission can leave that packet stale, and the
+export infers no approval, floor or quorum. Only the coordinator evaluates packet
+identity and reviewer evidence when resuming a governed train.
+
+This example uses the two-node train above with synthetic ledger values.
+It shows the consumer and the review row, omitting the upstream row.
+
+```json
+{
+  "ledger_path": ".train-ledger/train-add-feature-x.ledger.jsonl",
+  "nodes": [
+    {
+      "node_id": "app-service/specs/feature-x-consumer.md",
+      "status": "merged",
+      "branch": "phase-loop/feature-x-consumer",
+      "pr_url": "https://github.com/example-org/app-service/pull/12",
+      "merge_order": 1,
+      "merged_sha": "0263bbdf17cb68bc6ea3fc3ef4db2aa8a53300da",
+      "kind": "node",
+      "repo": "app-service",
+      "plan_path": "specs/feature-x-consumer.md",
+      "mode": "execute",
+      "depends_on": [
+        "platform-lib/specs/feature-x.md"
+      ],
+      "ledger_status": "merged",
+      "admitted_head_sha": "31f30569f91dc550c7f77338662bec91d5a1b1b6",
+      "pr_number": 12
+    },
+    {
+      "node_id": "_train_review_",
+      "status": "approved",
+      "branch": null,
+      "pr_url": null,
+      "merge_order": null,
+      "merged_sha": null,
+      "kind": "train_review",
+      "repo": null,
+      "plan_path": null,
+      "mode": null,
+      "depends_on": null,
+      "ledger_status": null,
+      "admitted_head_sha": null,
+      "pr_number": null
+    }
+  ],
+  "train_status_schema": "1",
+  "train_id": "add-feature-x",
+  "roadmap_path": "./add-feature-x.md",
+  "roadmap_status": "parsed",
+  "review": {
+    "ledger_node_id": "_train_review_",
+    "scope": "train",
+    "recorded_status": "approved",
+    "evaluated_against_current_heads": false,
+    "review_packet_sha256": "4133ae8a9179fc5c2b6630901a2ef12f316e84de519f3052675a6bb4f0f11bc9",
+    "usable_reviewers": 3,
+    "review_policy_version": "usable-reviewer-floor@1",
+    "recorded_at": "2026-12-18T07:40:12.512903+00:00"
+  }
+}
+```
+
+## Optional tracker mirroring
+
+These conventions are optional external documentation. The runtime has no
+tracker, T3, agent or database dependency, and `run-train` never reads tracker
+state. Broker admission, SHA-pinned review, coordinator checks and sequential
+merge with downstream re-verification stay authoritative under `run-train`. A
+tracker status or a grouped thread grants no approval or merge authority.
+
+### Identity
+
+A `train_id` is the unchanged file stem used by `run-train`. Node IDs come
+verbatim from the declared roadmap nodes. Neither proves global uniqueness or
+stable identity across renames. Before importing, require an independently
+maintained, stable one-to-one binding in the target identity scope. Verify the
+exact emitted `train_id` and `node_id` against that binding, including coordinator
+origin, resolved roadmap, ledger scope and declared repo and plan. Never infer an
+identity from a session, path, branch or slug alone.
+
+Watch for two collision cases. Trains with the same stem in a shared ledger
+directory write one ledger file and can mix records, even with distinct broker
+roots. A relative `roadmap_path` can match on unrelated coordinators. Skip a
+conflicting, renamed, ambiguous, unverified or incomplete mapping, including an ID
+component that contains `::`. Do not synthesize a new identity to repair it. A
+consumer that requires verified identifiers defers while the binding is absent.
+
+### Nodes and evidence
+
+Mirror only rows whose `kind` is `node`. Use system `phase-loop-train` and
+identifier `<train_id>::<node_id>`, for example
+`add-feature-x::app-service/specs/feature-x-consumer.md`. The separate
+`phase-loop` milestone convention identifies a whole train or plan. Preserve that
+identity alongside node records. Avoid turning internal steps into tasks.
+
+On `created=false`, read back and verify the existing target before any mutation.
+Reuse verified tasks. Do not overwrite or duplicate them.
+
+Evidence links sit beside node identity and never replace it.
+
+| Evidence | System | Identifier | Role |
+|----------|--------|------------|------|
+| Pull request | `github` | `owner/repository#12` | `pull_request` or `source` |
+| Merged commit | `git` | `owner/repository@<full sha>` | `merged_commit` |
+
+When available, keep `admitted_head_sha` as evidence in a task note only. Take
+the full merged commit SHA from `merged_sha` on a `merged` row, with a
+verified repository. Never use `admitted_head_sha` in its place. Keep the
+`review` object on the train-level record. Reconcile `ledger_only` rows
+separately, and never import the `train_review` row as a node.
+
+### Dependencies
+
+Map each direct `Depends on` edge using `depends_on`. The upstream node is the
+predecessor. This optional Consilience Tasks bridge limits cross-workstream
+dependencies to **normal** workstreams in one entity. A restricted predecessor
+stays in its own workstream. Across entities use authorized links only, never
+dependency edges. Skip any link that would disclose restricted work. Never
+auto-complete a task or remove a dependency from partial observations, such as
+an `unparseable` roadmap or `null` fields. The existing optional permissions
+and task ownership rules apply.
+
+### Optional T3 thread grouping
+
+Group top-level threads for multi-repo or prebuilt preparation only when
+`t3_thread_group` is already advertised and every involved item is **normal**.
+Exclude delegates and subagents. Run no probe calls. Choose one key.
+
+- `train_<slug>` where the slug is the unchanged `train_id` of 1 to 58
+  safe characters, for example `train_add-feature-x`.
+- `ws_<workstream_uuid>` for an explicitly bound **normal** workstream, for
+  example `ws_2c0b2517-86d9-5011-893b-c96c0b5228f4`.
+- `task_<root_task_uuid>` for an explicitly bound **normal** root task, for
+  example `task_4b581f21-a726-5149-a94a-0af52a0fdce8`.
+
+UUIDs are canonical lowercase. The whole key must match `^[A-Za-z0-9_-]{1,64}$`.
+Apply no hashing, truncation or character substitution. Skip grouping on
+ambiguity, an invalid key, sensitive work or an unavailable capability. A display
+key cannot establish tracker identity or authority. The runtime performs no live
+grouping.
+
+Group names can reach linked devices whose users have no Tasks grant. Show
+a normal workstream name only where everyone can see its entity. Keep
+restricted workstream names and task titles or text out of all outside labels.
+Never link to a restricted workstream or its tasks from tasks outside it.
+
+If a workstream becomes restricted, remove groups named after it or its
+tasks and groups carrying their display IDs. Renaming a group keeps its ID.
+Retitle threads that expose restricted names or task text and retire outside
+links that identify the workstream or its tasks. Change only your own
+authorized items. Report the rest privately only to someone with a grant on
+that workstream, never to a group owner without one. Earlier copies may persist.
+
 ## Topo order
 
 Dependencies are declared; order is computed. The coordinator calls

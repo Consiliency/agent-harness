@@ -142,6 +142,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   policies and explicit model selections remain supported
   (Consiliency/agent-harness#2723).
 
+- `phase-loop train-status --train FILE --json` now exports the train identity,
+  roadmap, node dependencies and modes, PR numbers, admitted heads and historical
+  train review evidence. Existing fields, text output and `--event-log` stay
+  unchanged. The run-train skills and authoring guide describe optional tracker
+  links and T3 thread groups. Neither integration is required to run a train.
 - While offline Pi plan publication is pending, the `phase-loop` commands
   `status`, `state`, `handoff` and `monitor` exit 2 with inspection guidance.
   JSON callers receive `pi_plan_publication_pending` and no provisional phase

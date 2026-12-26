@@ -190,8 +190,10 @@ qualified by node, so two nodes sharing an attempt id stay distinguishable.
 Ambiguity is retained and reported rather than treated as success, and an
 **absent log fails closed** — unknown state is not an empty successful train.
 
-The legacy `phase-loop train-status --train FILE` ledger view is unchanged in
-both bytes and semantics.
+The legacy `phase-loop train-status --train FILE` human text is unchanged in
+both bytes and semantics. Its `--json` output keeps every legacy key, value and
+order and appends read-only fields after them. The field reference is in
+`docs/phase-loop/cross-repo-train-authoring.md`.
 
 ## Ownership
 
