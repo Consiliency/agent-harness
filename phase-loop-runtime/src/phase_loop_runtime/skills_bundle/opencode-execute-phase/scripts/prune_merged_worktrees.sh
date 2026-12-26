@@ -215,29 +215,35 @@ branch_not_in_use_anywhere() {
 
 # nested_worktree <path> — prints a registered worktree that lives inside <path>, if any.
 # Removing <path> would delete it too, and `git status` does not show it when its folder
-# is ignored (for example `.claude/worktrees/`). Git's own paths are compared first, because
-# macOS has no `realpath -m`; one `realpath` call then resolves symlinks in all of them.
+# is ignored (for example `.claude/worktrees/`). Symlinks are resolved with `cd` and
+# `pwd -P`, because macOS has no `realpath -m`. If a path that exists cannot be resolved,
+# it is printed as unknown, so <path> is kept. A worktree whose folder is gone has nothing
+# to lose.
 nested_worktree() {
   local path="$1" path_real other
-  local -a all=()
-  while IFS= read -r other; do
-    if [[ "$other" == "$path"/* ]]; then
-      printf '%s' "$other"
-      return 0
-    fi
-    all+=("$other")
-  done < <(list_worktrees)
-  if [[ "${#all[@]}" -eq 0 ]]; then
-    printf 'unknown (could not list worktrees)'
+  if ! path_real=$(cd -- "$path" 2>/dev/null && pwd -P); then
+    printf 'unknown (could not resolve %s)' "$path"
     return 0
   fi
-  path_real=$(realpath -m -- "$path" 2>/dev/null) || return 1
   while IFS= read -r other; do
-    if [[ "$other" == "$path_real"/* ]]; then
+    if [[ "$other" == "$path"/* || "$other" == "$path_real"/* || "$other" == unknown* ]]; then
       printf '%s' "$other"
       return 0
     fi
-  done < <(realpath -m -- "${all[@]}" 2>/dev/null)
+  done < <(
+    if ! all=$(list_worktrees) || [[ -z "$all" ]]; then
+      echo "unknown (could not list worktrees)"
+      exit
+    fi
+    while IFS= read -r other; do
+      printf '%s\n' "$other"
+      if cd -- "$other" 2>/dev/null; then
+        pwd -P
+      elif [[ -e "$other" || -L "$other" ]]; then
+        printf 'unknown (could not resolve %s)\n' "$other"
+      fi
+    done <<<"$all"
+  )
   return 1
 }
 

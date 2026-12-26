@@ -12,6 +12,7 @@ transcript alone never reaches the removal path, so it cannot prove confinement)
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -512,8 +513,11 @@ def test_prune_never_trusts_a_local_origin_main(worktree_layout, tmp_path: Path,
     assert _git(primary, "rev-parse", "refs/heads/feat/merged").strip() == tip
 
 
-@pytest.mark.parametrize("case", ["plain", "no_realpath_m", "registered_through_symlink"])
-def test_prune_keeps_a_worktree_that_contains_another(worktree_layout, tmp_path: Path, case: str):
+@pytest.mark.parametrize("realpath_m", [True, False], ids=["realpath_m", "no_realpath_m"])
+@pytest.mark.parametrize("case", ["plain", "registered_through_symlink"])
+def test_prune_keeps_a_worktree_that_contains_another(
+    worktree_layout, tmp_path: Path, case: str, realpath_m: bool,
+):
     """Removing the outer worktree would delete the inner one, which git status hides when
     its folder is ignored. macOS has no `realpath -m`."""
     primary, linked = worktree_layout["primary"], worktree_layout["linked"]
@@ -532,7 +536,7 @@ def test_prune_keeps_a_worktree_that_contains_another(worktree_layout, tmp_path:
         (admin / "gitdir").write_text(f"{alias}/.claude/worktrees/inner/.git\n")
         listed = _git(primary, "worktree", "list", "--porcelain")
         assert f"worktree {alias}/" in listed and f"worktree {inner}\n" not in listed
-    elif case == "no_realpath_m":
+    if not realpath_m:
         stub = tmp_path / "fake-bin" / "realpath"
         stub.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
         stub.chmod(0o755)
@@ -543,6 +547,32 @@ def test_prune_keeps_a_worktree_that_contains_another(worktree_layout, tmp_path:
     assert res.returncode == 0, res.stderr
     assert "contains another worktree" in res.stderr
     assert (inner / "notes.txt").read_text() == "uncommitted\n"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can enter any folder")
+@pytest.mark.parametrize("state", ["unreadable", "deleted"])
+def test_prune_when_another_worktree_cannot_be_resolved(worktree_layout, tmp_path: Path, state: str):
+    """A worktree that exists but cannot be entered might be inside the candidate, so the
+    candidate is kept. The record of a deleted worktree must not block pruning."""
+    primary, linked = worktree_layout["primary"], worktree_layout["linked"]
+    other = tmp_path / "other"
+    _git(primary, "worktree", "add", "-q", "-b", "feat/other", str(other), "main")
+    _age_wt(linked)
+    if state == "deleted":
+        shutil.rmtree(other)
+    else:
+        other.chmod(0)
+    try:
+        res = subprocess.run(
+            ["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True,
+            env=_sweep_env(worktree_layout, tmp_path),
+        )
+    finally:
+        if other.exists():
+            other.chmod(0o755)
+    assert res.returncode == 0, res.stderr
+    assert linked.exists() is (state == "unreadable"), res.stdout + res.stderr
+    assert ("could not resolve" in res.stderr) is (state == "unreadable")
 
 
 def test_prune_sees_a_merge_that_only_the_remote_has(worktree_layout, tmp_path: Path):
