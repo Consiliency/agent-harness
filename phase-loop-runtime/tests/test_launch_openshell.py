@@ -129,12 +129,13 @@ class SteppedRenewals:
         patch.setattr(lo.RemoteRenewalController, "start", _start)
 
     def run_through(self, *times: float) -> None:
-        """Returns after the last of ``times``, or when the loop has ended. No time limit."""
+        """Returns after the last of ``times``, or when the loop has ended."""
         self._times = list(times)
         self._stepping.set()
         thread = self.controller._renew_thread
+        deadline = time.monotonic() + LAUNCH_LIMIT_S
         while thread is not None and thread.is_alive() and not self._done.wait(timeout=0.02):
-            pass
+            assert time.monotonic() < deadline, f"the renewal loop hangs; counts so far: {self.counts}"
 
 
 class PrivateBridge(ForwardTcpUnixBridge):
