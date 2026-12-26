@@ -81,6 +81,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- The Claude W0 measurement kit reads the CLI version of an npm install, whose image sits in
+  the package's `bin` directory. It refused to start there with "the Claude CLI version cannot
+  be observed" (agent-harness#1820).
 - A blocked phase keeps its own blocker when another phase records an event, or when the
   runner only notes an operator stop, a coordinator step, a `--max-phases` hint or a dry
   run. Before, the next run could start a repair on a phase that needs a person.

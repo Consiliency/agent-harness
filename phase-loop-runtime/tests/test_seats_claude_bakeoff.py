@@ -2336,6 +2336,34 @@ def test_the_cli_version_is_read_beside_the_native_image(tmp_path):
     assert bk.cli_version_beside(image) == "unknown"
 
 
+def test_the_cli_version_is_read_from_the_package_root_of_a_bin_image(tmp_path):
+    """The npm package ships its image as ``bin/<image>``, with the manifest one level up."""
+    package = tmp_path / "claude-code"
+    image = package / "bin" / "claude.exe"
+    image.parent.mkdir(parents=True)
+    image.write_bytes(b"\x7fELF")
+
+    def manifest(**changes):
+        data = {"name": "@anthropic-ai/claude-code", "version": "2.1.318",
+                "bin": {"claude": "bin/claude.exe"}, **changes}
+        (package / "package.json").write_text(json.dumps(data))
+
+    assert bk.cli_version_beside(image) == "unknown"
+    manifest()
+    assert bk.cli_version_beside(image) == "2.1.318"
+    # Another package's manifest, or one that ships another image, vouches for nothing.
+    manifest(name="another-package")
+    assert bk.cli_version_beside(image) == "unknown"
+    manifest(bin={"claude": "bin/other"})
+    assert bk.cli_version_beside(image) == "unknown"
+    # Only a ``bin`` directory looks one level up.
+    manifest(bin={"claude": "lib/claude.exe"})
+    moved = package / "lib" / "claude.exe"
+    moved.parent.mkdir()
+    moved.write_bytes(b"\x7fELF")
+    assert bk.cli_version_beside(moved) == "unknown"
+
+
 def test_the_control_brief_names_the_w0_account_child_and_the_closed_file():
     brief = bk.control_brief(2, {"w0_head": "c" * 40, "model": "claude-opus-5-5", "effort": "high"})
     assert "W0 account" in brief and "own model is not on the W0 account" in brief
