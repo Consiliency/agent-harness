@@ -105,7 +105,7 @@ engine (it ships no code and no console script of its own; the obvious PyPI name
   else the only installed and authenticated executor, else codex. If the selected executor
   is not authenticated, the phase is **blocked and the run stops**. Fix the sign-in, then clear
   the phase with `phase-loop reopen --phase <ALIAS> --reason "<why>"` before running again. For
-  five minutes after such a failure (30 after a quota failure) dispatch skips that executor and
+  five minutes after such a failure (30 when the check before launch reports a quota problem) dispatch skips that executor and
   may use another one, even if you name it with `--executor`; add `--reset-capability` to try it
   again at once. If the executor's CLI is not installed, the run can stop with an error instead
   of a blocked phase.
