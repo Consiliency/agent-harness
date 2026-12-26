@@ -130,10 +130,12 @@ In the final response, handoff, and any PR/issue body or commit message this run
 
 After a verified implementation, publishing a PR from the working tree established in
 Workflow step 6 is the default outcome — under the Git safety invariant in Core Rules.
-First run `phase-loop publication-mode --repo .` in that worktree and follow the
-`PUBLICATION_ACTION:` line. If the mode is `none`, or the command fails or is missing, do not
-call the adapter; report the work as unpublished. If the mode is `draft-only`, always pass
-`draft=True`.
+First run `phase-loop publication-mode --repo .` in that worktree and read the
+`publication_mode=` value. Ignore its `PUBLICATION_ACTION:` line here: it describes the
+interactive execute-phase route, and on this route only the adapter pushes and opens the PR.
+Never run `git push`, `gh pr create` or `gh pr ready` by hand. If the mode is `none`, or the
+command fails or is missing, do not call the adapter; report the work as unpublished. If the
+mode is `draft-only`, always pass `draft=True`.
 Defer entirely if a runner / pipeline owns closeout (a phase-loop-runner-driven or adapter
 run, or an explicit runner-owned-closeout instruction): the runner owns commit and closeout.
 Do NOT infer "runner owns closeout" from `verification_artifact_path` — every closeout
@@ -184,8 +186,8 @@ and then performs the complete agent-harness#28 flow through the broker-only pri
    `git add`), and fails closed on any violation. It checks file names only, not directory
    names, and does not recognise raw-data or evidence files, so leave such files out of
    `owned_paths` yourself — path-scoping
-   and file-name checks do not catch a secret inside an owned file. Read the complete staged
-   diff for secrets yourself before calling the adapter.
+   and file-name checks do not catch a secret inside an owned file. Read the complete diff of
+   `owned_paths`, including untracked files, for secrets yourself before calling the adapter.
 3. **Commit + push.** Commits the audited diff and pushes without force. Before the call,
    check with `git ls-remote --heads origin <branch>` that the branch name is free or already
    belongs to this run; the adapter does not. A rejected push (divergent / non-fast-forward /

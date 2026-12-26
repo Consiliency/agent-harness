@@ -55,7 +55,7 @@ Verdicts (emitted on stdout; details on stderr):
   1. Merge by SHA per Step 7.
   2. Run `git checkout <merge-target>` in the parent BEFORE Step 7's worktree cleanup — otherwise `git worktree remove` refuses.
   3. Record parent-fallback note in state.
-- **`PARENT_ON_MERGE_TARGET`** (alias `LANE_BYPASSED_ISOLATION`) — the script never prints this one; check it yourself after `CLEAN`. Resolve the reply envelope's `commit_sha`; if `git merge-base --is-ancestor <sha> <merge-target>` is already true before any merge step, the commit landed directly on the target via an `EnterWorktree` fallback:
+- **`PARENT_ON_MERGE_TARGET`** (alias `LANE_BYPASSED_ISOLATION`) — the script never prints this one; check it yourself after `CLEAN`, and after an `UNRELATED_DIRTY_TREE` that you may proceed from. Resolve the reply envelope's `commit_sha`; if `git merge-base --is-ancestor <sha> <merge-target>` is already true before any merge step, the commit landed directly on the target via an `EnterWorktree` fallback:
   1. Skip the merge (already merged).
   2. Clean up the worktree and branch per Step 7's post-merge cleanup.
   3. Record the fallback in `.claude/claude-execute-phase-state.json` and note it in the close-out.
@@ -177,7 +177,7 @@ This is a **sweep**, not a "delete the tree you're standing in." At closeout you
 
 For each sibling worktree from `git worktree list` (excluding the primary checkout and this run's own worktree), classify:
 
-- **SAFE to prune** — the branch is MERGED, the tree is CLEAN **and** the worktree is INACTIVE. MERGED means the local tip is in `origin/main` (fetch first), or `gh pr view <branch> --json state,headRefOid` reports `MERGED` and the local tip is that `headRefOid` or an ancestor of it; a reused branch name is not MERGED. CLEAN means `git -C <path> status --porcelain` succeeds with empty output. INACTIVE means no git lock, no `.keep` file, no live process inside, and no activity for 24 hours.
+- **SAFE to prune** — the branch is MERGED, the tree is CLEAN **and** the worktree is INACTIVE. MERGED means the local tip is in `origin/main` (fetch first), or `gh pr view <branch> --json state,headRefOid` reports `MERGED` and the local tip is that `headRefOid` or an ancestor of it; a reused branch name is not MERGED. CLEAN means `git -C <path> status --porcelain --untracked-files=normal` succeeds with empty output. INACTIVE means no git lock, no `.keep` file, no live process inside, and no activity for 24 hours.
 - **KEEP** — anything else: unmerged, reused branch, dirty, locked, pinned, live or recently active, or a check that could not run. Leave it and log one line. This preserves the current run's own worktree and any in-flight peer work.
 
 Prune SAFE worktrees with the helper named below, not by hand. It removes the worktree, then deletes the branch only if its tip is still the proven one and no other worktree uses it; `git branch -D` does not check the tip. **This is distinct from Step 2a**, which keeps human-named branches (`skills/*`, `feature/*`, `fix/*`) precisely because that case is *local incorporation before the PR merges* and the ref may still be wanted. Once the proven tip is merged on `origin`, the helper deletes the branch regardless of naming.
