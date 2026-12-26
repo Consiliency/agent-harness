@@ -341,6 +341,7 @@ from .runtime_paths import (
     mkdir_non_group_writable,
     normalize_roadmap_path,
     phase_loop_dir,
+    roadmap_paths_match,
     work_unit_roadmap_matches,
 )
 from .harness_env_signatures import child_executor_env as _child_executor_env
@@ -6541,7 +6542,7 @@ def run_loop(
                 turn_used = choice in (restarted_this_run if cleared else repaired_this_run) and not (
                     # A verified repair that left files to commit: the turn finishes its closeout
                     # and launches nothing (_recover_verified_dirty_closeout).
-                    _latest_verified_dirty_child_automation(repo, choice) and _dirty_paths(repo)
+                    _latest_verified_dirty_child_automation(repo, roadmap, choice) and _dirty_paths(repo)
                 )
                 # Every branch below asks serial_allowed before it returns "serial".
                 serial_allowed = any(choice in item for item in startable) and (
@@ -13012,7 +13013,7 @@ def _recover_verified_dirty_closeout(
     *,
     action: str,
 ) -> tuple[str, LoopEvent] | None:
-    automation = _latest_verified_dirty_child_automation(repo, phase)
+    automation = _latest_verified_dirty_child_automation(repo, roadmap, phase)
     if not automation:
         return None
     dirty_paths = _dirty_paths(repo)
@@ -13073,23 +13074,38 @@ def _recover_verified_dirty_closeout(
     )
 
 
-def _latest_verified_dirty_child_automation(repo: Path, phase: str) -> dict[str, object] | None:
+def _latest_verified_dirty_child_automation(repo: Path, roadmap: Path, phase: str) -> dict[str, object] | None:
+    """The phase's newest report, if it says "verified, files left to commit".
+
+    An older report says nothing about the files that are there now (agent-harness#2789). So the
+    search ends at the newest recorded launch, also when it left no report, at a completed closeout
+    and at a ``reopen``. Refused starts, hints and dry runs launch nothing and do not end it. A
+    repair that is killed together with the runner leaves no record, so it does not end it either."""
     for event in reversed(read_events(repo)):
-        if str(event.get("phase", "")).upper() != phase.upper():
+        if (
+            str(event.get("phase", "")).upper() != phase.upper()
+            or not roadmap_paths_match(event.get("repo"), event.get("roadmap"), repo, roadmap)[0]
+        ):
             continue
         metadata = event.get("metadata")
-        if not isinstance(metadata, dict):
-            continue
+        metadata = metadata if isinstance(metadata, dict) else {}
         automation = metadata.get("child_automation")
-        if not isinstance(automation, dict):
-            continue
+        if isinstance(automation, dict):
+            verified = (
+                automation.get("automation_status") == "blocked"
+                and _optional_automation_literal(automation.get("automation_blocker_class")) == "dirty_worktree_conflict"
+                and automation.get("automation_verification_status") == "passed"
+                and str(automation.get("automation_human_required", "")).lower() != "true"
+            )
+            return dict(automation) if verified else None
+        launch = metadata.get("launch")
+        action = str(event.get("action") or "")
         if (
-            automation.get("automation_status") == "blocked"
-            and _optional_automation_literal(automation.get("automation_blocker_class")) == "dirty_worktree_conflict"
-            and automation.get("automation_verification_status") == "passed"
-            and str(automation.get("automation_human_required", "")).lower() != "true"
+            (isinstance(launch, dict) and not launch.get("dry_run"))
+            or action == "phase_reopen"
+            or (event.get("status") in {"executing", "complete"} and not action.startswith("coordinator."))
         ):
-            return dict(automation)
+            return None
     return None
 
 
