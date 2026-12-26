@@ -127,8 +127,10 @@ provider consumption or permission for another supplier review round.
 
 - `preflight_failed`: one or more nodes failed preflight checks; zero PRs were
   opened. Fix the reported issues and re-run.
-- `blocked`: one node failed while drafts were being opened or refreshed (its `run_loop`,
-  its publish, or a refusal such as `remote_drift`, `candidate_diverged` or
+- `blocked`: one node failed, either while an earlier run's PR was being checked on resume
+  (its live head could not be read, or it was already merged into another base or at a
+  head that was not admitted), or while drafts were being opened or refreshed (its
+  `run_loop`, its publish, or a refusal such as `remote_drift`, `candidate_diverged` or
   `upstream_changed_downstream_pr_open`). Earlier draft PRs stay open. Inspect `node_id`
   and `detail.reason`, fix it, and re-run the same command.
 - `drafts_open`: draft PRs opened; merge phase not yet run. Continue with

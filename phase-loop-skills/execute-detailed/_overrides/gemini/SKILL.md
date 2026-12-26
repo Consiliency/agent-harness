@@ -46,7 +46,8 @@ handoff roots, helper roots, and reflection roots.
 
 1. Resolve the repo root and detailed plan artifact.
 2. Run `git status --short --untracked-files=all` and keep the starting dirty
-   paths for closeout comparison.
+   paths for closeout comparison. If step 6 creates a
+   new worktree, run this again there and use that list instead.
 3. Read the plan artifact in full.
 4. Validate that it contains non-empty `## Changes`, `## Verification`, and
    `## Acceptance criteria` sections.
@@ -179,9 +180,10 @@ and then performs the complete agent-harness#28 flow through the broker-only pri
 2. **Stage + audit.** Stages only owned paths (`git add -- <paths>`, never `git add -A`),
    audits the staged set (rejects a path outside `owned_paths`, and a file whose
    name marks it as private, secret, credential, key or `.env` unless it is source code that
-   passes a secret scan; runs `git diff --cached --check`; an ignored path already fails at
-   `git add`), and fails closed on any violation. It does not recognise raw-data or evidence
-   files by category, so leave them out of `owned_paths` yourself — path-scoping
+   passes a secret scan; runs `git diff --cached --check`; an untracked ignored path already fails at
+   `git add`), and fails closed on any violation. It checks file names only, not directory
+   names, and does not recognise raw-data or evidence files, so leave such files out of
+   `owned_paths` yourself — path-scoping
    and file-name checks do not catch a secret inside an owned file. Read the complete staged
    diff for secrets yourself before calling the adapter.
 3. **Commit + push.** Commits the audited diff and pushes without force. Before the call,
@@ -208,9 +210,9 @@ The prune is a later sweep, gated on a SAFE criterion, never a blind delete:
 
 - **SAFE to prune** — never the primary checkout or the current run's own worktree; the branch is MERGED, the tree is CLEAN **AND** the worktree is INACTIVE:
   - MERGED, after a fetch: `git merge-base --is-ancestor <branch> origin/<default-branch>` succeeds, OR `gh pr view <branch> --json state,headRefOid` reports `MERGED` and the local tip equals `headRefOid` or is an ancestor of it. Any other tip means the branch name was reused for new commits: KEEP.
-  - CLEAN: `git -C <path> status --porcelain` is empty.
+  - CLEAN: `git -C <path> status --porcelain --untracked-files=normal` is empty. Without that option, a Git config that hides untracked files makes a dirty tree look clean.
   - INACTIVE: no worktree, index or HEAD lock, no `.keep` file, no process running inside it, and no activity in the last 24 hours. A new branch with no commits yet also passes the MERGED test, so never skip this check.
   Then `git worktree remove --force <path>` and `git branch -D <branch>`.
 - **KEEP** — unmerged (no merged PR for this tip, work not on `origin/<default-branch>`), dirty, locked, in use or recently active. This is why the current run's own worktree is kept at closeout.
 
-**Permission-locked fallback (gotcha).** A worktree whose `node_modules`/build output was installed under a **different uid** (CI-offload / rootless-docker) is permission-locked: `git worktree remove --force` and plain `rm -rf` FAIL with `Permission denied`. Fall back to `sudo rm -rf <path>` (or re-run as the installing uid), then `git worktree prune`, then `git branch -D <branch>`. A permission-denied removal is still SAFE — do not reclassify it as KEEP.
+**Permission-locked fallback (gotcha).** A worktree whose `node_modules`/build output was installed under a **different uid** (CI-offload / rootless-docker) is permission-locked: `git worktree remove --force` and plain `rm -rf` FAIL with `Permission denied`. Fall back only on that error, and only if the resolved path is strictly inside `<root>` from Workflow step 6 and is not the primary checkout: `sudo -n rm -rf -- <path>` (or re-run as the installing uid), then `git worktree prune`, then `git branch -D <branch>`. On any other error, keep the worktree and the branch and report it. A permission-denied removal is still SAFE — do not reclassify it as KEEP.
