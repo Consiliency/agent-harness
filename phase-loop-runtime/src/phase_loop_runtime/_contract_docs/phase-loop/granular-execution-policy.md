@@ -36,7 +36,7 @@ An unsupported model, effort, executor, or capability blocks unless the active p
 
 When no operator, plan or roadmap setting names an executor, the runner picks one: the harness it is running from, then the only available executor, then Codex. Set `EXECDISPATCH_DISABLE_AUTOSEL=1` to always fall back to Codex. `maintain-skills` always uses Codex. Codex accepts normalized model and effort metadata directly through the phase-loop launcher.
 
-In `phase-loop run`, concurrent lanes use the executor resolved for the phase. Pi Agent is the lane default only for the record-only `serialized` scheduler and for direct lane launches with lane placement enabled. Governed runs refuse Pi. A Pi dispatch whose `--model` starts with `claude` or `anthropic/claude` runs on Claude Code CLI instead, unless a phase-plan or roadmap policy names an executor. A Claude model set only in a policy does not move the dispatch off Pi. Record a reason when a policy keeps a Claude model on Pi; the runtime does not enforce it.
+In `phase-loop run`, concurrent lanes use the executor resolved for the phase. Pi Agent is the lane default only for the record-only `serialized` scheduler and for direct lane launches with lane placement enabled. Governed runs refuse Pi. A Pi dispatch whose `--model` starts with (ignoring case) `claude` or `anthropic/claude` runs on Claude Code CLI instead, unless a phase-plan or roadmap policy names an executor. A Claude model set only in a policy does not move the dispatch off Pi. Record a reason when a policy keeps a Claude model on Pi; the runtime does not enforce it.
 
 Claude Code is proof-blocked for autonomous live closeout. Operators may use Claude Code bridge skills for manual reentry, and runner-brokered Claude child work must stay typed, bounded, and limited to approved `execute`, `repair`, or `review` work.
 
@@ -83,7 +83,7 @@ Use Claude Code only with the current proof-blocked closeout posture:
 # With PHASE_LOOP_CLAUDE_ROUTE unset the route is `channel`, which needs a running
 # loopback sidecar and PHASE_LOOP_CHANNEL_SESSION_ID. `agent_view` starts a background
 # session: trust the workspace in Claude first, and add --bypass-approvals for
-# unattended runs. `print` runs billing-sensitive `claude -p`. CI must name a route.
+# unattended runs. `print` runs billing-sensitive `claude -p`. In CI, name a route.
 PHASE_LOOP_CLAUDE_ROUTE=agent_view phase-loop run --repo <repo> --roadmap <roadmap> --executor claude --max-phases 1 --closeout-mode manual
 ```
 

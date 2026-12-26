@@ -1287,7 +1287,7 @@ without that field reduce identically.
 
 Default harness policy is explicit. Simple bounded scheduler-assigned lane
 execution defaults to `executor=pi`. A Pi dispatch whose `--model` starts with
-`claude` or `anthropic/claude` runs on Claude Code CLI instead, unless a phase
+(ignoring case) `claude` or `anthropic/claude` runs on Claude Code CLI instead, unless a phase
 plan or roadmap policy names an executor. A Claude model set only in a policy
 does not move the dispatch off Pi. Record a reason when a policy keeps a Claude
 model on Pi; the runtime does not enforce it. Codex and Gemini fallback routes are
@@ -1304,7 +1304,8 @@ Codex, Claude Code, Gemini CLI, and OpenCode. Direct Codex, direct Gemini, and
 direct OpenCode launcher routes remain compatibility-supported during this
 roadmap. Claude Code execution defaults to the Channel route; `claude -p` is the
 opt-in `print` route. In CI there is no default: set
-`PHASE_LOOP_CLAUDE_ROUTE`. `CI` counts as set unless it is empty, `0`, `false` or `no`.
+`PHASE_LOOP_CLAUDE_ROUTE`. `CI` counts as off when it is unset, empty, `0`,
+`false` or `no`, ignoring case and surrounding spaces.
 
 Pi Agent role-style skills are explicit exceptions: `phase-loop-supervisor`,
 `phase-loop-repair`, and `phase-loop-closeout`. They are adapter roles, not a

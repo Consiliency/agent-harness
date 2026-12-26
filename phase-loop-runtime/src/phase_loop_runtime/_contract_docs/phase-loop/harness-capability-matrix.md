@@ -120,7 +120,7 @@ DFHARNESSPOLICY freezes harness selection defaults: concurrent lanes in
 `phase-loop run` use the executor resolved for the phase, and Pi Agent is the
 lane default only for the record-only `serialized` scheduler and for direct lane
 launches with lane placement enabled. A Pi dispatch whose `--model` starts with
-`claude` or `anthropic/claude` runs on Claude Code CLI instead, unless a phase
+(ignoring case) `claude` or `anthropic/claude` runs on Claude Code CLI instead, unless a phase
 plan or roadmap policy names an executor. A Claude model set only in a policy
 does not move the dispatch off Pi. Record a reason when a policy keeps a Claude
 model on Pi; the runtime does not enforce it. Codex/Gemini fallback routes remain
@@ -358,7 +358,7 @@ Channel-first policy for managed local sessions.
 
 `DFSMOKE` closes the migration baseline for operator routing. When
 `PHASE_LOOP_CLAUDE_ROUTE` is unset the route is Channel, except in CI (`CI` set to anything but
-empty, `0`, `false` or `no`),
+empty, `0`, `false` or `no`, ignoring case and surrounding spaces),
 where the launch is refused until a route is named. Live `review` launches are
 refused on the Channel and Agent View routes (`executor_review_route_unsupported`);
 use `print` for those. The primary local
