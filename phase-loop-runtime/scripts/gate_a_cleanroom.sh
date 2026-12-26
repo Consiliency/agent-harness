@@ -375,13 +375,21 @@ PYEOF
       /plans/artifacts/v13-PLACECLI-contract-v1.schema.json \
       /phase-loop-runtime/scripts/verify_supervised_v2.sh \
       /phase-loop-runtime/scripts/verify_supervised_v2_evidence.py \
-      /plans/evidence/seat-qualification/claude-w0/README.md \
+      /plans/evidence/seat-qualification/claude-w0/ \
+      /plans/evidence/seat-qualification/claude-w0-tui-digests.json \
       /phase-loop-runtime/images/review-runner/Containerfile \
       /plans/detailed-remote-seat-placement-896-20261010.md \
       /config/agy-rollout-attestation.json \
       /.agent-harness/advisor-boards.toml \
       /CHANGELOG.md
     git -C "$STANDALONE_ROOT" checkout --quiet --detach "$SOURCE_HEAD"
+    # A Claude W0 record's head must be on main. The clone's origin/main is the source's local
+    # main: absent in a checkout of another ref, and possibly older than what landed. Give it
+    # the source's own origin/main. A source without one leaves the clone as it is.
+    if git -C "$SOURCE_REPO" rev-parse --verify --quiet refs/remotes/origin/main >/dev/null; then
+      git -C "$STANDALONE_ROOT" fetch --quiet --no-tags origin \
+        +refs/remotes/origin/main:refs/remotes/origin/main
+    fi
     # PROOFGATE's known-bad agent-harness#358 corpus is pinned to an exact commit
     # that lives on a historical plan branch rather than the candidate ancestry.
     # A clone of a CI checkout advertises only its local branch refs, so transfer

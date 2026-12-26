@@ -175,7 +175,8 @@ class GateAConformEvidenceScopeTest(unittest.TestCase):
             "/plans/phase-plan-v10-PROOFGATE.md",
             "/plans/decision-claude-print-subscription-route-20261008.md",
             "/plans/artifacts/v13-PLACECLI-contract-v1.schema.json",
-            "/plans/evidence/seat-qualification/claude-w0/README.md",
+            "/plans/evidence/seat-qualification/claude-w0/",
+            "/plans/evidence/seat-qualification/claude-w0-tui-digests.json",
             "/skills-src/codex/codex-execute-phase/",
             "/CHANGELOG.md",
         ):
@@ -207,6 +208,83 @@ class GateAConformEvidenceScopeTest(unittest.TestCase):
         ):
             self.assertIn(f"--deselect=tests/{nodeid}", script)
             self.assertNotIn(f"--deselect=$SUITE_TREE/tests/{nodeid}", script)
+
+
+W0_EVIDENCE = "plans/evidence/seat-qualification"
+
+
+@unittest.skipUnless(GATE_SCRIPT.is_file(), "source Gate A script unavailable")
+class GateAStagedEvidenceTest(unittest.TestCase):
+    """The script's own staging lines, run over a small repository."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="gate-a-staging-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.origin = self.root / "origin"
+        self.origin.mkdir()
+        self._git(self.origin, "init", "--quiet", "--initial-branch=main")
+        self._commit(f"{W0_EVIDENCE}/claude-w0/README.md", f"{W0_EVIDENCE}/other/record.json")
+
+    def _git(self, repo, *args):
+        done = subprocess.run(
+            ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+             "-c", "commit.gpgsign=false", *args], capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout.strip()
+
+    def _commit(self, *names):
+        for name in names:
+            path = self.origin / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(name, encoding="utf-8")
+        self._git(self.origin, "add", "--all")
+        self._git(self.origin, "commit", "--quiet", "--message", "c")
+        return self._git(self.origin, "rev-parse", "HEAD")
+
+    def _stage(self, source):
+        script = GATE_SCRIPT.read_text(encoding="utf-8")
+        start = script.index('    git clone --quiet --no-local --no-checkout "$SOURCE_REPO"')
+        lines = script[start:script.index("    # PROOFGATE's known-bad", start)]
+        stage = self.root / "stage"
+        done = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", lines], capture_output=True, text=True, timeout=60,
+            env={**os.environ, "SOURCE_REPO": str(source), "STANDALONE_ROOT": str(stage),
+                 "SOURCE_HEAD": self._git(source, "rev-parse", "HEAD")})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        evidence = stage / W0_EVIDENCE
+        return stage, sorted(str(path.relative_to(evidence))
+                             for path in evidence.rglob("*") if path.is_file())
+
+    def test_the_w0_records_and_their_table_are_staged_when_they_exist(self):
+        self._commit(f"{W0_EVIDENCE}/claude-w0/w0-b1-r1.json",
+                     f"{W0_EVIDENCE}/claude-w0-tui-digests.json")
+        _stage, staged = self._stage(self.origin)
+        self.assertEqual(staged, ["claude-w0-tui-digests.json", "claude-w0/README.md",
+                                  "claude-w0/w0-b1-r1.json"])
+
+    def test_staging_without_w0_records_or_an_origin_changes_nothing(self):
+        stage, staged = self._stage(self.origin)
+        self.assertEqual(staged, ["claude-w0/README.md"])
+        self.assertEqual(self._git(stage, "rev-parse", "origin/main"),
+                         self._git(self.origin, "rev-parse", "main"))
+
+    def test_the_staged_clone_knows_what_is_on_main(self):
+        """Also from a detached checkout with no local main, or with one that has its own commit."""
+        older = self._git(self.origin, "rev-parse", "HEAD")
+        for local_main in (False, True):
+            with self.subTest(local_main=local_main):
+                source = self.root / f"source-{local_main}"
+                landed = self._commit(f"landed-{local_main}")
+                self._git(self.root, "clone", "--quiet", str(self.origin), str(source))
+                self._git(source, "checkout", "--quiet", "--detach", older)
+                own = self._git(source, "commit-tree", "-p", older, "-m", "own", f"{older}^{{tree}}")
+                self._git(source, *(("branch", "--force", "main", own) if local_main
+                                    else ("branch", "--delete", "--force", "main")))
+                stage, _staged = self._stage(source)
+                self.assertEqual(self._git(stage, "rev-parse", "HEAD"), older)
+                self.assertEqual(self._git(stage, "rev-parse", "origin/main"), landed)
+                shutil.rmtree(stage)
 
 
 @unittest.skipUnless(GATE_SCRIPT.is_file(), "source Gate A script unavailable")
