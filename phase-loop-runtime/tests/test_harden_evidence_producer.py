@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import functools
 import hashlib
 import importlib.util
 import json
@@ -84,6 +85,7 @@ RAW_JUNIT_PAIRS = (
 ROLE_NAMES = ("coordinator", "author", "reviewer")
 
 
+@functools.lru_cache(maxsize=None)
 def _repo_root() -> Path:
     completed = subprocess.run(
         ["git", "rev-parse", "--show-toplevel"],
@@ -1467,6 +1469,31 @@ def _restorable_raw_fixture(
     return restore
 
 
+def _restorable_prepared_fixture(
+    root: Path,
+) -> Callable[[], tuple[dict[str, Any], dict[str, Any]]]:
+    """Prepare one fixture and restore its prepared bytes between seal attacks."""
+    context = _restorable_raw_fixture(root)()
+    prepared = _prepare_command(context)
+    assert prepared.returncode == 0, prepared.stderr
+    _evidence, request = _assert_prepared(context)
+    canonical = context["repo"] / ".phase-loop/events.jsonl"
+    canonical.parent.mkdir(parents=True, exist_ok=True)
+    canonical.write_bytes(_ledger_bytes(request))
+    snapshot = root / "prepared-snapshot"
+    shutil.copytree(context["root"], snapshot, symlinks=True)
+
+    def restore() -> tuple[dict[str, Any], dict[str, Any]]:
+        shutil.rmtree(context["root"])
+        shutil.copytree(snapshot, context["root"], symlinks=True)
+        return copy.deepcopy(context), copy.deepcopy(request)
+
+    pristine = _path_snapshot(context["root"])
+    restore()
+    assert _path_snapshot(context["root"]) == pristine
+    return restore
+
+
 def _ci_provider_attack(context: dict[str, Any], round_name: str, attack: str) -> None:
     path = context["root"] / "ci-responses.json"
     responses = _strict_json(path)
@@ -2511,7 +2538,7 @@ def test_harden_producer_derives_live_facts_without_historical_literals() -> Non
 def test_harden_producer_assembles_only_contained_retained_evidence(
     tmp_path: Path,
 ) -> None:
-    _producer_module("assemble")
+    producer = _producer_module("assemble")
 
     for index, (author, red, final) in enumerate(_fixture_variants()):
         with tempfile.TemporaryDirectory(prefix="pl-") as td:
@@ -2562,6 +2589,24 @@ def test_harden_producer_assembles_only_contained_retained_evidence(
         assert message.lower() in diagnostic, f"{name}: {diagnostic}"
         _assert_no_prepare_output(context)
         assert context["registry"].read_bytes() == registry_before
+
+    def reference_rejected(
+        name: str,
+        context: dict[str, Any],
+        mutate: Callable[[dict[str, Any]], None],
+        message: str,
+    ) -> None:
+        """Refuse a malformed reference at `prepare`'s first statement, in process."""
+        attacked = {**context, "manifest": copy.deepcopy(context["manifest"])}
+        mutate(attacked)
+        _persist_manifest(attacked)
+        try:
+            producer._input_manifest(attacked["manifest_path"], attacked["source_root"])
+        except producer.BuildError as refusal:
+            diagnostic = str(refusal).lower()
+        else:
+            pytest.fail(f"{name}: malformed reference was accepted", pytrace=False)
+        assert message.lower() in diagnostic, f"{name}: {diagnostic}"
 
     rejected(
         "wrong-manifest-schema",
@@ -2626,7 +2671,11 @@ def test_harden_producer_assembles_only_contained_retained_evidence(
                 ].__setitem__(group, value),
                 f"{group} must be an object",
             )
+        # Each malformed shape is refused before `prepare` opens any output, so check
+        # every shape in process and one per refusal through the real command.
+        refused_by_command: set[str] = set()
         for name in names:
+            shapes: list[tuple[str, Callable[[dict[str, Any]], None], str]] = []
             for value in (
                 None,
                 [],
@@ -2635,27 +2684,33 @@ def test_harden_producer_assembles_only_contained_retained_evidence(
                 _different_count(0),
                 _different_count(0) + 0.5,
             ):
-                rejected(
-                    f"{name}-ref-wrong-container-{type(value).__name__}",
-                    lambda context, group=group, name=name, value=value: context[
-                        "manifest"
-                    ][group].__setitem__(name, value),
-                    f"{label} reference must be an object",
+                shapes.append(
+                    (
+                        f"{name}-ref-wrong-container-{type(value).__name__}",
+                        lambda context, group=group, name=name, value=value: context[
+                            "manifest"
+                        ][group].__setitem__(name, value),
+                        f"{label} reference must be an object",
+                    )
                 )
-            rejected(
-                f"{name}-ref-empty",
-                lambda context, group=group, name=name: context["manifest"][
-                    group
-                ].__setitem__(name, {}),
-                f"{label} reference fields mismatch",
+            shapes.append(
+                (
+                    f"{name}-ref-empty",
+                    lambda context, group=group, name=name: context["manifest"][
+                        group
+                    ].__setitem__(name, {}),
+                    f"{label} reference fields mismatch",
+                )
             )
             for field in ("path", "sha256"):
-                rejected(
-                    f"{name}-ref-missing-{field}",
-                    lambda context, group=group, name=name, field=field: context[
-                        "manifest"
-                    ][group][name].pop(field),
-                    f"{label} reference fields mismatch",
+                shapes.append(
+                    (
+                        f"{name}-ref-missing-{field}",
+                        lambda context, group=group, name=name, field=field: context[
+                            "manifest"
+                        ][group][name].pop(field),
+                        f"{label} reference fields mismatch",
+                    )
                 )
                 for value in (
                     None,
@@ -2665,20 +2720,33 @@ def test_harden_producer_assembles_only_contained_retained_evidence(
                     _different_count(0),
                     _different_count(0) + 0.5,
                 ):
-                    rejected(
-                        f"{name}-ref-{field}-wrong-type-{type(value).__name__}",
-                        lambda context, group=group, name=name, field=field, value=value: (
-                            context["manifest"][group][name].__setitem__(field, value)
-                        ),
-                        f"{label} reference field type",
+                    shapes.append(
+                        (
+                            f"{name}-ref-{field}-wrong-type-{type(value).__name__}",
+                            lambda context, group=group, name=name, field=field, value=value: (
+                                context["manifest"][group][name].__setitem__(
+                                    field, value
+                                )
+                            ),
+                            f"{label} reference field type",
+                        )
                     )
-            rejected(
-                f"{name}-ref-extra-field",
-                lambda context, group=group, name=name: context["manifest"][group][
-                    name
-                ].__setitem__(os.urandom(16).hex(), True),
-                f"{label} reference fields mismatch",
+            shapes.append(
+                (
+                    f"{name}-ref-extra-field",
+                    lambda context, group=group, name=name: context["manifest"][group][
+                        name
+                    ].__setitem__(os.urandom(16).hex(), True),
+                    f"{label} reference fields mismatch",
+                )
             )
+            pristine = restore_fixture()
+            for attack, mutate, message in shapes:
+                reference_rejected(attack, pristine, mutate, message)
+            for attack, mutate, message in shapes:
+                if message not in refused_by_command:
+                    refused_by_command.add(message)
+                    rejected(attack, mutate, message)
 
     def secret_extra_ref(context: dict[str, Any]) -> None:
         secret = os.urandom(24).hex()
@@ -4226,20 +4294,17 @@ def test_harden_producer_prepare_then_seal_binds_one_canonical_event(
         }
         _verify_with_shipped_verifier(context, sealed_path, "sealed")
 
-    restore_seal_fixture = _restorable_raw_fixture(tmp_path / "seal-rejected")
+    # The block above seals a freshly prepared fixture. Every attack below starts
+    # from the same prepared bytes, so prepare once and restore them per attack.
+    restore_seal_fixture = _restorable_prepared_fixture(tmp_path / "seal-rejected")
 
     def seal_rejected(
         name: str,
         mutate: Callable[[dict[str, Any], Path, dict[str, Any]], Path],
         message: str,
     ) -> None:
-        context = restore_seal_fixture()
-        prepared = _prepare_command(context)
-        assert prepared.returncode == 0, prepared.stderr
-        _evidence, request = _assert_prepared(context)
+        context, request = restore_seal_fixture()
         canonical = context["repo"] / ".phase-loop/events.jsonl"
-        canonical.parent.mkdir(parents=True, exist_ok=True)
-        canonical.write_bytes(_ledger_bytes(request))
         ledger_argument = mutate(context, canonical, request)
         output = context["root"] / "sealed-evidence.json"
         registry_before = context["registry"].read_bytes()
