@@ -100,11 +100,15 @@ engine (it ships no code and no console script of its own; the obvious PyPI name
   them holds before launch. Docs-only and tests-only changes hold too: their policy asks for
   one reviewer, below the governed floor of three. The selected executor still needs its own authentication; a
   single provider cannot satisfy independent cross-vendor review.
-- **Picks an executor, but does not switch when it fails.** With no `--executor` and no
+- **Picks an executor; a failed sign-in stops the run.** With no `--executor` and no
   plan or roadmap preference, a run uses the harness it was started from if that is usable,
-  else the only installed and authenticated executor, else codex. If the selected executor's
-  CLI is missing or not authenticated, the phase is **blocked and the run stops**; pass
-  `--executor` to choose another.
+  else the only installed and authenticated executor, else codex. If the selected executor
+  is not authenticated, the phase is **blocked and the run stops**. Fix the sign-in, then clear
+  the phase with `phase-loop reopen --phase <ALIAS> --reason "<why>"` before running again. For
+  five minutes after such a failure (30 after a quota failure) dispatch skips that executor and
+  may use another one, even if you name it with `--executor`; add `--reset-capability` to try it
+  again at once. If the executor's CLI is not installed, the run can stop with an error instead
+  of a blocked phase.
 - **Skills already inside the wheel.** `phase-loop run` / `dry-run` resolve their
   workflow skill packs from `skills_bundle/**` shipped **in the wheel** — no
   dotfiles checkout. (A custom `PHASE_LOOP_SKILL_SOURCE_PLUGINS` provider, if you
@@ -177,7 +181,8 @@ The runner is built to drive phases **unattended**. Closeout review gates
 (doc-delta, verification-evidence, visual-evidence) default to recording a
 finding and continuing rather than halting, and never require a human.
 
-Three closeout checks are separate and block by default, whatever `PHASE_LOOP_REVIEW` says:
+These closeout checks, among others, are separate and block by default, whatever
+`PHASE_LOOP_REVIEW` says:
 
 - A nonzero verification exit always blocks; a red suite is not a warning.
 - A phase reported as passed blocks when its verification evidence is invalid, or is missing
@@ -192,7 +197,7 @@ Dial the strictness of the review gates with `PHASE_LOOP_REVIEW`:
 - `block` — a finding refuses `complete` (with an agent-recoverable, non-human
   blocker; the agent fixes it by updating docs, attaching a verification log or
   screenshot, or recording a justified opt-out).
-- `off` — skip these review gates. The three separate checks above still apply.
+- `off` — skip these review gates. The separate checks above still apply.
 
 For periodic human review, bound the run (`--max-phases N`) and read the findings
 summary between runs rather than blocking mid-loop. See `CHANGELOG.md` (rigor-v1)

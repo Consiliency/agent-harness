@@ -35,8 +35,9 @@ Three modes:
 | `commit` | yes | no |
 | `push` (default when no mode is given) | yes | yes, to the current branch's upstream |
 
-Push mode does not create an upstream. If the branch has none, is behind it, or the tree is
-still dirty after the commit, nothing is pushed: the commit stays local and the closeout
+Push mode does not create an upstream. Nothing is pushed when the branch has none (unless
+`PHASE_LOOP_TARGET_PUSH_REF` names a push target), when it is behind its upstream, or when the
+tree is still dirty after the commit. The commit then stays local and the closeout
 records `closeout_action: push_refused` with a `closeout_refusal_reason`. Set the upstream
 first with `git push -u origin <branch>`.
 
