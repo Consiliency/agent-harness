@@ -251,7 +251,7 @@ def _assert_codex_skill_example_valid(markdown_text: str, tmp_path: Path, tag: s
     assert [(rule.selector, rule.action, rule.lane, rule.executor, rule.effort) for rule in doc.rules] == [
         ("default", None, None, None, "medium"),
         ("execute", "execute", None, "codex", "medium"),
-        ("SL-2", None, "SL-2", "gemini", "medium"),
+        ("SL-2", None, "SL-2", "codex", "medium"),
     ]
 
 
