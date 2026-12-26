@@ -200,7 +200,7 @@ def _numstat_binary_elision(repo: Path, left: str | None, right: str | None, pat
     fails, has an unexpected shape, or is empty. Independent structural evidence
     the seats saw every changed byte — never trusts the rendered diff alone."""
     rev_args = [a for a in (left, right) if a is not None]
-    numstat = _git(repo, "diff", *rev_args, "--numstat", *(["--cached"] if not rev_args else []), "--", *paths)
+    numstat = _git(repo, "diff", "--ignore-submodules=none", *rev_args, "--numstat", *(["--cached"] if not rev_args else []), "--", *paths)
     if numstat.returncode != 0:
         return f"git diff --numstat failed (fail-closed): {(numstat.stderr or '').strip()!r}"
     saw = False
@@ -612,7 +612,7 @@ def _bind_reviewed_to_committed_representation(
     # Re-render the committed range and require it decode as text.
     try:
         raw = subprocess.run(
-            ["git", "-C", str(repo), "diff", base_sha, head_sha, "--", *closeout_dirty_paths],
+            ["git", "-C", str(repo), "diff", "--ignore-submodules=none", base_sha, head_sha, "--", *closeout_dirty_paths],
             capture_output=True, timeout=30,
         )
         if raw.returncode != 0:

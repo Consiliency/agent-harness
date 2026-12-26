@@ -27,7 +27,7 @@ class TierMatrixTest(unittest.TestCase):
             ("ultra", "claude"): ("claude-opus-5-6", "max", False),
             ("heavy", "claude"): ("claude-opus-5-6", "xhigh", False),
             ("regular", "claude"): ("claude-sonnet-5-6", "medium", False),
-            ("lite", "claude"): ("claude-haiku-4-5-20251001", "low", False),
+            ("lite", "claude"): ("claude-haiku-5-5", "low", False),
             ("ultra", "codex"): ("gpt-6.3-astra", "max", False),
             ("heavy", "codex"): ("gpt-6.3-astra", "xhigh", False),
             ("regular", "codex"): ("gpt-6.2-sol", "medium", False),
@@ -135,28 +135,24 @@ class PinOnlyInvariantTest(unittest.TestCase):
         for tier in MODEL_TIERS:
             self.assertTrue(resolve(tier, "grok").volatile, tier)
 
-    def test_claude_lite_uses_dated_snapshot_not_bare_alias(self):
-        # CR nit E: Haiku uses the alias→dated form, so the matrix must pin the DATED
-        # snapshot, never the bare undated `claude-haiku-4-5` (the floating-alias shape
-        # blocker C reintroduced in skill prose). Reject the bare id in every claude cell.
-
-        lite = resolve("lite", "claude").model_id
-        self.assertNotEqual(lite, "claude-haiku-4-5")
-        self.assertRegex(lite, r"^claude-haiku-4-5-\d{8}$")
+    def test_claude_lite_pins_the_exact_haiku_snapshot(self):
+        # Haiku 5.5's undated id is itself the fixed snapshot, so the pin is that exact id
+        # with no invented date suffix. Haiku 4.5 used the alias→dated form, so its bare
+        # undated id stays rejected in every claude cell (CR nit E, blocker C).
+        self.assertEqual(resolve("lite", "claude").model_id, "claude-haiku-5-5")
         for tier in MODEL_TIERS:
             self.assertNotEqual(resolve(tier, "claude").model_id, "claude-haiku-4-5", tier)
 
-    def test_advisor_registry_registers_dated_lite_not_bare_alias(self):
+    def test_advisor_registry_registers_haiku_snapshots_not_the_floating_alias(self):
         # CR item H: the advisor-board CompatibilityMatrix only accepts REGISTERED ids,
-        # so the lite tier's DATED pin must be registerable there, and the bare undated
-        # alias must NOT be the registered form (else the lite tier's own id is rejected
-        # by the board while the floating alias is accepted). Scan the registry surface,
-        # not just TIER_MODELS.
+        # so the lite tier's pin and the prior dated 4.5 pin must both be registered, and
+        # the floating 4.5 alias must not be. Scan the registry surface, not just TIER_MODELS.
         from phase_loop_runtime.advisor_board.registries import DEFAULT_MODEL_REGISTRY
 
         ids = {m.model for m in DEFAULT_MODEL_REGISTRY.list_models()}
         self.assertNotIn("claude-haiku-4-5", ids)  # bare undated alias not registered
-        self.assertIn(resolve("lite", "claude").model_id, ids)  # dated lite pin IS registered
+        self.assertIn(resolve("lite", "claude").model_id, ids)
+        self.assertIn("claude-haiku-4-5-20251001", ids)  # explicit prior selection still works
 
 
 class TierLiveWiringTest(unittest.TestCase):

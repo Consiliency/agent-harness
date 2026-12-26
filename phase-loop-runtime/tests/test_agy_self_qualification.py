@@ -2892,20 +2892,24 @@ def _resume_round_trip(tmp_path, gemini_leg):
     return panel._resume_native_president(board, stream_dir=stream, fill=fill, binding={}), findings
 
 
-def test_native_fill_resume_with_a_counted_heartbeat_gemini_leg_succeeds(tmp_path):
-    """claude N4: rebuilt legs lose their evidence; a COUNTED heartbeat Gemini leg must
-    rebuild to the same findings and resume. Mutation: treating an evidence-less rebuilt
-    leg as an uncounted agy leg."""
-    leg = _leg("The design is sound.\n\nAGREE", admission_class="locally_qualified")
+@pytest.mark.parametrize("verdict", ["AGREE", "DISAGREE"])
+@pytest.mark.parametrize("admission_class,counts", [
+    ("locally_qualified", True), ("qualification_candidate", False), (None, False),
+])
+def test_native_fill_resume_keeps_a_heartbeat_gemini_legs_admission(
+    tmp_path, verdict, admission_class, counts,
+):
+    """claude N4: a rebuilt heartbeat Gemini leg derives the same findings and counts, or
+    does not count, exactly as it did before the deferral. Mutation: rebuilding the leg
+    without its admission or monitoring."""
+    leg = _leg(f"The design is sound.\n\n{verdict}", admission_class=admission_class)
+    assert q.counts_toward_landing(leg) is counts
     result, findings = _resume_round_trip(tmp_path, leg)
     assert result.president is not None and result.president_findings == findings
-
-
-def test_native_fill_resume_with_an_uncounted_leg_fails_closed(tmp_path):
-    from phase_loop_runtime import panel_invoker as panel
-    leg = _leg("The design is sound.\n\nAGREE", admission_class=None)
-    with pytest.raises(panel.PresidentPolicyError):
-        _resume_round_trip(tmp_path, leg)
+    rebuilt, = (item for item in result.legs if item.leg == "gemini")
+    assert rebuilt.review_monitoring == {"effective_policy": "heartbeat_only"}
+    assert q.leg_admission_class(rebuilt) == admission_class
+    assert q.counts_toward_landing(rebuilt) is counts
 
 
 def test_agy_profile_evidence_alone_identifies_the_leg():

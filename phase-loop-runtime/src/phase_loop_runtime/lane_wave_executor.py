@@ -874,6 +874,8 @@ def execute_lane_waves(
         require_executor_pinned,
     )
 
+    from .review_rounds import ReviewHold
+
     if max_workers < 1:
         raise ValueError("max_parallel_lanes must be positive")
     if recovery := lane_recovery_blocker(repo, phase):
@@ -1007,7 +1009,7 @@ def execute_lane_waves(
                         ),
                         "artifacts": {k: str(v) for k, v in artifacts.items()},
                     }
-            except (BamlWorkerError, GovernedExecutorRefused, GovernedLaunchSpecContractError):
+            except (BamlWorkerError, GovernedExecutorRefused, GovernedLaunchSpecContractError, ReviewHold):
                 # Prompt evaluation or the governed spec failed, not worktree preparation.
                 # Preserve the typed error; the finally below reclaims this unlaunched wave.
                 raise
@@ -1144,7 +1146,7 @@ def execute_lane_waves(
                 _write_journal(journal_path, journal)
                 completed.append(lane.lane_id)
                 transferred.add(lane.lane_id)
-        except (BamlWorkerError, GovernedExecutorRefused, GovernedLaunchSpecContractError):
+        except (BamlWorkerError, GovernedExecutorRefused, GovernedLaunchSpecContractError, ReviewHold):
             raise
         except Exception:
             # Running/intent records deliberately survive both launch and apply errors.

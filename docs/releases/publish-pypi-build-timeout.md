@@ -1,8 +1,8 @@
 # The publish-pypi build timeout is per path, and each number is measured
 
 `publish-pypi.yml`'s `build + verify wheel + sdist` job runs with
-`timeout-minutes: 55` on a pull request and `210` on a tag push or a manual
-dispatch (it was `140` until agent-harness#2191). The pull-request bound was 25 until agent-harness#1993; see
+`timeout-minutes: 55` on a pull request and `300` on a tag push or a manual
+dispatch (it was `140` until agent-harness#2191 and `210` until 0.7.63). The pull-request bound was 25 until agent-harness#1993; see
 "The pull-request bound must outlast the gate's own bounds" below. The two paths run different work (see below). On pull requests, over
 the 18 completed runs sampled on 2026-09-04 the job
 averaged **7.7 minutes** and peaked at **12**, so 25 is roughly twice the worst
@@ -43,7 +43,7 @@ in under half that.
   **114–118 min** (`45767391324` through `45894848795`) and the `v0.7.47` landing
   push (`45908344224`, `74aca23e`) was **cancelled at 150 min** with Gate A 88% done
   and zero failures (~170 min projected; agent-harness#766). `test.yml` `clean-room`
-  now uses **210**, matching `publish-pypi.yml`'s tag/dispatch bound (agent-harness#2191,
+  then moved to **210**, matching `publish-pypi.yml`'s tag/dispatch bound (agent-harness#2191,
   agent-harness#2192); agent-harness#1345 still tracks restoring it to 100 once Gate A is
   reliably under ~70 min.
 
@@ -67,13 +67,28 @@ maximum). The full suite then grew. Tag runs `v0.7.38` through `v0.7.44` took
 **97–110 min** each (`v0.7.43` about 108, `v0.7.44` 107), and the `v0.7.45` tag run
 (workflow `45566194929`) was **cancelled at 140 min** with the Gate A suite 88% done
 after 137.8 min, which projects to about 157 min for the suite and 160 for the job; no
-test had failed and nothing reached PyPI. The bound is now **210**
+test had failed and nothing reached PyPI. The bound became **210**
 (agent-harness#2191): about twice a typical run and about 1.3x that projection, and well
 under GitHub's 360-minute job maximum. It is expressed as
-`${{ github.event_name == 'pull_request' && 55 || 210 }}` — an Actions
+`${{ github.event_name == 'pull_request' && 55 || 300 }}` — an Actions
 value-select, safe because the pull-request operand is non-zero — so the
 pull-request bound stays where the measurement put it. Tighten the tag bound only
 against a sample of tag runs, and record the sample here.
+
+The suite has grown again. Full runs, whole job, in minutes:
+
+| Run | Job | Event | Minutes |
+|---|---|---|---|
+| `48576148951` | `publish-pypi.yml` build | tag `v0.7.61` | 140 |
+| `48783949349` | `publish-pypi.yml` build | tag `v0.7.62` | 201 |
+| `48944469360` | `test.yml` `clean-room` | branch dispatch | 209 (failed in Gate A) |
+| `51646560471` | `test.yml` `clean-room` | branch dispatch | 139 |
+| `51691143716` | `test.yml` `clean-room` | branch dispatch | 206 |
+
+A run that took a few minutes longer would have been cancelled at 210, so the tag
+and dispatch bound is **300**, about 1.43x the slowest of these and under GitHub's
+360-minute job maximum. `test.yml` `clean-room` uses the same number. The
+cause of the slower runs is not known.
 
 **A tag cut before this change cannot be rescued by it.** A tag run executes the
 workflow file at the tagged commit, and a `workflow_dispatch` from a branch makes
@@ -99,7 +114,7 @@ measured 104-141 s). With five minutes for checkout, Python and the sandbox prer
 these numbers consistent. The five setup minutes are an allowance, not an enforced
 bound: a wedged setup step can still exhaust the job. Measured pull-request runs are unchanged by this: the bound only
 decides when a wedged gate is reported, now with its evidence. The tag and dispatch bound
-(210 since agent-harness#2191) covers the same steps plus the full Gate A suite.
+(300) covers the same steps plus the full Gate A suite.
 
 After Gate A succeeds, the release-evidence steps have separate caps of three minutes
 for evaluator provisioning, one minute for the receipt and release or rehearsal

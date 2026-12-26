@@ -94,9 +94,11 @@ engine (it ships no code and no console script of its own; the obvious PyPI name
   `PHASE_LOOP_RUN_MODE`; exporting it does not activate governed mode. Only the
   standalone direct-lane and work-unit resume APIs fall back to it, when no
   `run_mode` is passed and no enclosing run sets one. Governed runs refuse the Pi executor
-  (`governed_executor_unrecorded_provider`); use codex, claude or gemini. The selected
-  executor still needs its own authentication; a single provider cannot satisfy
-  independent cross-vendor review.
+  (`governed_executor_unrecorded_provider`); use codex, claude or gemini. In a
+  repository that has switched to the tier policy, planning and production-code reviews
+  need codex, claude, gemini and grok as reviewers, so a governed phase authored by any of
+  them holds before launch. The selected executor still needs its own authentication; a
+  single provider cannot satisfy independent cross-vendor review.
 - **Degraded-CLI tolerant.** Missing or unbilled executor CLIs (codex / claude /
   gemini / grok / opencode / pi) are **skipped, not fatal** — a run continues on whatever
   is installed and authed.

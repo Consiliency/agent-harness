@@ -37,7 +37,7 @@ The path must be absolute and normalized, with only ASCII letters, digits,
 dots, underscores, hyphens and slashes. Use a policy that grants writes to
 the configured guest directory and `/tmp` and specifies `network_policies: {}`. Keep policy approval manual and deny requests for
 additional egress. Pin the agent-toolkit relay contents to
-`275079f96e87539332c7a4bf94c99ea309cf3462`. The runner checks the hashes before
+`a02153a805a11ee41ccbd88715633ac0f4664bdf`. The runner checks the hashes before
 uploading the guest closure. You can set an explicit Pi executable or
 wrapper with `pi_argv` when the image requires it.
 

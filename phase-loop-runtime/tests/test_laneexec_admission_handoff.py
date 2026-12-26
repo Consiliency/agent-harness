@@ -422,10 +422,15 @@ def test_local_supervisor_observes_capped_cleanup(tmp_path, monkeypatch, observa
     handoff = SimpleNamespace(client="agent-harness", reservation_id="rsv-fixture",
                               request_id="req-fixture", generation="a" * 32)
     seat_key = "laneexec:agent-harness:rsv-fixture"
+    # Only "populated" waits for its deadline; the others need time to reach the collector on a
+    # busy machine. One total is above the supervisor's own bound and one is below it, so a wait
+    # that ignores either limit fails.
+    budget_s = {"populated": 0.1, "complete": 60}.get(observation, 20)
+    wait_limit_s = min(launch_supervisor.ANSWER_BOUND_S, budget_s)
     collection_calls = []
 
     def collect(key, *, timeout_s):
-        assert key == seat_key and 0 < timeout_s <= 1
+        assert key == seat_key and 0 < timeout_s <= wait_limit_s
         collection_calls.append(key)
         if observation == "collector_unavailable":
             raise seat_jail.SeatSandboxRefused("sandbox_placement_capability_unmet", "fixture")
@@ -438,7 +443,7 @@ def test_local_supervisor_observes_capped_cleanup(tmp_path, monkeypatch, observa
 
     def operation_lock(reservation, generation, *, timeout_s):
         assert reservation == handoff.reservation_id and generation == handoff.generation
-        assert 0 < timeout_s <= 1
+        assert 0 < timeout_s <= wait_limit_s
         return nullcontext(True)
 
     lifecycle = SimpleNamespace(
@@ -451,7 +456,7 @@ def test_local_supervisor_observes_capped_cleanup(tmp_path, monkeypatch, observa
     monkeypatch.setattr(seat_resource_caps, "kill_and_collect_capped_parent", collect)
     try:
         assert launch_supervisor._observe_capped_cleanup(
-            handoff, lifecycle, process, deadline=time.monotonic() + 0.1
+            handoff, lifecycle, process, deadline=time.monotonic() + budget_s
         ) == expected
         calls_expected = observation in {"complete", "collector_unavailable", "different_parent"}
         assert collection_calls == ([seat_key] if calls_expected else [])

@@ -23,6 +23,11 @@ from phase_loop_runtime.panel_invoker import PanelLegResult, PanelResult
 from test_execfind_falsifier import _advance_source_head, _falsifier_text, _source_repo
 
 
+# A Pi author whose recorded provider is a recognised vendor with no review leg of its own,
+# so no leg can share the author's vendor whichever legs a test lists (agent-harness#2574).
+AUTHOR_OUTSIDE_EVERY_LEG = governed_review.AuthorVendors(vendors=frozenset({"pi", "deepseek"}))
+
+
 def _panel(*legs):
     return PanelResult(legs=tuple(legs))
 
@@ -166,7 +171,7 @@ class GovernedGateTest(unittest.TestCase):
             PanelLegResult(leg="claude", status="UNAVAILABLE", text=""),
         )
         result = governed_planning_gate(
-            artifact="ART", author_executor="grok", run_mode="governed",
+            artifact="ART", author_vendors=AUTHOR_OUTSIDE_EVERY_LEG, run_mode="governed",
             available_legs=("codex", "gemini", "claude"), invoke=invoke,
         )
         self.assertTrue(result.promoted)  # promotes on the two real AGREEs
@@ -185,7 +190,7 @@ class GovernedGateTest(unittest.TestCase):
             PanelLegResult(leg="claude", status="UNAVAILABLE", text=""),
         )
         result = governed_planning_gate(
-            artifact="ART", author_executor="grok", run_mode="governed",
+            artifact="ART", author_vendors=AUTHOR_OUTSIDE_EVERY_LEG, run_mode="governed",
             available_legs=("codex", "gemini", "claude"), invoke=invoke,
         )
         self.assertFalse(result.promoted)
@@ -204,7 +209,7 @@ class GovernedGateTest(unittest.TestCase):
             ),
         )
         result = governed_planning_gate(
-            artifact="ART", author_executor="grok", run_mode="governed",
+            artifact="ART", author_vendors=AUTHOR_OUTSIDE_EVERY_LEG, run_mode="governed",
             available_legs=("codex", "gemini", "claude"), invoke=invoke,
         )
         self.assertFalse(result.promoted)  # reason-as-text over-blocks
@@ -212,6 +217,33 @@ class GovernedGateTest(unittest.TestCase):
             f.code == "panel_nonconforming" and f.severity == "block"
             for f in result.findings
         ))
+
+    def test_bare_pi_author_holds_both_gates_with_native_legs(self):
+        # agent-harness#2051: "pi" names a router, not a model vendor, so with no recorded
+        # provider no native leg is provably independent. Both gates hold before a board
+        # is composed or a reviewer is launched.
+        compose, invoke = Mock(), Mock()
+        gates = {
+            "planning": governed_planning_gate(
+                artifact="ART", author_executor="pi", run_mode="governed",
+                available_legs=("codex", "gemini", "claude", "grok"), invoke=invoke,
+            ),
+            "board": governed_review.governed_board_gate(
+                artifact="ART", author_executor="pi", run_mode="governed",
+                canonical_repo_authority="/nonexistent", compose=compose, invoke=invoke,
+            ),
+        }
+        for name, result in gates.items():
+            with self.subTest(gate=name):
+                self.assertTrue(result.ran)
+                self.assertFalse(result.promoted)
+                self.assertEqual(result.reason, governed_review.AUTHOR_PROVIDER_UNKNOWN)
+                self.assertEqual(
+                    [(f.code, f.severity) for f in result.findings],
+                    [("governed_author_provider_unknown", "block")],
+                )
+        compose.assert_not_called()
+        invoke.assert_not_called()
 
 
 class ReviewerPoolTest(unittest.TestCase):

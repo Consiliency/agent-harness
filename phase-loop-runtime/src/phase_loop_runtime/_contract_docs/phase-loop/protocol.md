@@ -706,9 +706,10 @@ terminal is a non-human `review_gate_block` surfaced in the run-end summary —
 never a synchronous human wait.
 
 Governed mode is **live on the serial dispatch path** (model-routing-v2). The
-plan-stage gate runs on first-attempt plans (not repair re-plans). The pre-merge
-gate runs **inside the closeout, after `git add` stages the owned paths and
-before the commit is finalized**, and reviews the **exact staged index**
+plan-stage gate runs before any execution or repair whose exact plan has no recorded
+approval for the phase. GOVROUND in `advisor_board/CONTRACTS.md` defines binding,
+rounds and holds. The pre-merge gate runs **inside the closeout, after `git add` stages
+the owned paths and before the commit is finalized**, and reviews the **exact staged index**
 (`git diff --cached`) over the paths being committed — so the artifact the panel
 reviews is, by construction, exactly what gets committed (no separately-derived
 path set, no untracked-file omission). Reviewer≠author is the **union** of the
@@ -717,14 +718,14 @@ all are excluded. The gate is **fail-closed** (governed is the opt-in enforcemen
 mode): a `block`, a non-conforming/unparseable verdict, or no usable reviewer
 disjoint from the author HOLDS the merge as a non-human `review_gate_block` — it
 never silently advisory-passes. Verdicts use a strict terminal-line contract (the
-last line begins with `AGREE` / `PARTIALLY AGREE` / `DISAGREE`). The panel spawns
-the codex + gemini subscription CLI legs (the claude leg is `unavailable` pending
-a native-Agent path). The autonomous default is byte-identical — the gate is a
-no-op off the governed path. Governed mode is **EXPERIMENTAL and fail-safe** — it
-may over-block, but never silently passes unreviewed or self-reviewed code. With
-only the codex + gemini legs live, a **multi-vendor** phase (authored by one vendor
-and repaired by the other) has no disjoint reviewer and is HELD with an explicit
-reason until the deferred claude leg lands. Out of scope / remaining threads:
+last line begins with `AGREE` / `PARTIALLY AGREE` / `DISAGREE`). The panel is
+the composed review board without the phase's author vendors. The autonomous default is
+byte-identical — the gate is a no-op off the governed path. Governed mode is **EXPERIMENTAL and fail-safe** — it
+may over-block, but never silently passes unreviewed or self-reviewed code. A phase
+with two author vendors usually leaves fewer than the three seats the board needs and
+is HELD with `below_reviewer_floor`. Where the repository has switched to the tier
+policy, plan and production-code reviews need codex, claude, gemini and grok, so a
+phase authored by any of them is HELD before launch. Out of scope / remaining threads:
 concurrent-wave dispatch is **not** governed yet; a held phase is not auto-repaired
 (the findings-driven executor re-dispatch is the remaining thread); and the
 `model_class` escalation decision is recorded on the dispatch metadata but not
@@ -940,13 +941,27 @@ certain-suspect findings bypass Tier 3. For runner closeouts, a `fake`
 verdict or a non-uncertain judgment below the effective confidence threshold
 produces a non-human `contract_bug` blocker with `metadata.tier3_judgment`.
 `real` at or above threshold proceeds. `uncertain`, timeout, parse failure,
-or wrapper error emits warning metadata but does not automatically block.
+or wrapper error after the request was sent emits warning metadata but does
+not automatically block.
+
+A judgment that was never requested is not a judgment. When the request
+cannot be built, the sample cannot be read, the judge worker fails, or the
+configured judge endpoint is invalid or a placeholder, Tier 3 records
+`tier3_status: not_evaluated` with `tier3_status_reason`. The runner then
+blocks the closeout with a non-human `unretryable_external_outage` blocker.
+Only sent requests count toward `tier3_calls_made`. A connection failure
+counts as a sent request. If the worker fails
+while parsing a received response, the call still has an audit event with
+the response digest, status `not_evaluated`, and null judgment, verdict and
+confidence. Earlier judgments are kept. Tier 3 stays opt-in. Omit
+`--enable-tier-3`, set `tier3_enabled: false`, or list the phase in
+`phase_aliases_exclude_tier3` to close out without it.
 
 The Tier 3 input contract is bounded: the wrapper sends a Tier 2 signal
 summary, the sample artifact content truncated to 8192 bytes by default,
 and expected artifact characteristics. The structured output is
 `EvidenceJudgment` with `verdict`, `confidence`, `reasoning`, and
-`specific_concerns`. On timeout or parse failure, the wrapper returns an
+`specific_concerns`. On timeout or parse failure of a sent request, the wrapper returns an
 uncertain judgment with `confidence: 0.0` and redacted `tier3_call_error`
 reasoning.
 

@@ -1,6 +1,7 @@
 """Model-only end-to-end integration; no actual RPC, server, isolation or VM proof."""
 import asyncio
 from dataclasses import replace
+from fractions import Fraction
 import json
 import shutil
 import threading
@@ -257,8 +258,77 @@ def _placement_diag(decision, endpoint) -> str:
     )
 
 
+def _observe_execute(backend, monkeypatch):
+    """Record why ``execute`` was refused: the driver keeps only that it was (agent-harness#2594)."""
+    failures, real = [], backend.execute
+
+    def execute(*args):
+        try:
+            return real(*args)
+        except Exception as exc:
+            failures.append(repr(exc))
+            raise
+
+    monkeypatch.setattr(backend, 'execute', execute)
+    return failures
+
+
 def run(placement, cancelled=None):
     return sp.run_placed(placement, on_progress=None, cancelled=cancelled or threading.Event())
+
+
+#: Bounds whose nearest whole-nanosecond duration, read back as a float, exceeds them.
+ROUNDS_UP = (59.757681323999996, 59.880684787999996, 59.985187601999996)
+
+
+@pytest.mark.parametrize('left', ROUNDS_UP)
+def test_a_bound_that_rounds_up_still_dispatches(pipeline, monkeypatch, left):
+    """agent-harness#2594: the wire duration of a valid bound was refused as over the bound."""
+    backend, endpoint, _, worker, place, *_ = pipeline
+    naive = worker.exec_request(b'model', left).execution_timeout
+    assert naive.seconds + naive.nanos / 1e9 > left  # the precondition of the old refusal
+
+    class Fixed(Bound):
+        def check(self):
+            super().check()
+            return left
+
+    real = backend._result_bound
+    sent = []
+
+    def exec_request(wire, end_s, _real=worker.exec_request):
+        sent.append(_real(wire, end_s))
+        return sent[-1]
+
+    monkeypatch.setattr(backend, '_result_bound', lambda: Fixed(real().end, real().cancelled))
+    monkeypatch.setattr(worker, 'exec_request', exec_request)
+    # Room for the synthetic worker on a loaded runner; elapsed time is not under test.
+    monkeypatch.setattr(sp, 'ANSWER_BOUND_S', 30.0)
+    execute_failures = _observe_execute(backend, monkeypatch)
+    decision = place(deadline=60)
+    assert decision.outcome == 'placed', _placement_diag(decision, endpoint)
+    assert not decision.placement._launch_failed, execute_failures
+    assert run(decision.placement).exit_status == 0
+    assert Fraction(sent[-1].execution_timeout.ToNanoseconds(), 10**9) <= Fraction(left)
+
+
+@pytest.mark.parametrize('extra_ns', [1, 10**9])
+def test_a_mapping_longer_than_its_bound_is_still_refused(pipeline, monkeypatch, extra_ns):
+    backend, endpoint, _, worker, place, *_ = pipeline
+
+    def exec_request(wire, end_s, _real=worker.exec_request):
+        request = _real(wire, end_s)
+        # At least ``extra_ns`` over the bound, whichever way ``end_s`` rounded.
+        request.execution_timeout.FromNanoseconds(int(end_s * 1e9) + 1 + extra_ns)
+        return request
+
+    monkeypatch.setattr(worker, 'exec_request', exec_request)
+    monkeypatch.setattr(sp, 'ANSWER_BOUND_S', 30.0)
+    execute_failures = _observe_execute(backend, monkeypatch)
+    decision = place(deadline=60)
+    assert decision.outcome == 'placed', _placement_diag(decision, endpoint)
+    assert decision.placement._launch_failed and 'exec' not in endpoint.calls
+    assert execute_failures == ["Refused('worker_mapping_invalid')"]
 
 
 def test_driver_model_edit_test_quarantine_cleanup(pipeline, repository):
@@ -405,9 +475,10 @@ def test_untrusted_or_lost_result_refused_no_replay(pipeline, failure, wrapped, 
             raise
 
     monkeypatch.setattr(backend, 'wait', observe_wait)
+    execute_failures = _observe_execute(backend, monkeypatch)
     decision = place(deadline=60)
     assert decision.outcome == 'placed', _placement_diag(decision, endpoint)
-    assert not decision.placement._launch_failed, decision
+    assert not decision.placement._launch_failed, (execute_failures, decision)
     with pytest.raises(sp.PlacementUnavailable, match='lost_after_launch'):
         run(decision.placement)
     # An incidental driver timeout also maps to lost_after_launch; it must not

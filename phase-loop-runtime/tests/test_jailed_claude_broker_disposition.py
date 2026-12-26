@@ -271,6 +271,34 @@ def test_tui_startup_quiescence_error_stays_fatal(monkeypatch, tmp_path):
         )
 
 
+def test_tui_startup_quiescence_error_survives_closing_the_terminal(monkeypatch, tmp_path):
+    openpty, close, slave = os.openpty, os.close, []
+
+    def pty():
+        master, fd = openpty()
+        slave.append(fd)
+        return master, fd
+
+    def close_then_fail(fd):
+        close(fd)
+        if slave and fd == slave[0]:
+            slave.clear()
+            raise OSError("terminal")
+
+    def launch(*args, **kwargs):
+        raise pi.ProviderProcessGroupQuiescenceError("check not proven gone")
+
+    monkeypatch.setattr(os, "openpty", pty)
+    monkeypatch.setattr(os, "close", close_then_fail)
+    monkeypatch.setattr(pi, "launch_provider", launch)
+    with pytest.raises(pi.ProviderProcessGroupQuiescenceError, match="check not proven gone"):
+        pi._run_claude_tui_session(
+            command=["/seat/bin/claude"], cwd=tmp_path, prompt="review", output_file=tmp_path / "out.txt",
+            timeout_s=5, env=dict(os.environ), backstop_s=5, seat_jail=_FakeJail(tmp_path),
+        )
+    assert not slave
+
+
 def test_early_post_proof_monitor_cancel_cleans_up_seat(monkeypatch, tmp_path):
     seat = _FakeSeat(tmp_path)
     cleaned = _patch_jailed_seat_io(monkeypatch)

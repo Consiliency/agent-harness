@@ -236,6 +236,58 @@ def extract_reply(text: str | None, mode: str) -> ReplyOutcome:
     return ReplyOutcome(reply=reply, wrapped=wrapped)
 
 
+_FINDINGS_LABEL = "FINDINGS:"
+_FENCE_OPEN = "```json"
+_FENCE_CLOSE = "```"
+
+
+def extract_findings_block(text: str | None) -> tuple[PanelFinding, ...] | None:
+    """The typed findings of a reply that is ONLY a ``FINDINGS:`` block and a bare ``AGREE``.
+
+    The block is one line-start ``FINDINGS:`` label followed by a JSON array of `PanelFinding`,
+    bare or in one ```` ```json ```` fence. ``None`` means "not this format", and the caller must
+    then read the complete reply as prose. That covers any other text in the reply, any other
+    verdict, a malformed, truncated, duplicated or oversized block, and a ``blocking`` finding
+    under ``AGREE``. A block is accepted whole or not at all, so nothing a seat wrote is dropped.
+    Never raises on seat content."""
+    text = text or ""
+    if len(text.encode("utf-8", errors="replace")) > _MAX_REPLY_BYTES:
+        return None
+    # A line that opens an executable finding keeps the reply on the prose path.
+    if any(line.lstrip().startswith(("FINDING ", "```falsifier")) for line in text.splitlines()):
+        return None
+    body, _, verdict = text.strip("\r\n").rstrip().rpartition("\n")
+    if verdict != "AGREE" or not body.startswith(_FINDINGS_LABEL):
+        return None
+    payload = body[len(_FINDINGS_LABEL):].strip()
+    if payload.startswith(_FENCE_OPEN):
+        opening, _, rest = payload.partition("\n")
+        fenced, _, closing = rest.rpartition("\n")
+        if opening.strip() != _FENCE_OPEN or closing.strip() != _FENCE_CLOSE:
+            return None
+        payload = fenced.strip()
+    if not payload.startswith("["):
+        return None
+    try:
+        value = json.loads(
+            payload,
+            object_pairs_hook=_strict_object_pairs,
+            parse_constant=_reject_non_finite_constant,
+            parse_float=_finite_float,
+        )
+    except (_StrictJsonError, RecursionError, ValueError):
+        return None
+    if not isinstance(value, list) or len(value) > _MAX_FINDINGS or _exceeds_depth(value):
+        return None
+    try:
+        findings = tuple(PanelFinding.model_validate(item) for item in value)
+    except ValidationError:
+        return None
+    if any(finding.severity == "blocking" for finding in findings):
+        return None
+    return findings
+
+
 def derive_terminal_verdict(reply: PanelSeatReply | None) -> str | None:
     """The reply's verdict in the vocabulary `panel_invoker.terminal_verdict` uses, or None."""
     return reply.verdict if reply is not None else None

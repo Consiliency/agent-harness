@@ -857,13 +857,27 @@ certain-suspect findings bypass Tier 3. For runner closeouts, a `fake`
 verdict or a non-uncertain judgment below the effective confidence threshold
 produces a non-human `contract_bug` blocker with `metadata.tier3_judgment`.
 `real` at or above threshold proceeds. `uncertain`, timeout, parse failure,
-or wrapper error emits warning metadata but does not automatically block.
+or wrapper error after the request was sent emits warning metadata but does
+not automatically block.
+
+A judgment that was never requested is not a judgment. When the request
+cannot be built, the sample cannot be read, the judge worker fails, or the
+configured judge endpoint is invalid or a placeholder, Tier 3 records
+`tier3_status: not_evaluated` with `tier3_status_reason`. The runner then
+blocks the closeout with a non-human `unretryable_external_outage` blocker.
+Only sent requests count toward `tier3_calls_made`. A connection failure
+counts as a sent request. If the worker fails
+while parsing a received response, the call still has an audit event with
+the response digest, status `not_evaluated`, and null judgment, verdict and
+confidence. Earlier judgments are kept. Tier 3 stays opt-in. Omit
+`--enable-tier-3`, set `tier3_enabled: false`, or list the phase in
+`phase_aliases_exclude_tier3` to close out without it.
 
 The Tier 3 input contract is bounded: the wrapper sends a Tier 2 signal
 summary, the sample artifact content truncated to 8192 bytes by default,
 and expected artifact characteristics. The structured output is
 `EvidenceJudgment` with `verdict`, `confidence`, `reasoning`, and
-`specific_concerns`. On timeout or parse failure, the wrapper returns an
+`specific_concerns`. On timeout or parse failure of a sent request, the wrapper returns an
 uncertain judgment with `confidence: 0.0` and redacted `tier3_call_error`
 reasoning.
 

@@ -1339,17 +1339,11 @@ def test_e2e_openshell_c6_confirmed_renewal_fencing_lifetime_exceeded_and_e8_2_s
 
     # 2) Coordinator renewal failure -> fences at h + 2T/3 with sandbox_launch_liveness_lost!
     clk2 = FakeClock(4000.0)
+    renewal_rejected = threading.Event()
 
-    def _wait_for_fence(fenced, **_kw):
-        clk2.set(4021.0)
-        time.sleep(0.05)
-        clk2.set(4041.0)  # >= h + 2*60/3 = 4040
-        assert fenced.wait(timeout=2.0)
-        return lo.ExecOutcome(exit_code=137, termination_reason="cancelled", termination_by="harness")
-
-    coord_fail = lo.FakeOpenShellCoordinator(
-        coord_clock=clk2,
-        renew_fault=lambda r, _g: lo.RenewReply(
+    def _reject_renewal(r, _g):
+        renewal_rejected.set()
+        return lo.RenewReply(
             ok=False,
             code="rejected",
             lease_id=r.lease_id,
@@ -1357,7 +1351,21 @@ def test_e2e_openshell_c6_confirmed_renewal_fencing_lifetime_exceeded_and_e8_2_s
             sandbox_id=r.sandbox_id,
             renewal_op_id=r.renewal_op_id,
             expected_renewal_seq=r.expected_renewal_seq,
-        ),
+        )
+
+    def _wait_for_fence(fenced, **_kw):
+        # Hold fake time inside the renewal window until the coordinator has refused one
+        # (agent-harness#2600): otherwise this fences without a renewal ever being tried.
+        clk2.set(4021.0)
+        assert renewal_rejected.wait(timeout=10.0), "no renewal attempted at 4021"
+        assert not fenced.is_set()
+        clk2.set(4041.0)  # >= h + 2*60/3 = 4040
+        assert fenced.wait(timeout=10.0)
+        return lo.ExecOutcome(exit_code=137, termination_reason="cancelled", termination_by="harness")
+
+    coord_fail = lo.FakeOpenShellCoordinator(
+        coord_clock=clk2,
+        renew_fault=_reject_renewal,
         exec_runner=_wait_for_fence,
     )
     _, svc2, req2, _, _, _ = _openshell_case(tmp_path / "renew_fail", monkeypatch=monkeypatch, ttl_s=60, remote_effects=coord_fail, clock=clk2)
@@ -1370,8 +1378,9 @@ def test_e2e_openshell_c6_confirmed_renewal_fencing_lifetime_exceeded_and_e8_2_s
     clk3 = FakeClock(5000.0)
 
     def _wait_life_exc(cancelled, **_kw):
+        # The refused renewal itself sets ``cancelled``; the timeout only bounds a hang.
         clk3.set(5021.0)
-        assert cancelled.wait(timeout=2.0)
+        assert cancelled.wait(timeout=10.0)
         return lo.ExecOutcome(exit_code=124, termination_reason="timed_out", termination_by="harness", lifetime_exceeded=True)
 
     coord_le = lo.FakeOpenShellCoordinator(
