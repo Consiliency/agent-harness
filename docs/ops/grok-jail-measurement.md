@@ -8,7 +8,8 @@ SL-4, IF-0-GROK-4; Consiliency/agent-harness#1820).
 
 It is run only under the owner's grant in jail contract §7, on the designated seat host, on
 one installed release that carries TS contract erratum 8's lanes and GROK SL-0 to SL-4. The
-confirmation and hosted boundary check are prerequisites for that grant.
+confirmation and the policy-bound boundary record are prerequisites for that grant. The
+rehearsal and every launch also need the owner's live standing grant (prerequisite 9).
 
 ## What the grant allows
 
@@ -20,7 +21,10 @@ confirmation and hosted boundary check are prerequisites for that grant.
   latest result is not `measured`.
 - **At most 2 retries**, transport failures only, each manual and agreed with the
   coordinator; never for a credential or egress failure.
-- **At most 5 counted requests**, budget 1 per launch, hard cap 5 for this grant.
+- **At most 5 counted requests**, budget 1 per launch, hard cap 5 for this grant. The live
+  standing grant (prerequisite 9) separately allows at most 4 counted requests per image
+  digest and 15 per UTC day, across grants. After 3 planned launches, at most one retry can
+  therefore run for an image.
 
 A grant is jailed exactly when its `--planned` list is `pilot,planted,confirm`; `grant.json`
 then records `"context": "grok_jail_context.v1"`. `--new-grant` and `--rehearse` refuse
@@ -31,7 +35,9 @@ image on the installed release.
 
 - **`unspawned`.** A launch refused before its spawn hook ran (the qualification check, the
   identity probe, the capped preflight, the sink probe or an earlier step) leaves no
-  admission file. The reservation is settled `unspawned` and nothing is charged.
+  admission file. The reservation is settled `unspawned` and nothing is charged
+  to this grant. The standing grant's usage ledger counts the request just before the spawn
+  step, so a refusal after that point still uses one there.
   Under r8-3 of the [jail contract revision r8](../../plans/artifacts/grok-jail-tool-surface-contract-v1-erratum-r8.md),
   a first `grok_sink_probe_timeout` on that label permits a later attended invocation
   of `--route staged` without spending a retry. The current invocation exits and leaves
@@ -92,8 +98,9 @@ jail prerequisites and both provider-free tests below. Run from the runtime proj
 directory and upload the XML as the sole member of an Actions artifact named
 `grok-jail-boundary`. Use the same architecture and system mount layout as the target seat.
 Both cases must pass, with zero skips. The tests record the runtime and run-attempt bindings
-and BA-J5 records the actual launcher binding. The existing BA-3 workflow step needs a
-separate CI change to publish this receipt.
+and BA-J5 records the actual launcher binding. `.github/workflows/test.yml` already runs
+both tests and uploads this artifact. It is supporting evidence only: the condition 4 record
+is written from the portable proof described below.
 
 ```sh
 PHASE_LOOP_REQUIRE_GROK_JAIL_NS=1 PHASE_LOOP_REQUIRE_LIVE_JAIL=1 PYTHONPATH=src:tests \
@@ -113,30 +120,33 @@ bound to `(arch, launch_digest, policy_context_digest, policy_version)`.
 Jail contract §7 lists these preconditions. Each is confirmed before the grant is opened, and
 the script below stops before any reservation unless the credential check passes.
 Items r8-4 and r8-5 of the [jail contract revision r8](../../plans/artifacts/grok-jail-tool-surface-contract-v1-erratum-r8.md)
-both block the §7 grant run until `GROK-R8-FOLLOWUP` delivers them.
+no longer block the §7 grant run: `--new-grant` refuses unjailed grants
+(`unjailed_grant_refused`), and the r8-5 metadata record was replaced by a direct read of the
+sign-in store (item 6).
 
 1. The owner signs in afresh through the attended managed Grok sign-in on the seat host
    immediately before the slot.
-2. `VL` and `VL2` have passed on the seat host. The owner confirmation and the hosted
-   boundary for `GROK_HOSTED_CHECK_RUN` have been recorded on the installed release.
+2. `VL` and `VL2` have passed on the seat host. The policy-bound
+   offline-preflight confirmation (condition 3) and the policy-bound boundary record
+   (condition 4) have been written on the installed release.
 3. Where a Gemini window refresh is required, it is separately authorised and completed
    first, on the same installed release.
 4. The TS contract erratum 8 item 4 staging check passes: `--verify-probe initial` (step 1 below) checks
    the managed policy read-only, before anything is projected.
 5. Shared compute: a quiet slot, both shared-compute locks held, the memory-PSI gate, and
    `MemorySwapMax=0` scopes, as for D4.
-6. The credential-store writer publishes the credential metadata after successful attended
-   managed sign-in (r8-5). It writes `credential-metadata.json` into the
-   operator's `.grok` store, mode 0600, with exactly three keys: `subscription` (`true`),
-   `expires_at` (integer Unix seconds) and `auth_state` (the signed-in `auth.json`'s
-   `device`, `inode`, `size`, `mtime_ns` and `ctime_ns`). It holds no token material. The
-   measurement reads only this record and stats `auth.json` without opening it; it never
-   opens `auth.json` or `agent_id`. **If the record cannot be published, stop: no grant is
-   opened.** A missing, malformed or stale record (the store changed after it was written)
-   refuses `credential_metadata_unavailable`.
-7. The slot's hard end is known and exported as `GROK_SLOT_END_EPOCH` (integer UTC epoch
-   seconds). `--new-grant` refuses `grok_seat_token_expired`, writing no grant, unless the
-   record's expiry exceeds both the slot end plus five minutes and the launch margin.
+6. The attended managed sign-in has left a valid subscription sign-in in the operator's
+   `.grok` store. The measurement derives the expiry by reading `auth.json` and `agent_id`
+   directly, without printing or returning token material. The earlier
+   `credential-metadata.json` record is retired: nothing reads it and it need not be
+   published. A missing, unsafe or unreadable store, or one with no subscription sign-in,
+   refuses `credential_metadata_unavailable`; a missing or unusable expiry refuses
+   `grok_seat_token_expired`. **On either refusal, stop: no grant is opened.**
+7. The slot's hard end is known. `GROK_SLOT_END_EPOCH` is retired and nothing reads it:
+   `--new-grant` refuses `grok_seat_token_expired`, writing no grant, when the sign-in
+   expires within the 480-second launch margin, but does not compare it with the slot end.
+   Before opening the grant, confirm yourself that the sign-in expires later than the slot
+   end plus five minutes, as jail contract §7 requires; stop if it does not.
    `--rehearse` and every `--route staged` stage refuse the same way before reserving when
    the lifetime would not outlast the launch.
 8. Suspend Dotfiles auto-sync and release promotion for the full slot. Use the Python
@@ -147,6 +157,13 @@ both block the §7 grant run until `GROK-R8-FOLLOWUP` delivers them.
    rehearsal and aggregation. Stop on any drift. Keep the freeze in place through the final
    probe. The executable is bound read-only by path after verification, so the procedure
    relies on trusted root keeping the selected release immutable through the bind.
+9. The owner's live standing grant is in place:
+   `~/.config/consiliency/qualification/grok_standing_grant.v1.json`, mode 0600. It must be
+   enabled, name an `owner_approval_id`, authorize this host (only `dev0` is accepted; `ai`
+   and `display*` are always refused), be within its term of at most 30 days, pin the current
+   `sandbox_rule_digests`, and allow at most 4 requests per image and 15 per UTC day. Without
+   it `--rehearse` and `--route staged` refuse, for example with
+   `live_qualification_grant_disabled`, although `--new-grant` still opens the grant.
 
 ## The script
 
@@ -161,11 +178,8 @@ set -euo pipefail
 : "${GROK_BIN:?export GROK_BIN=<the installed grok executable the jailed subject resolves>}"
 : "${GROK_SHA:?export GROK_SHA=<the image sha256 the grant names>}"
 : "${GRANT:?export GRANT=<the grant id>}"
-: "${GROK_SLOT_END_EPOCH:?export GROK_SLOT_END_EPOCH=<the slot hard end, UTC epoch seconds>}"
-# The verified hosted CI run of BA-J1 and BA-J5 on the installed head (condition 4).
-: "${GROK_HOSTED_CHECK_RUN:?export GROK_HOSTED_CHECK_RUN=<hosted run id or URL>}"
 : "${PHASE_LOOP_PYTHON:?export PHASE_LOOP_PYTHON=<Python from the installed phase-loop runtime>}"
-OUT="$HOME/.local/state/phase-loop/grok-jail-surface/$GRANT"
+OUT="${XDG_STATE_HOME:-$HOME/.local/state}/phase-loop/grok-jail-surface/$GRANT"
 MT=(timeout 600 phase-loop seat-window measure-tools --vendor grok --host-class team
     --grant "$GRANT"
     --binary "$GROK_BIN" --expect-binary-sha256 "$GROK_SHA" --output "$OUT")
@@ -219,14 +233,12 @@ echo "$GROK_SHA  $GROK_BIN" | sha256sum --check --strict
 #    still refused with basis "none".
 "${MT[@]}" --verify-probe initial
 
-# 2. Open the jailed grant: 3 labels, 2 retries, cap 5. 0 calls. It reads only the
-#    credential metadata record and refuses, writing no grant, unless the expiry outlasts
-#    GROK_SLOT_END_EPOCH plus 5 minutes (prerequisites 6 and 7).
-export GROK_SLOT_END_EPOCH
+# 2. Open the jailed grant: 3 labels, 2 retries, cap 5. 0 calls. It reads the
+#    sign-in expiry from ~/.grok/auth.json and refuses, writing no grant, when it is within
+#    the 480-second launch margin. Compare it with the slot end yourself (prerequisite 7).
 grok_slot_release=$(managed_grok_identity)
 printf '%s\n' "$grok_slot_release"
-"${MT[@]}" --new-grant --planned pilot,planted,confirm --retries 2 \
-  --hosted-check "$GROK_HOSTED_CHECK_RUN"
+"${MT[@]}" --new-grant --planned pilot,planted,confirm --retries 2
 
 # 3. The rehearsal of the pilot under a budget-0 proxy. 0 calls.
 check_grok_slot_release

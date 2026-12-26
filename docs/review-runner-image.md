@@ -130,7 +130,7 @@ difference stops SL-4.
 ```bash
 python3 phase-loop-runtime/scripts/review_runner_image.py record \
   --layout <layout-1> --archive <attempt-1.tar> --second-layout <layout-2> \
-  --meta <build-meta.json> --repo-root . [--deferred-finding <issue URL>] [--replace]
+  --meta <build-meta.json> --repo-root . [--deferred-finding Consiliency/agent-harness#<N>] [--replace]
 ```
 
 `record` reads the extracted OCI layout. Its `index.json` must hold exactly one image-manifest
@@ -161,8 +161,8 @@ python3 phase-loop-runtime/scripts/review_runner_image.py verify-receipt \
 supplied receipt metadata to the committed `built` record and requires a strict `pinned`
 verdict, which re-checks the committed manifest and config evidence. It rewrites
 `pin-record.json` only on success. Otherwise the record stays `built`. It does not fetch
-the receipt from `receipt.ref`. The SL-5 receipt test checks that the linked receipt bytes
-hash to `receipt.ref_sha256`.
+the receipt from `receipt.ref`. The planned SL-5 receipt test will check that the linked receipt
+bytes hash to `receipt.ref_sha256`. Until it exists, check that hash by hand.
 
 Both commands report validation errors on stderr as `refused: <rule> <code>: <field>` and
 exit 2. Other CLI refusals emit `refused:` followed by a recipe diagnostic. For example, an
@@ -195,8 +195,8 @@ contract's §2 table is the full statement of each rule.
 
 - Consumers call `validate_pin_record(record, repo_root)` with the default, which enforces P4
   strictly.
-- The SL-5 receipt test in required CI calls the validator with `allow_stale_marker=True`.
-  It always enforces P1–P3 and P5–P10. A P4 mismatch passes that test only when
+- The planned SL-5 receipt test, not in the tree yet, will run in required CI and call the
+  validator with `allow_stale_marker=True`. It will always enforce P1–P3 and P5–P10. A P4 mismatch passes that test only when
   `plans/evidence/review-runner/pin-record.stale.json` names the record:
 
   ```json

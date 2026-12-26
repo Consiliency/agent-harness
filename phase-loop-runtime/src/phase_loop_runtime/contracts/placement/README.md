@@ -16,7 +16,8 @@ Coordinator v1 follows agent-harness#1795 revisions 6–9: revision 6 is the wir
 schema, revision 7 adds `unavailable`, revision 8 makes exposures HTTP only, and
 revision 9 adds the reserve and renew bodies and reclaim records.
 Select a schema with `$ref: '#/$defs/CreateBody'` (or the other wire type) and
-include `$defs`. Requests reject unknown properties; responses allow them. Use a
+include `$defs`. Requests reject unknown properties; revision 6–9 responses allow them, while
+every revision 14 type, replies included, rejects them. Use a
 format checker for UUID and timestamp validation. In responses and non-request
 placement types, optional fields may be absent or null, and the explicitly
 nullable revision 6 response keys remain required. **Request optionals**

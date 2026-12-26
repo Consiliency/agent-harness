@@ -14,8 +14,9 @@ false. Offline evidence does not authorize enrollment, deployment or activation.
   inventories. Clients never call stock create/delete/start/stop/suspend/resume.
   Kill's destruction barrier must cover every matching sandbox and unsettled
   create. A successful HTTP reply or terminal display state alone is insufficient.
-- **Client (agent-harness):** explicit CA/client certificate/key with
-  `OU=agent-harness`, local-owner binding, fixed caller allowance and
+- **Client (agent-harness):** explicit CA/client certificate/key with the placement
+  client's OU (`OU=agent-harness` for its own seats, `OU=agent-toolkit` for Pi targets),
+  local-owner binding, fixed caller allowance and
   `X-Deadline-Ms`, durable lease UUID and attempt markers before effects, one stock
   exec with deterministic request_id, and no retry/reconnect/replay after dispatch.
   Recovery grants cleanup authority only. Release requires both the coordinator
@@ -47,7 +48,10 @@ outer-policy entries. Empty policy does not prove no egress.
 path-set leases and process supervision have separate duties. Genuine fork-era
 journal entries refuse backend startup without erasure or remote calls; deliberate
 operator cleanup is required. Malformed/incomplete entries retain cleanup debt.
-The deferred journal hardening below remains an activation gate.
+Three hardening items that once gated activation have landed, with offline tests only:
+agent-harness#1808 (a process-wide worker limit that covers abandoned local releases),
+agent-harness#1810 (the exec channel requires a matching server SAN) and agent-harness#1812
+(fork-era journal evidence is classified before corruption).
 
 ## Stock provenance (identity, not qualification)
 
@@ -128,9 +132,6 @@ All gates remain open until independently evidenced:
   published or qualified images.
 - Explicit certificates, endpoint SAN/CA issuance evidence, enrollment and tailnet
   grants; TLS readiness alone is not authorization.
-- agent-harness#1808: bound abandoned local-release workers before local hooks
-  are wired; agent-harness#1810: resolve stock exec SAN/CN verification before
-  enabling the channel; agent-harness#1812: journal hardening before activation.
 - Registration and launch-site wiring, then the `_NONLOCAL_EXECUTION_DRIVER`
   flip: **owner approval after a board review**, only after every prerequisite.
   The lead coordinates and reports; ai-stack owns deployment; the owner owns live
@@ -138,8 +139,7 @@ All gates remain open until independently evidenced:
 
 ## Historical receipts
 
-`plans/evidence/openshell-cancellation/CONFORMANCE.md` and its neighboring receipts
-remain historical fork-era evidence. They are not current coordinator/stock
-conformance. The patched manifest, qualification executable/plugin and private
+`plans/evidence/openshell-cancellation/CONFORMANCE.md` remains historical fork-era
+evidence. It is not current coordinator/stock conformance. The patched manifest, qualification executable/plugin and private
 source publication recipe are retired; Git history preserves their exact bytes.
 No historical pin is an executable dependency or current qualification authority.

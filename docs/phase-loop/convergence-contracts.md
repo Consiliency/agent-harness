@@ -23,7 +23,8 @@ proven terminal no-effect with a non-late-commit guarantee, or durable ambiguous
 blocking. Timeouts and human overrides do not turn ambiguity into progress.
 `publish_committed_branch/github`, enabled by agent-harness#199, is the sole
 `supported`/`automated` pair. All other enumerated pairs remain `human-executed`,
-and unlisted pairs remain unavailable for dispatch.
+and unlisted pairs remain unavailable for dispatch. This covers broker dispatch only:
+`run-train --governed` merges approved pull requests itself, without the broker.
 
 ## Failure taxonomy and fixtures
 
@@ -38,16 +39,25 @@ measurements are recorded as unavailable rather than inferred.
 Future work may run concurrently only with known evidence, disjoint owned paths, and
 frozen shared interfaces. Same-repository mutation, topological merges, release
 publication, overlap, and unknown evidence serialize. RUNTIME and BROKER share the single
-seven-field `AdmissionRequest` fence rather than duplicate admission shapes.
+seven-field `AdmissionRequest` fence rather than duplicate admission shapes. With FABPUB
+active, a fresh `publish_committed_branch` instead carries an epoch-free
+`PreAdmissionEnvelope`; the broker allocates the epoch and derives the `AdmissionRequest`.
 
 ## Broker epoch
 
-`phase_loop_runtime.convergence.broker` is the only mutation boundary. Admission evaluates
+By contract, `phase_loop_runtime.convergence.broker` is the only mutation boundary. The code
+does not hold this yet (EC-INTEG-1 in `specs/phase-plans-v10.md`): a governed `run-train`
+merges with `gh pr merge`, and `--closeout-mode push` runs `git push`, both outside the
+broker and its fencing. Admission evaluates
 policy and fencing under an inter-process lock, persists intent before provider dispatch,
 then persists only observed terminal evidence. A supported provider pair may reach an
 adapter; only `publish_committed_branch/github` currently qualifies. Other pairs
-fail closed before mutation. Ambiguous outcomes permanently block the epoch across
-restart and leave the owner unsealed.
+fail closed before mutation. Ambiguous outcomes block the epoch across
+restart and leave the owner unsealed, and their raw record is never rewritten. Two operator
+commands can lift the block: `phase-loop fabpub-reconcile-exact-pr` settles one exact
+existing pull request, and `phase-loop fabpub-rotate-partition` moves the repository to a
+successor generation. See
+[`docs/fabpub-partition-rotation-runbook.md`](../fabpub-partition-rotation-runbook.md).
 
 Broker environment roles retain mutation credential keys only for the broker. Coordinator
 and workers receive a stripped environment. The GitHub adapter rechecks repository branch
@@ -158,11 +168,12 @@ More observations extend its held interval. DRAINING rejects append/effect
 validation; the default 60-second quiescence wait raises without deleting leases
 or authorizing migration. The round count and added sleeps bound neither external
 command durations nor lease lifetime and establish no overall lease deadline.
-The observation window is also the unsealed adapter-start-owner window: under
-the unchanged FABPUB fence, a competing same-repository publish or same-head
-retry that encounters it promotes the in-flight owner to permanent
-`outcome_ambiguous_blocked`, so each added round widens that exposure. This
-amendment does not relax that fence.
+The observation window is also the unsealed adapter-start-owner window. Since
+agent-harness#1313, a competing same-repository publish or same-head retry that
+meets an owner whose writer is still running is refused with the retryable
+`AdapterStartOwnerLive` and writes no evidence. If that writer has exited without a
+terminal, the retry promotes the owner to `outcome_ambiguous_blocked`, so each added
+round still widens the window in which a crash has that result.
 
 These observations are defensive under unverified possible read-visibility lag.
 They rely on no asynchronous provider processing, visibility SLA or provider-effect

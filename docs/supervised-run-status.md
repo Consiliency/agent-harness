@@ -30,7 +30,8 @@ checker (`run_status.check_structure`, with tables in `run_status.STRUCTURE`)
 mirrors the five public definitions: `journal_line`, `projection`,
 `page_request`, `page` and `reader_view`. Tests check its tables against the pinned
 schema and compare its verdict with the pinned validator on every vector and
-produced record. Runtime modules never import the contract-intake module.
+produced record. `run_status` and `run_status_projection` never import the
+contract-intake module (`supervised_contracts`); the v2 launch modules do.
 
 ## API
 
@@ -71,7 +72,9 @@ only, never input values, paths or exception text. Beyond the frozen artifact th
 implementation adds these names: `IndexEntry`, `TerminalRecord`, `check_structure`,
 `STRUCTURE`, `AttemptWindow`/`read_attempt_window`, and two trailing defaulted
 fields on `AttemptStatus` (`identity`, `units`) that `build_reader_view` needs to
-fill the public `run_record`. Revision 3 of the frozen interface lists them all.
+fill the public `run_record`. Section 10 of the frozen interface lists all
+additions, including those of revisions 4 and 5. The v2 functions are described
+[below](#v2-worker-projection-and-echo).
 
 ## Root and storage layout
 
@@ -124,7 +127,8 @@ The journal must sit outside the target repository. It is also outside every
 128-character ceiling is the public `maxLength`. Longer ids are refused, never
 truncated. Digests (`assignment_digest`, `envelope_digest`, `snapshot_ref`,
 `launch_digest`, `caller_context_sha256`) must be lowercase 64-hex. Unit ids are
-1–200 characters. A violation refuses `identifier_invalid` before any filesystem
+1–200 characters. At least one target unit id is required, and the RFC 8785 bytes
+of the whole units record may not exceed 32768. A violation refuses `identifier_invalid` before any filesystem
 effect.
 
 `caller_context` enters only as `caller_context_sha256`, which the caller computes
@@ -241,13 +245,15 @@ unchanged into every line and never mints a second id.
 | `segment_max_lines` / `segment_max_bytes` | 1000 / 1 MiB | local |
 | `read_segment_max_bytes` | 4 MiB | local |
 | `index_max_entries` | 100000 (index read cap 64 MiB) | local |
+| page size / attempts per page | 100 / 20 | public |
 
-`open_writer` refuses `limits_invalid` for any limit above these reader bounds:
-`per_attempt_line_cap` at most 10000, `segment_max_bytes` and
-`read_segment_max_bytes` at most 4 MiB, and `index_max_entries` at most 100000.
+`open_writer` refuses `limits_invalid` unless every limit is a positive integer and
+all of these hold: `per_attempt_line_cap` is 4 to 10000; `segment_max_lines` is at
+least 2; `segment_max_bytes` is at least 128 KiB and at most
+`read_segment_max_bytes`, which is at most 4 MiB; `index_max_entries` is at most
+100000; and `event_message_max_chars` is at most 200.
 Readers always replay with the defaults, so every journal an admitted writer
 finishes reads back cleanly.
-| page size / attempts per page | 100 / 20 | public |
 
 ## Reader rules and diagnostics
 
@@ -377,7 +383,8 @@ Event phrases, the only text `AttemptWriter.event` writes:
 - `output streams digested`
 - `attempt evidence bound`
 - `cancellation requested`
-- `workspace audit failed; proposal withheld` (audit failures only)
+- `workspace audit failed; proposal withheld` (`withheld_audit_error`, and
+  `withheld_unexplained_change` when the audit found a protected change)
 - `evidence retention state recorded`
 - `proposal withheld` (every other withholding)
 
@@ -390,7 +397,8 @@ Event phrases, the only text `AttemptWriter.event` writes:
 The supervised worker and the journal writer are **Linux-only** in v12, because
 process start identity comes from `/proc/sys/kernel/random/boot_id` and
 `/proc/<pid>/stat` field 22. Elsewhere, reservation and `open_writer` refuse
-`liveness_unsupported`. Readers still work.
+`liveness_unsupported`. Readers still work on other POSIX systems, but not on
+native Windows, where no journal root can be opened.
 
 **Unsupported trust boundary.** Writer binding is not authentication. Any process
 running as the same login can forge a self-consistent chain, index or run record,

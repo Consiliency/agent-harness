@@ -72,8 +72,10 @@ destinations may not equal, descend from, or be ancestors of harness-owned or sy
 the selected subject itself at the exact canonical `/seat/bin/<leg>` slot.
 
 The generic seat view also rejects overlap with its system, private-home, review,
-input, writable, output, broker, and keyring layers. Its only exception is the
-selected subject at `/run/phase-loop-seat/provider`. The destination check runs
+input, writable, output, broker, and keyring layers. Its exceptions are the
+selected subject at `/run/phase-loop-seat/provider` and, for a Codex dependency whose
+subject is at `/run/phase-loop-seat/codex-runtime/bin/codex`, the four Codex runtime
+files listed under supported routes and their parent directories. The destination check runs
 before projection reopening and again at the final owned-launch boundary.
 
 The existing qualified base jail digest remains distinct from the executable
@@ -103,7 +105,10 @@ in a required session; they never default to provider-free.
 ## Supported routes and explicit refusals
 
 Required dependencies are supported by the generic review/admin seat profiles and
-Claude/Gemini seat jails. Provider identity comes from the trusted requirement;
+the Claude, Gemini and Codex seat jails. A Codex jail projection must declare exactly
+four files under `/run/phase-loop-seat/codex-runtime`: `bin/codex` as the subject,
+`bin/codex-code-mode-host`, `codex-path/rg` and `codex-package.json`. It cannot use the
+`/seat/bin/<leg>` slot. The Grok seat jail refuses a dependency projection. Provider identity comes from the trusted requirement;
 wrapper basenames need not match the provider on those routes. The bounded
 convergence adapters still require the executable basename to equal the provider
 and block otherwise. Projected launches execute the selected snapshot at its
@@ -127,7 +132,10 @@ The following compositions raise `dependency_route_unwired` in required sessions
   are denied by the delegation broker before reaching the spec guard.
 - Claude Channel and Agent View, before invoking either transport or staging
   command context. Their operations are not bound to the selected wrapper.
-- `maintain-skills`, at CLI classification before dispatch.
+- `maintain-skills`, `agy-qualification`, `cli-qualification` and the `agy-canary-*`
+  commands, at CLI classification before dispatch.
+- The OpenShell backend, before it creates a sandbox, and supervised launches, which
+  return a refusal with this code instead of raising it.
 - Gemini heartbeat profiles, before ambient image admission or capability checks,
   credential copies, output allocation, or spawn. These guards live in the heartbeat callers
   (board preflight, president, review legs and seat profiles), not in the

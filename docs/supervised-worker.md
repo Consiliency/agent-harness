@@ -7,12 +7,23 @@ in [contracts](supervised-worker-contracts.md). Missing inputs refuse before
 launch. This implementation does not qualify an installed provider or authorize
 live use; see [readiness](supervised-worker-readiness.md).
 
-The module CLI retains `launch --envelope PATH --result PATH`, `status` and
-`cancel`. There is no launch `--attempt` flag or binding selector. The trusted
+The module CLI retains `launch --envelope PATH --result PATH`,
+`status (--run ID | --attempt ID) [--page [--cursor TOKEN]]` and
+`cancel (--run ID | --attempt ID)`. There is no launch `--attempt` flag or binding selector. The trusted
 controller document is located by the SHA-256 of the held envelope bytes and
 supplies assignment/run/attempt identity. Envelope opaque context supplies none
 of that identity. The result file contains local runtime state, append
-acknowledgement and a schema-valid public status when one can be supported.
+acknowledgement, the refusal code or null, and a schema-valid public status when
+one can be supported. A placement launch may add `worker_handoff`.
+
+Both paths must be absolute. The envelope file must belong to the operator, must
+not be group- or world-writable and is capped at 1 MiB. The result file must not
+exist yet. It must sit outside the workspace, target and reference roots, in an
+operator-owned directory with mode 0700. Launch exits 0 when the attempt finished,
+including a timed-out or cancelled one, so read `runtime_state`, not the exit
+code. It exits 10 when refused. A refusal before the result file is opened prints
+its code and leaves no result file. `cancel` prints its outcome and exits 0 even
+when nothing was cancelled.
 
 V2 capture and admission are separate operations. `capture_launch_v2` holds the
 trusted effective argv, roots, configuration, qualification and environment
@@ -88,9 +99,16 @@ a source file afterward cannot change the admitted bytes.
 `LaunchConfig(config_path, template_path, qualification_path=None)` names explicit
 absolute files. The local config has explicit positive `envelope_cap`,
 `reference_cap`, `aggregate_cap`, `timeout_max`, `reference_roots`,
-`executable_path` and `qualified_version` members. These local limits and member
-names must be reconciled when SCHEMA pins the public bundle. Missing bytes do
-not fall back to environment defaults. The closed template is a JSON argv array
+`executable_path` and `qualified_version` members. The public bundle does not
+define these names. The worker reads more members from the same file:
+`worker_audit_entry_cap` and `worker_audit_byte_cap` are required positive
+integers. `worker_proposal_cap` (default and maximum 67108864 bytes),
+`worker_retention_days` (default `PHASE_LOOP_OUTPUT_RETENTION_DAYS`, else 30) and
+`worker_environment_allow` (a list of names, default empty) are optional. A
+missing required member or an invalid value refuses `worker_settings_invalid`
+when the worker starts. A v2 launch takes its limits from its launch spec, but
+the config file that spec names still needs `reference_roots` and the required
+`worker_` members. Missing config bytes do not fall back to environment defaults. The closed template is a JSON argv array
 beginning with `{executable}` and containing only literal remaining arguments.
 Wrappers and their digests are admitted with the executable.
 
@@ -104,8 +122,8 @@ search-only ancestor directories without requiring directory listing access.
 
 Executables are resolved before any chdir using only absolute, nonempty configured
 search entries, or an explicit absolute path. This local implementation requires
-canonical non-symlink paths. This stricter local restriction is an explicit plan
-amendment pending WORKER reconciliation. Workspace, target and reference-root
+canonical non-symlink paths. V2 launches keep this restriction for
+every member of the executable chain. Workspace, target and reference-root
 locations are excluded by comparing device/inode identities during the held
 descriptor walk, including ancestors. Missing or non-directory excluded roots refuse.
 Executable files may belong to root or the operator. Group/world-writable components refuse conservatively, even with user-private
@@ -137,9 +155,10 @@ its placement and CLI integration. Offline children explicitly insert the checko
 source root, assert package provenance and record the resolved module path.
 Trusted input and executable captures have a local 1 MiB file cap; reference and
 envelope caps additionally come from the explicit operator configuration.
-The 1 MiB executable limit excludes many installed provider binaries. WORKER
-must reconcile that limit and preserve complete streaming hashes when raising
-it, pin interpreter chains as wrappers, and construct PATH from trusted config.
+The 1 MiB executable limit applies to fixture launches only and excludes many
+installed provider binaries. A v2 launch uses the `executable_cap` of its launch
+spec (default 67108864 bytes) for each member of the executable chain. Its
+trusted input files keep the 1 MiB cap.
 
 Provider eligibility requires an operator-owned qualification record matching
 executable/wrapper paths and SHA-256 identities, template digest and configured
@@ -149,8 +168,10 @@ worktrees/gitfiles (including nested entries), nested/shared workspace roots,
 hardlinks, symlinks, alternates and commondir storage. Git config is read as data;
 worktree and include redirections refuse without executing git. Repository-shaped
 directories outside the top-level `.git` refuse. Audit-only classification permits worktree/in-place use
-with detection-only posture. Unknown classifications refuse. Every requested
-constraint is currently unsupported on both tiers; `os_enforced` always refuses.
+with detection-only posture. Unknown classifications refuse. Fixture
+admission supports no requested constraint on either tier. V2 admission accepts
+only `write_scope`, and only on `provider_readonly_patch_return_audit`; any other
+constraint refuses `constraint_unsupported`. `os_enforced` always refuses.
 
 Provider config accepts only clean-clone core, remote, branch and object-format
 keys. Standard remote/branch subsection headers are permitted; quoted section
@@ -182,10 +203,11 @@ a same-login writer. WORKER/JOURNAL own cancellation, durable replay prevention,
 bounded subprocesses and journal implementation; a `finished` result will not
 prove all descendants are gone. The external controller owns apply/acceptance.
 
-The public schema and semantic vector pin, installed-provider qualification,
-registry activation, exact-head CI/Gate A, independent review and live-use
-authority remain separate pending gates. Fixture freezes must be amended if
-public bytes differ, and CLOSEOUT must run pinned semantics through production.
+The public v2 schema and semantic vectors are pinned and used by the production
+path; see [contracts](supervised-worker-contracts.md). Installed-provider
+qualification, registry activation, exact-head CI/Gate A, independent review and
+live-use authority remain separate pending gates; see
+[readiness](supervised-worker-readiness.md).
 
 Documentation decision: these local APIs are documented here. ENVELOPE adds no
 public CLI or release, so README and release notes remain current. WORKER closeout
@@ -199,10 +221,16 @@ JOURNAL and a single bounded, offline-qualified patch-return invocation. It
 consumes the admission token, validates the held config bytes and canonical
 caller-context digest, reserves the attempt, records `queued`, creates and locks
 the launcher record, and audits before the final identity checks. `running` is
-appended immediately before spawn. The worker receives instructions on stdin;
-argv contains only admitted, prompt-free template words. Its environment defaults
-to the scratch relocation names alone. Allowlisted values remain unbound to
-admission until CLOSEOUT's environment reconciliation.
+appended immediately before spawn. In a fixture launch the worker
+receives instructions on stdin and argv contains only admitted, prompt-free
+template words. Its environment holds the scratch relocation names, plus the
+`worker_environment_allow` names that survive credential scrubbing; those values
+are not bound to admission. In a v2 launch the environment is exactly the captured
+one: the classified non-secret values and the secrets read from their named files.
+`worker_environment_allow` has no effect there. The launch spec's `stdin` is
+`input` (instructions on stdin) or `devnull`. With `devnull`, instructions that
+have no source file must appear exactly once in the worker argv, so argv can
+contain the prompt.
 
 Capture drains and hashes stdout and stderr under one monotonic deadline. Only
 stdout up to the configured proposal cap is retained; stderr is never retained.
@@ -244,7 +272,8 @@ complete append whose fsync failed may remain visible; torn history may display
 the controller-held append acknowledgement. Run status is not a work outcome.
 
 The operator-owned 0700 state root is selected from the account's passwd home,
-not `$HOME`; production configuration of another root is deferred to LANEEXEC.
+not `$HOME`. The CLI has no option to select another root, and LANEEXEC launches
+use the same default.
 In-process callers can pass a separate root outside workspace, target and
 reference roots. Its layout is:
 
@@ -252,8 +281,10 @@ reference roots. Its layout is:
 - `launchers/<attempt_id>.json`: one locked 0600 launcher identity per attempt;
 - `evidence/a-<identity-digest-prefix>/`: active-then-sealed evidence and optional
   proposal bytes, one directory per attempt;
-- `evidence-ledger/<run>.json` and `<run>.retired`: recorded refs and retirement
-  marks for runs retired by WORKER's own prune operation.
+- `evidence-ledger/a-<identity-digest-prefix>.json` and the same name with
+  `.retired`: recorded refs, and retirement marks for attempts retired by WORKER's
+  own prune operation;
+- `echo/<bare-hex-sha256>`: caller-context bytes of v2 launches. Nothing prunes it.
 
 The evidence resolver keys refs by attempt identity. It reports `present` only
 for matching sealed retention records, `retention_dropped` only for a recorded
@@ -273,9 +304,11 @@ containment or network policy. Descendants that call `setsid` can escape the
 owned group. Pipe draining still ends at the deadline, and `finished` does not
 prove that all descendants are gone.
 
-Descriptor execution is used for supported ELF images. Script and other
-path-based execution records `exec_binding: "path_recheck"`, with a residual
-check-to-exec window despite the immediate identity recheck.
+In a fixture launch, descriptor execution is used for supported ELF images.
+Script and other path-based execution records `exec_binding: "path_recheck"`,
+with a residual check-to-exec window despite the immediate identity recheck. A v2
+launch always starts the held descriptor of the first member of the executable
+chain and records `exec_binding: "descriptor"`, also when that file is a script.
 
 The isolated `supervised_worker_cli` module has `launch`, `status` and `cancel`
 verbs. Launch it through `seat_uid.trusted_module_argv` so it resolves from the
