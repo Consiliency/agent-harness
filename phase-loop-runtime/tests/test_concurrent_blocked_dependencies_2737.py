@@ -29,9 +29,10 @@ def _write_roadmap(repo, dependencies):
     return roadmap
 
 
-def _record(repo, roadmap, phase, kind):
+def _record(repo, roadmap, phase, kind, dirty=()):
     """``kind``: complete, blocked, blocked-human, blocked-sign-in (a class only a person can
-    clear, recorded without the flag), blocked-bare (no blocker field) or reopened."""
+    clear, recorded without the flag), blocked-bare (no blocker field) or reopened.
+    ``dirty``: uncommitted files that the phase owns."""
     status = {"complete": "complete", "reopened": "planned"}.get(kind, "blocked")
     human = kind == "blocked-human"
     blocker = {
@@ -43,7 +44,8 @@ def _record(repo, roadmap, phase, kind):
         "required_human_inputs": ("approve",) if human else (),
         "access_attempts": (),
     }
-    terminal = {"terminal_status": status, "verification_status": "not_run", "next_action": "none"}
+    terminal = {"terminal_status": status, "verification_status": "not_run", "next_action": "none",
+                "dirty_paths": dirty, "phase_owned_dirty": bool(dirty), "phase_owned_dirty_paths": dirty}
     append_event(repo, LoopEvent(
         timestamp=utc_now(), repo=str(repo), roadmap=str(roadmap), phase=phase,
         action="phase_reopen" if kind == "reopened" else "run",
@@ -54,8 +56,8 @@ def _record(repo, roadmap, phase, kind):
     ))
 
 
-def _run(tmp_path, dependencies, recorded, *, failing=(), full_phase=False, shared_file=()):
-    """Run the concurrent loop and return ``(launched phases in order, snapshot)``."""
+def _make(tmp_path, dependencies, recorded, shared_file=()):
+    """A repository with one committed plan per phase and the ``recorded`` history."""
     repo = make_repo(tmp_path)
     roadmap = _write_roadmap(repo, dependencies)
     plans = {
@@ -67,6 +69,16 @@ def _run(tmp_path, dependencies, recorded, *, failing=(), full_phase=False, shar
     commit_fixture_paths(repo, "add plans", roadmap, *plans.values())
     for phase, kind in recorded:
         _record(repo, roadmap, phase, kind)
+    return repo, roadmap, plans
+
+
+def _run(tmp_path, dependencies, recorded, *, failing=(), full_phase=False, shared_file=()):
+    """Run the concurrent loop and return ``(launched phases in order, snapshot)``."""
+    made = _make(tmp_path, dependencies, recorded, shared_file)
+    return _loop(tmp_path, *made, failing=failing, full_phase=full_phase)
+
+
+def _loop(tmp_path, repo, roadmap, plans, *, failing=(), full_phase=False):
     launched, probed = [], []
     real_create = runner.create_phase_worktree
 
@@ -75,7 +87,7 @@ def _run(tmp_path, dependencies, recorded, *, failing=(), full_phase=False, shar
 
     def launch(spec, **_kwargs):
         prompt = spec.prompt_bundle.render_prompt()
-        phase = next(item for item in dependencies if f"phase-plan-v1-{item}.md" in prompt)
+        phase = next(item for item in plans if f"phase-plan-v1-{item}.md" in prompt)
         launched.append(phase)
         status = {"status": "blocked", "verification_status": "blocked",
                   "blocker_class": "stalled_child_observation", "blocker_summary": f"{phase} stopped"} if (
@@ -207,6 +219,84 @@ def test_overlapping_independent_phases_run_one_at_a_time_past_a_blocked_phase(t
     assert launched == [*expected, "FOUR", "FIVE"]
     assert _waves(tmp_path) == [["FOUR"], ["FIVE"]]
     assert (snapshot.phases["ONE"], snapshot.human_required) == ("blocked", kind == "blocked-human")
+
+
+@pytest.mark.parametrize("dependencies, recorded", [
+    ({"ONE": ()}, [("ONE", "blocked")]),
+    ({"ONE": (), "TWO": ("ONE",)}, [("ONE", "complete"), ("TWO", "blocked")]),
+])
+def test_the_only_unfinished_phase_is_repaired(tmp_path, dependencies, recorded):
+    launched, snapshot = _run(tmp_path, dependencies, recorded)
+    assert launched == [recorded[-1][0]]
+    assert set(snapshot.phases.values()) == {"complete"}
+
+
+@pytest.mark.parametrize("full_phase", [False, True])
+def test_a_failed_repair_is_not_tried_again_when_no_phase_is_ready(tmp_path, full_phase):
+    dependencies = {"ONE": (), "FOUR": (), "FIVE": ()}
+    recorded = [(phase, "blocked") for phase in dependencies]
+    launched, snapshot = _run(tmp_path, dependencies, recorded, failing=("ONE",), full_phase=full_phase)
+    assert launched == ["ONE"]
+    assert set(snapshot.phases.values()) == {"blocked"}
+
+
+@pytest.mark.parametrize("recorded, expected", [([], ["FOUR", "ONE"]), ([("FOUR", "complete")], ["ONE"])])
+def test_a_phase_that_fails_in_this_run_is_not_launched_again_when_no_phase_is_ready(tmp_path, recorded, expected):
+    launched, snapshot = _run(tmp_path, {"ONE": (), "FOUR": ()}, recorded, failing=("ONE", "FOUR"))
+    assert sorted(launched) == expected
+    assert snapshot.phases["ONE"] == "blocked"
+
+
+def test_each_blocked_phase_gets_its_turn_once_the_one_before_it_is_complete(tmp_path):
+    dependencies = {"ONE": (), "FOUR": (), "TWO": ("ONE",)}
+    launched, snapshot = _run(tmp_path, dependencies, [(phase, "blocked") for phase in dependencies])
+    assert launched == ["ONE", "FOUR", "TWO"]
+    assert set(snapshot.phases.values()) == {"complete"}
+
+
+@pytest.mark.parametrize("full_phase", [False, True])
+@pytest.mark.parametrize("kind", ["blocked-human", "blocked-sign-in"])
+@pytest.mark.parametrize("dependencies, others, expected", [
+    ({"ONE": ()}, [], []),
+    ({"ONE": (), "FOUR": ()}, [("FOUR", "blocked")], []),
+    ({"FOUR": (), "ONE": ()}, [("FOUR", "blocked")], ["FOUR"]),
+])
+def test_a_phase_that_needs_a_person_gets_no_turn_when_no_phase_is_ready(
+    tmp_path, dependencies, others, expected, kind, full_phase
+):
+    launched, snapshot = _run(tmp_path, dependencies, [("ONE", kind), *others], full_phase=full_phase)
+    assert launched == expected
+    assert snapshot.phases["ONE"] == "blocked"
+    assert (snapshot.current_phase, snapshot.human_required) == ("ONE", kind == "blocked-human")
+
+
+def test_a_blocked_phase_gets_no_turn_before_its_dependency_is_complete(tmp_path):
+    # TWO is listed first, so it is the serial choice, but it depends on ONE.
+    launched, snapshot = _run(
+        tmp_path, {"TWO": ("ONE",), "ONE": ()}, [("ONE", "blocked"), ("TWO", "blocked")]
+    )
+    assert launched == []
+    assert set(snapshot.phases.values()) == {"blocked"}
+
+
+def test_a_phase_refused_by_the_start_gate_runs_once_the_file_is_committed(tmp_path):
+    repo, roadmap, plans = _make(tmp_path, {"ONE": (), "FOUR": ()}, [])
+    (repo / "src").mkdir(exist_ok=True)
+    (repo / "src" / "one.py").write_text("unfinished\n", encoding="utf-8")
+    _record(repo, roadmap, "ONE", "blocked-human", dirty=("src/one.py",))
+    launched, snapshot = _loop(tmp_path, repo, roadmap, plans)
+    assert launched == []
+    assert snapshot.phases == {"ONE": "blocked", "FOUR": "blocked"}
+
+    commit_fixture_paths(repo, "finish ONE", repo / "src" / "one.py")
+    # ONE still needs a person and comes first, so FOUR waits too.
+    launched, snapshot = _loop(tmp_path, repo, roadmap, plans)
+    assert (launched, snapshot.human_required) == ([], True)
+
+    _record(repo, roadmap, "ONE", "complete")
+    launched, snapshot = _loop(tmp_path, repo, roadmap, plans)
+    assert launched == ["FOUR"]
+    assert set(snapshot.phases.values()) == {"complete"}
 
 
 def test_an_approval_that_was_cleared_does_not_stop_the_run_again(tmp_path):

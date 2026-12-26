@@ -103,6 +103,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   login, quota or billing failure. A child killed by a signal is reported by that signal. If
   the phase has no plan yet, it stays blocked and the message names the `phase-loop reopen`
   command that clears it (agent-harness#2746).
+- `--phase-scheduler concurrent` no longer starts the dependents of a blocked phase, and no
+  longer relaunches a blocked phase that needs a person. Independent phases can run while
+  another phase waits for a person, one at a time if their files overlap
+  (agent-harness#2737).
+- With `--phase-scheduler concurrent`, a run that finds every unfinished phase blocked now
+  tries to repair them in roadmap order, each at most once, until one stays blocked. Before,
+  it started nothing. A phase that needs a person is still not relaunched
+  (agent-harness#2783).
 - `phase-loop dry-run` and `maintain-skills --dry-run` no longer rewrite
   `plans/manifest.json` (agent-harness#2747).
 - Errors about which roadmap is active, or about `specs/roadmap-status.json` not matching
