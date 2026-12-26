@@ -16,6 +16,7 @@ Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for ha
 - Use the active session's file-editing tool for manual edits.
 - When implementation depends on current external documentation, use PMCP first. Context7 is the preferred path for library docs; Bright Data or other search/scrape tools may be used only when `gateway_catalog_search` shows they are available.
 - Keep lane ownership boundaries. If implementation requires touching another lane's files, stop and revise the plan or ask the user.
+- Treat ignored, private, raw-data, credential, and evidence-source files as read-protected unless the phase plan or source bundle explicitly allowlists the exact path or glob for read access. Do not infer permission from nearby owned output paths, old memory, or prior phases.
 - Do not run destructive git commands such as `git reset --hard` or `git checkout -- <path>` unless the user explicitly requested that operation.
 - Do not commit, push, or merge unless the user asked for those git actions. PR text follows [PR descriptions on the interactive path](#pr-descriptions-on-the-interactive-path).
 - Interactive runs read [references/interactive-publication.md](references/interactive-publication.md) before the first commit or push.
@@ -42,12 +43,14 @@ non-human blocker instead of silently downgrading.
 - `--dry-run`: parse and print the lane schedule without editing.
 - `--parallel`: accepted for compatibility; it has no effect (see Lane Concurrency).
 
-If no plan path is explicit, first check the current repo and branch handoff from `opencode-plan-phase` using `phase_loop_runtime.models` and `phase_loop_runtime.skill_paths`: read the repo-local handoff resolver target `$(phase-loop skill-paths handoff-root --repo .)/opencode-plan-phase/latest.md`, validate `from`, `repo`, `repo_root`, `branch`, `branch_slug`, `commit`, and `artifact`, then use the artifact only if it exists under the current repo root. Ignore missing or mismatched handoffs unless the user explicitly asks to reuse cross-branch state.
+If no plan path is explicit, first check the current repo and branch handoff from `opencode-plan-phase` using `phase_loop_runtime.skill_paths`: read the repo-local handoff resolver target `$(phase-loop skill-paths handoff-root --repo .)/opencode-plan-phase/latest.md`, validate `from`, `repo`, `repo_root`, `branch`, `branch_slug`, `commit`, and `artifact`, then use the artifact only if it exists under the current repo root. Ignore missing or mismatched handoffs unless the user explicitly asks to reuse cross-branch state.
 
 ## Preflight
 
 1. Resolve repo root and plan path.
-2. Run `git status --short`.
+2. Run `git status --short` and `git branch --show-current`. Merge-target safety gate: in a
+   direct session on `main` or a protected branch, STOP before any lane work; switch to a
+   feature branch or take explicit instruction.
 3. Run `git status --short -- <plan_path>` and warn if the plan is untracked.
 4. If the tree has unrelated dirty files, leave them alone and scope edits around them.
 5. Parse:
@@ -134,6 +137,8 @@ Before reporting a successful closeout, require the runner-owned verification ar
 
 ## Spec Delta Closeout
 
+Before final closeout, when the diff changes a UI/visual surface (`*.tsx`, `*.jsx`, `*.vue`, `*.svelte`, `*.css`/`*.scss`, or `components/**`), capture a screenshot of the rendered result and record its repo-relative path as `visual_evidence_path`. The visual-evidence review gate warns by default and blocks under `PHASE_LOOP_REVIEW=block`.
+
 Before final closeout, choose exactly one `spec_delta_closeout.v1` decision: `no_spec_delta`, `roadmap_amendment`, `canonical_spec_update`, `governed_pipeline_refresh`, `mirror_cutover_required`, `dotfiles_skill_source_update`, or `human_source_judgment_required`. Cite metadata-only evidence paths such as the active plan, lane closeouts, targeted pytest output, and `git diff --check` output. Preserve the phase plan's target surfaces and `redaction_posture=metadata_only`; do not include raw specification bodies, raw patch bodies, credentials, provider-supplied payloads, local environment values, or evidence-source contents. Missing or malformed spec-closeout evidence is a repairable automation blocker with `blocker_class=contract_bug` unless the decision is `human_source_judgment_required`.
 
 ## Closeout
@@ -180,7 +185,7 @@ Resolve closeout writes through `phase-loop skill-paths` (backed by `phase_loop_
 - Handoff: `$(phase-loop skill-paths handoff-root --repo .)/opencode-execute-phase/<run_id>.md`
 - Latest handoff pointer: `$(phase-loop skill-paths handoff-root --repo .)/opencode-execute-phase/latest.md`
 
-Handoff frontmatter must include `from: opencode-execute-phase`, `timestamp:`, `repo:`, `repo_root:`, `branch:`, `branch_slug:`, `commit:`, `run_id:`, `artifact:`, `artifact_state:`, `next_skill:`, `next_command:`, and `next_phase:`. Put open follow-up items in the body, and update `latest.md` with the same handoff content.
+Handoff frontmatter must include `from: opencode-execute-phase`, `timestamp:`, `repo:`, `repo_root:`, `branch:`, `branch_slug:`, `commit:`, `run_id:`, `artifact:`, `artifact_state:`, `next_skill:`, `next_command:`, and `next_phase:`. Put every value except `from` in double quotes, and write any double quote inside a value as `\"` and any backslash as `\\`: an unquoted branch such as `#12` reads as empty, and an unquoted reason that contains a colon makes the frontmatter invalid. Put open follow-up items in the body, and update `latest.md` with the same handoff content.
 
 
 ## Publication mode
@@ -191,7 +196,8 @@ clear interactive signal is present** — a run missing BOTH the adapter prompt 
 
 - (a) Runner-managed closeout (incl. governed mode), OR ambiguous mode. If this is the
   phase-loop adapter (the prompt begins with `<harness>-execute-phase <plan>` from a
-  pipeline run dir), or `PHASE_LOOP_RUN_MODE` is set (autonomous/governed), OR neither
+  pipeline run dir), or `PHASE_LOOP_RUN_MODE` is set (the `phase-loop` CLI ignores it;
+  here it only means that you must not publish), OR neither
   interactive signal is clearly present, the RUNNER owns closeout and commit. Do NOT
   independently publish — defer entirely to runner closeout (`awaiting_phase_closeout` /
   runner commit). Publishing here would bypass the governed pre-merge review panel.

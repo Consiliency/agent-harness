@@ -46,7 +46,7 @@ bundle.write_bytes(
     + artifact.read_bytes()
 )
 PYBUNDLE
-phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json > "${ARTIFACT_PATH}_reviews.md"
+phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json > "${ARTIFACT_PATH}_reviews.json"
 ```
 
 Both inputs must be UTF-8 documents. The result file contains the CLI's JSON

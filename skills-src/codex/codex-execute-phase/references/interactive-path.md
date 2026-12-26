@@ -4,13 +4,13 @@ Read the relevant section only when its trigger in `SKILL.md` applies. The entry
 
 ## Reuse a planning handoff
 
-If no plan path is explicit, first check the current repo and branch handoff from `codex-plan-phase` using `phase_loop_runtime.models` and `phase_loop_runtime.skill_paths`: read the repo-local handoff resolver target `$(phase-loop skill-paths handoff-root --repo .)/codex-plan-phase/latest.md`, validate `from`, `repo`, `repo_root`, `branch`, `branch_slug`, `commit`, and `artifact`, then use the artifact only if it exists under the current repo root. Ignore missing or mismatched handoffs unless the user explicitly asks to reuse cross-branch state.
+If no plan path is explicit, first check the current repo and branch handoff from `codex-plan-phase` using `phase_loop_runtime.skill_paths`: read the repo-local handoff resolver target `$(phase-loop skill-paths handoff-root --repo .)/codex-plan-phase/latest.md`, validate `from`, `repo`, `repo_root`, `branch`, `branch_slug`, `commit`, and `artifact`, then use the artifact only if it exists under the current repo root. Ignore missing or mismatched handoffs unless the user explicitly asks to reuse cross-branch state.
 
 ## Interactive publication
 
 - (b) Interactive orchestrator on a clean, non-protected feature branch (a clear
-  interactive signal, and the merge target passed the merge-target safety gate). After the
-  Step-9 clean-tree state, run `phase-loop publication-mode --repo .` and do what its
+  interactive signal, and the merge target passed the merge-target safety gate). After
+  closeout leaves a clean tree, run `phase-loop publication-mode --repo .` and do what its
   `PUBLICATION_ACTION:` line says (see "Interactive publication mode" below). With `ready`,
   push the merge-target branch and open a PR (`gh pr create`, `--draft` if dependencies
   remain or verification was partial/skipped, else ready) instead of leaving the lane merge
@@ -29,7 +29,7 @@ for pending-work draft text and the final description refresh before readiness.
 
 Do not let a phase branch accumulate commits only locally — that is how lanes drift 70–100 commits ahead of `origin` and in-flight work stays invisible. On the FIRST commit of a phase, unless the interactive publication mode below is `none`, push the branch to `origin` and open a DRAFT PR (`gh pr create --draft`); keep pushing as the phase progresses, and flip the PR to ready at closeout once verification is green. The early draft PR is the visibility contract, not a request to merge.
 
-Respect the publication ownership above: in runner-managed / governed mode the RUNNER owns publication, so the runner performs the early push and draft-PR — do not independently publish or bypass the governed pre-merge review panel. In the interactive-orchestrator path you perform the early push + draft PR yourself on the first commit, as the interactive publication mode allows.
+Respect the publication ownership above: in runner-managed / governed mode the RUNNER owns publication, and `phase-loop run` pushes only at closeout (`--closeout-mode push`, its default) and opens no PR — do not independently publish or bypass the governed pre-merge review panel. In the interactive-orchestrator path you perform the early push + draft PR yourself on the first commit, as the interactive publication mode allows.
 
 ## Interactive publication mode (agent-harness#1392)
 
@@ -40,7 +40,7 @@ On the interactive path, run `phase-loop publication-mode --repo .` immediately 
 - `none`: no `git push`, no `gh pr create`, no `gh pr edit`, no `gh pr ready`. The phase still completes: lanes merge locally and closeout runs. The final report names the local branch and says publication was withheld by the publication mode.
 - A non-zero exit, `publication_mode=error`, or a missing command: publish nothing and report the error. Finish the phase locally as under `none`; never fall back to `ready`.
 
-The mode comes from the repo's committed `.phase-loop-publication.toml` and the user's `agent-harness/publication.toml`; the most restrictive wins. It governs only this interactive path. Runner-managed closeout (mode (a)) stays under `--closeout-mode`.
+The mode comes from the repo's committed `.phase-loop-publication.toml` and the user's `$XDG_CONFIG_HOME/agent-harness/publication.toml` (default `~/.config/agent-harness/publication.toml`); the most restrictive wins. It governs only this interactive path. Runner-managed closeout (mode (a)) stays under `--closeout-mode`.
 
 ## Worktree lifecycle — prune after merge (standing rule)
 
@@ -50,7 +50,7 @@ This is a **sweep**, not "delete the tree you are standing in." At closeout the 
 
 For each sibling worktree from `git worktree list` (excluding the primary checkout and this run's own worktree), classify:
 
-- **SAFE to prune** — the branch is MERGED **and** the tree is CLEAN. MERGED means either `git merge-base --is-ancestor <branch> origin/main` (fetch first) OR `gh pr view <branch> --json state -q .state` reports `MERGED` (catches squash/rebase merges that are not ancestors). CLEAN means `git -C <path> status --porcelain` is empty. Then `git worktree remove --force <path>` and `git branch -D <branch>` — the ref is dead once its PR merged to `origin`, so deleting it is correct regardless of the branch's naming.
-- **KEEP** — unmerged (work not on `origin/main` and no merged PR) OR dirty (`--porcelain` non-empty). Leave it and log one line. This preserves the current run's own worktree and any in-flight peer work.
+- **SAFE to prune** — the branch is MERGED, the tree is CLEAN **and** the worktree is INACTIVE. MERGED means the local tip is in `origin/main` (fetch first), or `gh pr view <branch> --json state,headRefOid` reports `MERGED` and the local tip is that `headRefOid` or an ancestor of it; a reused branch name is not MERGED. CLEAN means `git -C <path> status --porcelain --untracked-files=normal` succeeds with empty output. INACTIVE means no git lock, no `.keep` file, no live process inside, and no activity for 24 hours. Prune with the installed helper, not by hand; it makes these checks and deletes only the proven branch tip: `bash "$(phase-loop skill-paths bundle-root --harness=codex)/codex-execute-phase/scripts/prune_merged_worktrees.sh" --min-age-hours 24` (`--dry-run` previews; use a larger number if `PHASE_LOOP_WORKTREE_MIN_AGE_HOURS` sets one). First run `git fetch origin +refs/heads/main:refs/remotes/origin/main`, and prune nothing if it fails: the helper ignores a failed fetch (agent-harness#2827).
+- **KEEP** — anything else: unmerged, reused branch, dirty, locked, pinned, live or recently active, or a check that could not run. Leave it and log one line. This preserves the current run's own worktree and any in-flight peer work.
 
-**Permission-locked fallback (gotcha).** A worktree whose `node_modules` (or other build output) was installed under a **different uid** — e.g. CI-offload / rootless-docker runs — is permission-locked. `git worktree remove --force` and a plain `rm -rf` will FAIL with `Permission denied`. When removal fails on permissions, fall back to `sudo rm -rf <path>` (or re-run the cleanup as the installing uid), then `git worktree prune` to drop the dangling administrative entry, then `git branch -D <branch>`. A permission-denied removal is still SAFE — do not reclassify it as KEEP.
+**Permission-locked fallback (gotcha).** A worktree whose `node_modules` (or other build output) was installed under a **different uid** — e.g. CI-offload / rootless-docker runs — is permission-locked. `git worktree remove --force` and a plain `rm -rf` will FAIL with `Permission denied`. When removal fails on permissions, the helper uses `sudo -n rm -rf` only for a path strictly under its approved worktree base (`PHASE_LOOP_WORKTREES_BASE`, by default the parent of the current worktree), then drops the dangling administrative entry. Do not run `sudo rm -rf` or `git branch -D` by hand. If the helper refuses, leave the tree and report it.

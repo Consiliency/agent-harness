@@ -7,7 +7,7 @@ description: "Claude Code roadmap planner. Produces or extends a multi-phase roa
 
 ## Runtime State
 
-For reflections, handoffs, and latest handoff pointers, follow `phase_loop_runtime.models` and `phase_loop_runtime.skill_paths`. This repo/branch/run-isolated contract supersedes any older flat closeout examples retained for historical context in this skill.
+For reflections, handoffs, and latest handoff pointers, follow `phase_loop_runtime.skill_paths` for the roots and `phase_loop_runtime.skill_closeout` for the file layout. This repo/branch/run-isolated contract supersedes any older flat closeout examples retained for historical context in this skill.
 
 `phase-loop-runtime/protocol/protocol.md` (installed copy: `phase_loop_runtime/_contract_docs/phase-loop/protocol.md`) is the canonical shared contract for
 `automation:`, `next_skill`, `next_command`, `verification_status`, and
@@ -42,11 +42,11 @@ Produces the `specs/phase-plans-v<N>.md` roadmap that `/<harness>-plan-phase` co
 | `<spec-path>` | no | Path to an input markdown spec to fold into the roadmap. Optional; conversation context is the primary source. |
 | `--output <path>` | no | Override the default output path. Default: `specs/phase-plans-v<N>.md` at the repo root. |
 | `--append` | no | Force append mode even if the resolved output path is new (rare). |
-| `--review-external` | no | After writing the roadmap, run the advisory planning review with the skill rubric as bundle charter. Follow `<harness>-advisor-board` for subscription CLI prerequisites and native fills. Produces a `_reviews.md` sibling file. |
+| `--review-external` | no | After writing the roadmap, run the advisory planning review with the skill rubric as bundle charter. Follow `<harness>-advisor-board` for subscription CLI prerequisites and native fills. Produces a `_reviews.json` sibling file. |
 
 ## Prerequisites
 
-Expected helpers under `.claude/skills/_shared/` (check existence before invocation; fall back inline when absent):
+Helpers and entry points. Nothing is shipped under `$(phase-loop skill-paths helper-root --harness=<harness>)/`, so check that a helper exists and fall back inline when it does not:
 
 - Use an existing repo-maintained docs catalog when present; otherwise inspect the relevant repo documentation. Do not create an empty catalog as a substitute for an inventory.
 - `_shared/next_reflection_path.py` — legacy helper only; current closeout writes reflections to `$(phase-loop skill-paths reflection-root --harness=<harness> --skill <harness>-phase-roadmap-builder)/<repo_hash>/<branch_slug>/<run_id>.md`.
@@ -56,12 +56,13 @@ Expected helpers under `.claude/skills/_shared/` (check existence before invocat
 
 Resolve the output path in this order:
 1. `--output` override.
-2. Glob `specs/phase-plans-v*.md`; pick the highest version.
-3. If none found, default to `specs/phase-plans-v1.md` (create mode).
+2. For a new initiative when roadmaps already exist, the next unused version: `specs/phase-plans-v<highest+1>.md` (create mode).
+3. `selected_roadmap` in `specs/roadmap-status.json` if that file exists; otherwise the highest version matching `specs/phase-plans-v*.md`.
+4. If none found, default to `specs/phase-plans-v1.md` (create mode).
 
 If the resolved path exists → **append mode**. Otherwise → **create mode**.
 
-Multi-roadmap disambiguation: when several `specs/phase-plans-v*.md` exist, the highest version is the default target, but confirm the intended file before writing. Each roadmap file is its own alias namespace — create mode starts a fresh namespace for a new version, and append mode must reuse the existing file's aliases without renumbering or colliding with them. Never fold a new initiative into an unrelated newer roadmap just because it is the latest version; a new initiative is a new roadmap (create mode), not an append.
+Multi-roadmap disambiguation: when several `specs/phase-plans-v*.md` exist, the default target is the one named in step 3 above, but confirm the intended file before writing. Each roadmap file is its own alias namespace — create mode starts a fresh namespace for a new version, and append mode must reuse the existing file's aliases without renumbering or colliding with them. Never fold a new initiative into an unrelated newer roadmap just because it is the latest version; a new initiative is a new roadmap (create mode), not an append.
 
 ## Deferred tool preloading
 
@@ -143,10 +144,11 @@ Use the skeleton from `references/roadmap-template.md`. Each phase MUST contain:
 - `**Scope notes**` — lane decomposition hints, parallelism advice, edge cases.
 - `**Non-goals**` — explicitly deferred.
 - `**Key files**` — paths the phase touches.
-- `**Depends on**` — upstream phase aliases, or `(none)` for roots. Root phases use the exact form `- (none)` with no trailing prose; put explanatory notes on a following bullet or in `Scope notes`.
+- `**Depends on**` — upstream phase aliases, or `(none)` for roots. Root phases use the exact form `- (none)` with no trailing prose; put explanatory notes in `Scope notes`: every line under `Depends on` is scanned for aliases, so a word such as `API` is read as an unknown phase.
 - `**Produces**` — `IF-0-<ALIAS>-<N>` entries for freezes this phase publishes.
+- `**Spec closeout policy**` — see Spec Delta Policy below. The validator does not check for it.
 
-Phase heading format: `### Phase N — <Name> (<ALIAS>)`. Alias is short, mnemonic, alphanumeric (`P1`, `P2A`, `P2B`, `P3`, …). It becomes the filename token in `phase-plan-v<N>-<alias>.md`.
+Phase heading format: `### Phase N — <Name> (<ALIAS>)`. Alias is short, mnemonic, alphanumeric (`P1`, `P2A`, `P2B`, `P3`, …). It becomes the filename token, unchanged, in `phase-plan-v<N>-<ALIAS>.md`.
 
 Runner compatibility hard requirement: every `### Phase ...` heading MUST include `(<ALIAS>)`, even when `--output` writes an alternate path such as `planning/**/phase-roadmap.md` instead of `specs/phase-plans-v<N>.md`. Never write prose-only headings like `### Phase 1 — Foundation`; `phase-loop` and `<harness>-plan-phase` use the alias as the stable phase identifier.
 
@@ -159,13 +161,15 @@ Before writing the artifact, perform an explicit alias-assignment pass:
 
 Do not substitute `## Phase Decomposition`, `## Workstreams`, or prose "Done when" sections for the canonical `## Phases` structure. Narrative context may exist above the phase list, but runnable roadmap content must be under `## Phases` with aliased phase headings.
 
+Keep release preparation and release dispatch in separate phases when a workflow needs both. The prepare phase owns version, changelog, release-doc, workflow-input and evidence edits. The dispatch phase owns the clean-tree check and the external release trigger; its plan is marked `phase_loop_mutation: release_dispatch`.
+
 ### Step 6 — Build Phase Dependency DAG
 
 Render as ASCII. Show serial arrows (`P1 → P2A → P2B`) and parallel branches (`P6A  parallel after P1`). This is the source of truth for the wall-clock schedule.
 
 ### Step 7 — Write Execution Notes and Verification
 
-- **Execution Notes**: how to invoke `/<harness>-plan-phase <ALIAS>` for each phase, and `/<harness>-execute-phase <alias>` for each. Call out which phases can be planned and executed concurrently.
+- **Execution Notes**: how to invoke `/<harness>-plan-phase <output-path> <ALIAS>` for each phase, and `/<harness>-execute-phase <plan-doc-path>` once its plan exists. Call out which phases can be planned and executed concurrently.
 - **Verification**: end-to-end shell commands that prove the whole roadmap delivered its goals. These are the integration tests the user will run after the last phase merges.
 
 ### Step 8 — Validate
@@ -175,7 +179,7 @@ depend on the skill bundle's `scripts/` directory being present. Prefer the CLI:
 
 ```bash
 phase-loop validate-roadmap <output-path>
-# equivalent, if you only have the runtime importable and not the console script:
+# fallback if only the runtime is importable; skips the CLI's roadmap-status.json check:
 python3 -m phase_loop_runtime.roadmap_lint <output-path>
 ```
 
@@ -208,12 +212,12 @@ The full contract, with the reasons, is in [references/validator-format-contract
 
 ### Step 8.5 — External CLI review (only if `--review-external`)
 
-When requested, follow [the external-review procedure](assets/external-review.md).
+When requested, follow [the external-review procedure](assets/external-review.md). Under Claude Code the single command below leaves the Harness seat unavailable; use that procedure's native-fill steps instead.
 Stage this skill's `assets/review_prompt.md` verbatim as `## Panel charter` in a
 single bundle alongside the roadmap or plan, then run:
 
 ```bash
-phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json > "${ARTIFACT_PATH}_reviews.md"
+phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json > "${ARTIFACT_PATH}_reviews.json"
 ```
 
 This is non-gating pre-implementation advice. Do not combine it with
@@ -222,7 +226,7 @@ This is non-gating pre-implementation advice. Do not combine it with
 
 ### Step 9 — Write and exit
 
-Write the roadmap to the resolved output path. If you are in plan mode (a plan-mode system reminder is present), call `ExitPlanMode` — the roadmap is the approval surface. If you are NOT in plan mode (adapter/non-interactive or default invocation), do not call `ExitPlanMode`; the written roadmap file is itself the deliverable — present its path and a one-line summary instead. After approval (or after writing, when not in plan mode), the hand-off message is: "Run `/<harness>-plan-phase <ALIAS>` for each phase. Phases with no shared DAG ancestor (e.g., `<list them>`) can be planned concurrently."
+Outside plan mode, write the roadmap to the resolved output path before Step 8. In plan mode (a plan-mode system reminder is present), draft it in the plan-mode scratch file, run Step 8 on that file, then call `ExitPlanMode` — the roadmap is the approval surface. After approval, write it to the resolved output path and rerun Step 8. If you are NOT in plan mode (adapter/non-interactive or default invocation), do not call `ExitPlanMode`; the written roadmap file is itself the deliverable — present its path and a one-line summary instead. After approval (or after writing, when not in plan mode), the hand-off message is: "Run `/<harness>-plan-phase <output-path> <ALIAS>` for each phase. Phases with no dependency path between them in the DAG (e.g., `<list them>`) can be planned concurrently."
 
 ## Workflow — append mode
 
@@ -230,7 +234,7 @@ Write the roadmap to the resolved output path. If you are in plan mode (a plan-m
 
 `Read` the existing `specs/phase-plans-v*.md`. Extract:
 
-- The highest `## Phase N` number.
+- The highest `### Phase N` number.
 - The full existing alias set.
 - The highest `IF-0-<ALIAS>-<N>` sequence number per phase.
 - The existing Phase Dependency DAG edges.
@@ -267,25 +271,27 @@ The output file must match `references/roadmap-template.md` structurally. `<harn
 
 ## Hand-off
 
-After approval, invoke `/<harness>-plan-phase <ALIAS>` per phase. Phases with no dependency path between them in the DAG can be planned and executed in parallel — note which ones in the hand-off message. The wall-clock critical path is the longest DAG path through the roadmap.
+After approval, invoke `/<harness>-plan-phase <output-path> <ALIAS>` per phase; without the path, that skill plans from the highest-numbered roadmap. Phases with no dependency path between them in the DAG can be planned and executed in parallel — note which ones in the hand-off message. The wall-clock critical path is the longest DAG path through the roadmap.
 
 ## Close-out — Stage artifact (preservation guarantee)
 
 After `ExitPlanMode` is approved (or, when not in plan mode, after the roadmap file is written), before exiting:
 
-1. Run `git status --short -- <output-path>` and include the `_reviews.md` sibling if `--review-external` produced one.
+1. Run `git status --short -- <output-path>` and include the `_reviews.json` sibling if `--review-external` produced one.
 2. If the roadmap or review artifact is untracked or modified and the user did not explicitly forbid staging, run `git add <output-path>` plus the review sibling if present.
-3. Rerun `git status --short -- <output-path>` and report `Artifact state: staged|tracked|modified|unstaged|blocked`.
+
+   If the repo has `specs/roadmap-status.json`, a new `specs/phase-plans-*.md` file also needs an entry there and a matching lifecycle banner on line 3 (line 1 is the H1, line 2 is blank). Stage both files together: once the roadmap is staged without them, the runner refuses every roadmap in the repo, including the active one. Register it as `advisory` with the banner `> # ADVISORY — not runner-selected (YYYY-MM-DD)` unless the user wants it to replace the active roadmap; the runner never selects or dispatches an advisory roadmap. To replace the active one, use status `active` and the banner `> **Status (YYYY-MM-DD): ACTIVE — created this date, nothing executed yet.**`, update `selected_roadmap`, and change the old roadmap's entry and banner too: exactly one entry may be `active`. Then rerun `phase-loop validate-roadmap <output-path>`.
+3. Rerun `git status --short -- <output-path>` and report `Artifact state: staged|tracked|modified|unstaged|untracked|blocked`.
 4. Do not commit unless the user explicitly asked for a commit.
 
-Before final response and handoff, choose the next phase to plan from the roadmap DAG. If at least one phase is ready, set `Next phase: <ALIAS> - <phase name>` and `Next command: /<harness>-plan-phase <ALIAS>`. If no phase should be planned next, set `Next phase: none - <reason>` and `Next command: none - <reason>`.
+Before final response and handoff, choose the next phase to plan from the roadmap DAG. If at least one phase is ready, set `Next phase: <ALIAS> - <phase name>` and `Next command: /<harness>-plan-phase <output-path> <ALIAS>`. If no phase should be planned next, set `Next phase: none - <reason>` and `Next command: none - <reason>`.
 
 ## Close-out — Reflection + Handoff
 
 Stage the roadmap/plan artifacts before writing either close-out file so the deliverable is preserved in the index unless the user explicitly forbade staging. Then write BOTH files directly via the Write tool (the primary path):
 
-- FILE 1, a repo-agnostic reflection to `$(phase-loop skill-paths reflection-root --harness=<harness> --skill <harness>-phase-roadmap-builder)/<repo_hash>/<branch_slug>/<run_id>.md`, with `## Run context`, `## What worked`, `## What didn't` and `## Improvements to SKILL.md`. It must not name this project, codebase, filenames or domain.
-- FILE 2, the repo-specific handoff in the per-repo `latest.md` slot for this skill (`phase-loop skill-paths handoff-root --repo .`, backed by `phase_loop_runtime.skill_paths`). It opens with the consumer-validation comment and carries `from`, `timestamp`, `artifact`, `artifact_state`, `next_skill`, `next_command` and `next_phase`.
+- FILE 1, a repo-agnostic reflection to `$(phase-loop skill-paths reflection-root --harness=<harness> --skill <harness>-phase-roadmap-builder)/<repo_hash>/<branch_slug>/<run_id>.md`, with `## Run context`, `## What worked`, `## What didn't` and `## Improvements to SKILL.md`. Outside `## Run context`, it must not name this project, codebase, filenames or domain.
+- FILE 2, the repo-specific handoff in the per-repo `latest.md` slot for this skill (`phase-loop skill-paths handoff-root --repo .`, backed by `phase_loop_runtime.skill_paths`). It opens with frontmatter that carries `from`, `timestamp`, the repo, branch, commit and run fields, `artifact`, `artifact_state`, `next_skill`, `next_command` and `next_phase`; the consumer-validation comment follows it.
 
 Path resolution, both templates, the optional fresh-context close-out agent and the final message to the user are in [references/handoff-review-closeout.md](references/handoff-review-closeout.md).
 

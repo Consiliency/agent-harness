@@ -17,6 +17,7 @@ import pytest
 from phase_loop_runtime import cli, skill_closeout
 from phase_loop_runtime import executable_dependency_startup as startup
 from phase_loop_runtime.discovery import parse_frontmatter, parse_frontmatter_document, repo_identity
+from phase_loop_runtime.generated_outputs import HANDOFF_REQUIRED_KEYS
 from phase_loop_runtime.skill_closeout import CloseoutRefused, CloseoutWriteFailed, write_closeout
 from source_checkout import is_source_checkout, packaged_skills_bundle_root
 
@@ -512,3 +513,37 @@ def test_the_editor_prompt_example_reports_one_outcome_per_recommendation():
     assert [item["id"] for item in outcomes] == ["REC-001", "REC-002"]
     fields = {"id", "applied", "needs_decision", "files_modified", "diff_summary", "error"}
     assert all(set(item) == fields for item in outcomes)
+
+
+HANDOFF_TEMPLATES = [
+    "claude-execute-phase/references/closeout-reflection-handoff.md",
+    "claude-phase-roadmap-builder/references/handoff-review-closeout.md",
+    "claude-plan-phase/references/closeout-reflection-handoff.md",
+]
+
+
+@pytest.mark.skipif(not is_source_checkout(), reason="reads skills-src/")
+@pytest.mark.parametrize("path", HANDOFF_TEMPLATES)
+def test_a_blocked_reason_with_a_colon_keeps_the_handoff_template_readable(path):
+    """An unquoted colon makes the YAML invalid, and the reader then sees no fields at all."""
+    text = (REPO_ROOT / "skills-src" / "claude" / path).read_text(encoding="utf-8")
+    template = re.search(r"^---\nfrom: .*?^---$", text, re.MULTILINE | re.DOTALL)
+    assert template is not None
+    filled = re.sub(r"(?m)^(next_command|next_phase): (\"?)<.*>\"?$", r"\1: \2P1 - blocked: no access\2", template[0])
+    front = parse_frontmatter_document(filled + "\n")
+    assert front.get("next_command") == front.get("next_phase") == "P1 - blocked: no access"
+
+
+@pytest.mark.skipif(not is_source_checkout(), reason="reads skills-src/")
+@pytest.mark.parametrize("path", HANDOFF_TEMPLATES)
+@pytest.mark.parametrize("value", ["#2818", "null", "12345678"])
+def test_every_handoff_template_field_keeps_its_exact_text(path, value):
+    """Unquoted, a branch such as `#2818` reads as empty and the closeout rejects the handoff."""
+    text = (REPO_ROOT / "skills-src" / "claude" / path).read_text(encoding="utf-8")
+    template = re.search(r"^---\nfrom: .*?^---$", text, re.MULTILINE | re.DOTALL)
+    assert template is not None
+    filled = re.sub(r"(?m)^(\w+): (\"?)<.*>\"?$", rf"\1: \g<2>{value}\2", template[0])
+    front = parse_frontmatter_document(filled + "\n")
+    assert front.pop("from") == path.split("/")[0]
+    assert set(HANDOFF_REQUIRED_KEYS) - {"from"} <= set(front)
+    assert set(front.values()) == {value}

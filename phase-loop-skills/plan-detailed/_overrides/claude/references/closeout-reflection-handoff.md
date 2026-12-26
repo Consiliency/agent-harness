@@ -30,7 +30,7 @@ Write both bodies yourself in this session, from the templates below. Do not lau
 
    Never write these files by hand after a refusal or a failure.
 
-Repeat `--artifact` for the `_reviews.md` sibling when `--review-external` produced one. The plan goes first: it becomes `artifact:`, and the rest become `additional_artifacts:`.
+Repeat `--artifact` for the `_reviews.json` sibling when `--review-external` produced one. The plan goes first: it becomes `artifact:`, and the rest become `additional_artifacts:`.
 
 ## Reflection template
 
@@ -119,6 +119,6 @@ Keep the helper's contract:
 - Check that every artifact exists and resolves inside the repo; stop if one does not.
 - Require a full `RUN_ID` match of `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`. Reject `latest` and `archive` in any case.
 - Use only the paths above. Stop for an existing run file, a non-file latest pointer, a non-directory parent or any symlink below the bundle or repo root, including the target itself.
-- Start the handoff with its frontmatter at the first byte: `from`, `timestamp`, `repo` (the `REPO_HASH`), `repo_root`, `branch`, `branch_slug`, `commit`, `run_id` and `artifact` (plus `additional_artifacts` for a reviews file); then the consumer-validation comment, then the body.
+- Start the handoff with its frontmatter at the first byte: `from`, `timestamp`, `repo` (the `REPO_HASH`), `repo_root`, `branch`, `branch_slug`, `commit`, `run_id` and `artifact` (plus `additional_artifacts` for a reviews file); then the consumer-validation comment, then the body. Put every value except `from` in double quotes (each `additional_artifacts` path on its own), and write any double quote inside a value as `\"` and any backslash as `\\`.
 - Stage all three files privately next to their targets, using identical handoff bytes for the run and `latest.md`. Reserve both run names exclusively (`O_CREAT | O_EXCL`, mode 0600). Use `os.replace` to publish each staged run file, then atomically replace `latest.md` last.
 - On failure keep the previous `latest.md`, remove only this attempt's temporary files, reserved or published run files and newly created empty directories, and report any cleanup failure. If these guarantees are unavailable, stop before writing.

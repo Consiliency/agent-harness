@@ -10,11 +10,15 @@ Resolve the shipped validator before running its examples:
 ```bash
 SKILL_ROOT=$(phase-loop skill-paths bundle-root --harness=claude) && [ -n "$SKILL_ROOT" ] || exit 1
 PLAN_VALIDATOR="$SKILL_ROOT/claude-plan-phase/scripts/validate_plan_doc.py"
+PLAN_PYTHON=$(sed -n '1s/^#!//p' "$(command -v phase-loop)")
+[ -x "$PLAN_PYTHON" ] || PLAN_PYTHON=python3
 ```
+
+`PLAN_PYTHON` must be able to import `phase_loop_runtime`; the system `python3` usually cannot.
 
 ## Runtime State
 
-For reflections, handoffs, and latest handoff pointers, follow `phase_loop_runtime.models` and `phase_loop_runtime.skill_paths`. This repo/branch/run-isolated contract supersedes any older flat closeout examples retained for historical context in this skill.
+For reflections, handoffs, and latest handoff pointers, follow `phase_loop_runtime.skill_paths` for the roots and `phase_loop_runtime.skill_closeout` for the file layout. This repo/branch/run-isolated contract supersedes any older flat closeout examples retained for historical context in this skill.
 
 `phase-loop-runtime/protocol/protocol.md` (installed copy: `phase_loop_runtime/_contract_docs/phase-loop/protocol.md`) is the canonical shared contract for
 execution-ready plan metadata, including `phase_loop_plan_version: 1`,
@@ -76,7 +80,7 @@ is recorded.
 
 ## Model & Effort Tiering (right-size per lane, don't default to the ceiling)
 
-The runtime resolves one planning model per executor, so reasoning effort is the primary cost dial (`minimal` < `low` < `medium` < `high` < `xhigh` < `max`). Default each lane to the cheapest effort you believe will succeed, escalate only with a stated reason, and record the choice in an `## Execution Policy` section. Two authoring rules keep `## Execution Policy` valid and lossless: lane selectors must be numeric lane ids (`SL-3`, with optional single-letter suffix such as `SL-3A`; non-numeric lane names have no representable selector in `validate_plan_dispatch_hints`), and unquoted commas inside a `reason=` value truncate the reason (malformed assignments fail the whole section). The registry defaults, an example section, `model_class` and run mode are in [references/model-effort-tiering.md](references/model-effort-tiering.md).
+The runtime resolves one planning model per executor, so reasoning effort is the primary cost dial (`minimal` < `low` < `medium` < `high` < `xhigh` < `max`). In an `## Execution Policy` section, set the `execute` (or `work-unit defaults`) effort to the cheapest level that will succeed for the hardest lane, and escalate only with a stated reason: the runner launches every lane with that action-level effort. An `SL-N` rule is shown in the lane prompt but does not change the launch effort; for interactive `claude-execute-phase` runs, put `Execution hint: <tier>/<thinking>` in the lane section. Not every executor accepts every level (`claude` rejects `minimal` and `xhigh`). Two authoring rules keep `## Execution Policy` valid and lossless: lane selectors must be numeric lane ids (`SL-3`; `validate_plan_doc.py` does not parse a letter suffix such as `SL-3A`; non-numeric lane names have no representable selector in `validate_plan_dispatch_hints`), and unquoted commas inside a `reason=` value truncate the reason (malformed assignments fail the whole section). The registry defaults, an example section, `model_class` and run mode are in [references/model-effort-tiering.md](references/model-effort-tiering.md).
 
 ## Planner Literal Validation
 
@@ -105,11 +109,11 @@ allowed values inline in the planner prompt so invented literals are visibly
 out of contract:
 
 - `dispatch_hints.required_capabilities`: `live_launch`, `dry_run`, `skill_bundle_injection`, `inline_instructions`, `context_file_instructions`, `manual_handoff`, `subagents`, `explicit_approval_controls`, `structured_output`, `browser_automation`
-- `dispatch_hints.executors[]`: `codex`, `claude`, `gemini`, `opencode`, `pi`, `command`, `manual`
+- `dispatch_hints.executors[]`: `codex`, `claude`, `gemini`, `grok`, `opencode`, `pi`, `command`, `manual`
 - `## Execution Policy` selectors: `work-unit defaults`, `roadmap`, `plan`, `execute`, `repair`, `review`, `maintain-skills`, and lane selectors such as `SL-2`
 - `terminal_status`: `unplanned`, `planned`, `executing`, `executed`, `awaiting_phase_closeout`, `complete`, `blocked`, `unknown`
 - `verification_status`: `not_run`, `passed`, `failed`, `blocked`
-- `blocker_class`: `missing_secret`, `account_or_billing_setup`, `admin_approval`, `destructive_operation`, `ambiguous_roadmap_selection`, `product_decision_missing`, `dirty_worktree_conflict`, `branch_sync_conflict`, `stalled_child_observation`, `repeated_verification_failure`, `sandbox_command_restriction`, `upstream_phase_unmet`, `contract_bug`, `gold_record_amendment`, `unretryable_external_outage`, `stuck_loop`
+- `blocker_class`: `missing_secret`, `account_or_billing_setup`, `admin_approval`, `destructive_operation`, `ambiguous_roadmap_selection`, `product_decision_missing`, `dirty_worktree_conflict`, `branch_sync_conflict`, `stalled_child_observation`, `repeated_verification_failure`, `sandbox_command_restriction`, `upstream_phase_unmet`, `contract_bug`, `gold_record_amendment`, `closeout_evidence_drift`, `closeout_scope_violation`, `unretryable_external_outage`, `stuck_loop`, `merge_conflict`, `operator_override_missing_reason`, `concurrent_dispatch`, `verification_evidence_missing`, `review_gate_block`, `docs_freshness_stale`, `consiliency_gate_blocked`, `none`
 
 Architecture-first planner for a single phase of a multi-phase specification. Produces a plan document containing interface freezes, swim lanes with disjoint file ownership, a lane DAG, per-lane task lists (test → impl → verify), and testable acceptance criteria. Designed to be run in **plan mode** and handed off to `claude-execute-phase` for parallel execution.
 
@@ -135,12 +139,12 @@ required artifacts or ownership checks.
 | Arg | Required | Meaning |
 |---|---|---|
 | `<spec-path>` | no | Path to the spec file (relative to repo root). Default: auto-detected `specs/phase-plans-v*.md` at the highest version. |
-| `<phase-name-or-id>` | yes | A phase heading, short alias (`P1`–`P7`), or any fuzzy match. Ambiguous → stop and ask via `AskUserQuestion`. |
+| `<phase-name-or-id>` | yes | A phase heading, short alias declared in the roadmap (e.g. `P1`, `FOUND`), or any fuzzy match. Ambiguous → stop and ask via `AskUserQuestion`. |
 | `--output <path>` | no | Override the default output path. Default: `plans/phase-plan-<VERSION>-<PHASE_ALIAS>.md`. `<PHASE_ALIAS>` MUST be uppercase exactly as declared in the roadmap (e.g., `FOUND`, `DESIGNFOUND`); lowercase or alternate filename variants force an extra plan-iteration roundtrip because the runner uses the uppercase alias to locate the plan artifact. |
 | `--consensus` | no | Enable multi-agent architectural consensus (2–3 Plan teammates with different framings). |
-| `--review-external` | no | After drafting the plan, run the advisory planning review with the skill rubric as bundle charter. Uses `phase-loop advisor-board` and its selected subscription CLIs; follow `claude-advisor-board` for native fills. Produces a `_reviews.md` sibling file. |
+| `--review-external` | no | After drafting the plan, run the advisory planning review with the skill rubric as bundle charter. Uses `phase-loop advisor-board` and its selected subscription CLIs; follow `claude-advisor-board` for native fills. Produces a `_reviews.json` sibling file. |
 
-Repos may supply a phase alias table (JSON file) via `$PLAN_PHASE_ALIASES` or fall back to the built-in `P1`–`P7` table. If the alias isn't recognized and no custom table is set, stop and ask via `AskUserQuestion` with the actual spec headings.
+Repos may supply a phase alias table (JSON file) via `$PLAN_PHASE_ALIASES`; otherwise use the aliases declared in the roadmap headings. If the alias isn't recognized, stop and ask via `AskUserQuestion` with the actual spec headings.
 
 ## Environment variables
 
@@ -148,7 +152,7 @@ Repos may supply a phase alias table (JSON file) via `$PLAN_PHASE_ALIASES` or fa
 |---|---|---|
 | `PLAN_SPEC` | Auto-detected highest `specs/phase-plans-v*.md` | Path to the spec file. |
 | `PLAN_VERSION` | Extracted `v\d+` from spec filename | Version string embedded in output filename. |
-| `PLAN_PHASE_ALIASES` | Built-in alias table | Path to a JSON file mapping alias → phase heading. |
+| `PLAN_PHASE_ALIASES` | Unset: use the roadmap heading aliases | Path to a JSON file mapping alias → phase heading. |
 
 Example `.env`:
 
@@ -187,7 +191,7 @@ The main thread is an orchestrator only: brief specialists, synthesize output, e
 
 ### Step 0 — Read predecessor handoff (if present)
 
-The predecessor is `claude-phase-roadmap-builder` (first phase planned against a new roadmap) or `claude-execute-phase` (the next phase after one finished executing). Resolve both repo-keyed `latest.md` handoff paths via `phase-loop skill-paths handoff-root --repo .` (backed by `phase_loop_runtime.skill_paths`), use the one with the newer `timestamp:`, or proceed standalone if neither exists. Before trusting it, check that `from:` matches the predecessor, the timestamp is under 7 days old and every `artifact:` path resolves under `$(git rev-parse --show-toplevel)`; on any failure ask via `AskUserQuestion` with `[use anyway, ignore, abort]`. Fold its "Open items" and "Repo-specific gotchas" into the Step 2 briefs. The path-resolution script is in [references/interactive-workflow.md](references/interactive-workflow.md).
+The predecessor is `claude-phase-roadmap-builder` (first phase planned against a new roadmap) or `claude-execute-phase` (the next phase after one finished executing). From the repo root, resolve both `latest.md` handoff paths via `phase-loop skill-paths handoff-root --repo .` (backed by `phase_loop_runtime.skill_paths`), use the one with the newer `timestamp:`, or proceed standalone if neither exists. Before trusting it, check that `from:` matches the predecessor, the timestamp is under 7 days old and every `artifact:` path resolves under `$(git rev-parse --show-toplevel)`; on any failure ask via `AskUserQuestion` with `[use anyway, ignore, abort]`. Fold its "Open items" and "Repo-specific gotchas" into the Step 2 briefs. The path-resolution script is in [references/interactive-workflow.md](references/interactive-workflow.md).
 
 ### Step 1 — Resolve spec path, phase, and PHASE_ID
 
@@ -200,7 +204,7 @@ The predecessor is `claude-phase-roadmap-builder` (first phase planned against a
 
 **Version string** (for output filename): `$PLAN_VERSION` → pattern `v\d+` in filename → `v1` default.
 
-**Phase alias table**: `$PLAN_PHASE_ALIASES` (JSON file) → built-in table.
+**Phase alias table**: `$PLAN_PHASE_ALIASES` (JSON file) → aliases declared in the roadmap headings.
 
 **Phase name**: short alias → fuzzy match → 0 matches: stop + ask → multiple matches: stop + disambiguate.
 
@@ -231,7 +235,7 @@ If a teammate idles without a substantive reply, send one targeted `SendMessage`
 Synthesize Explore + Plan output into swim lanes. For each lane, determine:
 
 - **Scope** — one sentence.
-- **Owned files** — glob list, disjoint from every other lane's globs. Before emitting the plan, scan each lane's owned files for overlap with every other lane in the same wave. On overlap, either move the shared file into a preamble lane (`SL-0`, see [references/lane-templates.md](references/lane-templates.md)) that all dependents consume, or collapse the overlapping lanes into one. Overlap that survives into the final plan triggers the `overlapping_write_ownership` lane-IR diagnostic at runtime and refuses execution (Pattern B from the 2026-05-25 runner failure analysis).
+- **Owned files** — glob list, disjoint from every other lane's globs. Before emitting the plan, scan each lane's owned files for overlap with every other lane in the plan, including lanes it depends on. On overlap, either move the shared file into a preamble lane (`SL-0`, see [references/lane-templates.md](references/lane-templates.md)) that all dependents consume, or collapse the overlapping lanes into one. Overlap that survives into the final plan triggers the `overlapping_write_ownership` lane-IR diagnostic at runtime and refuses execution (Pattern B from the 2026-05-25 runner failure analysis).
   - Owned files MUST enumerate the COMPLETE set the executor will touch, not just headline sources; under-enumeration fails the closeout's `phase_owned_dirty` check (Pattern A, commit `47c772b4`).
   - `validate_plan_doc.py` check (R) names each tracked companion (test, snapshot, lockfile, `.env.example`, migration test or glob) that no lane owns; own it or state why it stays untouched. (R) does not check generated artifacts: own those too.
 - **Interfaces provided** — symbols, types, endpoints, migrations this lane publishes.
@@ -276,7 +280,7 @@ the project-path artifact and emit the validation_failed closeout described in
 file and fix any errors before `ExitPlanMode`:
 
 ```
-python3 "$PLAN_VALIDATOR" <scratch-file-path>
+"$PLAN_PYTHON" "$PLAN_VALIDATOR" <scratch-file-path>
 ```
 
 Otherwise walk the Lane validation checklist by hand and note manual verification in the post-approval closeout or Execution Notes. The validator checks required headings, disjoint file ownership, DAG acyclicity, grep-assertion-paired-with-tests, and eager-reexport risks.
@@ -292,7 +296,7 @@ Stage this skill's `assets/review_prompt.md` verbatim as `## Panel charter` in a
 single bundle alongside the roadmap or plan, then run:
 
 ```bash
-phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json > "${ARTIFACT_PATH}_reviews.md"
+phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json > "${ARTIFACT_PATH}_reviews.json"
 ```
 
 This is non-gating pre-implementation advice. Do not combine it with
@@ -304,7 +308,9 @@ This is non-gating pre-implementation advice. Do not combine it with
 Call `ExitPlanMode`. The plan doc is the approval surface. After approval, execute the deferred actions in this order: Close-out "Stage artifact" (writes the project-path `plans/phase-plan-<VERSION>-<PHASE_ALIAS>.md` and stages it unless forbidden), then Step 6 `TaskCreate` invocations, then Close-out "Reflection + Handoff".
 
 ## Plan document template
-Copy the template in [references/plan-document-template.md](references/plan-document-template.md): its frontmatter, headings, lane task tables, ID conventions and task-type rules. The phase-loop runner trusts the frontmatter before the body, so it is exactly:
+Copy the template in [references/plan-document-template.md](references/plan-document-template.md): its frontmatter, headings, lane task tables, ID conventions and task-type rules. The phase-loop runner trusts the frontmatter before the body. The four fields below are required. Add an optional field only when it applies: `phase_loop_mutation: release_dispatch` (and `release_base_ref`, default `origin/main`) for a phase that dispatches an external release workflow; `source_bundle`, `source_bundle_sha256`, `pipeline_phase_id` and `pipeline_mode`, copied exactly from a supplied Pipeline source bundle and never guessed; or an `automation:` mapping.
+
+A `release_dispatch` plan must not also edit release files: the runner refuses to dispatch unless those files are clean and `HEAD` matches the base ref, so put the edits in an earlier prepare phase. The plan also needs a final lane that back-fills the post-dispatch evidence (commit SHA and workflow result); `validate_plan_doc.py` errors without it.
 
 ```markdown
 ---
@@ -315,7 +321,7 @@ roadmap_sha256: <sha256 of that roadmap file>
 ---
 ```
 
-Then `# <PHASE_ID>: <Phase Name>` and these headings in order: `## Context`, `## Interface Freeze Gates`, `## Cross-Repo Gates` (omit if single-repo), `## Lane Index & Dependencies`, `## Lanes`, `## Execution Notes`, `## Acceptance Criteria`, `## Verification`.
+Then `# <PHASE_ID>: <Phase Name>` and these headings in order: `## Context`, `## Interface Freeze Gates`, `## Cross-Repo Gates` (omit if single-repo), `## Spec Closeout Plan`, `## Lane Index & Dependencies`, `## Lanes`, `## Execution Notes`, `## Acceptance Criteria`, `## Verification`.
 
 - Each lane's `Owned files` is a single-line inline bullet of comma-separated backticked globs, never nested sub-bullets.
 - Each `## Acceptance Criteria` item is `- [ ] EC-<ALIAS>-<N> — proven by <command / test>, falsified by <assertion / negative control>`, and the falsifier must target a production construction site with path-entered control.
@@ -323,7 +329,7 @@ Then `# <PHASE_ID>: <Phase Name>` and these headings in order: `## Context`, `##
 
 ## Lane validation checklist
 
-Walk the full checklist in [references/lane-validation-checklist.md](references/lane-validation-checklist.md) before writing the plan doc, and again by hand when `validate_plan_doc.py` is absent. The checks the validator and runtime enforce stay here:
+Walk the full checklist in [references/lane-validation-checklist.md](references/lane-validation-checklist.md) before writing the plan doc, and again by hand when `validate_plan_doc.py` is absent. The most common checks stay here. The validator also errors on, among others, a missing falsifier or required heading, `Owned files` without concrete backticked paths, an `impl` without a preceding `test`, a consumed interface whose producer is not a direct dependency, and commit pins:
 
 - [ ] **Disjoint file ownership** — no two lanes' `Owned files` globs intersect. For generated files, call out shared-generated status in Execution Notes.
 - [ ] **DAG has no cycles** — a topological sort of `Depends on:` succeeds.
@@ -338,7 +344,7 @@ The reference adds inline concrete `Owned files`, a `test` before every `impl`, 
 - **Name every teammate.** Set `name:` on every `Agent` call so you can re-address via `SendMessage` without losing context or paying to restart.
 - **Task list as source of truth for the lane DAG.** Step 6's per-lane `TaskCreate` is how the plan becomes actionable; each lane task is addressable by ID for `claude-execute-phase`.
 - **Hand-off to `claude-execute-phase`.** After `ExitPlanMode` approval, invoke `/claude-execute-phase <plan-doc-path>`. See that skill for the full execution contract (team creation, worktree isolation, merge policy). Do NOT pass `isolation: "worktree"` alongside `team_name` — the harness drops `isolation` in that combination.
-- **Manual hand-off (when `claude-execute-phase` is unavailable).** Validate the plan with `python3 "$PLAN_VALIDATOR" <plan-doc-path>`, then run each lane standalone or teamed as described in [references/interactive-workflow.md](references/interactive-workflow.md).
+- **Manual hand-off (when `claude-execute-phase` is unavailable).** Validate the plan with `"$PLAN_PYTHON" "$PLAN_VALIDATOR" <plan-doc-path>`, then run each lane standalone or teamed as described in [references/interactive-workflow.md](references/interactive-workflow.md).
 
 ## Output contract
 
@@ -363,8 +369,8 @@ After `ExitPlanMode` is approved, before exiting:
    `phase-loop validate-plan-hints -`; backed by `validate_plan_dispatch_hints`)
    before copying or staging the project-path artifact; stop with the
    validation_failed closeout if it returns findings.
-3. Run `python3 "$PLAN_VALIDATOR" plans/phase-plan-<VERSION>-<PHASE_ALIAS>.md` when the script is present; fix any frontmatter/path/hash failures before continuing.
-4. Run `git status --short -- plans/phase-plan-<VERSION>-<PHASE_ALIAS>.md` and include the `_reviews.md` sibling if `--review-external` produced one.
+3. Run `"$PLAN_PYTHON" "$PLAN_VALIDATOR" plans/phase-plan-<VERSION>-<PHASE_ALIAS>.md` when the script is present; fix every error before continuing. A scratch file outside the repo skips the roadmap-hash, commit-pin and tracked-file checks, so new errors can first appear here.
+4. Run `git status --short -- plans/phase-plan-<VERSION>-<PHASE_ALIAS>.md` and include the `_reviews.json` sibling if `--review-external` produced one.
 5. If the plan or review artifact is untracked or modified and the user did not explicitly forbid staging, run `git add plans/phase-plan-<VERSION>-<PHASE_ALIAS>.md` plus the review sibling if present.
 6. Rerun `git status --short -- plans/phase-plan-<VERSION>-<PHASE_ALIAS>.md` and report `Artifact state: staged|tracked|modified|unstaged|blocked`.
 7. Do not commit unless the user explicitly asked for a commit.
@@ -375,8 +381,8 @@ When the generated plan is ready to execute, set `Next phase: <PHASE_ALIAS> - ex
 
 After artifacts are staged or confirmed tracked (staging comes first unless the user explicitly forbade it), the orchestrator writes two files with the Write tool:
 
-- FILE 1, a repo-agnostic reflection to `$(phase-loop skill-paths reflection-root --harness=claude --skill claude-plan-phase)/<repo_hash>/<branch_slug>/<run_id>.md`. It is about how the skill's instructions performed, and must not name this project, codebase, filenames or domain.
-- FILE 2, the repo-specific handoff at the per-repo `latest.md` slot for `claude-plan-phase`, which overwrites any prior handoff from this skill in the same repo. Its frontmatter carries `from`, `timestamp`, `artifact`, `artifact_state`, `next_skill`, `next_command` and `next_phase`.
+- FILE 1, a repo-agnostic reflection to `$(phase-loop skill-paths reflection-root --harness=claude --skill claude-plan-phase)/<repo_hash>/<branch_slug>/<run_id>.md`. It is about how the skill's instructions performed. Apart from the fields under `## Run context`, it must not name this project, codebase, filenames or domain.
+- FILE 2, the repo-specific handoff at the per-repo `latest.md` slot for `claude-plan-phase`, which overwrites any prior handoff from this skill in the same repo. Its frontmatter carries `from`, `timestamp`, the repo, branch, commit and run fields, `artifact`, `artifact_state`, `next_skill`, `next_command` and `next_phase`.
 
 Path resolution, both templates, the optional fresh-context close-out agent and the final message to the user are in [references/closeout-reflection-handoff.md](references/closeout-reflection-handoff.md).
 
@@ -403,7 +409,7 @@ Validate that the decision literal is in vocabulary, `target surfaces` and `evid
 
 ## Verification Contract
 
-Generated plans must contain machine-checkable verification commands and an effective `automation.suite_command`; phase plans must validate those commands through IF-0-VC-2 before they are handoff-ready. If an acceptance item depends on operational evidence that cannot be machine-checked directly, the plan must name the operational evidence artifact and the runner-stamped amendment mechanism that records it. proxy evidence requires a roadmap amendment before downstream plans rely on it.
+Generated plans must contain machine-checkable verification commands and an effective `automation.suite_command` (a `suite_command:` key under a frontmatter `automation:` mapping, in the plan or inherited from the roadmap; the plan value wins); phase plans must validate those commands through IF-0-VC-2 (`phase_loop_runtime.verification_evidence.validate_verification_commands`) before they are handoff-ready. If an acceptance item depends on operational evidence that cannot be machine-checked directly, the plan must name the operational evidence artifact and the runner-stamped amendment mechanism that records it. proxy evidence requires a roadmap amendment before downstream plans rely on it.
 
 ## Closeout
 
@@ -420,7 +426,7 @@ Before final response, write a reflection for every non-trivial run. Write it to
 ## GOVLEAN Policy
 
 - **Content & Behavior Falsifiers**: Runtime evidence primitives evaluate content and behavior bound properties; never commit topology or future-history pins to plan specifications.
-- **External-Only Pins**: Pinned inputs are restricted strictly to declared external inputs in a dedicated section.
+- **External-Only Pins**: Pinned inputs are restricted strictly to declared external inputs in a dedicated section, given as versions, tags or content digests. The pin check rejects a full or backticked short commit SHA anywhere in the plan, that section included; keep an upstream commit SHA in a referenced artifact.
 - **Plan Budget**: The execution plan document has a word budget that scales with lane count: 2000 words plus 500 per lane by default, configurable per repo or per phase in `.phase-loop-planning.toml` (keys: `docs/phase-loop/plan-budget.md`). `validate_plan_doc.py` check (S) warns above it. Frozen artifacts the plan references (contracts, schemas, freeze-gate payloads) have no cap: move long detail there and point at it rather than inlining it.
 - **Review Policy**: Ratified review requires cross-vendor ablation evidence for all Sol-authored plans.
 - **Proof-Cost Findings**: Flag proof-cost findings when evaluation is constrained to a single node over roughly five minutes or when a test run is unable to report multiple failures.

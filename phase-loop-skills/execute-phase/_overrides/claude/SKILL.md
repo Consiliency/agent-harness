@@ -1,13 +1,13 @@
 ---
 name: execute-phase
-description: "Claude Code executor for a <harness>-plan-phase lane plan. Uses TeamCreate, worktree-isolated teammates, lane DAG ordering, verification gates, and retry-once failure handling."
+description: "Claude Code executor for a <harness>-plan-phase lane plan. Uses named, worktree-isolated lane agents, lane DAG ordering, verification gates, and retry-once failure handling."
 ---
 
 # <harness>-execute-phase
 
 ## Runtime State
 
-For reflections, handoffs, and latest handoff pointers, follow `phase_loop_runtime.models` and `phase_loop_runtime.skill_paths`. This repo/branch/run-isolated contract supersedes any older flat closeout examples retained for historical context in this skill.
+For reflections, handoffs, and latest handoff pointers, follow `phase_loop_runtime.skill_paths` for the roots and `phase_loop_runtime.skill_closeout` for the file layout. This repo/branch/run-isolated contract supersedes any older flat closeout examples retained for historical context in this skill.
 
 `phase-loop-runtime/protocol/protocol.md` (installed copy: `phase_loop_runtime/_contract_docs/phase-loop/protocol.md`) is the canonical shared contract for the
 `automation:` object, `verification_status`, frozen blocker taxonomy,
@@ -76,7 +76,7 @@ adapter mode overrides the orchestrator-only interactive workflow below.
   explicitly allowlists the exact path or glob for read access. Do not infer
   permission from nearby owned output paths, old memory, or prior phases.
 - Do not read or write `~/.claude/**` reflection or handoff files, and do not
-  edit `.codex/phase-loop/` runner artifacts. Adapter-mode closeout happens
+  edit `.phase-loop/` or legacy `.codex/phase-loop/` runner artifacts. Adapter-mode closeout happens
   only through stdout plus repo-local artifacts.
 - If a missing script or unavailable helper is nonessential, replace it with a
   direct repo-local check and record the substitution in the closeout. If the
@@ -116,7 +116,7 @@ adapter mode overrides the orchestrator-only interactive workflow below.
   recovered missing/unsubstituted `--phase` re-run) or failed to run, or
   overlapping-unrelated paths.
 
-Follow-on executor for `/<harness>-plan-phase`. Consumes the plan doc + TaskCreate'd lane tasks and drives them to completion: root lanes first, parallel lanes in parallel, auto-merge on green, retry-once on failure, halt-all on second failure.
+Follow-on executor for `/<harness>-plan-phase`. Consumes the plan doc + TaskCreate'd lane tasks and drives them to completion: root lanes first, parallel lanes in parallel only when the parallel-execution requirements in [references/interactive-steps.md](references/interactive-steps.md) are met, auto-merge on green, retry-once on failure, halt-all on second failure.
 
 ## When to use
 
@@ -132,7 +132,7 @@ Follow-on executor for `/<harness>-plan-phase`. Consumes the plan doc + TaskCrea
 
 ## Model tiers (edit on Anthropic releases)
 
-Resolve `CLAUDE_REGULAR_MODEL` from `phase_loop_runtime.capability_registry` before launching; this avoids copying a stale regular-tier ID. For explicit selections, the registry still accepts `claude-sonnet-5` and the dated fast model `claude-haiku-4-5-20251001`. All model-routing logic below references the tier name.
+Resolve `CLAUDE_REGULAR_MODEL` from `phase_loop_runtime.capability_registry` before launching; this avoids copying a stale regular-tier ID. For explicit advisor-board seats, `phase_loop_runtime.advisor_board.registries` still accepts `claude-sonnet-5` and the dated fast model `claude-haiku-4-5-20251001`. All model-routing logic below references the tier name.
 
 | Tier      | Model              | Use for                                                       |
 |-----------|--------------------|---------------------------------------------------------------|
@@ -143,7 +143,7 @@ Resolve `CLAUDE_REGULAR_MODEL` from `phase_loop_runtime.capability_registry` bef
 When supervising Opus 5.6, verify critical claims against source or tests. Check proposed work against the agreed scope before treating it as required.
 
 This skill's retry-tier ladder is `fast → strong → frontier`. The default `run_mode` is `autonomous`: no panel and
-no `human_required`. Tier-to-model-class mapping and the governed (`--governed` / `PHASE_LOOP_RUN_MODE=governed`) pre-merge
+no `human_required`. Tier-to-model-class mapping and the governed (`--governed`; the CLI ignores `PHASE_LOOP_RUN_MODE`) pre-merge
 panel loop: [references/lane-dispatch.md](references/lane-dispatch.md#model-classes-and-governed-mode);
 governed runs read it before each panel round. Never merge with a blocker waived.
 
@@ -160,14 +160,14 @@ Both modes: if a test needs a browser (Playwright, `claude-in-chrome`), read [br
 
 ## Workflow (orchestrator-only main thread)
 
-The main thread reads exactly two things: the plan doc and the TaskList. It does not Grep/Read repo source — lane teammates own their files. If the main thread is reaching for Grep or Read on source files, the teammate brief was incomplete; re-brief via `SendMessage`.
+The main thread reads exactly two things: the plan doc and lane status (the TaskList, or `.claude/<harness>-execute-phase-state.json` when the Task tools are absent). It does not Grep/Read repo source — lane teammates own their files. If the main thread is reaching for Grep or Read on source files, the teammate brief was incomplete; re-brief via `SendMessage`.
 
 ### Interactive steps
 
 Read each step's reference at that step; none is preloaded.
 
 - Setup (environment variables, expected helpers, deferred tool preloading), teamwork posture (hard rules), Step 0 predecessor handoff, Step 1 resolve and parse the plan, Step 2 preflight (`scripts/verify_harness.sh`), Step 2.5 baseline capture, Step 2a worktree hygiene: [references/interactive-steps.md](references/interactive-steps.md).
-- Step 3 model and thinking per lane, Step 4 TeamCreate, Step 5 dispatch loop and teammate brief, plus the lane state machine, parallelism contract, model selection quick-reference: [references/lane-dispatch.md](references/lane-dispatch.md).
+- Step 3 model and thinking per lane, Step 4 lane agents, Step 5 dispatch loop and teammate brief, plus the lane state machine, parallelism contract, model selection quick-reference: [references/lane-dispatch.md](references/lane-dispatch.md).
 - Steps 6–9 (gates, leakage check, auto-merge, retry-once, final verification), pruning, output contract, layout: [merge-and-verify](references/merge-and-verify.md).
 - Interactive only, before the first commit: early draft PR and the publication-mode check before each push or PR command, [references/interactive-path.md](references/interactive-path.md); PR text, [PR descriptions on the interactive path](#pr-descriptions-on-the-interactive-path).
 - Step 9.5 close-out (artifact staging, next-step routing, path resolution, reflection and handoff templates): [references/closeout-reflection-handoff.md](references/closeout-reflection-handoff.md).
@@ -217,6 +217,8 @@ Before reporting a successful closeout, require the runner-owned verification ar
 
 ## Spec Delta Closeout
 
+Before final closeout, when the diff changes a UI/visual surface (`*.tsx`, `*.jsx`, `*.vue`, `*.svelte`, `*.css`/`*.scss`, or `components/**`), capture a screenshot of the rendered result and record its repo-relative path as `visual_evidence_path`. The visual-evidence review gate warns by default and blocks under `PHASE_LOOP_REVIEW=block`.
+
 Before final closeout, choose exactly one `spec_delta_closeout.v1` decision: `no_spec_delta`, `roadmap_amendment`, `canonical_spec_update`, `governed_pipeline_refresh`, `mirror_cutover_required`, `dotfiles_skill_source_update`, or `human_source_judgment_required`. Cite metadata-only evidence paths such as the active plan, lane closeouts, targeted pytest output, and `git diff --check` output. Preserve the phase plan's target surfaces and `redaction_posture=metadata_only`; do not include raw specification bodies, raw patch bodies, credentials, provider-supplied payloads, local environment values, or evidence-source contents. Missing or malformed spec-closeout evidence is a repairable automation blocker with `blocker_class=contract_bug` unless the decision is `human_source_judgment_required`.
 
 ## Closeout
@@ -243,7 +245,8 @@ clear interactive signal is present** — a run missing BOTH the adapter prompt 
 
 - (a) Runner-managed closeout (incl. governed mode), OR ambiguous mode. If this is the
   phase-loop adapter (the prompt begins with `<harness>-execute-phase <plan>` from a
-  pipeline run dir), or `PHASE_LOOP_RUN_MODE` is set (autonomous/governed), OR neither
+  pipeline run dir), or `PHASE_LOOP_RUN_MODE` is set (the `phase-loop` CLI ignores it;
+  here it only means that you must not publish), OR neither
   interactive signal is clearly present, the RUNNER owns closeout and commit. Do NOT
   independently publish — defer entirely to runner closeout (`awaiting_phase_closeout` /
   runner commit). Publishing here would bypass the governed pre-merge review panel.

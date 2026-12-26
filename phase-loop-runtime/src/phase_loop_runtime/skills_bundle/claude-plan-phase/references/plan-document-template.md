@@ -84,7 +84,7 @@ SL-2 — <lane name>
 - <Parallelism caveats, sequencing gotchas, lanes that can't be worktree-isolated (shared migrations, shared generated files), etc.>
 - **Single-writer files**: <files multiple lanes might want to touch but only one is allowed to modify — e.g., barrel index files, generated types, nav config, worker router. List the owner lane for each. If a single-writer file is also touched by a later phase, name this phase's owner lane and have them author-at-plan-time any additions the later phase's consumer lanes will need. Re-opening the file from the later phase's lane adds a cross-phase serialization edge that shouldn't exist.>
 - **Known destructive changes**: <any deletions a lane legitimately performs, named by file path. If empty, write "none — every lane is purely additive." This is the whitelist claude-execute-phase's pre-merge check uses to distinguish legitimate deletions from stale-base accidents.>
-- **Expected add/add conflicts**: <if SL-0 preamble stubs a file that a later lane replaces the body of, list the file path here. The orchestrator pre-authorizes `git checkout --theirs <path>` resolution at merge time.>
+- **Preamble files**: <files SL-0 owns that later lanes import. Later lanes must not own or replace them: overlapping ownership is refused. If a later lane must write the body, give that lane the file or collapse the two lanes.>
 - **SL-0 re-exports**: <if the preamble adds symbols to an `__init__.py`, specify the `__getattr__` lazy pattern (not top-level imports). Eager re-exports break package load when a later lane drops or renames the symbol.>
 - **Worktree naming**: claude-execute-phase allocates unique worktree names via `scripts/allocate_worktree_name.sh`. Plan doc does not need to spell out lane worktree paths.
 - **Stale-base guidance** (copy verbatim): Lane teammates working in isolated worktrees do not see sibling-lane merges automatically. If a lane finds its worktree base is pre-<first upstream dependency's merge>, it MUST stop and report rather than committing — the orchestrator will re-spawn or rebase. Silent `git reset --hard` or `git checkout HEAD~N -- …` in a stale worktree produces commits that destroy peer-lane work on `--no-ff` merge.
@@ -108,7 +108,7 @@ SL-2 — <lane name>
 | Interface freeze | `IF-0-<PHASE>-<N>` | `IF-0-P1-1` |
 | Cross-repo freeze | `IF-XR-<N>` | `IF-XR-2` |
 
-Defaults only — if the spec already uses its own identifiers (e.g., `P1-SL-AUTH-01`), adopt those verbatim.
+Defaults only for phase and interface IDs — if the spec already uses its own, adopt those verbatim. Lane IDs always stay `SL-N`; put a spec's own lane identifier (e.g., `P1-SL-AUTH-01`) in the name after the dash.
 
 All lane headings and index entries use numeric `SL-N` IDs. Put labels such
 as “docs” in the descriptive name after the dash. The validator's lane-section
@@ -121,4 +121,4 @@ parser matches `SL-\d+`; a descriptive alias in `### SL-docs` is not parsed.
 | `test` | Write failing tests that pin down the lane's contracts. | Must precede any `impl` task in the same lane. |
 | `impl` | Write the code that makes the preceding tests pass. | Must depend on exactly one `test` task in the same lane. |
 | `verify` | Run the full lane test suite + any integration checks. | Last task in the lane. Depends on the last `impl` task. |
-| `docs` | Update cross-cutting documentation and the docs catalog. | Lives in the terminal `SL-9` lane. Depends on every other lane's final `verify` task. |
+| `docs` | Update cross-cutting documentation, and a docs catalog if the repo has one. | Lives in the terminal documentation lane (any free `SL-N`). The lane's `Depends on:` lists every other lane. |

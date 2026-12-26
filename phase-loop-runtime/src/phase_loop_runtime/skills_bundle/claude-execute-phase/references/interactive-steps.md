@@ -32,8 +32,7 @@ Plan-location variables are inherited from `claude-plan-phase` so the two skills
 | `PLAN_PHASE_ALIASES` | Built-in alias table | Path to alias-map JSON. |
 | `PLAN_DOC` | `plans/phase-plan-<VERSION>-<PHASE_ALIAS>.md` | Override the resolved plan-doc path directly. |
 | `EXECUTE_MERGE_TARGET` | Current branch at invocation | Branch lanes merge into. |
-| `EXECUTE_WORKTREE_ROOT` | `.worktrees/` (inside repo; ignore coverage is checked, not added automatically) | Root dir for per-lane worktrees. |
-| `EXECUTE_MAX_PARALLEL_LANES` | `4` | Max concurrent lane dispatches per wave; `--serial` dispatches one lane per wave. Runner lane waves use `--max-parallel-lanes` / `PHASE_LOOP_MAX_PARALLEL_LANES` instead. Parallel execution still requires authorization, machine-verified disjoint ownership and scheduler-owned worktrees. Check shared-host capacity and cap inner test workers separately. |
+| `EXECUTE_MAX_PARALLEL_LANES` | `4` | Max concurrent lane dispatches per wave; `--serial` dispatches one lane per wave. Runner lane waves use `--max-parallel-lanes` / `PHASE_LOOP_MAX_PARALLEL_LANES` instead. Parallel execution still requires authorization, machine-verified disjoint ownership and scheduler-owned worktrees. A direct session has no command that provides the last two: dispatch one lane per wave (`--serial`) or hand the phase to the runner. A clean `validate_plan_doc.py` run is not that proof: check D misses, for example, a glob that covers a file which does not exist yet. Check shared-host capacity and cap inner test workers separately. |
 
 ## Expected helpers
 
@@ -47,16 +46,18 @@ Helpers under `$(phase-loop skill-paths helper-root --harness=claude)/` may be a
 Several tools this skill uses are deferred and must be registered via `ToolSearch` before first call. Load them in a single query at the top of Step 1 so mid-workflow calls (especially `TaskUpdate` on every dispatch and `AskUserQuestion` on preflight failures) don't pay a round-trip:
 
 ```
-ToolSearch(query: "select:TaskCreate,TaskUpdate,TaskList,TeamCreate,AskUserQuestion")
+ToolSearch(query: "select:TaskCreate,TaskUpdate,TaskList,SendMessage,TaskStop,AskUserQuestion")
 ```
+
+On current models `TaskCreate`, `TaskUpdate` and `TaskList` may be absent; starting Claude Code with `CLAUDE_CODE_ENABLE_TODO_TOOLS=1` provides them. Without them, keep lane status only in `.claude/claude-execute-phase-state.json` through `state.py` in `$SKILL_DIR/scripts/`.
 
 
 ## Teamwork posture (hard rules)
 
 - **Main thread = dispatcher.** Read plan doc + TaskList + git state. Do not Grep/Read source code during execution, except for the Step 7 destructiveness check and file-touch audit.
-- **Parallel-by-default.** Ready lanes dispatch in a single message, every round.
+- **One message per round.** When the parallel-execution requirements above are met, all ready lanes dispatch in a single message; otherwise dispatch one lane per round.
 - **Name every teammate via the allocator.** Bare `lane-<sl-id>` names collide in rapid dispatch.
-- **TaskCreate tasks are the source of truth for lane status.** Update them as lanes transition.
+- **The state file is the source of truth for lane status.** Update `.claude/claude-execute-phase-state.json` as lanes transition, and mirror it to the `TaskCreate` tasks when those tools are available.
 - **No speculative refactoring.** Lane teammates must stay within their `Owned files` globs; reject their work at gate verification if they wandered. Use the file-touch audit to catch this pre-merge.
 - **Never trust a branch name.** Resolve work by `commit_sha` from the reply envelope.
 - **Never `--no-ff` merge without the destructiveness check.**
@@ -69,19 +70,13 @@ ToolSearch(query: "select:TaskCreate,TaskUpdate,TaskList,TeamCreate,AskUserQuest
 Handoffs are keyed on the current repo so each workspace has its own slot. Resolve the predecessor path first:
 
 ```bash
-REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null)
-if [ -z "$REPO_ROOT" ]; then
-  REPO_KEY="_no-git-$(pwd | sha1sum | cut -c1-12)"
-else
-  REPO_KEY="$(basename "$REPO_ROOT")-$(printf '%s' "$REPO_ROOT" | sha1sum | cut -c1-12)"
-fi
 HANDOFF_ROOT=$(phase-loop skill-paths handoff-root --repo .) && [ -n "$HANDOFF_ROOT" ] || exit 1
 PREDECESSOR_HANDOFF="$HANDOFF_ROOT/claude-plan-phase/latest.md"
 ```
 
 If `$PREDECESSOR_HANDOFF` exists, `Read` it in full — `claude-plan-phase` just produced the lane plan and may have flagged gotchas the dispatch loop needs to know about.
 
-Defense-in-depth checks (the repo-key scheme prevents the common cross-project case, but these still catch symlink-shared workspaces, manual file copies, and stale handoffs):
+Defense-in-depth checks (repo-local storage prevents the common cross-project case, but these still catch symlink-shared workspaces, manual file copies, and stale handoffs):
 
 - `from:` must be `claude-plan-phase`.
 - Timestamp must be <7 days.
@@ -109,7 +104,7 @@ Build the lane graph. Topologically sort it; reject on cycle with a clear error.
 
 ## Step 2 — Preflight
 
-- **Run `scripts/verify_harness.sh <merge-target>`.** Enforces the hard gates: git + git-worktree available, inside a work tree, merge-target branch exists locally, working tree clean (allowlist: `.claude/worktrees/`, `.claude/claude-execute-phase-state.json`). Missing `.gitignore` worktree coverage is a warning only; the helper does not edit it. **Non-zero exit from a hard-gate failure blocks dispatch.** On dirty-tree failure, invoke `AskUserQuestion` with `[commit the changes as a chore, stash for the duration of the phase, abort /claude-execute-phase]` and take the user's answer. No override.
+- **Run `bash "$SKILL_DIR/scripts/verify_harness.sh" <merge-target>`.** Enforces the hard gates: git + git-worktree available, inside a work tree, merge-target branch exists locally, working tree clean (allowlist: `.claude/worktrees/`, `.claude/claude-execute-phase-state.json`; if nothing under `.claude/` is tracked, git reports only `?? .claude/` and this check fails unless those two paths are ignored). Missing `.gitignore` worktree coverage is a warning only; the helper does not edit it. **Non-zero exit from a hard-gate failure blocks dispatch.** On dirty-tree failure, invoke `AskUserQuestion` with `[commit the changes as a chore, stash for the duration of the phase, abort /claude-execute-phase]` and take the user's answer. No override.
 - Record merge target = current branch (or `$EXECUTE_MERGE_TARGET`).
 - Apply the merge-target safety gate in `SKILL.md` (Step 2) before any lane dispatch or merge.
 - Sanity check: every symbol appearing in any lane's `Interfaces consumed` must either be produced by an upstream lane's `Interfaces provided` OR be pre-existing (skip unknown symbols with a warning, don't hard-fail).
@@ -124,15 +119,16 @@ Before hypothesizing test pollution on a post-merge failure, run the failing tes
 
 ## Step 2a — Worktree hygiene preflight
 
-Prune stale worktrees in `.claude/worktrees/` at phase start. Skip on `--resume`.
+Prune stale worktrees at phase start. Skip on `--resume`. The helper examines **every** linked worktree of this repository except the primary and current ones, not only `.claude/worktrees/`; a `.keep` file or `git worktree lock` protects one.
 
 ```bash
-bash "$SKILL_DIR/scripts/sweep_stale_worktrees.sh"
+bash "$SKILL_DIR/scripts/sweep_stale_worktrees.sh" --min-age-hours 24
+# Use a larger number if PHASE_LOOP_WORKTREE_MIN_AGE_HOURS sets one.
 # Pass --dry-run to preview decisions without removing anything.
 ```
 
-The helper removes only clean incorporated worktrees and preserves intentional
-locks. Do not add `unlock` or double-force removal after the helper: a lock or
+The helper removes only clean incorporated worktrees that have no lock, no `.keep`
+file, no live process inside and no activity for 24 hours. Do not add `unlock` or double-force removal after the helper: a lock or
 failed removal is a reason to keep the tree and report it. It deletes only the
 auto-named branch patterns encoded by the helper; human-named branches remain.
 

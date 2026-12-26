@@ -13,19 +13,14 @@ Reference for `claude-phase-roadmap-builder` (linked from its `SKILL.md`).
 Handoffs are keyed on the current repo so each workspace has its own slot. Resolve the predecessor path first:
 
 ```bash
-REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null)
-if [ -z "$REPO_ROOT" ]; then
-  REPO_KEY="_no-git-$(pwd | sha1sum | cut -c1-12)"
-else
-  REPO_KEY="$(basename "$REPO_ROOT")-$(printf '%s' "$REPO_ROOT" | sha1sum | cut -c1-12)"
-fi
-HANDOFF_ROOT=$(phase-loop skill-paths handoff-root --repo .) && [ -n "$HANDOFF_ROOT" ] || exit 1
+REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+HANDOFF_ROOT=$(cd "$REPO_ROOT" && phase-loop skill-paths handoff-root --repo .) && [ -n "$HANDOFF_ROOT" ] || exit 1
 PREDECESSOR_HANDOFF="$HANDOFF_ROOT/claude-execute-phase/latest.md"
 ```
 
 If `$PREDECESSOR_HANDOFF` exists, `Read` it in full — a prior `/claude-execute-phase` run may have left context useful for the next roadmap (completed phases, decisions made, gotchas discovered mid-execution). Treat its contents as additional input to Step 1.
 
-Defense-in-depth checks (the repo-key scheme prevents the common cross-project case, but these still catch symlink-shared workspaces, manual file copies, and stale handoffs):
+Defense-in-depth checks (handoffs are stored inside each repo, which prevents the common cross-project case, but these still catch symlink-shared workspaces, manual file copies, and stale handoffs):
 
 - If the handoff's `from:` field is not `claude-execute-phase` or its timestamp is older than 7 days, flag via `AskUserQuestion` with `[use anyway, ignore, abort]`.
 - Parse the handoff's `artifact:` field and verify at least one referenced path resolves under `$(git rev-parse --show-toplevel)`. On mismatch, surface `AskUserQuestion` with `[use anyway, ignore, abort]`.
@@ -38,7 +33,7 @@ verbatim under `## Panel charter` and the roadmap or plan under
 `## Planning artifact` in the same `REVIEW_BUNDLE`, then run:
 
 ```bash
-phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json > "${ARTIFACT_PATH}_reviews.md"
+phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json > "${ARTIFACT_PATH}_reviews.json"
 ```
 
 Keep `--advisory` on native-fill emit and invoke calls as that procedure
@@ -55,7 +50,7 @@ Resolve `REPO_HASH` and `BRANCH_SLUG` from `phase_loop_runtime.discovery.repo_id
 
 ```bash
 SKILL_ROOT=$(phase-loop skill-paths bundle-root --harness=claude) && [ -n "$SKILL_ROOT" ] || exit 1
-HANDOFF_ROOT=$(phase-loop skill-paths handoff-root --repo .) && [ -n "$HANDOFF_ROOT" ] || exit 1
+HANDOFF_ROOT=$(cd "$(git rev-parse --show-toplevel 2>/dev/null || pwd)" && phase-loop skill-paths handoff-root --repo .) && [ -n "$HANDOFF_ROOT" ] || exit 1
 : "${REPO_HASH:?set REPO_HASH}" "${BRANCH_SLUG:?set BRANCH_SLUG}" "${RUN_ID:?set RUN_ID}"
 REFLECTION_PATH="$SKILL_ROOT/claude-phase-roadmap-builder/reflections/$REPO_HASH/$BRANCH_SLUG/$RUN_ID.md"
 REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
@@ -90,11 +85,28 @@ FILE 1 — REPO-AGNOSTIC reflection → write to `<REFLECTION_PATH>`
 - <specific, actionable change to the instructions>
 ```
 
-Do NOT reference this project, codebase, filenames, or domain in FILE 1. Feedback is about how the skill's instructions performed, for a future meta-skill that digests reflections across runs.
+Outside `## Run context`, do NOT reference this project, codebase, filenames, or domain in FILE 1. Feedback is about how the skill's instructions performed, for a future meta-skill that digests reflections across runs.
 
 FILE 2 — REPO-SPECIFIC handoff → write to `<REPO_LOCAL_HANDOFF>` (per-repo slot; overwrites any prior handoff from this skill in the same repo)
 
+Put every value except `from` in double quotes, and write any double quote inside a value as `\"` and any backslash as `\\`: an unquoted branch such as `#12` reads as empty, and an unquoted reason that contains a colon makes the frontmatter invalid.
+
 ```
+---
+from: claude-phase-roadmap-builder
+timestamp: "<ISO>"
+repo: "<REPO_HASH>"
+repo_root: "<absolute repository root>"
+branch: "<branch>"
+branch_slug: "<BRANCH_SLUG>"
+commit: "<HEAD commit SHA>"
+run_id: "<RUN_ID>"
+artifact: "<absolute path(s) to roadmap spec + any reviews written>"
+artifact_state: "<staged|tracked|modified|unstaged|untracked|blocked>"
+next_skill: "<claude-plan-phase|none>"
+next_command: "</claude-plan-phase roadmap-path ALIAS|none - reason>"
+next_phase: "<ALIAS - phase name|none - reason>"
+---
 <!--
   Consumer validation — before acting on this handoff:
   1. Verify `from:` matches the expected predecessor skill.
@@ -104,15 +116,6 @@ FILE 2 — REPO-SPECIFIC handoff → write to `<REPO_LOCAL_HANDOFF>` (per-repo s
      different repo, stop and surface it to the user — the handoff
      was written against a different workspace.
 -->
----
-from: claude-phase-roadmap-builder
-timestamp: <ISO>
-artifact: <absolute path(s) to roadmap spec + any reviews written>
-artifact_state: <staged|tracked|modified|unstaged|blocked>
-next_skill: <claude-plan-phase|none>
-next_command: </claude-plan-phase ALIAS|none - reason>
-next_phase: <ALIAS - phase name|none - reason>
----
 
 # Handoff for the next skill
 
@@ -158,4 +161,4 @@ After the files are written, print to the user:
 > Reflection saved to `<REFLECTION_PATH>`.
 > Handoff written to `<REPO_LOCAL_HANDOFF>`.
 >
-> Recommended next step: run `/clear` to reset your context window, then invoke `/claude-plan-phase <ALIAS>`. The next skill reads the handoff automatically.
+> Recommended next step: run `/clear` to reset your context window, then invoke `/claude-plan-phase <spec-path> <ALIAS>`. The next skill reads the handoff automatically.

@@ -55,10 +55,12 @@ Return concise findings with file:line references, reusable patterns, files like
 ## Worker Brief
 
 Use `agent_type="worker"` for implementation only when write ownership is disjoint.
-For phase-loop lane work, worker fanout is valid only after the runner or phase
-plan proves machine-verified disjoint lanes and scheduler-owned worktree
-assignments. Do not turn a prompt-only `Parallel-safe: yes` note into
-write-capable parallel execution.
+For phase-loop lane work, worker fanout is valid only with explicit user
+authorization, machine-verified disjoint lanes and scheduler-owned worktree
+assignments. Only the runner creates those assignments; a phase plan or a direct
+session does not. Without them, execute lanes serially or hand the phase to the
+runner. Do not turn a prompt-only `Parallel-safe: yes` note into write-capable
+parallel execution.
 
 ```text
 Goal: Implement <bounded task>.
@@ -86,17 +88,17 @@ List changed paths, tests run, failures, blockers, and any assumptions.
 
 ## Reference
 
-For copy-ready variants, read `references/task-templates.md`.
+For task-specific starting points, read `references/task-templates.md`. Those templates are shared across harnesses and do not contain every item listed under Mandatory Brief Contents. Add what is missing, always including ownership (or "read-only") and the coordination rule.
 
 ## Runtime State
 
-This skill normally writes no reflection or handoff. If a future workflow adds self-improvement state, follow `phase_loop_runtime.models` and `phase_loop_runtime.skill_paths` and use Codex paths only:
+This skill normally writes no reflection or handoff. If a future workflow adds self-improvement state, follow `phase_loop_runtime.skill_paths` and `phase_loop_runtime.skill_closeout` and use Codex paths only:
 
 - Reflection: `$(phase-loop skill-paths reflection-root --harness=codex --skill codex-task-contextualizer)/<repo_hash>/<branch_slug>/<run_id>.md`
 - Handoff: `$(phase-loop skill-paths handoff-root --repo .)/codex-task-contextualizer/<run_id>.md`
 - Latest handoff pointer: `$(phase-loop skill-paths handoff-root --repo .)/codex-task-contextualizer/latest.md`
 
-Handoff frontmatter must include `from: codex-task-contextualizer`, `timestamp:`, `repo:`, `repo_root:`, `branch:`, `branch_slug:`, `commit:`, `run_id:`, and `artifact:`. Update `latest.md` with the same handoff content.
+Handoff frontmatter must include `from: codex-task-contextualizer`, `timestamp:`, `repo:`, `repo_root:`, `branch:`, `branch_slug:`, `commit:`, `run_id:`, and `artifact:`. Put every value except `from` in double quotes, and write any double quote inside a value as `\"` and any backslash as `\\`: an unquoted branch such as `#12` reads as empty, and an unquoted reason that contains a colon makes the frontmatter invalid. Update `latest.md` with the same handoff content.
 
 
 Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for harness skill roots, handoff roots, helper roots, and reflection roots.
