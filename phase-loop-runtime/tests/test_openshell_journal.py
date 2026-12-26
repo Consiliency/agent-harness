@@ -1,6 +1,7 @@
 """Durable coordinator lifecycle proofs; fakes confer no live qualification."""
 import asyncio
 from copy import deepcopy
+from dataclasses import replace
 import json
 import threading
 from uuid import UUID
@@ -17,7 +18,9 @@ from phase_loop_runtime.sandbox_placement import OperationBound
 REF = '11111111-1111-4111-8111-111111111111'
 
 
-def bound(seconds=3):
+def bound(seconds=30):
+    # No test here waits for this budget to end, so a slow host must not reach it
+    # (agent-harness#2815).
     return OperationBound(seconds, threading.Event())
 
 
@@ -294,6 +297,8 @@ def test_snapshot_clock_over_60s_expires_then_restarts(mtls_material):
         complete['next_page_token'] = None
         complete['snapshot'] = 'fresh-snapshot'
         async with json_coordinator(mtls_material, [page, after_sixty_seconds, complete]) as (config, calls):
+            # A slow host must not end the connection first: the 60 s snapshot rule decides.
+            config = replace(config, connect_timeout_s=5)
             client = CoordinatorClient(config, local_owner_id='journal-owner', clock=lambda: clock[0])
             values = await client.list_owned(allowance())
             assert values == tuple(complete['items'])
