@@ -180,6 +180,7 @@ def test_coordinator_shared_budget_silence_and_cancellation(mtls_material):
         in_flight = asyncio.Event()
 
         async def answer_after_15_s():
+            await asyncio.sleep(.07)
             now[0] += 15
             return wire('reserved')
 
@@ -197,6 +198,7 @@ def test_coordinator_shared_budget_silence_and_cancellation(mtls_material):
             await client.status(lease, allowance)
             await ends_in_operation_timeout(client.status(lease, allowance), calls)
             assert deadlines(calls) == [25000, 10000]
+            assert ot.CallerAllowance(bound(.04)).remaining() == pytest.approx(.04)  # 40 ms are enough to start
         async with json_coordinator(mtls_material, [silence]) as (config, calls):
             allowance = ot.CallerAllowance(bound())
             task = asyncio.create_task(coordinator(config).status(lease, allowance))
