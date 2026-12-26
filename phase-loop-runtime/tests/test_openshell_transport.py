@@ -1,6 +1,7 @@
 """Offline coordinator wire tests; no live qualification."""
 import asyncio
 import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
@@ -245,8 +246,10 @@ def test_coordinator_create_is_once_and_validates_binding(mtls_material):
 
 def test_coordinator_polling_consumes_original_allowance(mtls_material):
     now = [1000.0]
+    arrived = []
 
     async def answer_after_8_s():
+        arrived.append(time.monotonic())
         now[0] += 8
         return wire('reserved')
 
@@ -257,6 +260,8 @@ def test_coordinator_polling_consumes_original_allowance(mtls_material):
                 coordinator(config).poll_ready(wire('reserved')['lease_id'], allowance), calls)
             # The fourth answer comes after the end, so there is no fifth call.
             assert deadlines(calls) == [29000, 21000, 13000, 5000]
+            # Real time: a slow runner only makes these pauses longer.
+            assert all(later - earlier >= .04 for earlier, later in zip(arrived, arrived[1:]))
 
     with transport_clock(now):
         run(asyncio.wait_for(scenario(), 90))
