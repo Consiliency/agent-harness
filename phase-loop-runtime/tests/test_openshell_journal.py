@@ -297,7 +297,7 @@ def test_snapshot_clock_over_60s_expires_then_restarts(mtls_material):
         complete['next_page_token'] = None
         complete['snapshot'] = 'fresh-snapshot'
         async with json_coordinator(mtls_material, [page, after_sixty_seconds, complete]) as (config, calls):
-            # A slow host must not end the connection first: the 60 s snapshot rule decides.
+            # Only the expired snapshot may cause the restart, not a slow connection.
             config = replace(config, connect_timeout_s=5)
             client = CoordinatorClient(config, local_owner_id='journal-owner', clock=lambda: clock[0])
             values = await client.list_owned(allowance())
