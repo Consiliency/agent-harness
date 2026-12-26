@@ -1,9 +1,8 @@
 """EC-GOVLEAN-7 / IF-0-GOVLEAN-5 — fleet planner/roadmap policy parity.
 
-Reads fleet sources and the eventual generated/package copies. It does not
-modify those trees. Falsified when any planner or roadmap variant omits a
-required content/behavior policy clause, or when generated/package copies
-lag the same clauses.
+Reads fleet sources and the packaged copies. It does not modify those trees.
+Falsified when any planner or roadmap variant omits a required content/behavior
+policy clause. The bundle parity tests hold the generated copies to the sources.
 """
 from __future__ import annotations
 
@@ -82,10 +81,6 @@ def _source_skill(harness: str, skill: str) -> Path:
     return SKILLS_SRC / harness / f"{harness}-{skill}" / "SKILL.md"
 
 
-def _generated_skill(skill: str) -> Path:
-    return GENERATED_BUNDLE / skill / "SKILL.md"
-
-
 def _packaged_skill(harness: str, skill: str) -> Path:
     return PACKAGED_BUNDLE / f"{harness}-{skill}" / "SKILL.md"
 
@@ -105,13 +100,6 @@ def _execute_phase_source_inventory() -> list[tuple[str, Path]]:
             _source_skill(harness, EXECUTE_PHASE_SKILL),
         )
         for harness in HARNESSES
-    ]
-
-
-def _generated_inventory() -> list[tuple[str, Path]]:
-    return [
-        (f"phase-loop-skills/{skill}/SKILL.md", _generated_skill(skill))
-        for skill in PLANNER_ROADMAP_SKILLS
     ]
 
 
@@ -181,18 +169,6 @@ def test_execute_phase_completed_lifecycle_enrolls_issue_closeout_arrays(
 
 @pytest.mark.parametrize(
     ("label", "path"),
-    _generated_inventory(),
-    ids=[label for label, _path in _generated_inventory()],
-)
-def test_generated_planner_roadmap_skills_state_govlean_policy(
-    label: str, path: Path
-) -> None:
-    _require_skill_trees()
-    _assert_policy_markers(label, path)
-
-
-@pytest.mark.parametrize(
-    ("label", "path"),
     _packaged_inventory(),
     ids=[label for label, _path in _packaged_inventory()],
 )
@@ -201,44 +177,3 @@ def test_packaged_planner_roadmap_skills_state_govlean_policy(
 ) -> None:
     _require_skill_trees()
     _assert_policy_markers(label, path)
-
-
-@pytest.mark.parametrize("skill", PLANNER_ROADMAP_SKILLS)
-def test_planner_roadmap_source_variants_agree_on_policy_markers(skill: str) -> None:
-    _require_skill_trees()
-    by_harness = {
-        harness: _present_markers(_source_skill(harness, skill).read_text(encoding="utf-8"))
-        for harness in HARNESSES
-    }
-    expected = {marker for marker, _fragments in POLICY_MARKERS}
-    for harness, present in by_harness.items():
-        assert present == expected, (
-            f"skills-src/{harness}/{harness}-{skill}/SKILL.md policy markers "
-            f"{sorted(present)} disagree with required {sorted(expected)}"
-        )
-    unique = {frozenset(present) for present in by_harness.values()}
-    assert len(unique) == 1, (
-        f"{skill} harness variants disagree on GOVLEAN policy markers: {by_harness}"
-    )
-
-
-def test_source_generated_and_packaged_policy_markers_stay_aligned() -> None:
-    """Eventual generated/package parity: every layer carries the same clauses."""
-    _require_skill_trees()
-    expected = {marker for marker, _fragments in POLICY_MARKERS}
-    observed: dict[str, set[str]] = {}
-    for label, path in (
-        *_source_inventory(),
-        *_generated_inventory(),
-        *_packaged_inventory(),
-    ):
-        observed[label] = _present_markers(path.read_text(encoding="utf-8"))
-    drifted = {
-        label: sorted(markers)
-        for label, markers in observed.items()
-        if markers != expected
-    }
-    assert drifted == {}, (
-        "planner/roadmap policy markers drifted across source/generated/package "
-        f"layers: {drifted}"
-    )

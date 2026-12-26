@@ -23,7 +23,6 @@ from phase_loop_runtime import injection
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SKILLS_SRC = REPO_ROOT / "skills-src"
-PHASE_LOOP_SKILLS = REPO_ROOT / "phase-loop-skills"
 PACKAGED_SKILLS = Path(injection.__file__).resolve().parent / "skills_bundle"
 
 _LINE_SPLIT_RE = re.compile(r"\r\n|\r|\n")
@@ -965,34 +964,6 @@ class ShippedReferenceLinksTest(unittest.TestCase):
                 total += count
                 findings.extend(skill_findings)
         self.assertGreaterEqual(total, 25, f"expected >= 25 canonical references, found {total}")
-        self.assertEqual(findings, [], "\n".join(findings))
-
-    def test_every_phase_loop_skills_reference_is_linked_from_its_skill_md(self) -> None:
-        from source_checkout import is_source_checkout
-
-        if not is_source_checkout():
-            self.skipTest("requires full source checkout (phase-loop-skills/ absent standalone)")
-        total = 0
-        findings: list[str] = []
-        for skill_dir in sorted(p for p in PHASE_LOOP_SKILLS.iterdir() if p.is_dir()):
-            count, skill_findings = unlinked_reference_findings_for_skill(
-                skill_dir, label_root=PHASE_LOOP_SKILLS
-            )
-            total += count
-            findings.extend(skill_findings)
-            overrides_dir = skill_dir / "_overrides"
-            if overrides_dir.is_dir():
-                for harness_override in sorted(p for p in overrides_dir.iterdir() if p.is_dir()):
-                    override_skill_md = harness_override / "SKILL.md"
-                    owner_md = override_skill_md if override_skill_md.is_file() else skill_dir / "SKILL.md"
-                    o_count, o_findings = unlinked_reference_findings_for_skill(
-                        harness_override,
-                        skill_md_path=owner_md,
-                        label_root=PHASE_LOOP_SKILLS,
-                    )
-                    total += o_count
-                    findings.extend(o_findings)
-        self.assertGreaterEqual(total, 25, f"expected >= 25 bundle references, found {total}")
         self.assertEqual(findings, [], "\n".join(findings))
 
     def test_reference_link_checker_accepts_valid_links_and_rejects_orphans_fences_and_malformed(

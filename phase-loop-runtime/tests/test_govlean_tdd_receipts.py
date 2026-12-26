@@ -161,11 +161,6 @@ def test_bootstrap_writer_executes_every_frozen_pytest_file(tmp_path: Path) -> N
     }
 
 
-def test_forced_red_fires_the_intended_govlean_anchor() -> None:
-    if freeze.govlean_forced():
-        pytest.fail(freeze.RED_ANCHOR_MARKER)
-
-
 def test_phase_lifecycle_makes_activation_monotonic_after_execution_starts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

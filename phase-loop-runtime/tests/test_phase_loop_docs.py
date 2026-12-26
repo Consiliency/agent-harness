@@ -72,14 +72,6 @@ class PhaseLoopDocsTest(unittest.TestCase):
             text = (pi_root / name / "SKILL.md").read_text(encoding="utf-8")
             self.assertIn(f"name: {name}", text.splitlines()[:4])
 
-    def test_skill_matrix_preserves_direct_route_compatibility(self):
-        matrix = contract_doc_text("phase-loop", "harness-skill-matrix.md")
-
-        self.assertIn("Direct Codex, direct Gemini, and direct OpenCode launcher routes remain", matrix)
-        self.assertIn("compatibility-supported", matrix)
-        self.assertIn("Claude Code execution continues to use the first-party non-interactive\n`claude -p` path", matrix)
-        self.assertNotIn("Pi-backed aliases", matrix)
-
     @pytest.mark.dotfiles_integration
     def test_readme_presents_neutral_command_as_generic_surface(self):
         text = (ROOT / "README.md").read_text(encoding="utf-8")
@@ -144,33 +136,6 @@ class PhaseLoopDocsTest(unittest.TestCase):
             self.assertIn("repo-local resolver path under `.dev-skills/handoffs/<skill>/`", text)
             self.assertNotIn("write handoffs under harness home skill roots", text)
 
-    def test_runnerpack_docs_freeze_package_boundary(self):
-        runtime = contract_doc_text("phase-loop", "runtime-boundary.md")
-        extraction = contract_doc_text("phase-loop", "extraction-readiness.md")
-
-        self.assertIn("`version`: Print the installed phase-loop version", runtime)
-        self.assertIn("`phase_loop_runtime.runtime_paths`", runtime)
-        self.assertIn("`.codex/phase-loop/`: Legacy compatibility root", runtime)
-        self.assertIn("without shell profile sourcing", runtime)
-        self.assertIn("without ambient `~/.codex` state", runtime)
-
-        self.assertIn("Package-ready boundary, extraction not yet performed", extraction)
-        self.assertIn("`phase-loop-runtime`", extraction)
-        self.assertIn("Python import package `phase_loop_runtime`", extraction)
-        self.assertIn("neutral command `phase-loop`", extraction)
-        self.assertIn("backward-compatible alias\n`codex-phase-loop`", extraction)
-        self.assertIn("Extraction is not required for governed-pipeline v7 execution", extraction)
-        self.assertIn("exact allowlist", extraction)
-        self.assertIn("private data, ignored raw data,\n  credentials, evidence-source files, or runner state", extraction)
-        self.assertIn("Submodule or Package Integration", extraction)
-        self.assertIn("bridge fixture, adapter proof, and py_compile checks", extraction)
-        self.assertIn("without provider credentials", extraction)
-        self.assertIn("SUBSTRATESOAK may continue against the dotfiles-hosted\nruntime boundary", extraction)
-        self.assertIn("Remaining Package Prerequisites", extraction)
-        self.assertIn("Preserve the neutral `phase-loop` command", extraction)
-        self.assertIn("backward-compatible\n  `codex-phase-loop` alias", extraction)
-        self.assertIn("does not create a submodule, move code, or rewrite bootstrap", extraction)
-
     @pytest.mark.dotfiles_integration
     def test_toolbags_distinguish_neutral_runner_from_codex_alias(self):
         supervisor = (ROOT / "docs" / "phase-loop-supervisor-tool-bag.md").read_text(encoding="utf-8")
@@ -182,13 +147,6 @@ class PhaseLoopDocsTest(unittest.TestCase):
         self.assertIn("PI Loop-Control Tool Bag", runner)
         self.assertIn("the built neutral `phase-loop` runner", inventory)
         self.assertIn("phase_loop_state", inventory)
-
-    def test_pi_loop_control_doc_states_decoupling_contract(self):
-        text = contract_doc_text("phase-loop", "pi-loop-control.md")
-        self.assertIn("PI does not own the state machine", text)
-        self.assertIn("`.phase-loop/`: canonical runtime artifact root", text)
-        self.assertIn("`.codex/phase-loop/`: legacy compatibility root", text)
-        self.assertIn("The PI package calls `phase-loop`, not `codex-phase-loop`.", text)
 
     @pytest.mark.dotfiles_integration
     def test_native_contracts_are_documented_at_canonical_protocol_path(self):

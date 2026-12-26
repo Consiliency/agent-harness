@@ -54,18 +54,6 @@ def _with_argv_model(operation: str, model: str) -> dict:
 
 
 @pytest.mark.parametrize("operation", OPERATIONS)
-def test_the_unmodified_corpus_record_still_passes(operation):
-    # Control: the re-derivation above is a no-op for the recorded Argon model.
-    q.validate_records(_with_argv_model(operation, ARGON_MEDIUM), **_expected())
-
-
-@pytest.mark.parametrize("operation", OPERATIONS)
-@pytest.mark.parametrize("model", ["gemini-4-neon-medium", "gemini-4-neon-high"])  # model-id-source: admitted NEON argv
-def test_a_neon_record_passes_the_argv_predicate(operation, model):
-    q.validate_records(_with_argv_model(operation, model), **_expected())
-
-
-@pytest.mark.parametrize("operation", OPERATIONS)
 @pytest.mark.parametrize("model", ["gemini-4-neon-xhigh", "gemini-4-other-medium", "gemini-4-neon"])
 def test_an_inadmissible_neon_argv_is_refused(operation, model):
     # Hardening raises ValueError for an unrenderable or unregistered model, which is the

@@ -9,12 +9,7 @@ import pytest
 
 
 RUNTIME = Path(__file__).resolve().parents[1]
-REPO = RUNTIME.parent
 
-SRC_TEMPLATE = REPO / "skills-src" / "claude" / "claude-phase-roadmap-builder" / "references" / "roadmap-template.md"
-SKILLS_TEMPLATE = (
-    REPO / "phase-loop-skills" / "phase-roadmap-builder" / "_overrides" / "claude" / "references" / "roadmap-template.md"
-)
 BUNDLE_TEMPLATE = (
     RUNTIME / "src" / "phase_loop_runtime" / "skills_bundle" / "claude-phase-roadmap-builder" / "references" / "roadmap-template.md"
 )
@@ -104,16 +99,6 @@ def test_roadmap_template_outer_markdown_fence_encloses_inner_code_blocks() -> N
 
     trailing = "\n".join(_commonmark_lines(text)[end_line:])
     assert "## Notes on filling in the template" in trailing
-
-
-@pytest.mark.skipif(
-    not SRC_TEMPLATE.is_file() or not SKILLS_TEMPLATE.is_file() or not BUNDLE_TEMPLATE.is_file(),
-    reason="repo-only source and generated skill trees absent from standalone-from-wheel layout",
-)
-def test_roadmap_template_source_and_generated_bundles_are_identical() -> None:
-    src = SRC_TEMPLATE.read_bytes()
-    assert SKILLS_TEMPLATE.read_bytes() == src
-    assert BUNDLE_TEMPLATE.read_bytes() == src
 
 
 def test_fence_parser_catches_premature_closure_regression() -> None:
