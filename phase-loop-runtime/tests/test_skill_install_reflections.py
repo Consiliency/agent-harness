@@ -195,3 +195,44 @@ def test_windows_non_junction_reparse_directory_refreshes_in_place():
     directory.rmdir.assert_not_called()
     directory.iterdir.assert_called_once_with()
     notes.lstat.assert_not_called()
+
+
+@pytest.mark.parametrize("notes", [False, True])
+def test_a_directory_owned_by_another_user_is_still_updated(bundle, tmp_path, monkeypatch, notes):
+    dest = tmp_path / "installed"
+    install(bundle, dest)
+    skills = [path for path in dest.iterdir() if path.is_dir()]
+    if notes:
+        for skill in skills:
+            (skill / "reflections").mkdir()
+            (skill / "reflections/run.md").write_text("note")
+    real = shutil.copystat
+
+    def refuse_kept_directories(src, dst, **kwargs):
+        if dst in skills:
+            raise PermissionError(1, "Operation not permitted", str(dst))
+        return real(src, dst, **kwargs)
+
+    monkeypatch.setattr(shutil, "copystat", refuse_kept_directories)
+    for name in REQUIRED_SKILLS:
+        (bundle / name / "SKILL.md").write_text(f"---\nname: {name}\n---\nnew\n")
+    install(bundle, dest)
+    for skill in skills:
+        text = (skill / "SKILL.md").read_text()
+        assert f"name: {skill.name}\n" in text and "new" in text
+        assert (skill / "reflections/run.md").exists() is notes
+
+
+def test_a_failed_file_copy_still_fails_the_update(bundle, tmp_path, monkeypatch):
+    dest = tmp_path / "installed"
+    install(bundle, dest)
+    real = shutil.copystat
+
+    def refuse_files(src, dst, **kwargs):
+        if str(dst).endswith("SKILL.md"):
+            raise PermissionError(1, "Operation not permitted", str(dst))
+        return real(src, dst, **kwargs)
+
+    monkeypatch.setattr(shutil, "copystat", refuse_files)
+    with pytest.raises(shutil.Error):
+        install(bundle, dest)

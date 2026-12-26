@@ -193,7 +193,13 @@ def _apply_action(source_dir: Path, destination_dir: Path, mode: str, installed_
     def ignore(directory: str, names: list[str]) -> list[str]:
         return [n for n in names if n == "_overrides" or (Path(directory) == source_dir and _is_reflections(n))]
 
-    shutil.copytree(source_dir, destination_dir, ignore=ignore, dirs_exist_ok=True)
+    try:
+        shutil.copytree(source_dir, destination_dir, ignore=ignore, dirs_exist_ok=True)
+    except shutil.Error as exc:
+        # In a shared skill folder another user can own the kept directory. Then only
+        # its own mode and times cannot be set, and its contents are complete.
+        if any(Path(entry[1]) != destination_dir for entry in exc.args[0]):
+            raise
     if overlay_dir is not None:
         _copy_overlay(overlay_dir, destination_dir)
     _rewrite_skill_name(destination_dir / "SKILL.md", installed_name, harness, expand_body=expand_body)
