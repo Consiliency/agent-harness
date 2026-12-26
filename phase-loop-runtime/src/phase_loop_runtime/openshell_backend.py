@@ -81,6 +81,12 @@ class _LiveCancellation:
                 backend._session.lease.fenced)
 
 
+def _whole_nanoseconds(seconds: float) -> int:
+    """The whole nanoseconds in ``seconds``, exactly: ``int(seconds * 1e9)`` can round up."""
+    numerator, denominator = seconds.as_integer_ratio()
+    return numerator * 10**9 // denominator
+
+
 def _observe_task(task):
     # Consume late exceptions without logging remote exception chains or payloads.
     if not task.cancelled():
@@ -399,11 +405,15 @@ class OpenShellBackend(LiveLeaseBackend):
 
         async def execute():
             left = self._result_bound().check()
-            wire = self._worker.exec_request(spec.request, left)
-            timeout = wire.execution_timeout.seconds + wire.execution_timeout.nanos / 1e9
+            # The wire carries whole nanoseconds. Round the bound down to one before the
+            # adapter converts it, and compare as integers: in floats a conversion of a
+            # valid bound can land just above it (agent-harness#2594).
+            left_ns = _whole_nanoseconds(left)
+            wire = self._worker.exec_request(spec.request, left_ns / 1e9)
+            timeout_ns = wire.execution_timeout.seconds * 10**9 + wire.execution_timeout.nanos
             if (wire.stdin != spec.request or wire.environment or not wire.command or
                     not wire.workdir.startswith("/") or not wire.no_login_shell or wire.tty or
-                    not 0 < timeout <= left):
+                    not 0 < timeout_ns <= left_ns):
                 raise Refused("worker_mapping_invalid")
             self._stream = await session.dispatch(
                 wire, CallerAllowance(bound), stream_allowance=CallerAllowance(

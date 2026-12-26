@@ -176,8 +176,8 @@ def test_corruption_stops_delivery_without_discarding_tombstones(tmp_path):
 
 
 def test_objective_guard_reuses_anchored_transaction_and_bounds_admission(tmp_path, monkeypatch):
-    import time
-    from phase_loop_runtime import file_lock
+    from types import SimpleNamespace
+    from phase_loop_runtime import file_lock, jevdrill_queue
     q = queue(tmp_path)
     with q.objective_guard():
         binding = q._objective_directory
@@ -194,8 +194,15 @@ def test_objective_guard_reuses_anchored_transaction_and_bounds_admission(tmp_pa
             assert q.enqueue(report()) == "queued"
     assert q._objective_directory is None
     clock = [100.0]
-    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(time, "sleep", lambda elapsed: clock.__setitem__(0, clock[0] + elapsed))
+
+    def advance(elapsed):
+        clock[0] += elapsed
+
+    timer = SimpleNamespace(monotonic=lambda: clock[0], sleep=advance)
+    monkeypatch.setattr(jevdrill_queue, "time", timer)
+    if os.name == "nt":
+        monkeypatch.setattr(windows_storage, "time", timer)
+
     def held(*_args, **_kwargs):
         raise BlockingIOError()
     monkeypatch.setattr(file_lock, "acquire_exclusive", held)

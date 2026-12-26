@@ -27,6 +27,7 @@ import pytest
 from harden_tdd_guard import invoke_sanctioned_board_control
 from phase_loop_runtime import agy_canary_evidence as evidence
 from phase_loop_runtime import panel_invoker as pi
+from phase_loop_runtime import provider_tree_proof as tree_proof
 
 
 @pytest.fixture(autouse=True)
@@ -2003,6 +2004,53 @@ def test_capture_stream_publication_rejects_after_paused_gate_trip(
     assert not stream_dir.exists()
 
 
+def _assert_process_gone(role: str, pid: int, pidfd: int) -> None:
+    """The process ``pidfd`` was opened on has exited and been reaped.
+
+    A pidfd names the original process, so a reused PID can neither fail this check nor
+    hide a survivor. A live process and an unreaped zombie both fail it, and the failure
+    names the role, the PID and the state (agent-harness#2720).
+    """
+    try:
+        signal.pidfd_send_signal(pidfd, 0)
+    except ProcessLookupError:
+        return
+    except PermissionError:
+        pass  # it exists, under another identity
+    seen = "state unreadable"
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()
+        seen = f"state {fields[0]}, ppid {fields[1]}, start time {fields[19]}"
+        signal.pidfd_send_signal(pidfd, 0)  # still unreaped, so the PID was still its own
+    except PermissionError:
+        pass
+    except (FileNotFoundError, ProcessLookupError):
+        seen = "reaped before its state could be read"
+    pytest.fail(f"{role} (pid {pid}) was still present after cleanup: {seen}")
+
+
+def test_process_gone_check_fails_for_a_live_process_and_a_zombie():
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+    pidfd = os.pidfd_open(child.pid)
+    try:
+        with pytest.raises(pytest.fail.Exception, match=(
+                rf"^live provider \(pid {child.pid}\) .*: state [RSD], ppid {os.getpid()},")):
+            _assert_process_gone("live provider", child.pid, pidfd)
+        child.kill()
+        os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)  # exited, not reaped
+        with pytest.raises(pytest.fail.Exception, match=(
+                rf"^dead provider \(pid {child.pid}\) .*: state Z, ")):
+            _assert_process_gone("dead provider", child.pid, pidfd)
+        child.wait(timeout=5)
+        _assert_process_gone("reaped provider", child.pid, pidfd)
+        # The PID naming a live process again is not a survivor of the original one.
+        _assert_process_gone("reused PID", os.getpid(), pidfd)
+    finally:
+        os.close(pidfd)
+        child.kill()
+        child.wait(timeout=5)
+
+
 @pytest.mark.parametrize(
     "max_concurrency", [1, 4], ids=["queued-sequential", "running-parallel-barrier"],
 )
@@ -2016,11 +2064,13 @@ def test_capture_quiescence_failure_stops_siblings_and_retains_private_roots(
     roots: list[Path] = []
     outputs: dict[str, Path] = {}
     spawned: list[str] = []
-    group_pids: dict[str, int] = {}
+    # provider -> (pid, pidfd), pinned while each process is known to be the original one
+    group_leaders: dict[str, tuple[int, int]] = {}
+    provider_processes: list[tuple[str, int, int]] = []
+    complete_at_launch: dict[str, bool] = {}
     original_profile = pi._seat_command_profile
     original_launch = pi.launch_provider
     original_terminate = pi._terminate_process_group
-    provider_pids = []
     from contextlib import contextmanager
 
     @contextmanager
@@ -2032,9 +2082,19 @@ def test_capture_quiescence_failure_stops_siblings_and_retains_private_roots(
             yield value
 
     def launch(command, **kwargs):
-        process = original_launch(command, **kwargs)
-        if command[0] == '/usr/bin/python3':
-            group_pids[Path(command[-2]).stem] = process.pid
+        if command[0] != '/usr/bin/python3':
+            return original_launch(command, **kwargs)
+        # The suite's stand-in for the capped launch carries an already complete proof, so
+        # cleanup would wait only for the leader's group and could return while the provider,
+        # in its own session, was still dying (agent-harness#2720). Production's capped launch
+        # waits for its cgroup to empty. Without a seat cap the same owned launch carries the
+        # other real witness: its pinned PID-namespace init, whose exit the kernel reports
+        # only after every other process of the namespace has been reaped.
+        assert kwargs['seat_caps']
+        process = original_launch(command, **{**kwargs, 'seat_caps': None})
+        provider = Path(command[-2]).stem
+        group_leaders[provider] = (process.pid, os.pidfd_open(process.pid))
+        complete_at_launch[provider] = tree_proof.proof_of(process).observe()
         return process
 
     def terminate(process, **kwargs):
@@ -2049,15 +2109,19 @@ def test_capture_quiescence_failure_stops_siblings_and_retains_private_roots(
             for item in children.read_text().split():
                 child = int(item)
                 pending.append(child)
+                pidfd = os.pidfd_open(child)
                 argv = Path(f'/proc/{child}/cmdline').read_bytes().split(b'\0')
                 if len(argv) >= 5 and argv[1] == b'-c' and argv[3].endswith(b'.pid'):
-                    provider_pids.append(child)
-                    os.kill(child, signal.SIGTERM)
+                    provider_processes.append(
+                        (Path(os.fsdecode(argv[3])).stem, child, pidfd))
+                    signal.pidfd_send_signal(pidfd, signal.SIGTERM)
                     marker = Path(os.fsdecode(argv[4]))
                     deadline = time.monotonic() + 5
                     while not marker.read_text() and time.monotonic() < deadline:
                         time.sleep(.02)
                     assert marker.read_text() == 'truthful post-trip private output'
+                else:
+                    os.close(pidfd)
         return original_terminate(process, **kwargs)
 
     monkeypatch.setattr(pi, '_terminate_process_group', terminate)
@@ -2180,12 +2244,18 @@ def test_capture_quiescence_failure_stops_siblings_and_retains_private_roots(
         else:
             assert len(spawned) == 4
             assert set(spawned) == {"codex", "gemini", "claude", "grok"}
-            assert set(group_pids) == {"gemini", "claude", "grok"}
-            assert len(provider_pids) == 3
-            for pid in (*group_pids.values(), *provider_pids):
-                with pytest.raises(ProcessLookupError):
-                    os.kill(pid, 0)
-                assert not pi._process_group_exists(pid)
+            assert set(group_leaders) == {"gemini", "claude", "grok"}
+            assert sorted(leg for leg, _pid, _pidfd in provider_processes) == [
+                "claude", "gemini", "grok"]
+            # Cleanup had a live tree to wait for, not a proof that was complete already.
+            assert complete_at_launch == {"gemini": False, "claude": False, "grok": False}
+            for role, pid, pidfd in (
+                *((f"{leg} group leader", pid, pidfd)
+                  for leg, (pid, pidfd) in group_leaders.items()),
+                *((f"{leg} provider", pid, pidfd) for leg, pid, pidfd in provider_processes),
+            ):
+                _assert_process_gone(role, pid, pidfd)
+                assert not pi._process_group_exists(pid), f"{role}: group {pid} still exists"
             assert all(
                 (outputs[provider] / "pre-fatal-partial-output").read_text()
                 == "retained"
@@ -2208,6 +2278,9 @@ def test_capture_quiescence_failure_stops_siblings_and_retains_private_roots(
         assert all(_private_tree_snapshot(root) == snapshot
                    for root, snapshot in retained.items())
     finally:
+        for pidfd in (*(fd for _pid, fd in group_leaders.values()),
+                      *(fd for _leg, _pid, fd in provider_processes)):
+            os.close(pidfd)
         for root in roots:
             shutil.rmtree(root, ignore_errors=True)
 

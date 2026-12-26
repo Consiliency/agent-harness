@@ -135,11 +135,15 @@ no `human_required`; every governed escalation terminal is a non-human
 wait.
 
 Governed mode is **live on the serial path** (`--governed` / `PHASE_LOOP_RUN_MODE=governed`,
-model-routing-v2): a pre-merge panel gate (codex + gemini) reviews the
-implementation diff *before* the closeout commit and runs a bounded
-review→fix→re-review loop. The runtime re-runs the full panel every round and
-stops at `max_rounds` (`governed_premerge.DEFAULT_MAX_REVIEW_ROUNDS`); it
-performs no delta review and no descope itself. A `block` finding holds the
+model-routing-v2): the composed review board, without the phase's author vendors,
+reviews the plan before execution and the implementation diff *before* the closeout
+commit. The runtime records each seat's verdict. After a hold, the next governed run
+asks only the seats that dissented or gave no usable verdict, each dissenting seat over
+its own delta, then runs one full board on the exact candidate. Do not run a separate
+delta board for a governed hold: its votes are not recorded and clear nothing. The
+runtime stops after three rounds per run, phase and stage
+(`governed_premerge.DEFAULT_MAX_REVIEW_ROUNDS`) and never descopes. Never delete a
+review record yourself; that is the operator's decision. A `block` finding holds the
 merge until fixed; if one still stands when the loop stops, the terminal is a
 non-human `review_gate_block` with `mergeable=False` — the loop ending never
 releases the merge. The agent applies the review-round rules from the
