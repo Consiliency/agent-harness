@@ -1,15 +1,19 @@
 """agent-harness#795: a failed launch is an account problem only on positive evidence."""
 from __future__ import annotations
 
+import itertools
 import json
+import re
+import shlex
 from unittest.mock import patch
 
 import pytest
 
+from phase_loop_runtime.cli import main as cli_main
 from phase_loop_runtime.events import read_events
 from phase_loop_runtime.launcher import LaunchResult
 from phase_loop_runtime.runner import _executor_launch_failure_blocker, run_loop
-from phase_loop_test_utils import make_repo, write_phase_plan
+from phase_loop_test_utils import commit_fixture_paths, make_repo, write_phase_plan
 
 _CODEX_USAGE_EVENT = json.dumps({
     "type": "turn.completed",
@@ -110,3 +114,61 @@ def test_run_loop_reports_a_terminated_child_by_its_signal(tmp_path):
     blocker = read_events(repo)[-1]["blocker"]
     assert blocker["blocker_class"] == "repeated_verification_failure"
     assert "SIGTERM" in blocker["blocker_summary"]
+    # The next run repairs a phase that has a plan, so it needs no reopen.
+    assert "reopen" not in blocker["blocker_summary"]
+
+
+@pytest.mark.parametrize("left_behind", [False, True], ids=["clean", "dirty"])
+def test_a_killed_planning_launch_names_the_command_that_clears_it(tmp_path, monkeypatch, capsys, left_behind):
+    repo = make_repo(tmp_path)
+    roadmap = repo / "specs" / "phase-plans-v1.md"
+    commit_fixture_paths(repo, "ignore the run state", _ignore_run_state(repo))
+    # Two events of one phase in the same second count as one, so every event gets its own.
+    ticks = itertools.count()
+    for module in ("runner", "cli"):
+        monkeypatch.setattr(
+            f"phase_loop_runtime.{module}.utc_now",
+            lambda: "2026-01-01T{:02}:{:02}:{:02}Z".format(*(lambda n: (n // 3600, n // 60 % 60, n % 60))(next(ticks))),
+        )
+    launched = []
+
+    def killed(spec, **_kwargs):
+        launched.append(spec)
+        if left_behind:
+            (repo / "notes.txt").write_text("half a plan\n", encoding="utf-8")
+        return LaunchResult(command=["codex", "exec"], returncode=-9, output="", executor="codex")
+
+    monkeypatch.setattr("phase_loop_runtime.runner.launch_with_spec", killed)
+    monkeypatch.setattr(
+        "phase_loop_runtime.runner.run_auth_preflight",
+        lambda *_a, **_k: type("Preflight", (), {"ok": True, "metadata": {"probes": []}})(),
+    )
+
+    def run() -> str:
+        run_loop(repo, roadmap, phase="CONTRACT", executor="codex")
+        return read_events(repo)[-1]["blocker"]["blocker_summary"]
+
+    first = run()
+    assert "SIGKILL" in first
+    second = run()  # refuses to repair a phase without a plan
+    assert len(launched) == 1
+    assert "Repair launch skipped" in second
+    for summary in (first, second):
+        assert re.findall(r"`phase-loop (reopen [^`]*)`", summary) == ['reopen --phase CONTRACT --reason "<why>"']
+        assert "`--allow-dirty`" in summary
+
+    command = shlex.split(re.search(r"`phase-loop (reopen [^`]*)`", second).group(1))
+    code = cli_main([*command, "--repo", str(repo)])
+    if left_behind:
+        assert code == 2
+        assert "--allow-dirty" in capsys.readouterr().err
+        code = cli_main([*command, "--allow-dirty", "--repo", str(repo)])
+    assert code == 0
+    run()
+    assert len(launched) == 2  # planned again
+
+
+def _ignore_run_state(repo):
+    ignore = repo / ".gitignore"
+    ignore.write_text(".phase-loop/\n", encoding="utf-8")
+    return ignore

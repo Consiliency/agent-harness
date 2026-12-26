@@ -2068,7 +2068,11 @@ def parse_roadmap_status_manifest(text: str) -> dict:
     if paths != sorted(paths):
         raise MalformedRegistryError("roadmaps[] must be stable path-sorted")
     if selected not in seen:
-        raise MalformedRegistryError(f"selected_roadmap {selected!r} is not one of roadmaps[]")
+        raise MalformedRegistryError(
+            f"selected_roadmap {selected!r} is not one of roadmaps[]. "
+            "Fix: set selected_roadmap to the path that roadmaps[] lists as active, "
+            "or add the selected roadmap to roadmaps[] with status active."
+        )
     selected_entry = next(entry for entry in roadmaps if entry["path"] == selected)
     if selected_entry["status"] != "active":
         raise MalformedRegistryError(f"selected_roadmap {selected!r} is not registered active")
@@ -2453,8 +2457,8 @@ def _read_roadmap_status_sources(
         extra = sorted(set(registered_paths) - set(tracked_paths))
         raise StatusCoherenceError(
             f"roadmap-status.json path coverage drift: missing={missing} extra={extra}. "
-            f"Fix: add each missing path to {registry_rel}; for each extra path, track the file in Git "
-            "or remove its record.",
+            f"Fix: add each missing path to {registry_rel}; for each extra path, remove its record "
+            "or, if it is named specs/phase-plans-*.md, track the file in Git.",
             roadmap_path=registry_rel,
         )
 
@@ -2501,13 +2505,6 @@ def _read_roadmap_status_sources(
                 banner_status=banner_status,
                 banner_line=_declaration_line3(banner_text),
             )
-
-    if data["selected_roadmap"] not in registered_paths:
-        raise StatusCoherenceError(
-            f"selected_roadmap {data['selected_roadmap']!r} is not tracked. "
-            f"Fix: set selected_roadmap in {registry_rel} to a Git-tracked active roadmap.",
-            roadmap_path=registry_rel,
-        )
 
     return data
 

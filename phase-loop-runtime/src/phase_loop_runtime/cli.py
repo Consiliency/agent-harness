@@ -2509,7 +2509,8 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
         # runner's dispatch lock so existing phase/closeout state is preserved.
         print(render_status(snapshot, as_json=as_json))
         return 2
-    requested_blocker = _requested_phase_blocker(repo, roadmap, snapshot, effective_phase)
+    requested = _requested_phase_snapshot(repo, roadmap, snapshot, effective_phase if command != "maintain-skills" else None)
+    requested_blocker = _requested_phase_blocker(requested, effective_phase) if requested else None
     if as_json:
         print(render_status(snapshot, as_json=True, requested_blocker=requested_blocker))
     else:
@@ -2524,7 +2525,10 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
             if result.log_path:
                 print("Log:", result.log_path)
         print(render_status(snapshot, as_json=False, requested_blocker=requested_blocker))
-    return _run_returncode(snapshot, results) or (5 if requested_blocker else 0)
+    returncode = _run_returncode(requested or snapshot, results)
+    if requested and requested.phases[str(effective_phase).upper()] == "blocked":
+        return returncode or 5
+    return returncode
 
 
 def _native_agent_request_json(leg: object) -> dict | None:
@@ -4392,17 +4396,23 @@ def _tier_3_history(repo: Path, *, as_json: bool = False, limit: int = 10) -> st
     return "\n".join(lines)
 
 
-def _requested_phase_blocker(repo: Path, roadmap: Path, snapshot: StateSnapshot, phase: str | None) -> dict | None:
-    """The blocker that stopped a run of ``--phase`` for a person, when the run's snapshot
-    describes another phase. It is only reported; the saved state keeps the current phase."""
+def _requested_phase_snapshot(
+    repo: Path, roadmap: Path, snapshot: StateSnapshot, phase: str | None
+) -> StateSnapshot | None:
+    """The named phase's own blocker and summary, when the run's snapshot describes another
+    phase. It decides the exit code and is never saved; the saved state keeps the current phase."""
     alias = str(phase or "").upper()
-    if not alias or alias == snapshot.current_phase or snapshot.phases.get(alias) != "blocked":
+    if alias not in snapshot.phases or snapshot.current_phase in {None, alias}:
         return None
-    own = reconcile(repo, roadmap, read_only=True, blocker_for=alias)
-    if not own.human_required:
+    return reconcile(repo, roadmap, read_only=True, blocker_for=alias)
+
+
+def _requested_phase_blocker(own: StateSnapshot, phase: str) -> dict | None:
+    """The blocker that stopped a run of ``--phase`` for a person."""
+    if own.phases.get(phase.upper()) != "blocked" or not own.human_required:
         return None
     return {
-        "phase": alias,
+        "phase": phase.upper(),
         "human_required": True,
         "blocker_class": own.blocker_class,
         "blocker_summary": own.blocker_summary,
@@ -4418,6 +4428,9 @@ def _run_returncode(snapshot: StateSnapshot, results: list) -> int:
     5 = no launch failure, but the run terminated with a blocker — distinct
         so bash rotation wrappers can stop polling stdout for
         `Terminal status: blocked`.
+
+    ``snapshot`` is the named phase's own one for a run of ``--phase``, so another
+    phase's blocker does not make that run fail.
     """
     if any(result.failed for result in results):
         return 1

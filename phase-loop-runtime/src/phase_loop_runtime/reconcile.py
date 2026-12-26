@@ -767,14 +767,6 @@ def reconcile(
     snapshot = load_state(repo)
     blockers: dict[str, dict] = {}
     restored_blocker_phase: str | None = None
-    dirty_paths: tuple[str, ...] = ()
-    phase_owned_dirty_paths: tuple[str, ...] = ()
-    previous_phase_owned_paths: tuple[str, ...] = ()
-    unowned_dirty_paths: tuple[str, ...] = ()
-    pre_existing_dirty_paths: tuple[str, ...] = ()
-    phase_owned_dirty = False
-    terminal_summary = None
-    closeout_terminal_status = None
     closeout_summary = None
     latest_closeout_summary = None
     latest_terminal_summary = None
@@ -1031,17 +1023,13 @@ def reconcile(
             )
     replayed = dict(phases)
 
-    def report(result: StateSnapshot) -> StateSnapshot:
-        named = (blocker_for or "").upper()
-        if not named or named == result.current_phase:
-            return result
-        # A phase that one of the passes below cleared has nothing left to report.
-        unchanged = phases.get(named) == replayed.get(named)
-        dirty = dirty_summary_by_phase.get(named, {}) if unchanged else {}
-        terminal = terminal_summary_by_phase.get(named) if unchanged else None
-        return replace(
-            result,
-            **_phase_blocker(repo, roadmap, phases, named, blockers),
+    def recorded(phase: str | None) -> dict[str, object]:
+        """One phase's dirty paths and terminal summary, as snapshot fields. A phase that one
+        of the passes below cleared has nothing left to report."""
+        unchanged = phase is not None and phases.get(phase) == replayed.get(phase)
+        dirty = dirty_summary_by_phase.get(phase, {}) if unchanged else {}
+        terminal = terminal_summary_by_phase.get(phase) if unchanged else None
+        return {
             **{
                 key: tuple(dirty.get(key, ()))
                 for key in (
@@ -1049,31 +1037,38 @@ def reconcile(
                     "unowned_dirty_paths", "pre_existing_dirty_paths",
                 )
             },
-            phase_owned_dirty=bool(dirty.get("phase_owned_dirty", False)),
-            terminal_summary={"phase": named, **terminal} if terminal else None,
-            closeout_terminal_status=_optional_text(dirty.get("terminal_status") or (terminal or {}).get("terminal_status")),
+            "phase_owned_dirty": bool(dirty.get("phase_owned_dirty", False)),
+            "terminal_summary": {"phase": phase, **terminal} if terminal else None,
+            "closeout_terminal_status": _optional_text(dirty.get("terminal_status"))
+            or _optional_text((terminal or {}).get("terminal_status")),
+        }
+
+    def closeout_for(phase: str, latest: dict[str, object] | None) -> dict[str, object] | None:
+        """The current phase's closeout summary, or the latest one when it has none."""
+        summary = closeout_summary_by_phase.get(phase) or latest
+        if not summary and phases.get(phase) == "awaiting_phase_closeout":
+            summary = _default_closeout_summary(own["closeout_terminal_status"])
+        return summary
+
+    def report(result: StateSnapshot) -> StateSnapshot:
+        named = (blocker_for or "").upper()
+        if not named or named == result.current_phase:
+            return result
+        unchanged = phases.get(named) == replayed.get(named)
+        return replace(
+            result,
+            **_phase_blocker(repo, roadmap, phases, named, blockers),
+            **recorded(named),
             closeout_summary=closeout_summary_by_phase.get(named) if unchanged else None,
         )
 
     current = _current_phase(phases)
+    own = recorded(current)
     if current:
-        latest_dirty = dirty_summary_by_phase.get(current, {})
-        dirty_paths = tuple(latest_dirty.get("dirty_paths", ()))
-        phase_owned_dirty_paths = tuple(latest_dirty.get("phase_owned_dirty_paths", ()))
-        previous_phase_owned_paths = tuple(latest_dirty.get("previous_phase_owned_paths", ()))
-        unowned_dirty_paths = tuple(latest_dirty.get("unowned_dirty_paths", ()))
-        pre_existing_dirty_paths = tuple(latest_dirty.get("pre_existing_dirty_paths", ()))
-        phase_owned_dirty = bool(latest_dirty.get("phase_owned_dirty", False))
-        phase_terminal_summary = terminal_summary_by_phase.get(current)
-        terminal_summary = {"phase": current, **phase_terminal_summary} if phase_terminal_summary else None
-        closeout_terminal_status = _optional_text(latest_dirty.get("terminal_status"))
-        if closeout_terminal_status is None and terminal_summary:
-            closeout_terminal_status = _optional_text(terminal_summary.get("terminal_status"))
-        closeout_summary = closeout_summary_by_phase.get(current) or latest_closeout_summary
-        if not closeout_summary and phases.get(current) == "awaiting_phase_closeout":
-            closeout_summary = _default_closeout_summary(closeout_terminal_status)
+        closeout_summary = closeout_for(current, latest_closeout_summary)
     else:
-        terminal_summary = None if phases and all(status == "complete" for status in phases.values()) else latest_terminal_summary
+        if not phases or any(status != "complete" for status in phases.values()):
+            own["terminal_summary"] = latest_terminal_summary
         closeout_summary = latest_closeout_summary
     blocker = _phase_blocker(repo, roadmap, phases, current, blockers)
     if (
@@ -1083,17 +1078,12 @@ def reconcile(
         and _clean_planned_artifact_supersedes_blocker(repo, roadmap, current, pending_event_warnings.get(current, ()))
     ):
         phases[current] = "planned"
-        dirty_paths = ()
-        phase_owned_dirty_paths = ()
-        previous_phase_owned_paths = ()
-        unowned_dirty_paths = ()
-        pre_existing_dirty_paths = ()
-        phase_owned_dirty = False
-        terminal_summary = None
-        closeout_terminal_status = None
         ledger_warnings.append(_ledger_warning("plan", current, "planned", "clean_plan_superseded_nonhuman_blocker"))
-        current = _current_phase(phases)
+        cleared_phase, current = current, _current_phase(phases)
         blocker = _phase_blocker(repo, roadmap, phases, current, blockers)
+        own = recorded(current)
+        if current and current != cleared_phase:
+            closeout_summary = closeout_for(current, latest_closeout_summary)
     reconciled_work_units, reconciled_latest_work_unit = _reconcile_work_units(
         repo,
         roadmap,
@@ -1117,17 +1107,12 @@ def reconcile(
             phases[repaired_phase] = "complete"
             current = _current_phase(phases)
             blocker = _phase_blocker(repo, roadmap, phases, current, blockers)
-            dirty_paths = ()
-            phase_owned_dirty_paths = ()
-            previous_phase_owned_paths = ()
-            unowned_dirty_paths = ()
-            pre_existing_dirty_paths = ()
-            phase_owned_dirty = False
-            terminal_summary = None
-            closeout_terminal_status = None
             closeout = recovery_closeout.get("closeout_summary")
             if isinstance(closeout, dict) and closeout:
                 closeout_summary = {"phase": repaired_phase, **closeout}
+            own = recorded(current)
+            if current:
+                closeout_summary = closeout_for(current, closeout_summary)
             ledger_warnings.append(
                 _ledger_warning("event", repaired_phase, "complete", "clean_verified_dirty_closeout_recovery_superseded_nonhuman_blocker")
             )
@@ -1139,14 +1124,7 @@ def reconcile(
                 current_phase=current,
                 last_action="reconcile",
                 **blocker,
-                dirty_paths=dirty_paths,
-                phase_owned_dirty_paths=phase_owned_dirty_paths,
-                previous_phase_owned_paths=previous_phase_owned_paths,
-                unowned_dirty_paths=unowned_dirty_paths,
-                pre_existing_dirty_paths=pre_existing_dirty_paths,
-                phase_owned_dirty=phase_owned_dirty,
-                terminal_summary=terminal_summary,
-                closeout_terminal_status=closeout_terminal_status,
+                **own,
                 closeout_summary=closeout_summary,
                 work_units=reconciled_work_units,
                 latest_work_unit=reconciled_latest_work_unit,
@@ -1166,17 +1144,12 @@ def reconcile(
             phases[repaired_phase] = "complete"
             current = _current_phase(phases)
             blocker = _phase_blocker(repo, roadmap, phases, current, blockers)
-            dirty_paths = ()
-            phase_owned_dirty_paths = ()
-            previous_phase_owned_paths = ()
-            unowned_dirty_paths = ()
-            pre_existing_dirty_paths = ()
-            phase_owned_dirty = False
-            terminal_summary = None
-            closeout_terminal_status = None
             closeout = repair_closeout.get("closeout_summary")
             if isinstance(closeout, dict) and closeout:
                 closeout_summary = {"phase": repaired_phase, **closeout}
+            own = recorded(current)
+            if current:
+                closeout_summary = closeout_for(current, closeout_summary)
             ledger_warnings.append(
                 _ledger_warning("event", repaired_phase, "complete", "clean_manual_repair_superseded_nonhuman_blocker")
             )
@@ -1211,14 +1184,6 @@ def reconcile(
     ):
         cleared_class = str(blocker["blocker_class"])
         phases[current] = "planned" if find_plan_artifact(repo, current, roadmap=roadmap) else "unplanned"
-        dirty_paths = ()
-        phase_owned_dirty_paths = ()
-        previous_phase_owned_paths = ()
-        unowned_dirty_paths = ()
-        pre_existing_dirty_paths = ()
-        phase_owned_dirty = False
-        terminal_summary = None
-        closeout_terminal_status = None
         ledger_warnings.append(
             _ledger_warning(
                 "blocker",
@@ -1228,8 +1193,11 @@ def reconcile(
                 value=cleared_class,
             )
         )
-        current = _current_phase(phases)
+        cleared_phase, current = current, _current_phase(phases)
         blocker = _phase_blocker(repo, roadmap, phases, current, blockers)
+        own = recorded(current)
+        if current and current != cleared_phase:
+            closeout_summary = closeout_for(current, latest_closeout_summary)
     return report(StateSnapshot(
         timestamp=observed_timestamp,
         repo=str(repo),
@@ -1238,14 +1206,7 @@ def reconcile(
         current_phase=current,
         last_action="reconcile",
         **blocker,
-        dirty_paths=dirty_paths,
-        phase_owned_dirty_paths=phase_owned_dirty_paths,
-        previous_phase_owned_paths=previous_phase_owned_paths,
-        unowned_dirty_paths=unowned_dirty_paths,
-        pre_existing_dirty_paths=pre_existing_dirty_paths,
-        phase_owned_dirty=phase_owned_dirty,
-        terminal_summary=terminal_summary,
-        closeout_terminal_status=closeout_terminal_status,
+        **own,
         closeout_summary=closeout_summary,
         work_units=reconciled_work_units,
         latest_work_unit=reconciled_latest_work_unit,

@@ -72,6 +72,46 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   changed. A toolkit copy that still has the earlier versions is refused before
   launch, so update it together with this package.
 
+- Publishing now commits with your configured Git author and committer instead of a fixed
+  placeholder, and stops before committing if either is missing or uses a reserved address.
+  The message names the settings to fix. Git may build an address from your login and host
+  name when none is set, and that address is accepted, so set `user.name` and `user.email`
+  to be sure. `PHASE_LOOP_ALLOW_SYNTHETIC_GIT_IDENTITY=1` still permits a configured test
+  identity (agent-harness#2759).
+
+### Fixed
+
+- A blocked phase keeps its own blocker when another phase records an event, or when the
+  runner only notes an operator stop, a coordinator step, a `--max-phases` hint or a dry
+  run. Before, the next run could start a repair on a phase that needs a person.
+  `run --phase X` and `dry-run --phase X` now report and exit by X's own state: exit 5 if X
+  is blocked, but not because another phase is. `run --phase X` can also repair X while an
+  earlier phase is blocked, and closes X out with X's own files (agent-harness#2744).
+- When a stale blocker is cleared and another phase becomes current, that phase keeps its
+  recorded files and summaries, so its closeout no longer stops with
+  `missing_phase_owned_dirty_paths`.
+- A phase that needs a person keeps that blocker when a run cannot start because of another
+  phase's dirty files, a second runner, invalid rotation options or unfinished lane
+  recovery. Ledgers that already hold such a refusal are read correctly too. The start gate
+  names the phase that recorded the dirty file, so two phases no longer refuse each other
+  over one file (agent-harness#2748).
+- The start gate protects files left by failed or finished lanes: other phases wait until
+  those files are committed or the gate is bypassed. Repeated refusals no longer make it
+  forget which phase owns a file. A blocker that needs a person also survives a stale
+  Pipeline plan and an active maintenance loop (agent-harness#2760).
+- A failed launch is reported as an account or billing problem only when its output shows a
+  login, quota or billing failure. A child killed by a signal is reported by that signal. If
+  the phase has no plan yet, it stays blocked and the message names the `phase-loop reopen`
+  command that clears it (agent-harness#2746).
+- `phase-loop dry-run` and `maintain-skills --dry-run` no longer rewrite
+  `plans/manifest.json` (agent-harness#2747).
+- Errors about which roadmap is active, or about `specs/roadmap-status.json` not matching
+  the tracked roadmaps and their banners, now say how to fix them (agent-harness#2757).
+- OpenShell namespace verification works on Python builds without `os.PIDFD_NONBLOCK`
+  (agent-harness#2740).
+- OpenShell no longer occasionally refuses a valid time limit with `worker_mapping_invalid`
+  because of rounding (agent-harness#2735).
+
 ## [0.7.63] - 2026-12-25
 
 - Claude roadmap, planning and review now default to Opus 5.6
