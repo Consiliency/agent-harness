@@ -25,7 +25,7 @@ from phase_loop_runtime import sandbox_placement as sp
 from phase_loop_runtime.launch_supervisor import _owner
 from phase_loop_runtime.openshell_artifacts import Refused
 from phase_loop_runtime.openshell_backend import require_laneexec_protocol
-from phase_loop_runtime.placement_bridge import ForwardTcpUnixBridge
+from phase_loop_runtime.placement_bridge import ForwardTcpUnixBridge, _helper_alive
 from test_launch_admission import admitted_fixture
 from test_launch_prepare import DIGEST, Env, prepare
 from test_launch_process_contract import implementation_request, remote_pi_request
@@ -93,43 +93,48 @@ class LaunchThread(threading.Thread):
         return self.returned[0]
 
 
-class RenewalsOnDemand:
-    """Runs the real renewal loop when the test asks, on the test's thread (agent-harness#2600).
+class SteppedRenewals:
+    """Lets the renewal loop's own wait move the fake clock (agent-harness#2600).
 
-    ``run_due`` returns once the loop would wait for the clock to move, so how many renewals
-    happened depends on the fake clock alone. The controller's own loop thread ends at once."""
+    The loop runs once, on the controller's own thread. During ``run_through``, each time it
+    would wait, its renewal count is noted and the clock moves to the next time. After the last
+    one it waits until the controller closes. So the counts depend on the fake clock alone, and
+    a loop that ends early leaves the list short."""
 
-    class _Idle(Exception):
-        pass
+    def __init__(self, clock: FakeClock) -> None:
+        self._clock = clock
+        self._stepping, self._done = threading.Event(), threading.Event()
+        self._times: list[float] = []
+        self.counts: list[int] = []
 
     def install(self, patch) -> None:
-        loop, start = lo.RemoteRenewalController._renew_loop, lo.RemoteRenewalController.start
-        on_demand = self
+        start, steps = lo.RemoteRenewalController.start, self
 
         class Stop(threading.Event):
             def wait(self, timeout=None):
-                if threading.get_ident() == on_demand._thread:
-                    raise on_demand._Idle
+                if steps._stepping.is_set() and threading.current_thread() is steps.controller._renew_thread:
+                    steps.counts.append(steps.controller.horizon.renewals)
+                    if steps._times:
+                        steps._clock.set(steps._times.pop(0))
+                        return self.is_set()
+                    steps._done.set()
+                    timeout = None
                 return super().wait(timeout)
 
         def _start(controller):
             controller.stop = Stop()
-            on_demand._controller = controller
+            self.controller = controller
             start(controller)
 
-        self._loop, self._thread = loop, None
         patch.setattr(lo.RemoteRenewalController, "start", _start)
-        patch.setattr(lo.RemoteRenewalController, "_renew_loop", lambda _controller: None)
 
-    def run_due(self) -> int:
-        self._thread = threading.get_ident()
-        try:
-            self._loop(self._controller)
-        except self._Idle:
+    def run_through(self, *times: float) -> None:
+        """Returns after the last of ``times``, or when the loop has ended. No time limit."""
+        self._times = list(times)
+        self._stepping.set()
+        thread = self.controller._renew_thread
+        while thread is not None and thread.is_alive() and not self._done.wait(timeout=0.02):
             pass
-        finally:
-            self._thread = None
-        return self._controller.horizon.renewals
 
 
 class PrivateBridge(ForwardTcpUnixBridge):
@@ -149,8 +154,9 @@ class PrivateBridge(ForwardTcpUnixBridge):
 def bridge():
     """A reservation bridge in a folder of this test only (agent-harness#2780).
 
-    The default is one folder per user, and the fixtures' reservation ids repeat, so a leftover
-    there refuses the next bridge. The folder is under /tmp because socket paths are short."""
+    When the state folder's path is too long for a socket, the default falls back to one folder
+    per user. The fixtures' reservation ids repeat, so a leftover there refuses the next bridge.
+    This folder is under /tmp because socket paths are short."""
     with tempfile.TemporaryDirectory(prefix="osb-test-", dir="/tmp") as folder:
         private = PrivateBridge(Path(folder) / "b")
         try:
@@ -158,6 +164,7 @@ def bridge():
         finally:
             closed = [private.close(handle, cancelled=threading.Event()) for handle in private.opened]
         assert all(flags.destruction_observed for flags in closed), closed
+        assert not any(_helper_alive(handle.pid, handle.start_ticks) for handle in private.opened)
         assert [handle.directory for handle in private.opened if os.path.lexists(handle.directory)] == []
 
 
@@ -1413,14 +1420,11 @@ def test_e2e_openshell_c6_confirmed_renewal_fencing_lifetime_exceeded_and_e8_2_s
     # 1) Confirmed renewals genuinely outlive initial TTL (T=60: 3000 -> 3075 > 3060),
     #    keep stored Reservation byte-identical, and advance renewals >= 2!
     clk = FakeClock(3000.0)
-    renewals = RenewalsOnDemand()
-    counts: list[int] = []
+    renewals = SteppedRenewals(clk)
 
     def _run_past_ttl(**_kw):
-        # One T/3 window at a time, on the fake clock only.
-        for target_t in (3021.0, 3042.0):
-            clk.set(target_t)
-            counts.append(renewals.run_due())
+        # Just before and just after each T/3 window ends, on the fake clock only.
+        renewals.run_through(3019.0, 3021.0, 3039.0, 3042.0)
         clk.set(3075.0)  # Past initial expiry (3060), before the renewed cutoff (3082).
         return lo.ExecOutcome(exit_code=0, termination_reason="completed", result_bytes=b'{"ok":1}')
 
@@ -1431,7 +1435,10 @@ def test_e2e_openshell_c6_confirmed_renewal_fencing_lifetime_exceeded_and_e8_2_s
     with monkeypatch.context() as patch:
         renewals.install(patch)
         out = svc.launch(req, cancelled=threading.Event())
-    assert counts == [1, 2]
+    assert renewals.counts == [0, 0, 1, 1, 2]
+    for thread in (renewals.controller._renew_thread, renewals.controller._watchdog_thread):
+        thread.join(timeout=LAUNCH_LIMIT_S)
+        assert not thread.is_alive()
     assert out.state == "finished" and out.evidence is not None and out.evidence.renewals == 2
     assert clk() == pytest.approx(3075.0)
     assert res_path.read_bytes() == before_bytes  # stored Reservation byte-identical!
