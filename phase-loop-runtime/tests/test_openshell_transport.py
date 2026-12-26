@@ -151,9 +151,27 @@ def test_coordinator_snapshot_restarts_without_partial_result(mtls_material, mod
     run(scenario())
 
 
+def transport_clock(now):
+    """Runs the transport's budgets on ``now[0]``, which only the fake coordinator moves, so a slow
+    runner cannot use them up (agent-harness#2788)."""
+    return patch.object(ot, 'time', SimpleNamespace(monotonic=lambda: now[0]))
+
+
+async def ends_in_operation_timeout(call, calls):
+    # The real 30 s only bound a hang.
+    with pytest.raises(ot.TransportError, match='operation_timeout'):
+        try:
+            async with asyncio.timeout(30):
+                await call
+        except TimeoutError:
+            pytest.fail(f'the call did not end; X-Deadline-Ms so far: {deadlines(calls)}')
+
+
+def deadlines(calls):
+    return [int(call[1]['X-Deadline-Ms']) for call in calls]
+
+
 def test_coordinator_shared_budget_silence_and_cancellation(mtls_material):
-    # The budget runs on the test's clock, which only the fake coordinator moves, so a slow
-    # runner cannot use it up (agent-harness#2788). The real 30 s only bound a hang.
     now = [1000.0]
     lease = wire('reserved')['lease_id']
 
@@ -176,20 +194,18 @@ def test_coordinator_shared_budget_silence_and_cancellation(mtls_material):
             allowance = ot.CallerAllowance(bound(25))
             client = coordinator(config)
             await client.status(lease, allowance)
-            with pytest.raises(ot.TransportError, match='operation_timeout'):
-                await client.status(lease, allowance)
-            assert [int(call[1]['X-Deadline-Ms']) for call in calls] == [25000, 10000]
+            await ends_in_operation_timeout(client.status(lease, allowance), calls)
+            assert deadlines(calls) == [25000, 10000]
         async with json_coordinator(mtls_material, [silence]) as (config, calls):
             allowance = ot.CallerAllowance(bound())
             task = asyncio.create_task(coordinator(config).status(lease, allowance))
             await in_flight.wait()
             allowance.cancelled.set()
-            with pytest.raises(ot.TransportError, match='operation_timeout'):
-                await task
+            await ends_in_operation_timeout(task, calls)
             assert len(calls) == 1
 
-    with patch.object(ot, 'time', SimpleNamespace(monotonic=lambda: now[0])):
-        run(asyncio.wait_for(scenario(), 30))
+    with transport_clock(now):
+        run(asyncio.wait_for(scenario(), 90))
 
 
 @pytest.mark.parametrize('vector', [v for v in _WIRE['invalid'] if v['type'] in ('LeaseStatus', 'ErrorBody', 'InventoryPage')], ids=lambda v: v['name'])
@@ -228,14 +244,22 @@ def test_coordinator_create_is_once_and_validates_binding(mtls_material):
 
 
 def test_coordinator_polling_consumes_original_allowance(mtls_material):
+    now = [1000.0]
+
+    async def answer_after_8_s():
+        now[0] += 8
+        return wire('reserved')
+
     async def scenario():
-        async with json_coordinator(mtls_material, [wire('reserved')] * 50) as (config, calls):
-            allowance = ot.CallerAllowance(bound(.12))
-            with pytest.raises(ot.TransportError, match='operation_timeout'):
-                await coordinator(config).poll_ready(wire('reserved')['lease_id'], allowance)
-            assert 1 <= len(calls) <= 4
-            assert all(int(c[1]['X-Deadline-Ms']) <= 120 for c in calls)
-    run(scenario())
+        async with json_coordinator(mtls_material, [answer_after_8_s] * 50) as (config, calls):
+            allowance = ot.CallerAllowance(bound(29))
+            await ends_in_operation_timeout(
+                coordinator(config).poll_ready(wire('reserved')['lease_id'], allowance), calls)
+            # The fourth answer comes after the end, so there is no fifth call.
+            assert deadlines(calls) == [29000, 21000, 13000, 5000]
+
+    with transport_clock(now):
+        run(asyncio.wait_for(scenario(), 90))
 
 
 def test_coordinator_post_reserve_unavailable_is_uncertain(mtls_material):
