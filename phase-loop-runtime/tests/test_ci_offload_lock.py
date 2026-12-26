@@ -10,6 +10,7 @@ the remote command locally and a stub `dagger` that records when it ran.
 
 from __future__ import annotations
 
+import fcntl
 import os
 import re
 import shutil
@@ -74,6 +75,9 @@ _DAGGER_STUB = """#!/usr/bin/env bash
 set -euo pipefail
 start=$(date +%s.%N)
 echo "$BASHPID" >"$STUB_LOG.dagger_pid"
+if [ -n "${DAGGER_STUB_RECORD_DIR:-}" ]; then
+  if [ -e "$DAGGER_STUB_RECORD_DIR" ]; then echo present; else echo absent; fi >"$STUB_LOG.reports_at_start"
+fi
 if [ "${DAGGER_STUB_BLOCK:-}" = "1" ]; then
   touch "$STUB_LOG.dagger_started"
   until [ -e "$STUB_LOG.release" ]; do sleep 0.05; done
@@ -98,7 +102,7 @@ def harness(tmp_path: Path):
 
     def run(label: str, *, wait: int = 30, docker_host: str | None = None, extra: dict[str, str] | None = None):
         workdir = tmp_path / label
-        workdir.mkdir()
+        workdir.mkdir(exist_ok=True)  # a test may have seeded it
         env = {
             **os.environ,
             "PATH": f"{bindir}:{os.environ['PATH']}",
@@ -128,6 +132,14 @@ def harness(tmp_path: Path):
     return run, intervals, ssh_hosts, lock
 
 
+def _seed_report(workdir: Path) -> Path:
+    """Leave a report from an earlier run where the script exports its own."""
+    report = workdir / "junit-offload" / "old.xml"
+    report.parent.mkdir(parents=True)
+    report.write_text("previous run")
+    return report
+
+
 def test_two_concurrent_offloads_never_overlap_the_dagger_call(harness) -> None:
     run, intervals, ssh_hosts, _ = harness
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -155,6 +167,38 @@ def test_lock_wait_exhausted_fails_closed_without_calling_dagger(harness) -> Non
     assert r.returncode == 1, r.stdout + r.stderr
     assert "refusing to run unlocked" in r.stderr
     assert intervals("late") == [], "dagger must not run without the lock"
+
+
+def test_a_refused_lock_keeps_the_previous_reports(harness) -> None:
+    run, intervals, _, lock = harness
+    report = _seed_report(lock.parent / "refused")
+    # Non-blocking: the holder has the lock before the script asks for it.
+    with open(lock, "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        r = run("refused", wait=1)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "refusing to run unlocked" in r.stderr
+    assert "from an earlier run" in r.stderr
+    assert intervals("refused") == [], "dagger must not run without the lock"
+    assert report.read_text() == "previous run"
+
+
+def test_a_granted_lock_clears_the_previous_reports_before_the_call(harness) -> None:
+    run, intervals, _, lock = harness
+    report = _seed_report(lock.parent / "granted")
+    r = run("granted", extra={"DAGGER_STUB_RECORD_DIR": str(report.parent)})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert intervals("granted"), "dagger ran under the lock"
+    assert (lock.parent / "granted.log.reports_at_start").read_text() == "absent\n"
+    assert sorted(p.name for p in report.parent.iterdir()) == ["verdicts.txt"]
+
+
+def test_the_verdicts_are_printed_before_the_lock_is_released(harness) -> None:
+    # A run queued in the same directory clears the reports as soon as it has the lock.
+    run, _, _, _ = harness
+    r = run("ordered", extra={"DAGGER_STUB_SECONDS": "0"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert r.stdout.index("stub verdicts") < r.stdout.index("offload lock: released")
 
 
 def test_lock_is_released_when_dagger_fails(harness) -> None:
