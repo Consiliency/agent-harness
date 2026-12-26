@@ -19,8 +19,10 @@ Precedence is load-bearing and deny-by-default:
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -122,6 +124,109 @@ def classify_unowned_path(repo_relpath: str) -> SensitivityVerdict:
 
     # --- 3. deny-by-default: everything else (incl. .py/.toml/.yaml/.json/.sh) ---
     return _verdict("source")
+
+
+# --- review landing tier (review-only) -------------------------------------
+#
+# A DIFFERENT question from `classify_unowned_path`, with its own rules: which review
+# tier does this exact diff need? It never grants an automatic commit, and
+# `classify_unowned_path` never chooses a tier. Everything unproven is
+# `production_code`, the tier with the most reviewers.
+
+REVIEW_TIER_DOCS_ONLY = "docs_only"
+REVIEW_TIER_TESTS_ONLY = "tests_only"
+REVIEW_TIER_PRODUCTION_CODE = "production_code"
+
+_REGULAR_FILE_MODE = "100644"
+_ABSENT_FILE_MODE = "000000"
+_PLAIN_REVIEW_PATH = re.compile(rb"[A-Za-z0-9._/-]+")
+# A directory is protected when any word of its name is one of these, so variants such
+# as `skills-src` or `review_policies` are covered. Tests beneath one are protected too.
+_PROTECTED_REVIEW_WORDS = frozenset(
+    {
+        "plan", "plans", "spec", "specs", "contract", "contracts", "schema", "schemas",
+        "policy", "policies", "protocol", "protocols", "workflow", "workflows",
+        "skill", "skills", "github",
+    }
+)
+_PROTECTED_FILE_NAMES = frozenset(
+    {"agents.md", "claude.md", "gemini.md", "skill.md", "contracts.md", "codeowners"}
+)
+_SENSITIVE_REVIEW_CLASSES = frozenset({"secrets", "lockfile", "ci"})
+_TEST_SUPPORT_DIRECTORIES = frozenset(
+    {"data", "testdata", "fixtures", "__fixtures__", "snapshots", "__snapshots__", "golden"}
+)
+_TEST_MODULE_NAME = re.compile(
+    r"(?:test_[a-z0-9_.-]+\.py|[a-z0-9_.-]+_test\.(?:py|go)"
+    r"|[a-z0-9_.-]+\.(?:test|spec)\.[cm]?[jt]sx?)"
+)
+
+
+@dataclass(frozen=True)
+class ReviewLandingTier:
+    tier: str
+    reason: str
+
+
+def _is_test_module(parts: tuple[str, ...]) -> bool:
+    directories = parts[:-1]
+    return (
+        any(part in {"tests", "__tests__"} for part in directories)
+        and not any(part in _TEST_SUPPORT_DIRECTORIES for part in directories)
+        and _TEST_MODULE_NAME.fullmatch(parts[-1]) is not None
+    )
+
+
+def derive_review_landing_tier(entries: Iterable[object]) -> ReviewLandingTier:
+    """Derive the review tier from raw diff entries. Pure; the first matching rule wins.
+
+    Each entry supplies ``status``, ``old_mode``, ``new_mode`` and raw ``path`` bytes
+    (``fab_canonical._RawDiffEntry``). Paths are tested as raw bytes before any
+    normalization, so whitespace, control bytes or ``./`` can never select a cheaper tier.
+    """
+
+    def production(reason: str) -> ReviewLandingTier:
+        return ReviewLandingTier(REVIEW_TIER_PRODUCTION_CODE, reason)
+
+    items = tuple(entries)
+    if not items:
+        return production("empty_diff")
+    paths: list[str] = []
+    for item in items:
+        raw = item.path
+        if not isinstance(raw, bytes) or _PLAIN_REVIEW_PATH.fullmatch(raw) is None:
+            return production("path_not_plain_ascii")
+        if any(part in (b"", b".", b"..") for part in raw.split(b"/")):
+            return production("path_not_canonical")
+        paths.append(raw.decode("ascii"))
+    for item in items:
+        if item.status not in ("A", "M"):
+            return production("status_not_add_or_modify")
+        expected_old = _ABSENT_FILE_MODE if item.status == "A" else _REGULAR_FILE_MODE
+        if item.old_mode != expected_old or item.new_mode != _REGULAR_FILE_MODE:
+            return production("mode_not_regular_file")
+    lowered = [tuple(path.lower().split("/")) for path in paths]
+    for path, parts in zip(paths, lowered):
+        # A protected document can sit directly in the docs allowlist. Keep
+        # executable test suffixes such as app.spec.ts outside the document rule.
+        components = parts if parts[-1].endswith((".md", ".rst")) else parts[:-1]
+        if parts[-1] in _PROTECTED_FILE_NAMES or any(
+            word in _PROTECTED_REVIEW_WORDS
+            for part in components
+            for word in re.split(r"[._-]+", part)
+        ):
+            return production("protected_path")
+        if classify_unowned_path(path).sensitivity_class in _SENSITIVE_REVIEW_CLASSES:
+            return production("sensitive_path")
+    if all(
+        path == "CHANGELOG.md"
+        or (path.startswith("docs/research/") and path.endswith((".md", ".rst")))
+        for path in paths
+    ):
+        return ReviewLandingTier(REVIEW_TIER_DOCS_ONLY, "docs_allowlist")
+    if all(_is_test_module(parts) for parts in lowered):
+        return ReviewLandingTier(REVIEW_TIER_TESTS_ONLY, "test_modules_only")
+    return production("not_exclusively_docs_or_tests")
 
 
 # --- ah#670: typed provenance for IGNORED outputs -------------------------

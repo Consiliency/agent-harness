@@ -23,7 +23,7 @@ PHASE_STATUSES = (
 EVENT_STATUSES = PHASE_STATUSES + ("plan_skipped",)
 
 COMMANDS = ("run", "resume", "status", "dry-run", "maintain-skills", "monitor", "hotfix")
-MODEL_PROFILES = ("roadmap", "plan", "execute", "repair", "review", "skill-maintenance")
+MODEL_PROFILES = ("roadmap", "plan", "execute", "repair", "review", "skill-maintenance", "skill-edit")
 EXECUTORS = ("codex", "claude", "gemini", "grok", "opencode", "pi", "command", "manual")
 # agent-harness#2051: executors whose name is a router, not a model vendor. Governed runs
 # refuse to select one (``governed_review.governed_executor_refusal``) until its routed
@@ -159,6 +159,15 @@ BLOCKER_CLASSES = (
     "docs_freshness_stale",
     "consiliency_gate_blocked",
 )
+
+# Only a person can clear these, whatever the blocker's ``human_required`` flag says.
+STICKY_BLOCKER_CLASSES = frozenset({
+    "missing_secret",
+    "account_or_billing_setup",
+    "admin_approval",
+    "product_decision_missing",
+    "destructive_operation",
+})
 
 LANE_IR_DIAGNOSTIC_KINDS = (
     "cycle",

@@ -17,7 +17,7 @@ import subprocess
 import threading
 import warnings
 from importlib.metadata import version
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, astuple, dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -25,6 +25,7 @@ from .convergence.broker.verbs import BrokerClient, PublicationRecoveryRequired
 from .convergence.contracts import AdmissionRequest, BrokerRequest, BrokerVerb, PreAdmissionEnvelope
 from .convergence.provider_contracts import TerminalOutcomeState
 from .convergence.broker.live import canonical_repository_identity
+from .git_identity import ALLOW_SYNTHETIC_GIT_IDENTITY_ENV, GitIdentityCheck, check_git_commit_identity
 from .git_topology import collect_git_topology
 from .credential_redaction import redact_text, redaction_identity
 
@@ -782,16 +783,82 @@ class PublishTransaction:
         return self
 
 
-def _construction_inputs(repo: Path, parent: str, tree: str) -> CommitConstructionInputs:
+@dataclass(frozen=True)
+class CommitIdentity:
+    """The author and committer frozen into one publication commit."""
+
+    author_name: str
+    author_email: str
+    committer_name: str
+    committer_email: str
+
+
+#: Recorded by prebuilt checkpoints only.  They adopt an existing commit, so no
+#: commit is ever constructed from it; a commit-constructing path must never use it.
+_PREBUILT_RECORDED_IDENTITY = CommitIdentity(
+    "Phase Loop", "phase-loop@example.invalid", "Phase Loop", "phase-loop@example.invalid"
+)
+
+
+def _resolve_commit_identity(repo: Path) -> tuple[GitIdentityCheck, CommitIdentity | None, str]:
+    """Resolve Git's effective identity once: (check, identity, value-free refusal detail).
+
+    The identity is None when either role is missing or is not valid UTF-8, which no
+    opt-in can make committable. Callers decide whether a resolved one is publishable.
+    """
+    undecodable = False
+
+    def _run_ident(args: Sequence[str]) -> tuple[int, str, str]:
+        nonlocal undecodable
+        proc = _git(repo, *args)
+        # The identity itself is decoded strictly: a lossy decode would commit a
+        # different name from the one the operator configured.
+        strict = bool(args) and args[0] == "var"
+        try:
+            stdout = proc.stdout.decode("utf-8", errors="strict" if strict else "replace")
+        except UnicodeDecodeError:
+            undecodable = True
+            return 1, "", ""
+        return proc.returncode, stdout, proc.stderr.decode("utf-8", errors="replace")
+
+    check = check_git_commit_identity(_run_ident)
+    identity = CommitIdentity(
+        check.author_name, check.author_email, check.committer_name, check.committer_email
+    )
+    detail = check.diagnostic or "Non-publishable Git identity configured for publication."
+    if undecodable:
+        detail += " The configured identity is not valid UTF-8."
+    if not all(value.strip() for value in astuple(identity)):
+        detail += f" A missing identity is refused even with {ALLOW_SYNTHETIC_GIT_IDENTITY_ENV}=1."
+        return check, None, detail
+    return check, identity, detail
+
+
+def _publication_identity(
+    repo: Path,
+) -> tuple[CommitIdentity | None, dict[str, Any], dict[str, Any] | None]:
+    """Return (identity, non-secret metadata, refusal) for a commit about to be published."""
+    check, identity, detail = _resolve_commit_identity(repo)
+    metadata = check.to_metadata()
+    if identity is not None and check.allowed_for_publish:
+        return identity, metadata, None
+    refusal = _blocked("non_publishable_git_identity", detail)
+    refusal["git_identity"] = metadata
+    return None, metadata, refusal
+
+
+def _construction_inputs(
+    repo: Path, parent: str, tree: str, identity: CommitIdentity
+) -> CommitConstructionInputs:
     return CommitConstructionInputs(
         parent,
         tree,
         _git_output(repo, "rev-parse", "--show-object-format") or "sha1",
-        "Phase Loop",
-        "phase-loop@example.invalid",
+        identity.author_name,
+        identity.author_email,
         "@1750000000 +0000",
-        "Phase Loop",
-        "phase-loop@example.invalid",
+        identity.committer_name,
+        identity.committer_email,
         "@1750000000 +0000",
     )
 
@@ -965,6 +1032,7 @@ def _transaction_payload(
     authority: dict,
     original_message: bytes,
     mode: str,
+    commit_identity: CommitIdentity,
     publication_audit: dict | None = None,
 ) -> dict:
     pr_body = _redact_publication_body(repo, pr_body, checkpoint_root)
@@ -1010,7 +1078,7 @@ def _transaction_payload(
         "envelope_authority_preimage": authority,
     }
     intent = build_pre_trailer_intent(intent_inputs, original_message=original_message)
-    construction = _construction_inputs(repo, parent, tree)
+    construction = _construction_inputs(repo, parent, tree, commit_identity)
     payload = {
         "schema": "PublishCheckpoint.v1",
         "state": PublishTransactionState.PREPARED,
@@ -1133,8 +1201,17 @@ def prepare_publish_transaction(
     commit_message: str | bytes | None = None,
     node_id: str | None = None,
     publication_audit: dict | None = None,
+    commit_identity: CommitIdentity | None = None,
 ) -> PublishTransaction:
-    """Stage-owned normal publish preparation through durable object construction."""
+    """Stage-owned normal publish preparation through durable object construction.
+
+    ``commit_identity`` is the identity the publish gate already checked. Without one,
+    the repository's configured identity is used, never a placeholder.
+    """
+    if commit_identity is None:
+        _check, commit_identity, detail = _resolve_commit_identity(Path(repo))
+        if commit_identity is None:
+            raise ValueError(detail)
     original = (
         commit_message.encode("utf-8")
         if isinstance(commit_message, str)
@@ -1147,7 +1224,7 @@ def prepare_publish_transaction(
         repo=Path(repo), checkpoint_root=Path(checkpoint_root), branch=branch, base=base,
         owned_paths=canonical_owned, draft=draft, pr_body=pr_body,
         authority=dict(envelope_authority_preimage), original_message=original, mode="normal",
-        publication_audit=publication_audit,
+        commit_identity=commit_identity, publication_audit=publication_audit,
     )
     node = resolve_transaction_node_id(envelope_authority_preimage, node_id)
     store = PublishTransactionStore(Path(checkpoint_root), node)
@@ -1207,6 +1284,7 @@ def prepare_prebuilt_transaction(
         owned_paths=tuple(sorted(owned_paths)), draft=draft, pr_body=pr_body,
         authority=dict(envelope_authority_preimage),
         original_message=original, mode="prebuilt",
+        commit_identity=_PREBUILT_RECORDED_IDENTITY,
     )
     payload.update(
         {
@@ -2926,26 +3004,9 @@ def publish_from_worktree(
         if admission is None:
             return _blocked("broker_required", "publish mutation requires an admitted broker client")
         if not prebuilt:
-            from .git_identity import check_git_commit_identity
-
-            def _run_ident(args: Sequence[str]) -> tuple[int, str, str]:
-                proc = _git(repo, *args)
-                return (
-                    proc.returncode,
-                    proc.stdout.decode("utf-8", errors="replace"),
-                    proc.stderr.decode("utf-8", errors="replace"),
-                )
-
-            identity_check = check_git_commit_identity(_run_ident)
-            git_identity_metadata = identity_check.to_metadata()
-            if not identity_check.allowed_for_publish:
-                blocked_identity = _blocked(
-                    "non_publishable_git_identity",
-                    identity_check.diagnostic
-                    or "Non-publishable Git identity configured for publication.",
-                )
-                blocked_identity["git_identity"] = git_identity_metadata
-                return blocked_identity
+            _identity, git_identity_metadata, identity_refusal = _publication_identity(repo)
+            if identity_refusal is not None:
+                return identity_refusal
             if _git(repo, "commit", "-m", commit_message or "chore: publish plan changes").returncode:
                 return _blocked("commit_failed", "git commit failed")
         head = _git_output(repo, "rev-parse", "HEAD")
@@ -2978,11 +3039,17 @@ def publish_from_worktree(
                     "active publish transaction differs from the requested authority"
                 )
         else:
+            commit_identity = None
+            if not prebuilt:
+                # agent-harness#401: the values checked here are the values frozen.
+                commit_identity, git_identity_metadata, identity_refusal = _publication_identity(repo)
+                if identity_refusal is not None:
+                    return identity_refusal
             try:
                 transaction = (
                     prepare_prebuilt_transaction(repo, owned_paths=owned_paths, checkpoint_root=Path(checkpoint_root), branch=branch, envelope_authority_preimage=authority, base=base, draft=draft, pr_body=pr_body or "", node_id=node_id)
                     if prebuilt
-                    else prepare_publish_transaction(repo, owned_paths=owned_paths, checkpoint_root=Path(checkpoint_root), branch=branch, envelope_authority_preimage=authority, base=base, draft=draft, pr_body=pr_body or "", commit_message=commit_message, node_id=node_id, publication_audit=publication_audit)
+                    else prepare_publish_transaction(repo, owned_paths=owned_paths, checkpoint_root=Path(checkpoint_root), branch=branch, envelope_authority_preimage=authority, base=base, draft=draft, pr_body=pr_body or "", commit_message=commit_message, node_id=node_id, publication_audit=publication_audit, commit_identity=commit_identity)
                 )
             except PrebuiltTrailerPresentError:
                 return _prebuilt_trailer_blocked()

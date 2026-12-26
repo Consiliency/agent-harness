@@ -170,11 +170,12 @@ from .git_topology import collect_git_topology
 from .handoff import handoff_metadata, write_tui_handoff
 from .injection import SkillBundleResolutionError
 from .install_status import build_install_status
-from .models import CLAUDE_EXECUTION_MODES, CLOSEOUT_MODES, EXECUTORS, LANE_IR_DIAGNOSTIC_KINDS, LANE_SCHEDULER_MODES, LoopEvent, PHASE_SCHEDULER_MODES, PipelinePlanMetadata, StateSnapshot, VISUAL_EVIDENCE_OPT_OUT_REASONS, avatar_visual_evidence_advisory_applies, derive_visual_observation_or_error, resolve_visual_evidence_artifact, utc_now
+from .models import CLAUDE_EXECUTION_MODES, CLOSEOUT_MODES, EXECUTORS, LANE_IR_DIAGNOSTIC_KINDS, LANE_SCHEDULER_MODES, LoopEvent, PHASE_SCHEDULER_MODES, PipelinePlanMetadata, STICKY_BLOCKER_CLASSES, StateSnapshot, VISUAL_EVIDENCE_OPT_OUT_REASONS, avatar_visual_evidence_advisory_applies, derive_visual_observation_or_error, resolve_visual_evidence_artifact, utc_now
 from .events_migration import MigrationError, migrate_ledger
 from .migrate_handoffs import migrate_handoffs, records_to_json
 from .observability import append_work_unit_metric, build_notification_payload, build_terminal_summary, build_work_unit_metric, hotfix_run_artifacts, run_notification_command
 from .pipeline_adapter.flag import allow_lane_ir_override_enabled, dispatch_lock_enabled, parallel_dispatch_enabled
+from .pi_plan_publication import PendingPublication, PendingPublicationAtAdmission
 from .profiles import DEFAULT_PROFILES
 from .provenance import ValidationFinding, event_provenance, roadmap_sha256, snapshot_provenance, validate_roadmap_phase_headings
 from .reconcile import reconcile
@@ -620,8 +621,9 @@ def build_parser() -> argparse.ArgumentParser:
             sub.add_argument(
                 "--governed",
                 action="store_true",
-                help="Opt into governed mode: a bounded pre-merge panel review before each "
-                "implementation phase commits (model-routing-v2). Default is autonomous (no panel).",
+                help="Opt into governed mode: a bounded review of the plan before execution and of "
+                "each implementation phase before it commits (model-routing-v2). Default is "
+                "autonomous (no panel).",
             )
             # ah#233: --force-replan and --allow-cross-phase-dirty are ALSO declared on
             # the top-level parser (build_parser), which owns the before-subcommand
@@ -673,7 +675,8 @@ def build_parser() -> argparse.ArgumentParser:
             sub.description = "Skill Maintenance: planner-only by default; edits require --apply-skill-edits and --allow-skill."
             sub.add_argument("--min-reflections", type=int, default=2)
             sub.add_argument("--apply-skill-edits", action="store_true")
-            sub.add_argument("--allow-skill", action="append", default=())
+            # A list default: argparse copies it and appends, which a tuple does not support.
+            sub.add_argument("--allow-skill", action="append", default=[])
             sub.add_argument("--improvement-plan")
         if name == "validate-roadmap":
             sub.description = "Mechanically lint a phase-plan roadmap spec (headings, aliases, IF-gates, DAG, lane hints).  Pass --train for cross-repo release-train roadmaps."
@@ -902,10 +905,11 @@ def build_parser() -> argparse.ArgumentParser:
             )
         if name == "reopen":
             sub.description = (
-                "Reverse a spurious closeout: append a typed phase_reopen event so the reducer "
-                "flips the named phase from complete back to planned. Use when an executor reported "
-                "complete + verification_status=passed but the underlying IF gates were not actually "
-                "satisfied (e.g., zero-diff repair iteration that did not produce the phase's work)."
+                "Reverse a spurious closeout or clear a blocker: append a typed phase_reopen event so "
+                "the reducer flips the named phase from complete or blocked back to planned. Use when "
+                "an executor reported complete + verification_status=passed but the underlying IF gates "
+                "were not actually satisfied (e.g., zero-diff repair iteration that did not produce the "
+                "phase's work), or once the cause of a blocker, such as a failed sign-in, is resolved."
             )
             sub.add_argument("--reason", required=True, help="Operator-supplied reason for reopening. Recorded on the event.")
             sub.add_argument("--allow-dirty", action="store_true", help="Override the refuse-if-dirty guard. Not recommended.")
@@ -1232,6 +1236,63 @@ def build_parser() -> argparse.ArgumentParser:
               "not publish."),
     )
     publication_mode_sub.add_argument("--repo", default=argparse.SUPPRESS)
+    # review-packet: hash-bound delta material for one PR. No roadmap, ledger, seat or approval.
+    review_packet_sub = subparsers.add_parser(
+        "review-packet",
+        description=(
+            "Build a reproducible packet of what changed in one PR since a reviewed commit. "
+            "Review material only: it records no verdict or approval and does not replace a "
+            "required exact-head final board. Git objects must already be local; nothing is "
+            "fetched. Without --pr-metadata it makes one read-only `gh pr view` call."
+        ),
+        help=(
+            "Build a hash-bound review packet for a PR's changes since a reviewed commit "
+            "(review material only; records no approval)."
+        ),
+    )
+    review_packet_sub.add_argument(
+        "review_packet_pr",
+        metavar="PR",
+        help="PR number in the checkout's github.com origin, or a full https://github.com/OWNER/REPO/pull/N URL.",
+    )
+    review_packet_sub.add_argument(
+        "--since",
+        dest="review_packet_since",
+        metavar="SHA",
+        required=True,
+        help="Commit the previous review round covered (full SHA, or a unique prefix of at least 7 digits).",
+    )
+    review_packet_sub.add_argument(
+        "--output",
+        dest="review_packet_output",
+        metavar="DIR",
+        default=None,
+        help=(
+            "New or empty directory outside the repository. Default: a digest-named directory under "
+            "$XDG_STATE_HOME/phase-loop/pr-review-packets (or ~/.local/state/...)."
+        ),
+    )
+    review_packet_sub.add_argument(
+        "--pr-metadata",
+        dest="review_packet_metadata",
+        metavar="FILE",
+        default=None,
+        help=(
+            "Saved `gh pr view --json url,state,headRefOid,baseRefName,baseRefOid` output. "
+            "With it the command makes no network call."
+        ),
+    )
+    review_packet_sub.add_argument(
+        "--repo",
+        default=argparse.SUPPRESS,
+        help="Checkout holding the PR's Git objects (defaults to the current working directory).",
+    )
+    review_packet_sub.add_argument(
+        "--json",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Emit the receipt as JSON.",
+    )
     # skill-paths (agent-harness#1692): expose phase_loop_runtime.skill_paths resolvers
     # through the installed phase-loop CLI so callers do not require the shell's default
     # python3 to import phase_loop_runtime.
@@ -1274,6 +1335,49 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=argparse.SUPPRESS,
         help="Emit structured JSON instead of a single path line.",
+    )
+    # skill-closeout: write a skill run's reflection and handoff from bodies the session wrote.
+    skill_closeout_sub = subparsers.add_parser(
+        "skill-closeout",
+        description=(
+            "Write one skill run's reflection, handoff and latest.md from two body files the "
+            "running session already wrote. Validates everything before writing, stamps the "
+            "handoff frontmatter, and starts no agent or provider. Exit 2 means refused and "
+            "nothing was written; exit 1 means the write failed and was rolled back."
+        ),
+        help="Validate and write a skill run's reflection and handoff files (provider-free).",
+    )
+    skill_closeout_sub.add_argument(
+        "--harness", dest="skill_closeout_harness", required=True,
+        help="Harness that ran the skill (claude, codex, gemini, opencode).",
+    )
+    skill_closeout_sub.add_argument(
+        "--skill", dest="skill_closeout_skill", required=True,
+        help="Full skill name, including its harness prefix.",
+    )
+    skill_closeout_sub.add_argument(
+        "--repo", default=argparse.SUPPRESS,
+        help="Repository the handoff belongs to (defaults to the current directory).",
+    )
+    skill_closeout_sub.add_argument(
+        "--run-id", dest="skill_closeout_run_id", required=True,
+        help="Unique run ID. An ID that already has a reflection or handoff is refused.",
+    )
+    skill_closeout_sub.add_argument(
+        "--artifact", dest="skill_closeout_artifacts", action="append", required=True,
+        help="Artifact path; repeatable. The first is the primary artifact.",
+    )
+    skill_closeout_sub.add_argument(
+        "--reflection-body", dest="skill_closeout_reflection", required=True,
+        help="Path to the finished reflection Markdown.",
+    )
+    skill_closeout_sub.add_argument(
+        "--handoff-body", dest="skill_closeout_handoff", required=True,
+        help="Path to the handoff Markdown, without frontmatter.",
+    )
+    skill_closeout_sub.add_argument(
+        "--json", action="store_true", default=argparse.SUPPRESS,
+        help="Emit structured JSON instead of one line per written file.",
     )
     # validate-plan-hints (agent-harness#449): expose validate_plan_dispatch_hints through
     # the installed phase-loop CLI without requiring default python3 to import the runtime.
@@ -1904,6 +2008,17 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
         from . import publication_mode
 
         return publication_mode.main(repo=args.repo)
+    if command == "review-packet":
+        from . import pr_review_packet as _pr_review_packet
+
+        return _pr_review_packet.cli_main(
+            args.review_packet_pr,
+            since=args.review_packet_since,
+            output=args.review_packet_output,
+            repo=args.repo or ".",
+            pr_metadata=args.review_packet_metadata,
+            as_json=bool(getattr(args, "json", False)),
+        )
     if command == "skill-paths":
         from . import skill_paths as _skill_paths
 
@@ -1912,6 +2027,19 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
             harness=getattr(args, "skill_path_harness", None),
             repo=getattr(args, "repo", None),
             skill=getattr(args, "skill_path_name", None),
+            as_json=bool(getattr(args, "json", False)),
+        )
+    if command == "skill-closeout":
+        from . import skill_closeout as _skill_closeout
+
+        return _skill_closeout.cli_main(
+            harness=args.skill_closeout_harness,
+            skill=args.skill_closeout_skill,
+            repo=getattr(args, "repo", None),
+            run_id=args.skill_closeout_run_id,
+            artifacts=tuple(args.skill_closeout_artifacts),
+            reflection_body=args.skill_closeout_reflection,
+            handoff_body=args.skill_closeout_handoff,
             as_json=bool(getattr(args, "json", False)),
         )
     if command == "validate-plan-hints":
@@ -2173,7 +2301,11 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
         raise
 
     if command == "state":
-        print(render_state_inspection(inspect_state(repo, roadmap), as_json=as_json))
+        try:
+            summary = inspect_state(repo, roadmap)
+        except PendingPublication:
+            return _emit_pending_pi_reader(repo, roadmap, as_json=as_json)
+        print(render_state_inspection(summary, as_json=as_json))
         return 0
     if command == "monitor":
         result = monitor_loop(
@@ -2189,8 +2321,6 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
         print(result["rendered"])
         return int(result["returncode"])
     if command == "status":
-        from .pi_plan_publication import PendingPublication
-
         try:
             snapshot = status_snapshot(repo, roadmap, pipeline_mode=args.pipeline_mode or "standalone", read_only=True)
         except PendingPublication:
@@ -2218,7 +2348,10 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
     if command == "handoff":
         # #62: handoff is a read/render path — reconcile read-only so it cannot
         # dirty plans/manifest.json (matches the status guarantee).
-        snapshot = reconcile(repo, roadmap, read_only=True)
+        try:
+            snapshot = reconcile(repo, roadmap, read_only=True)
+        except PendingPublication:
+            return _emit_pending_pi_reader(repo, roadmap, as_json=as_json)
         write_state(repo, snapshot)
         path = write_tui_handoff(repo, roadmap, snapshot, action="handoff")
         if as_json:
@@ -2232,7 +2365,7 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
         return _reopen_command(repo=repo, roadmap=roadmap, args=args, as_json=as_json)
 
     dry_run = command == "dry-run" or bool(args.dry_run)
-    model_profile = args.model_profile or ("skill-maintenance" if command == "maintain-skills" else None)
+    model_profile = args.model_profile
 
     # Use local variables for parameters that might come from the 'execute' shim
     effective_phase = getattr(args, "phase_arg", None) or args.phase
@@ -2274,8 +2407,11 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
     # DECOUPLE SL-1: lazy import keeps the maintenance module out of
     # `import phase_loop_runtime.cli` (used here only to carry skill-maintenance
     # options through to the run loop).
-    from .maintenance import MaintenanceOptions
+    from .maintenance import MaintenanceOptions, default_maintenance_profile
     from .governed_review import resolve_run_mode
+
+    if command == "maintain-skills" and not model_profile:
+        model_profile = default_maintenance_profile(bool(getattr(args, "apply_skill_edits", False)))
 
     # model-routing-v2 P1: operator surfacing of run_mode. Only `--governed` opts
     # `run`, `resume` and `dry-run` into governed mode; the CLI does not read
@@ -2348,6 +2484,11 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
                 improvement_plan=Path(args.improvement_plan).expanduser().resolve() if getattr(args, "improvement_plan", None) else None,
             ),
         )
+    except PendingPublicationAtAdmission:
+        # Use the original subcommand because execute remaps its mode.
+        if args.command not in {None, "run", "resume", "dry-run"}:
+            raise
+        return _emit_pending_pi_reader(repo, roadmap, as_json=as_json)
     except (SkillBundleResolutionError, SkillSourcePluginError) as exc:
         error_code = (
             "skill_bundle_resolution_failed"
@@ -2373,8 +2514,10 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
         # runner's dispatch lock so existing phase/closeout state is preserved.
         print(render_status(snapshot, as_json=as_json))
         return 2
+    requested = _requested_phase_snapshot(repo, roadmap, snapshot, effective_phase if command != "maintain-skills" else None)
+    requested_blocker = _requested_phase_blocker(requested, effective_phase) if requested else None
     if as_json:
-        print(render_status(snapshot, as_json=True))
+        print(render_status(snapshot, as_json=True, requested_blocker=requested_blocker))
     else:
         for result in results:
             if result.executor:
@@ -2386,8 +2529,11 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
             print("Command:", " ".join(result.command))
             if result.log_path:
                 print("Log:", result.log_path)
-        print(render_status(snapshot, as_json=False))
-    return _run_returncode(snapshot, results)
+        print(render_status(snapshot, as_json=False, requested_blocker=requested_blocker))
+    returncode = _run_returncode(requested or snapshot, results)
+    if requested and requested.phases[str(effective_phase).upper()] == "blocked":
+        return returncode or 5
+    return returncode
 
 
 def _native_agent_request_json(leg: object) -> dict | None:
@@ -3351,6 +3497,14 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
         usable = any(counts_as_grounded_vote(leg, counts_toward_landing) for leg in result.legs)
     else:
         usable = grounded_count >= FLOOR_SEATS
+    # A president-tier board with no eligible seat is blocked without a ruling, so the seat
+    # floor alone can never make it usable.
+    president_block_reason = getattr(result, "president_block_reason", None)
+    if president_block_reason:
+        usable = False
+        print(f"advisor-board: BLOCKED ({president_block_reason}): no seat returned a review that "
+              "counts toward landing, so no president was asked and nothing may land.",
+              file=sys.stderr)
     exit_code = 0 if usable else 1
     # PRESROUTE: a president-tier board that the president ruled BLOCKING is not a
     # usable landing; say so and exit nonzero.
@@ -3454,6 +3608,8 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
             for entry, leg in zip(payload["legs"], result.legs):
                 entry["source_grounded"] = leg.source_grounded
                 entry["notices"] += [n.as_json() for n in leg.seat_preflight_notices]
+        if president_block_reason:
+            payload["president_block_reason"] = president_block_reason
         if advisory:
             payload.update(_advisory_labels(review_brief, composed_board=board.name))
         if capture is not None:
@@ -3478,7 +3634,7 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
             # byte-for-byte as before.
             capture_payload = {key: value for key, value in payload.items()
                                if key not in ("notices", "seat_modes", "composition",
-                                              "refused_seats")}
+                                              "refused_seats", "president_block_reason")}
             capture_payload["legs"] = [
                 {key: value for key, value in leg.items()
                  if key not in ("notices", "claude_code_version")}
@@ -3562,13 +3718,14 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
     if not usable:
         grounded = (f" ({grounded_count} source-grounded)" if grounded_count != usable_count
                     else "")
-        print(
-            ("advisor-board: no usable source-grounded leg qualified to count for landing."
-             if grounded_tier else
-             f"advisor-board: only {usable_count} usable review leg(s){grounded} < floor {FLOOR_SEATS} "
-             "— below the board's independence floor, not a usable board."),
-            file=sys.stderr,
-        )
+        if not president_block_reason:  # already named above
+            print(
+                ("advisor-board: no usable source-grounded leg qualified to count for landing."
+                 if grounded_tier else
+                 f"advisor-board: only {usable_count} usable review leg(s){grounded} < floor {FLOOR_SEATS} "
+                 "— below the board's independence floor, not a usable board."),
+                file=sys.stderr,
+            )
         # agent-harness#1244: a seat refused before it ran (a route that is not jailed, or
         # no tree to read) is named with its fix, as composition exclusions are.
         for notice in refused_seat_notices(result.legs):
@@ -4244,6 +4401,30 @@ def _tier_3_history(repo: Path, *, as_json: bool = False, limit: int = 10) -> st
     return "\n".join(lines)
 
 
+def _requested_phase_snapshot(
+    repo: Path, roadmap: Path, snapshot: StateSnapshot, phase: str | None
+) -> StateSnapshot | None:
+    """The named phase's own blocker and summary, when the run's snapshot describes another
+    phase. It decides the exit code and is never saved; the saved state keeps the current phase."""
+    alias = str(phase or "").upper()
+    if alias not in snapshot.phases or snapshot.current_phase in {None, alias}:
+        return None
+    return reconcile(repo, roadmap, read_only=True, blocker_for=alias)
+
+
+def _requested_phase_blocker(own: StateSnapshot, phase: str) -> dict | None:
+    """The blocker that stopped a run of ``--phase`` for a person."""
+    if own.phases.get(phase.upper()) != "blocked" or not own.human_required:
+        return None
+    return {
+        "phase": phase.upper(),
+        "human_required": True,
+        "blocker_class": own.blocker_class,
+        "blocker_summary": own.blocker_summary,
+        "required_human_inputs": list(own.required_human_inputs),
+    }
+
+
 def _run_returncode(snapshot: StateSnapshot, results: list) -> int:
     """Exit-code policy for `run` / `dry-run` / `execute` / `repair` / `review`.
 
@@ -4252,6 +4433,9 @@ def _run_returncode(snapshot: StateSnapshot, results: list) -> int:
     5 = no launch failure, but the run terminated with a blocker — distinct
         so bash rotation wrappers can stop polling stdout for
         `Terminal status: blocked`.
+
+    ``snapshot`` is the named phase's own one for a run of ``--phase``, so another
+    phase's blocker does not make that run fail.
     """
     if any(result.failed for result in results):
         return 1
@@ -5709,7 +5893,7 @@ def _reconcile_to_planned_command(
         )
         return 2
 
-    snapshot_before = reconcile(repo, roadmap)
+    snapshot_before = reconcile(repo, roadmap, blocker_for=phase)
     if phase not in snapshot_before.phases:
         print(f"phase-loop reconcile: phase {phase!r} not found in roadmap {roadmap}", file=sys.stderr)
         return 2
@@ -5782,14 +5966,7 @@ def _dirty_blocker_recovery_allowed(snapshot: StateSnapshot) -> tuple[bool, str]
     blocker_class = snapshot.blocker_class or "unknown"
     if snapshot.human_required:
         return False, blocker_class
-    sticky_blockers = {
-        "missing_secret",
-        "account_or_billing_setup",
-        "admin_approval",
-        "product_decision_missing",
-        "destructive_operation",
-    }
-    if blocker_class in sticky_blockers:
+    if blocker_class in STICKY_BLOCKER_CLASSES:
         return False, blocker_class
     explicit_dirty_evidence = bool(
         snapshot.phase_owned_dirty_paths
@@ -7023,8 +7200,8 @@ def _roadmap_status_refusal_diagnostic(
     return diag
 
 
-def _emit_pending_pi_status(repo: Path, roadmap: Path, *, as_json: bool) -> int:
-    """Report a transient publication without persisting a provisional snapshot."""
+def _pending_pi_diagnostic(repo: Path, roadmap: Path) -> dict[str, object]:
+    """Describe the intended publication without echoing the marker or stale state."""
     from .discovery import roadmap_repo_relative_path
     from .pi_plan_publication import intent_path
     from .runtime_paths import PHASE_LOOP_DIRNAME
@@ -7035,11 +7212,31 @@ def _emit_pending_pi_status(repo: Path, roadmap: Path, *, as_json: bool) -> int:
         f"Offline Pi plan publication is pending ({marker}). Wait for the writer to finish. "
         "If this persists, inspect the plan, ledger and run receipts under exclusive dispatch ownership."
     )
+    return {
+        "roadmap": display,
+        "runnable": False,
+        "error_code": "pi_plan_publication_pending",
+        "human_required": False,
+        "blocker_class": "concurrent_dispatch",
+        "blocker_summary": summary,
+    }
+
+
+def _emit_pending_pi_reader(repo: Path, roadmap: Path, *, as_json: bool) -> int:
+    diag = _pending_pi_diagnostic(repo, roadmap)
+    if as_json:
+        print(json.dumps(diag, indent=2, sort_keys=True))
+    else:
+        print(f"Roadmap: {diag['roadmap']}\n{diag['blocker_summary']}")
+    return 2
+
+
+def _emit_pending_pi_status(repo: Path, roadmap: Path, *, as_json: bool) -> int:
     if not as_json:
         # Normal text rendering suggests handoff and repair, which are premature here.
-        print(f"Roadmap: {display}\n{summary}")
-        return 2
+        return _emit_pending_pi_reader(repo, roadmap, as_json=False)
 
+    diag = _pending_pi_diagnostic(repo, roadmap)
     snapshot = StateSnapshot(
         timestamp=utc_now(),
         repo=str(repo),
@@ -7049,11 +7246,11 @@ def _emit_pending_pi_status(repo: Path, roadmap: Path, *, as_json: bool) -> int:
         last_action="status",
         human_required=False,
         blocker_class="concurrent_dispatch",
-        blocker_summary=summary,
+        blocker_summary=str(diag["blocker_summary"]),
         git_topology=collect_git_topology(repo, no_optional_locks=True),
     )
     payload = _loads_strict_json(render_status(snapshot, as_json=True, no_optional_locks=True))
-    payload.update(roadmap=display, runnable=False, error_code="pi_plan_publication_pending")
+    payload.update(diag)
     print(json.dumps(payload, indent=2, sort_keys=True))
     return 2
 
@@ -7180,7 +7377,29 @@ def monitor_loop(
     watched = set(notify_on or default_notify)
     notifications: list[dict[str, object]] = []
     while True:
-        summary = inspect_state(repo, roadmap)
+        try:
+            summary = inspect_state(repo, roadmap)
+        except PendingPublication:
+            # A refused poll is not a phase event. Retain earlier notifications only.
+            diag = _pending_pi_diagnostic(repo, roadmap)
+            payload = {
+                **diag,
+                "repo": str(repo),
+                "state": None,
+                "notifications": notifications,
+                "monitor_status": {
+                    **diag,
+                    "event_kind": "blocked",
+                    "current_phase": None,
+                    "current_status": "blocked",
+                    "recommended_action": diag["blocker_summary"],
+                },
+            }
+            if as_json:
+                rendered = json.dumps(payload, indent=2, sort_keys=True)
+            else:
+                rendered = f"Roadmap: {diag['roadmap']}\n{_render_monitor_payload(payload)}"
+            return {"returncode": 2, "rendered": rendered}
         monitor_status = summary.get("monitor_status") if isinstance(summary.get("monitor_status"), dict) else {}
         event_kind = str(monitor_status.get("event_kind") or "heartbeat")
         if notify_command and event_kind in watched and event_kind != last_event_kind:

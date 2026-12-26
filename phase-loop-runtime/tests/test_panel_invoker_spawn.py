@@ -88,9 +88,7 @@ class ClaudeTuiLegTest(unittest.TestCase):
         self.assertNotIn("--bg", command)
         self.assertNotIn("-p", command)
         self.assertIn("--model", command)
-        # The default claude review leg runs Opus 5.5 (review-path model), not the
-        # implementer claude-sonnet-5. Source of truth: DEFAULT_LEG_MODELS["claude"].
-        self.assertEqual(command[command.index("--model") + 1], "claude-opus-5-5")
+        self.assertEqual(command[command.index("--model") + 1], "claude-opus-5-6")
         self.assertIn("--effort", command)
         self.assertEqual(command[command.index("--effort") + 1], "high")
         self.assertIn("--permission-mode", command)
@@ -141,7 +139,7 @@ class ClaudeTuiLegTest(unittest.TestCase):
             )
             self.assertEqual(pi._assistant_text_from_jsonl(path), "AGREE")
 
-    def test_claude_below_minimum_version_is_unavailable_without_launch(self):
+    def test_claude_that_does_not_start_is_unavailable_without_launch(self):
         with tempfile.TemporaryDirectory() as td:
             review_dir = Path(td) / "review"
             out_dir = Path(td) / "out"
@@ -150,7 +148,7 @@ class ClaudeTuiLegTest(unittest.TestCase):
             with (
                 patch(
                     "phase_loop_runtime.panel_invoker._claude_code_support_status",
-                    return_value=(False, "claude_code_version_below_minimum:2.1.196"),
+                    return_value=(False, "claude_version_probe_failed"),
                 ),
                 patch("phase_loop_runtime.panel_invoker._run_claude_tui_session") as run_tui,
             ):
@@ -159,7 +157,7 @@ class ClaudeTuiLegTest(unittest.TestCase):
                 status, text = pi._exec_claude_tui_leg(review_dir, out_dir, 600, "bundle", env={})
 
         self.assertEqual(status, "UNAVAILABLE")
-        self.assertIn("below_minimum", text)
+        self.assertEqual(text, "claude_version_probe_failed")
         run_tui.assert_not_called()
 
     def test_claude_tui_timeout_omits_artifact_payload(self):
@@ -306,7 +304,7 @@ class ClaudeLegNativeAdapterRequestTest(unittest.TestCase):
         run_tui.assert_called_once()  # ran the self-PTY session, did NOT defer
 
     def test_fable_and_opus_commands_use_only_the_tui_adapter(self):
-        for model in ("claude-opus-5-5", "claude-fable-5-1", "claude-opus-5"):
+        for model in ("claude-opus-5-6", "claude-opus-5-5", "claude-fable-5-1", "claude-opus-5"):
             command = pi._claude_tui_command(Path("/tmp/review"), Path("/tmp/repo"), model, "max")
             self.assertEqual(command[0], "claude")
             self.assertEqual(command[command.index("--model") + 1], model)
@@ -376,7 +374,7 @@ class ClaudeLegNativeAdapterRequestTest(unittest.TestCase):
         )
 
     def test_native_agent_leg_request_rejects_fable_and_opus(self):
-        for model in (None, "claude-opus-5-5", "claude-fable-5-1", "claude-opus-5"):
+        for model in (None, "claude-opus-5-6", "claude-opus-5-5", "claude-fable-5-1", "claude-opus-5"):
             with self.assertRaisesRegex(ValueError, "subscription TUI adapter"):
                 pi.native_agent_leg_request(env={}, model=model)
 

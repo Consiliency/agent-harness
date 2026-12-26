@@ -125,24 +125,25 @@ Resolve tier names to model IDs via the Model tiers table in `SKILL.md`.
 ## Model classes and governed mode
 
 The tiers in [Model tiers](../SKILL.md#model-tiers-edit-on-anthropic-releases) map to the runtime `model_class` axis: implementer = strong, worker = fast.
-(The planner class routes to the heavy model `claude-opus-5` — the same model as
-`frontier`. The reviewer class routes to the ULTRA model `claude-opus-5-5`, a
-review-tier model above that execute table.) The shipped `model_policy` dispatches **implementation at the
-implementer class**. The runtime's `model_class`-escalation bookkeeping is
-runner-internal and is NOT applied to the launched model — see
-`governed_premerge.next_escalation` / `runner.py` for its current status. This
-skill's own retry-tier ladder is `fast → strong → frontier`.
+The planner (heavy), reviewer (ultra) and `frontier` tier all use Opus 5.6
+(`claude-opus-5-6`). Routine implementation and repair use Sonnet 5.6 at medium effort.
+Governed repairs can escalate to the planner class after repeated failures.
+This skill's retry ladder is `fast → strong → frontier`.
 The default `run_mode` is `autonomous` — no panel,
 no `human_required`; every governed escalation terminal is a non-human
 `review_gate_block` surfaced in the run-end summary, never a synchronous human
 wait.
 
 Governed mode is **live on the serial path** (`--governed` / `PHASE_LOOP_RUN_MODE=governed`,
-model-routing-v2): a pre-merge panel gate (codex + gemini) reviews the
-implementation diff *before* the closeout commit and runs a bounded
-review→fix→re-review loop. The runtime re-runs the full panel every round and
-stops at `max_rounds` (`governed_premerge.DEFAULT_MAX_REVIEW_ROUNDS`); it
-performs no delta review and no descope itself. A `block` finding holds the
+model-routing-v2): the composed review board, without the phase's author vendors,
+reviews the plan before execution and the implementation diff *before* the closeout
+commit. The runtime records each seat's verdict. After a hold, the next governed run
+asks only the seats that dissented or gave no usable verdict, each dissenting seat over
+its own delta, then runs one full board on the exact candidate. Do not run a separate
+delta board for a governed hold: its votes are not recorded and clear nothing. The
+runtime stops after three rounds per run, phase and stage
+(`governed_premerge.DEFAULT_MAX_REVIEW_ROUNDS`) and never descopes. Never delete a
+review record yourself; that is the operator's decision. A `block` finding holds the
 merge until fixed; if one still stands when the loop stops, the terminal is a
 non-human `review_gate_block` with `mergeable=False` — the loop ending never
 releases the merge. The agent applies the review-round rules from the

@@ -139,11 +139,12 @@ class VerifiedImage:
 
     The digest is taken over the buffer that fills the sealed memfd, and the memfd is
     re-hashed before use. Everything downstream executes this memfd and never opens a
-    path again.
+    path again. ``check``, when given, is called between the chunks of each re-hash, so a
+    caller with a budget can stop one.
     """
 
-    def __init__(self, fd, sha256_hex, path=None):
-        self.fd, self.sha256, self.path = fd, sha256_hex, path
+    def __init__(self, fd, sha256_hex, path=None, *, check=None):
+        self.fd, self.sha256, self.path, self.check = fd, sha256_hex, path, check
 
     @classmethod
     def from_bytes(cls, data, path=None):
@@ -195,12 +196,12 @@ class VerifiedImage:
             raise
         return cls(image, digest.hexdigest(), path)
 
-    def reopen(self):
+    def reopen(self, *, check=None):
         """An independent, re-verified read of the SAME sealed memfd (own file offset)."""
         fd = os.open(f"/proc/self/fd/{self.fd}", os.O_RDONLY | os.O_CLOEXEC)
         try:
             if (os.fstat(fd).st_ino, os.fstat(fd).st_dev) != (os.fstat(self.fd).st_ino, os.fstat(self.fd).st_dev) \
-                    or _fd_digest(fd) != self.sha256:
+                    or _fd_digest(fd, check or self.check) != self.sha256:
                 raise ValueError(_CAPABILITY)
         except BaseException:
             os.close(fd)
@@ -255,9 +256,13 @@ def _fd_digest_into(fd, buffer):
     return value.hexdigest()
 
 
-def _fd_digest(fd):
+def _fd_digest(fd, check=None):
     value, offset = sha256(), 0
-    while chunk := os.pread(fd, 1024 * 1024, offset):
+    while True:
+        if check is not None:
+            check()
+        if not (chunk := os.pread(fd, 1024 * 1024, offset)):
+            break
         value.update(chunk)
         offset += len(chunk)
     os.lseek(fd, 0, os.SEEK_SET)

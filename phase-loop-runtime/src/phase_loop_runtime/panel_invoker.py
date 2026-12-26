@@ -163,7 +163,7 @@ from . import seat_profiles as _seat_profiles
 from .seat_window_supply import WindowRefused as _WindowRefused
 from . import claude_seat_transport as _claude_seat_transport
 from . import seat_route_contract as _seat_route_contract
-from .executable_dependency import ExecutableDependencyError
+from .executable_dependency import ExecutableDependencyError, check_reads
 from .advisor_board.research import (
     RESEARCH_CAPABLE_LANES,
     ResearchLedger,
@@ -742,6 +742,62 @@ class ProviderProcessGroupQuiescenceError(AgyCanaryEvidenceError):
     """A provider process group could not be proven absent after termination."""
 
 
+def unproven_teardown(exc: BaseException | None, handled: BaseException | None = None):
+    """The provider teardown failure that ``exc`` is, or that a cleanup error was raised
+    over, as the type every caller stops for; ``None`` when there is none. ``handled`` is
+    the exception already being handled when the work began, which is not part of it."""
+    pending, seen, native = [exc], {id(handled)}, None
+    while pending:
+        found = pending.pop()
+        if found is None or id(found) in seen:
+            continue
+        seen.add(id(found))
+        if isinstance(found, ProviderProcessGroupQuiescenceError):
+            return found
+        if isinstance(found, gemini_heartbeat.GeminiQuiescenceError):
+            native = found
+        pending += [found.__context__, found.__cause__]
+    if native is None:
+        return None
+    failure = ProviderProcessGroupQuiescenceError(str(native))
+    failure.__cause__ = native
+    return failure
+
+
+@contextlib.contextmanager
+def teardown_outranks(fatal: ProviderProcessGroupQuiescenceError | None):
+    """Clean up, or write a record, without replacing ``fatal`` by an error of its own. An
+    interrupt from the operator still ends it."""
+    try:
+        yield
+    except Exception:
+        if fatal is None:
+            raise
+        raise fatal
+
+
+@contextlib.contextmanager
+def teardown_failure_first():
+    """Run work whose own cleanup may fail, and raise an unproven teardown over that."""
+    handled = sys.exception()
+    try:
+        yield
+    except Exception as exc:
+        fatal = unproven_teardown(exc, handled)
+        if fatal is None:
+            raise
+        raise fatal
+
+
+class _LaunchResources(contextlib.ExitStack):
+    """What a launch or leg releases when it ends. ``ExitStack.close()`` drops the exception
+    being handled from the context of a cleanup error; an unproven teardown must survive."""
+
+    def close(self):
+        with teardown_outranks(unproven_teardown(sys.exception())):
+            super().close()
+
+
 class _ReviewOperationCancelled(RuntimeError):
     pass
 
@@ -959,7 +1015,18 @@ class _ProviderQuiescenceLatch:
                 raise self._primary
             if self._cancelled:
                 raise _ReviewOperationCancelled("review_operation_cancelled")
-            proc = factory()
+            handled = sys.exception()
+            try:
+                proc = factory()
+            except Exception as exc:
+                # A launch runs its provider's compatibility check in here. Keep a teardown
+                # failure for a caller that is waiting on this lock to cancel.
+                fatal = unproven_teardown(exc, handled)
+                if fatal is None:
+                    raise
+                self._primary = fatal
+                self._event.set()
+                raise fatal
             _anchor_process_group(proc)
             if proc.pid in self._processes:
                 _terminate_process_group(proc)
@@ -1952,10 +2019,10 @@ def review_policy_for_tier(tier: ReviewLandingTier | str) -> ReviewLandingPolicy
 
 
 DEFAULT_REVIEW_SEAT_ALIASES: Mapping[str, str] = {
-    # The Anthropic seat keeps the policy NAME "fable" while its default MODEL is
-    # Opus 5.5 -- the same way gpt-6.2-astra still answers to "sol" below.
-    "claude-opus-5-5": "fable",  # model-id-source: frozen review policy default seat
-    "claude-fable-5-1": "fable",  # model-id-source: explicit review seat (the prior default)
+    # The Anthropic policy seat keeps the name "fable" across model changes.
+    "claude-opus-5-6": "fable",  # model-id-source: default review seat
+    "claude-opus-5-5": "fable",  # model-id-source: prior default, explicit seat
+    "claude-fable-5-1": "fable",  # model-id-source: explicit review seat
     "claude-fable-5": "fable",  # model-id-source: explicit legacy review seat
     "claude-sonnet-5-5": "fable",  # model-id-source: explicit review seat (board-config selected)
     # The codex seat alias stays "sol": alias names are review-policy seat identities
@@ -2060,7 +2127,7 @@ PRESIDENT_LADDER: tuple[str, ...] = (
     # EC-PRESROUTE-3: the seat-alias order. Each rung is a review-policy SEAT alias, not
     # a model id; it resolves to its vendor's registry PIN through
     # DEFAULT_REVIEW_SEAT_ALIASES, where the ``model-id-source:`` markers live.
-    # Maintainer ruling 2026-09-24: the Anthropic seat (Opus 5.5) is the default first rung.
+    # The Anthropic seat (Opus 5.6) is the default first rung.
     "fable",
     "sol",
     "grok",
@@ -2283,6 +2350,9 @@ def _redact_reask_finding_line(line: str) -> str:
     return _cred_redaction.redact_text(combined)
 
 
+_CONFLICTING_RULING_LINES = "conflicting_ruling_lines"
+
+
 @dataclass(frozen=True)
 class PresidentGrammarDiagnostic:
     """Structured grammar validation diagnostic for a president response (agent-harness#1223)."""
@@ -2337,6 +2407,11 @@ class PresidentGrammarDiagnostic:
         if "malformed_finding_line" in self.reasons:
             details.append(
                 "one or more `FINDING` lines did not match `FINDING <id>: BLOCKING|DEFERRED — <reason>`"
+            )
+        if _CONFLICTING_RULING_LINES in self.reasons:
+            details.append(
+                "one or more formatted lines state a ruling that contradicts or is absent from "
+                "the plain `FINDING`/`FORCING DECISION:` lines; state each ruling exactly once"
             )
         if self.missing_count:
             shown = ", ".join(self.missing_ids) if self.missing_ids else "<truncated>"
@@ -2427,7 +2502,7 @@ def _diagnose_president_grammar(
 
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     forcing = [line for line in lines if line.startswith("FORCING DECISION:")]
-    finding_lines = [line for line in lines if line.startswith("FINDING ")]
+    finding_lines = [line for line in lines if re.match(r"^FINDING\s", line)]
 
     reasons: list[str] = []
     if len(forcing) == 0:
@@ -2541,6 +2616,255 @@ def _valid_president_grammar(text: str, findings: Sequence[str]) -> bool:
     return _diagnose_president_grammar(text, findings).valid
 
 
+# --- local president grammar repair -------------------------------------------------------
+#
+# Formatting slips that cannot change a ruling are fixed here instead of spending a re-ask.
+# A repair never changes a disposition, an ID, a reason or letter case, never supplies a
+# missing line, and never picks between two different statements about the same finding.
+
+_PRESIDENT_MARK = r"\*\*|__"
+#: A finding line whose emphasis markers sit only at the edges of the label, the ID, the
+#: disposition or the separator, with any accepted dash in the separator slot.
+_PRESIDENT_MARKED_FINDING_RE = re.compile(
+    rf"^(?P<o1>{_PRESIDENT_MARK})?FINDING(?P<c1>{_PRESIDENT_MARK})?\s+"
+    rf"(?P<o2>{_PRESIDENT_MARK})?(?P<id>[A-Za-z0-9][A-Za-z0-9.\-]*)(?P<c2>{_PRESIDENT_MARK})?:"
+    rf"(?P<c3>{_PRESIDENT_MARK})?\s+"
+    rf"(?P<o3>{_PRESIDENT_MARK})?(?P<disp>BLOCKING|DEFERRED)(?P<c4>{_PRESIDENT_MARK})?\s+"
+    rf"(?:--|[\u2014\u2013\u2212-])(?P<c5>{_PRESIDENT_MARK})?\s+(?P<reason>.+)$"
+)
+_PRESIDENT_MARKED_DECISION_RE = re.compile(
+    rf"^(?P<o1>{_PRESIDENT_MARK})?FORCING DECISION(?P<c1>{_PRESIDENT_MARK})?:"
+    rf"(?P<c2>{_PRESIDENT_MARK})?(?P<reason>.*)$"
+)
+#: Anything that reads as a ruling or a decision once leading markup is ignored. Used only
+#: to notice a statement the strict grammar would skip, never to interpret one.
+_PRESIDENT_LOOSE_LEAD = r"^[\W_]*(?:\d+[.)][\W_]*)?"
+_PRESIDENT_LOOSE_FINDING_RE = re.compile(
+    _PRESIDENT_LOOSE_LEAD
+    + r"(?i:FINDING)[\W_]+(?P<id>[A-Za-z0-9][A-Za-z0-9.\-]*)(?P<sep>[\W_]+)"
+    r"(?P<disp>(?i:BLOCKING|DEFERRED))(?![A-Za-z0-9])"
+)
+_PRESIDENT_LOOSE_DECISION_RE = re.compile(
+    _PRESIDENT_LOOSE_LEAD + r"(?i:FORCING[\W_]+DECISION)[*_`\s]*:(?P<payload>.*)$"
+)
+
+
+@dataclass(frozen=True)
+class _PresidentLine:
+    """One non-blank ruling line. ``kind`` is ``finding``, ``decision``, ``suspect`` or
+    ``prose``; ``canonical`` is the grammar form of a finding or decision."""
+
+    kind: str
+    canonical: str
+    finding_id: str = ""
+    disposition: str = ""
+    reason: str = ""
+    repairs: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class _PresidentGrammarOutcome:
+    """``text`` is the accepted ruling text, or ``None`` when ``diagnostic`` must drive a
+    re-ask or a refusal."""
+
+    text: str | None
+    diagnostic: PresidentGrammarDiagnostic
+    repairs: tuple[str, ...] = ()
+
+
+def _unwrap_president_line(line: str) -> tuple[str, bool]:
+    """Remove one pair of markers around the whole line. A line that also uses the same
+    marker inside is ambiguous and is returned unchanged."""
+    for mark in ("**", "__"):
+        if line.startswith(mark) and line.endswith(mark) and len(line) > 2 * len(mark):
+            inner = line[len(mark):-len(mark)]
+            if mark not in inner and inner == inner.strip():
+                return inner, True
+    return line, False
+
+
+def _balanced_president_marks(match: re.Match[str], order: Sequence[str]) -> bool:
+    """True when the markers in ``match`` open and close in pairs before the reason."""
+    current: str | None = None
+    used: set[str] = set()
+    for name in order:
+        mark = match.group(name)
+        if mark is None:
+            continue
+        used.add(mark)
+        if name.startswith("o"):
+            if current is not None:
+                return False
+            current = mark
+        elif current != mark:
+            return False
+        else:
+            current = None
+    return current is None and all(match.group("reason").count(mark) % 2 == 0 for mark in used)
+
+
+def _read_president_line(raw: str) -> _PresidentLine:
+    line = raw.strip()
+    strict = _PRESIDENT_FINDING_RE.fullmatch(line)
+    if strict is not None and not strict.group(1).startswith(("**", "__")):
+        return _PresidentLine("finding", line, *strict.groups())
+    if line.startswith(_PRESIDENT_FORCING_PREFIX):
+        return _PresidentLine(
+            "decision", line, reason=line[len(_PRESIDENT_FORCING_PREFIX):].strip()
+        )
+    inner, wrapped = _unwrap_president_line(line)
+    finding = _PRESIDENT_MARKED_FINDING_RE.fullmatch(inner)
+    if finding is not None and _balanced_president_marks(
+        finding, ("o1", "c1", "o2", "c2", "c3", "o3", "c4", "c5")
+    ):
+        finding_id, disposition, reason = finding.group("id", "disp", "reason")
+        marked = wrapped or any(finding.group(n) for n in ("o1", "o2", "o3"))
+        canonical = f"FINDING {finding_id}: {disposition} \u2014 {reason}"
+        plain = _PRESIDENT_FINDING_RE.fullmatch(canonical)
+        if plain is not None and plain.groups() == (finding_id, disposition, reason):
+            dash = re.search(rf"(?:BLOCKING|DEFERRED)(?:{_PRESIDENT_MARK})?\s+(--|\S)", inner)
+            repairs = (("emphasis",) if marked else ()) + (
+                ("dash",) if dash is not None and dash.group(1) not in ("\u2014", "-") else ()
+            )
+            return _PresidentLine(
+                "finding", canonical, finding_id, disposition, reason, repairs
+            )
+    decision = _PRESIDENT_MARKED_DECISION_RE.fullmatch(inner)
+    if decision is not None and _balanced_president_marks(decision, ("o1", "c1", "c2")):
+        payload = decision.group("reason").strip()
+        if payload:
+            return _PresidentLine(
+                "decision", f"{_PRESIDENT_FORCING_PREFIX} {payload}", reason=payload,
+                repairs=("emphasis",),
+            )
+    loose = _PRESIDENT_LOOSE_FINDING_RE.match(line)
+    if loose is not None:
+        # Ordinary prose such as "Finding no blocking defects" has no ruling marker.
+        finding_id, separator, disposition = loose.group("id", "sep", "disp")
+        if disposition.isupper() or ":" in separator or any(c.isdigit() for c in finding_id):
+            return _PresidentLine("suspect", line, finding_id)
+    loose_decision = _PRESIDENT_LOOSE_DECISION_RE.match(line)
+    if loose_decision is not None and loose_decision.group("payload").strip(" \t*_`"):
+        return _PresidentLine(
+            "suspect", line, reason=loose_decision.group("payload").strip(" \t*_`")
+        )
+    if line.startswith("FINDING "):
+        return _PresidentLine("suspect", line)
+    return _PresidentLine("prose", line)
+
+
+def _president_rulings_conflict(lines: Sequence[_PresidentLine]) -> bool:
+    """True when a grammar-valid ruling also states something different in a line the strict
+    grammar does not read. ``lines`` must come from a ruling that passed the diagnostic."""
+    plain = [item for item in lines if not item.repairs]
+    rulings: dict[str, set[tuple[str, str]]] = {}
+    for item in plain:
+        if item.kind == "finding":
+            rulings.setdefault(item.finding_id, set()).add(
+                (item.disposition, item.reason.strip())
+            )
+    decisions = {item.reason for item in plain if item.kind == "decision"}
+    for item in lines:
+        if item.kind == "finding" and item.repairs:
+            if (item.disposition, item.reason.strip()) not in rulings.get(item.finding_id, set()):
+                return True
+        elif item.kind == "decision" and item.repairs:
+            if item.reason not in decisions:
+                return True
+        elif item.kind == "suspect" and item.finding_id:
+            # The loose detector cannot establish agreement on the reason.
+            return True
+        elif item.kind == "suspect" and item.reason not in {
+            decision.strip(" \t*_`") for decision in decisions
+        }:
+            return True
+    return False
+
+
+def _repair_president_grammar(
+    text: str, findings: Sequence[str]
+) -> tuple[str, tuple[str, ...]] | None:
+    """Return the repaired ruling text and the repair kinds, or ``None``.
+
+    Emphasis and dash slips are fixed where they stand. Reordering and removing exact
+    duplicates also require that nothing but grammar lines follows the first grammar line,
+    because moving a line past prose can change what the prose refers to.
+    """
+    raw_lines = text.splitlines()
+    # A blank line reads as empty prose and is kept where it stands.
+    lines = [_read_president_line(line) for line in raw_lines]
+    if any(item.kind == "suspect" for item in lines):
+        return None
+    kinds = list(dict.fromkeys(kind for item in lines for kind in item.repairs))
+    if kinds:
+        in_place = "\n".join(
+            raw if item.kind == "prose" else item.canonical
+            for raw, item in zip(raw_lines, lines, strict=True)
+        )
+        if _diagnose_president_grammar(in_place, findings).valid:
+            return in_place, tuple(kinds)
+    first = next((i for i, item in enumerate(lines) if item.kind != "prose"), None)
+    if first is None:
+        return None
+    stated = [item for item in lines[first:] if item.canonical]
+    if any(item.kind == "prose" for item in stated):
+        return None
+    expected = [finding.split(":", 1)[0].strip() for finding in findings]
+    if len(set(expected)) != len(expected):
+        return None
+    rulings: dict[str, _PresidentLine] = {}
+    decision: _PresidentLine | None = None
+    for item in stated:
+        prior = decision if item.kind == "decision" else rulings.get(item.finding_id)
+        if prior is not None:
+            if (prior.disposition, prior.reason.strip()) != (
+                item.disposition, item.reason.strip()
+            ):
+                return None
+            if "duplicate" not in kinds:
+                kinds.append("duplicate")
+        elif item.kind == "decision":
+            decision = item
+        else:
+            rulings[item.finding_id] = item
+    if decision is None or set(rulings) != set(expected):
+        return None
+    ordered = [rulings[finding_id] for finding_id in expected] + [decision]
+    if ordered != [*rulings.values(), decision] or stated[-1].kind != "decision":
+        kinds.append("order")
+    repaired = "\n".join([*raw_lines[:first], *(item.canonical for item in ordered)])
+    if not _diagnose_president_grammar(repaired, findings).valid:
+        return None
+    return repaired, tuple(kinds)
+
+
+def _accept_president_grammar(text: object, findings: Sequence[str]) -> _PresidentGrammarOutcome:
+    """Validate a ruling, repairing formatting slips that cannot change its meaning.
+
+    A failure keeps the diagnostic of the ORIGINAL text. A ruling that passes the strict
+    diagnostic is still refused when a formatted line in it contradicts the plain lines.
+    """
+    diagnostic = _diagnose_president_grammar(text, findings)
+    if not isinstance(text, str):
+        return _PresidentGrammarOutcome(None, diagnostic)
+    if diagnostic.valid:
+        lines = [_read_president_line(line) for line in text.splitlines() if line.strip()]
+        if _president_rulings_conflict(lines):
+            return _PresidentGrammarOutcome(
+                None, replace(diagnostic, valid=False, reasons=(_CONFLICTING_RULING_LINES,))
+            )
+        return _PresidentGrammarOutcome(text, diagnostic)
+    repaired = _repair_president_grammar(text, findings)
+    if repaired is None:
+        return _PresidentGrammarOutcome(None, diagnostic)
+    logging.getLogger(__name__).info(
+        "president ruling format repaired locally: %s", ", ".join(repaired[1])
+    )
+    return _PresidentGrammarOutcome(
+        repaired[0], _diagnose_president_grammar(repaired[0], findings), repaired[1]
+    )
+
+
 def invoke_president(
     *,
     findings: Sequence[str],
@@ -2565,8 +2889,11 @@ def invoke_president(
             )
         text = response.get("text", "")
         format_reasks = 0
-        initial_diag = _diagnose_president_grammar(text, findings)
-        if not initial_diag.valid:
+        initial = _accept_president_grammar(text, findings)
+        initial_diag = initial.diagnostic
+        if initial.text is not None:
+            text = initial.text
+        else:
             format_reasks = 1
             response = invoke(
                 model,
@@ -2584,14 +2911,14 @@ def invoke_president(
                     f"president {model} format reask failed",
                     diagnostic=initial_diag,
                 )
-            text = response.get("text", "")
-            reask_diag = _diagnose_president_grammar(text, findings)
-            if not reask_diag.valid:
+            reasked = _accept_president_grammar(response.get("text", ""), findings)
+            if reasked.text is None:
                 raise PresidentPolicyError(
                     "president_ruling_format_missing",
                     "president omitted mandatory terminal grammar after one same-session re-ask",
-                    diagnostic=reask_diag,
+                    diagnostic=reasked.diagnostic,
                 )
+            text = reasked.text
             status = response.get("status")
         if status == "degraded" and re.search(
             r"FINDING\s+\S+:\s+DEFERRED\b.*validation", text, re.IGNORECASE
@@ -2749,13 +3076,123 @@ def _persist_president_ruling(
     (Path(stream_dir) / PRESIDENT_PENDING_FILENAME).unlink(missing_ok=True)
 
 
+#: What a pending record keeps of a seat besides its verdict. Metadata only: enough to decide
+#: again whether the seat counts, repeat its notices and ask again for a seat still to be
+#: filled. The rest of a seat's run evidence stays with its run.
+_PENDING_SEAT_STATE = "seat_state"
+_PENDING_MONITORING_FIELDS = (
+    "schema", "invocation", "seat_position", "requested_policy", "effective_policy",
+    "model_deadline_s", "terminal_reason", "stall_notice_s", "progress_notice_count",
+)
+_PENDING_ADMISSION_FIELDS = (
+    "provider_isolation_profile", "provider_admission_class", "provider_image_sha256",
+)
+_PENDING_NATIVE_REQUEST_FIELDS = ("model", "effort", "lens", "reason")
+
+
+def _pending_seat_state(leg: PanelLegResult) -> dict[str, object]:
+    """The seat's monitoring, its admission when that decides whether it counts, and its
+    open native request. Every key is always present, so an absent fact is a recorded one."""
+    from .agy_qualification import _gemini_heartbeat_leg
+
+    monitoring = leg.review_monitoring
+    evidence = leg.harden_isolation_evidence or {}
+    request = leg.needs_native_agent
+    return {
+        "monitoring": None if monitoring is None else {
+            key: monitoring[key] for key in _PENDING_MONITORING_FIELDS if key in monitoring
+        },
+        "admission": {
+            key: evidence[key] for key in _PENDING_ADMISSION_FIELDS
+            if isinstance(evidence.get(key), str)
+        } if _gemini_heartbeat_leg(leg) else None,
+        "native_request": None if request is None else {
+            key: getattr(request, key) for key in _PENDING_NATIVE_REQUEST_FIELDS
+        },
+    }
+
+
+def _restore_pending_seat_state(
+    leg: PanelLegResult,
+    seat: Seat,
+    state: object,
+    native_request: Callable[[Seat, str], NativeAgentLegRequest] | None,
+) -> None:
+    """Put a recorded seat state back on its rebuilt leg. ``ValueError`` when it is malformed
+    or its native request can no longer be asked for exactly as recorded."""
+    from .agy_qualification import _gemini_heartbeat_leg
+
+    if not isinstance(state, dict) or set(state) != {"monitoring", "admission", "native_request"}:
+        raise ValueError("malformed seat state in the pending seat verdicts")
+    monitoring, admission, wanted = (
+        state["monitoring"], state["admission"], state["native_request"]
+    )
+    if monitoring is not None:
+        if (
+            not isinstance(monitoring, dict)
+            or not set(monitoring) <= set(_PENDING_MONITORING_FIELDS)
+            or not all(value is None or isinstance(value, (str, int, float))
+                       for value in monitoring.values())
+            or monitoring.get("effective_policy", "") not in (None, "bounded", "heartbeat_only")
+        ):
+            raise ValueError("malformed seat monitoring in the pending seat verdicts")
+        object.__setattr__(leg, "_review_monitoring", dict(monitoring))
+    if admission is not None:
+        if (
+            not isinstance(admission, dict)
+            or not set(admission) <= set(_PENDING_ADMISSION_FIELDS)
+            or not all(isinstance(value, str) for value in admission.values())
+        ):
+            raise ValueError("malformed seat admission in the pending seat verdicts")
+        attach_harden_isolation_evidence(leg, admission)
+    # Admission is recorded for exactly the seats it decides.
+    if _gemini_heartbeat_leg(leg) is not (admission is not None):
+        raise ValueError("a pending seat's admission does not match its monitoring")
+    if wanted is None:
+        return
+    if (
+        not isinstance(wanted, dict) or set(wanted) != set(_PENDING_NATIVE_REQUEST_FIELDS)
+        or leg.status != "UNAVAILABLE" or leg.text.strip() or native_request is None
+    ):
+        raise ValueError("malformed native seat request in the pending seat verdicts")
+    request = native_request(seat, str(wanted["reason"]))
+    if any(getattr(request, key) != wanted[key] for key in _PENDING_NATIVE_REQUEST_FIELDS):
+        raise ValueError("a pending native seat request does not match this board's seat")
+    attach_native_agent_request(leg, request)
+
+
+def _legacy_seat_may_be_uncounted(seat: Seat, leg: PanelLegResult) -> bool:
+    """True when a record without seat state cannot show that this seat's review counted.
+
+    Only a heartbeat Gemini seat can be usable and uncounted. Its findings settle it for any
+    other verdict, because an uncounted seat contributes "not counted" instead of its text.
+    A ``DISAGREE`` keeps its text either way, and a review may itself quote that phrase.
+    """
+    from .advisor_board.registries import DEFAULT_HARNESS_REGISTRY
+    from .agy_qualification import counts_toward_landing
+
+    # An old record has no provider profile. Only a matching, known non-agy
+    # route can rule out a differently named heartbeat leg by identity alone.
+    harness = str(seat.harness or "").lower()
+    if leg.leg.lower() == harness and seat.vendor_family != "gemini" and any(
+        spec.name == harness and spec.cli != "agy"
+        for spec in DEFAULT_HARNESS_REGISTRY.list_harnesses()
+    ):
+        return False
+    if not _seat_preflight.counts_as_grounded_vote(leg, counts_toward_landing):
+        return False
+    text = _PRESIDENT_WS_RE.sub(" ", leg.text).casefold()
+    return terminal_verdict(leg.text) == "DISAGREE" or "not counted (admission" in text
+
+
 def _president_legs_record(legs: Sequence[PanelLegResult]) -> list[dict[str, object]]:
     # agent-harness#1204: a leg's pointer-brief marks ride inside the digest-covered record,
-    # so a resume restores them (an unmarked leg's record is byte-identical to before).
+    # and so does its seat state, so a resume restores both and an edit to either is refused.
     return [
         {"leg": leg.leg, "status": leg.status, "text": leg.text,
          "detail": leg.detail, "seat_key": leg.seat_key,
-         **_seat_preflight.leg_record_marks(leg)}
+         **_seat_preflight.leg_record_marks(leg),
+         _PENDING_SEAT_STATE: _pending_seat_state(leg)}
         for leg in legs
     ]
 
@@ -2834,6 +3271,40 @@ def _president_brief_digest(mode: str, brief_ref: str | None) -> str:
         return f"unresolvable:{type(exc).__name__}:{uuid.uuid4().hex}"
 
 
+#: Why a president-tier board has no ruling when the ladder never ran.
+NO_USABLE_REVIEW = "no_usable_review"
+
+
+def _no_eligible_review(legs: Sequence[PanelLegResult]) -> bool:
+    """True when no leg counts toward landing: the governed gate's own predicate."""
+    from .agy_qualification import counts_toward_landing
+
+    return not any(
+        _seat_preflight.counts_as_grounded_vote(leg, counts_toward_landing) for leg in legs
+    )
+
+
+def _no_usable_review_result(
+    legs: Sequence[PanelLegResult],
+    findings: Sequence[str],
+    stream_dir: Path | str | None,
+) -> "PanelResult":
+    """Block a president-tier board that has no eligible seat, without asking a president.
+
+    Every seat result is returned as it was, so a dissent, a failure detail and a pending
+    native request all survive. An earlier run's ruling or pending request is removed from
+    the stream, because neither may stand beside this block.
+    """
+    if stream_dir is not None:
+        from .president_operation import PRESIDENT_RULING_FILENAME
+
+        for name in (PRESIDENT_RULING_FILENAME, PRESIDENT_PENDING_FILENAME):
+            (Path(stream_dir) / name).unlink(missing_ok=True)
+    result = PanelResult(legs=tuple(legs), president_findings=tuple(findings))
+    object.__setattr__(result, "_president_block_reason", NO_USABLE_REVIEW)
+    return result
+
+
 def _resolve_native_president(
     board: Board,
     legs: Sequence[PanelLegResult],
@@ -2888,6 +3359,7 @@ def _resume_native_president(
     binding: Mapping[str, object] | None = None,
     ladder: Sequence[str] | None = None,
     seat_aliases: Mapping[str, str] | None = None,
+    native_request: Callable[[Seat, str], NativeAgentLegRequest] | None = None,
 ) -> "PanelResult":
     """RESUME a deferred native president rung against the persisted pending request.
 
@@ -2899,6 +3371,12 @@ def _resume_native_president(
     its text passes the ruling grammar for those findings; otherwise it is refused
     (``president_fill_digest_mismatch`` / ``president_ruling_format_missing``) and
     nothing is persisted.
+
+    Each seat gets back the monitoring and admission the deferral recorded, so a seat that
+    did not count then does not count now. ``native_request`` builds the request of a seat
+    still to be filled from THIS call's artifact and brief paths, whose content the binding
+    has already matched. A record written before seat state was kept is refused when it
+    cannot show that a usable seat counted.
     """
     from .president_operation import PRESIDENT_FILL_DIGEST_MISMATCH, brief_digest, findings_digest
 
@@ -2961,15 +3439,14 @@ def _resume_native_president(
     for key in ("rung", "brief_digest", "findings_digest"):
         if str(fill.get(key, "")) != str(pending.get(key, "")):
             raise refuse(f"native president fill {key} does not match the pending request")
-    raw_text = fill.get("text")
-    fill_diag = _diagnose_president_grammar(raw_text, findings)
-    if not fill_diag.valid:
+    accepted = _accept_president_grammar(fill.get("text"), findings)
+    if accepted.text is None:
         raise PresidentPolicyError(
             "president_ruling_format_missing",
             "the native president fill omitted the mandatory ruling grammar",
-            diagnostic=fill_diag,
+            diagnostic=accepted.diagnostic,
         )
-    text = str(raw_text)
+    text = accepted.text
     legs = tuple(
         PanelLegResult(
             leg=str(item.get("leg", "")), status=str(item.get("status", "")),
@@ -2987,26 +3464,60 @@ def _resume_native_president(
     except ValueError as exc:
         raise refuse(str(exc)) from exc
     attach_seat_preflight_notices(legs, restored)
-    # Consiliency/agent-harness#1227: accept pending records persisted either by the
-    # current extractor or by the pre-#1227 legacy extractor so in-flight
-    # `president.pending.v1` deferrals created before this upgrade still resume cleanly
-    # while tampered findings continue to fail closed.
-    if (
-        president_findings_from_legs(board.seats, legs) != findings
-        and _derive_president_findings_from_legs(
-            board.seats, legs, paragraph_extractor=_legacy_president_finding_paragraphs
+    # Also before the findings re-derive: an uncounted seat's input is "not counted".
+    recorded = [_PENDING_SEAT_STATE in item for item in legs_raw]
+    if any(recorded) and not all(recorded):
+        raise refuse("only some of the pending seat verdicts carry their seat state")
+    try:
+        for seat, leg, item in zip(board.seats, legs, legs_raw, strict=True):
+            if _PENDING_SEAT_STATE in item:
+                _restore_pending_seat_state(leg, seat, item[_PENDING_SEAT_STATE], native_request)
+            elif (
+                native_request is not None and leg.status == "UNAVAILABLE"
+                and not leg.text.strip()
+                and leg.detail == _CLAUDE_LEG_DEFERRED_UNDER_CLAUDE_CODE
+            ):
+                # An older record kept only the typed deferral, which always had a request.
+                attach_native_agent_request(
+                    leg, native_request(seat, _CLAUDE_LEG_DEFERRED_UNDER_CLAUDE_CODE)
+                )
+    except (OSError, ValueError) as exc:
+        raise refuse(str(exc)) from exc
+    # Consiliency/agent-harness#1227: accept pending records persisted by the current
+    # extractor or by either earlier one (before headings were merged and typed findings
+    # read, and before #1227), so in-flight `president.pending.v1` deferrals still resume
+    # after an upgrade while tampered findings continue to fail closed.
+    if not any(
+        _derive_president_findings_from_legs(board.seats, legs, paragraph_extractor=extractor)
+        == findings
+        for extractor in (
+            _president_finding_items,
+            _unmerged_president_finding_paragraphs,
+            _legacy_president_finding_paragraphs,
         )
-        != findings
     ):
         raise refuse("the pending findings do not derive from the pending seat verdicts")
-    ruling = PresidentRuling(model=rung, text=text, substantive_rounds=1, format_reasks=0)
-    # Persisting the ruling also consumes the pending request: it answers exactly once.
-    _persist_president_ruling(stream_dir, board, ruling, findings, ladder, seat_aliases)
-    # The resumed board's seat verdicts ARE the deferred board's: republish them to the
-    # stream through the same per-seat publisher the live pool uses.
+    if not any(recorded) and any(
+        _legacy_seat_may_be_uncounted(seat, leg)
+        for seat, leg in zip(board.seats, legs, strict=True)
+    ):
+        raise refuse(
+            "the pending request does not record whether its possible agy review counts toward "
+            "landing; run the board again without the native president fill"
+        )
+    # A request persisted before the no-eligible-seat rule may still be pending. No seat
+    # verdict in it counts, so its ruling is not recorded and the board is blocked.
+    if _no_eligible_review(legs):
+        result = _no_usable_review_result(legs, findings, stream_dir)
+    else:
+        ruling = PresidentRuling(model=rung, text=text, substantive_rounds=1, format_reasks=0)
+        # Persisting the ruling also consumes the pending request: it answers exactly once.
+        _persist_president_ruling(stream_dir, board, ruling, findings, ladder, seat_aliases)
+        result = PanelResult(legs=legs, president=ruling, president_findings=findings)
+    # Both a ruling and a block must republish the deferred board's seat verdicts.
     for index, leg in enumerate(legs):
         _write_incremental_verdict(Path(stream_dir), index, leg)
-    return PanelResult(legs=legs, president=ruling, president_findings=findings)
+    return result
 
 _PRESIDENT_VERDICT_LINES = frozenset({"AGREE", "PARTIALLY AGREE", "DISAGREE"})
 _PRESIDENT_WS_RE = re.compile(r"\s+")
@@ -4045,7 +4556,39 @@ def _legacy_president_finding_paragraphs(text: str) -> list[str]:
     return paragraphs
 
 
-def _president_finding_paragraphs(text: str) -> list[str]:
+def _unmerged_president_finding_paragraphs(text: str) -> list[str]:
+    """The extractor before heading-only paragraphs were merged into the next block. Kept
+    only so a native president request persisted by it still resumes."""
+    return _president_finding_paragraphs(text, merge_headings=False)
+
+
+class _TypedPresidentFinding(str):
+    """Rendered typed fields need exact equality even when they resemble prose."""
+
+
+def _president_finding_items(text: str) -> list[str]:
+    """A usable seat's findings: its typed ``FINDINGS:`` block when the whole reply is that
+    block and a bare ``AGREE``, else every paragraph of the reply."""
+    from .panel_reply import extract_findings_block
+
+    typed = extract_findings_block(text)
+    if typed is None:
+        return _president_finding_paragraphs(text)
+    if not typed:
+        return ["usable seat reported no findings"]
+    # One JSON object per line keeps every typed field. JSON leaves these three line
+    # separators unescaped, and a raw one would split the positional finding list.
+    return [
+        _TypedPresidentFinding(re.sub(
+            "[\x85\u2028\u2029]",
+            lambda match: f"\\u{ord(match.group()):04x}",
+            json.dumps(finding.model_dump(), ensure_ascii=False),
+        ))
+        for finding in typed
+    ]
+
+
+def _president_finding_paragraphs(text: str, *, merge_headings: bool = True) -> list[str]:
     # Split with `splitlines` semantics for exact pre-#1227 paragraph & `terminal_verdict`
     # parity (including U+2028/U+2029), while classifying CommonMark blocks on strict
     # §2.1 CRLF/LF/CR lines so Unicode separators never fabricate blank lines inside HTML.
@@ -4388,16 +4931,72 @@ def _president_finding_paragraphs(text: str) -> list[str]:
                 hr_cm = _whole_cm_meta(hr_idx)
                 if hr_cm is not None and hr_cm[:2] == ("thematic_break", 0):
                     lines[hr_idx] = ""
+
+    def _is_heading_only(block: Sequence[int]) -> bool:
+        """True when ``block`` is nothing but complete top-level ATX or Setext headings.
+        A Setext title is classified ``paragraph``, so its whole span is matched through
+        its underline. A line that shares a CommonMark line with another never matches."""
+        pos = 0
+        while pos < len(block):
+            meta = _whole_cm_meta(block[pos])
+            if meta is None:
+                return False
+            if meta[:2] == ("atx", 0):
+                pos += 1
+                continue
+            if meta[:3] != ("paragraph", 0, True):
+                return False
+            pos += 1
+            while pos < len(block):
+                meta = _whole_cm_meta(block[pos])
+                if meta is None or meta[:3] != ("paragraph", 0, False):
+                    break
+                pos += 1
+            if pos == len(block) or meta is None or meta[:2] != ("setext_underline", 0):
+                return False
+            pos += 1
+        return True
+
+    def _shows_a_verdict(block: Sequence[int]) -> bool:
+        """True when ``block`` quotes a vote or a verdict heading. Such text is ambiguous
+        between a critique example and a vote, so it is never joined to its neighbours."""
+        title = " ".join(
+            lines[idx].strip()
+            for idx in block
+            if cm_meta[py_to_cm[idx]][0] != "setext_underline"
+        )
+        return _is_orphaned_verdict_heading(title, standalone_paragraph=True) or any(
+            _is_bare_president_verdict_line(lines[idx], in_literal_block=False)
+            or _is_orphaned_verdict_heading(lines[idx], standalone_paragraph=True)
+            for idx in block
+        )
+
+    blocks: list[list[int]] = []
+    open_block = False
+    for idx, line in enumerate(lines):
+        if not line.strip():
+            open_block = False
+        elif open_block:
+            blocks[-1].append(idx)
+        else:
+            blocks.append([idx])
+            open_block = True
+
     paragraphs: list[str] = []
-    current: list[str] = []
-    for line in lines:
-        if line.strip():
-            current.append(_PRESIDENT_WS_RE.sub(" ", line.strip()))
-        elif current:
-            paragraphs.append(" ".join(current))
-            current = []
-    if current:
-        paragraphs.append(" ".join(current))
+    # Headings waiting for the block they introduce. A heading with no such block stays a
+    # finding of its own.
+    headings: list[str] = []
+    for block in blocks:
+        paragraph = " ".join(_PRESIDENT_WS_RE.sub(" ", lines[idx].strip()) for idx in block)
+        if merge_headings and _shows_a_verdict(block):
+            paragraphs.extend([*headings, paragraph])
+            headings = []
+        elif merge_headings and _is_heading_only(block):
+            headings.append(paragraph)
+        else:
+            paragraphs.append(" ".join([*headings, paragraph]))
+            headings = []
+    paragraphs.extend(headings)
     return paragraphs
 
 
@@ -4409,9 +5008,9 @@ def _derive_president_findings_from_legs(
 ) -> tuple[str, ...]:
     if len(seats) != len(legs):
         raise ValueError("seats and legs must correspond positionally")
-    order: list[str] = []
-    texts: dict[str, str] = {}
-    holders: dict[str, list[str]] = {}
+    order: list[tuple[bool, str]] = []
+    texts: dict[tuple[bool, str], str] = {}
+    holders: dict[tuple[bool, str], list[str]] = {}
     for seat, leg in zip(seats, legs, strict=True):
         label = str(leg.seat_key or seat.seat_key)
         from .agy_qualification import president_input_items  # agent-harness#1076 D1
@@ -4429,7 +5028,8 @@ def _derive_president_findings_from_legs(
         else:
             items = [f"unusable ({leg.status})"]
         for item in items:
-            key = _PRESIDENT_WS_RE.sub(" ", item).strip().casefold()
+            typed = isinstance(item, _TypedPresidentFinding)
+            key = (typed, item if typed else _PRESIDENT_WS_RE.sub(" ", item).strip().casefold())
             if key not in texts:
                 order.append(key)
                 texts[key] = item
@@ -4450,14 +5050,17 @@ def president_findings_from_legs(
     ``_valid_president_grammar`` binds ruling lines to findings BY POSITION using
     the text before the first ``:``, so this is deterministic and order-preserving:
     seats in board order, each usable leg contributing its paragraphs minus the
-    trailing verdict line, each unusable leg contributing one synthetic
+    trailing verdict line (a heading-only paragraph is joined to the block it
+    introduces, and a reply that is only a typed ``FINDINGS:`` block contributes one
+    item per typed finding), each unusable leg contributing one synthetic
     ``unusable (<status>)`` finding so the hole is ruled on rather than hidden.
     Paragraphs whose whitespace-collapsed, casefolded text is identical are merged
     into the first occurrence, with the later seat appended to its holder list.
+    Typed findings merge only with other typed findings having identical fields.
     IDs are ``F001``, ``F002``, … and every finding is ``F<n>: [<seats>] <text>``.
     """
     return _derive_president_findings_from_legs(
-        seats, legs, paragraph_extractor=_president_finding_paragraphs
+        seats, legs, paragraph_extractor=_president_finding_items
     )
 _LEG_STATUS_ALIASES: dict[str, str] = {status: status for status in LEG_STATUSES} | {
     status.lower(): status for status in LEG_STATUSES
@@ -4488,18 +5091,12 @@ _LEG_CLI: dict[str, str] = {
 # #66: the default model per leg. `invoke_panel(..., models={"claude": "claude-sonnet-5"})`
 # overrides any subset per-leg without an in-process monkeypatch.
 #
-# The claude leg default is `claude-opus-5-5` (Opus 5.5), set as the review default "for
-# now" by the maintainer (2026-09-23); `claude-fable-5-1` (Fable), the prior default,
-# stays registered and selectable per seat. Either way the review path does NOT run on
-# `CLAUDE_IMPLEMENTER_MODEL` (the implementer model, `claude-sonnet-5-5`). This dict is
-# the SINGLE source of truth for the panel's per-leg default model — the claude leg
-# builder (`_claude_tui_command`) and the Agent-View attempt both read it — so the
-# review-path model is decoupled from the implementer model and can never silently
-# drift back to Sonnet.
+# The TUI, print and Agent-View launchers share these review defaults.
+# Explicit per-seat overrides take precedence.
 DEFAULT_LEG_MODELS: dict[str, str] = {
     "codex": "gpt-6.3-astra",  # model-id-source: panel per-leg default (single source of truth)
     "gemini": "gemini-4-neon-high",  # model-id-source: panel per-leg default
-    "claude": "claude-opus-5-5",  # model-id-source: panel per-leg default (single source of truth)
+    "claude": "claude-opus-5-6",  # model-id-source: panel per-leg default (single source of truth)
     "grok": "grok-4.7",  # model-id-source: panel per-leg default (single source of truth)
 }
 # Legs are blocking subprocess I/O (the CLI wait releases the GIL), so the panel /
@@ -4540,8 +5137,6 @@ _LEG_POST_EXIT_GRACE_S = 15.0
 _PROCESS_GROUP_TERM_GRACE_S = 5.0
 _PROCESS_GROUP_KILL_GRACE_S = 5.0
 _PROCESS_GROUP_POLL_S = 0.05
-_CLAUDE_CODE_MIN_VERSION = (2, 1, 197)
-_CLAUDE_CODE_MIN_VERSION_TEXT = "2.1.197"
 # The headless print route (Stage 1b of the graduated Claude route): `claude -p
 # --output-format stream-json` is the default for non-jailed Claude panel and president
 # seats, and the PTY TUI adapter is the explicit fallback (`tui`). Anthropic confirmed
@@ -4560,9 +5155,6 @@ _PANEL_CLAUDE_ROUTE_SDK = "sdk"
 _PANEL_CLAUDE_TRANSPORT_NOT_ADMITTED = "panel_claude_transport_not_admitted"
 _PANEL_CLAUDE_TRANSPORTS = (_PANEL_CLAUDE_ROUTE_PRINT, _PANEL_CLAUDE_ROUTE_TUI, _PANEL_CLAUDE_ROUTE_SDK)
 _PANEL_CLAUDE_ADMITTED_TRANSPORTS = frozenset({_PANEL_CLAUDE_ROUTE_PRINT, _PANEL_CLAUDE_ROUTE_TUI})
-# `--permission-prompts none` first shipped in 2.1.259; the TUI keeps its own minimum.
-_CLAUDE_PRINT_MIN_VERSION = (2, 1, 259)
-_CLAUDE_PRINT_MIN_VERSION_TEXT = "2.1.259"
 # The print route's in-band subscription guard. `system/init.apiKeySource` is "none" on
 # subscription OAuth; anything else means a key is billing the run. These retry
 # categories mean the credential itself stopped being a working subscription.
@@ -5412,9 +6004,12 @@ class PanelResult:
     legs: tuple[PanelLegResult, ...] = ()
     # ah#736: the president's ruling over ``president_findings`` (the exact finding
     # list the ladder was asked to rule on). Both stay at their defaults on every
-    # path whose landing policy has ``requires_president=False``; when the policy
-    # requires one and no valid ruling exists, ``invoke_board`` refuses the whole
-    # board instead of returning ``president=None`` beside usable legs.
+    # path whose landing policy has ``requires_president=False``. When the policy
+    # requires one and the ladder yields no valid ruling, ``invoke_board`` refuses the
+    # whole board instead of returning ``president=None`` beside usable legs. When no
+    # seat counts toward landing the ladder is never asked: the legs are returned as
+    # they were, ``president`` stays ``None`` and ``president_block_reason`` names the
+    # block. A pending native ruling (``needs_native_president``) also has no ruling yet.
     president: PresidentRuling | None = None
     president_findings: tuple[str, ...] = ()
 
@@ -5446,6 +6041,13 @@ class PanelResult:
         """Structured president grammar diagnostic on a president-refusal PanelResult
         (Consiliency/agent-harness#1223). Non-field attribute so golden serializers stay unchanged."""
         return getattr(self, "_president_diagnostic", None)
+
+    @property
+    def president_block_reason(self) -> str | None:
+        """Why this president-tier board is blocked without a president having been asked
+        (``no_usable_review``), else ``None``. Non-field, so golden serializers stay
+        unchanged. A block is never a waiver: nothing may land on it."""
+        return getattr(self, "_president_block_reason", None)
 
     @property
     def native_fill_requests(self) -> tuple["NativeAgentLegRequest", ...]:
@@ -6102,6 +6704,18 @@ class _AgyBoardDependencyDetail(_HarnessCode):
     __slots__ = ()
 
 
+class _ProviderCompatibilityDetail(_HarnessCode):
+    """A reason from the local provider compatibility check."""
+
+    __slots__ = ()
+
+
+def _compatibility_details():
+    from .seat_provider_compatibility import ACTIONS
+
+    return {f"provider_compatibility_{reason} ({action})" for reason, action in ACTIONS.items()}
+
+
 def _is_harness_code(value: str) -> bool:
     return value in _HARNESS_DETAIL_CODES or any(
         p.fullmatch(value) for p in _HARNESS_DETAIL_CODE_TEMPLATES
@@ -6147,6 +6761,8 @@ class _LegFailure:
                 and self.template not in _claude_seat_transport.mode_line_codes())
 
     def rendered(self, log_ref: str | None = None) -> _HarnessCode:
+        if type(self.template) is _ProviderCompatibilityDetail and not self.unknown:
+            return self.template
         body = _unknown_detail(self.rc, log_ref) if self.unknown else self.template
         notice_cause: str | None = (
             self.template._notice_cause
@@ -6182,6 +6798,11 @@ def _finalize_leg_detail(value: object) -> _HarnessCode | None:
         canonical = str.__str__(value)
         if canonical in _EXEC_DEPENDENCY_CODES:
             return _AgyBoardDependencyDetail(canonical)
+        return _HarnessCode(_UNKNOWN_DETAIL)
+    if type(value) is _ProviderCompatibilityDetail:
+        canonical = str.__str__(value)
+        if canonical in _compatibility_details():
+            return _ProviderCompatibilityDetail(canonical)
         return _HarnessCode(_UNKNOWN_DETAIL)
     if type(value) is _HarnessCode:
         canonical = str.__str__(value)
@@ -6399,7 +7020,14 @@ _CODED_MESSAGE_TYPES: tuple[type, ...] = (
 def _typed_refusal_code(exc: BaseException) -> str | None:
     """The one harness code an exception of ours carries, by EXACT type, or ``None``. A code
     is a typed attribute, or an argument that EQUALS one of our literals; no text is parsed."""
+    from . import seat_provider_compatibility as compatibility
+
     kind = type(exc)
+    if (kind in {compatibility.CompatibilityUnavailable, compatibility.CompatibilityTimedOut}
+            and type(exc.reason) is str and exc.reason in compatibility.ACTIONS):
+        return _ProviderCompatibilityDetail(
+            f"provider_compatibility_{exc.reason} ({compatibility.ACTIONS[exc.reason]})",
+        )
     if kind is _seat_jail.SeatSandboxRefused:
         code = exc.code
     elif kind is BrokerTransportControlCharacterError:
@@ -7129,6 +7757,7 @@ def _gc_stale_panel_scratch(
         _gc_ownerless_residue(
             [(base, ("pl-review-stage-*", "pl-falsifier-deps-*", _SEAT_OUTPUT_HOLDER_PREFIX + "*"))
              for base in bases]
+            + [(_sandbox_policy.SHARED_MEMORY_ROOT, (_SEAT_OUTPUT_HOLDER_PREFIX + "*",))]
             + [(Path(d), ("phase-loop-broker-agy-*", "phase-loop-president-agy-*"))
                for d in _sandbox_policy.child_scratch_candidates()],
         )
@@ -7812,8 +8441,47 @@ def _seat_probe_marker():
         os.unlink(marker)
 
 
+#: How long a killed identity probe may take to end before its teardown counts as unproven.
+_IDENTITY_PROBE_KILL_WAIT_S = 5.0
+
+
+def _run_identity_probe(command, *, timeout, cancel=None,
+                        **kwargs) -> "subprocess.CompletedProcess[str]":
+    """Run the seat identity probe, ending early when ``cancel`` is set. A probe that does
+    not end when killed is an unproven teardown, never waited for without a limit."""
+    if cancel is not None and cancel.is_set():
+        raise _ReviewOperationCancelled("review_operation_cancelled")
+    deadline = time.monotonic() + timeout
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                               **kwargs)
+    try:
+        while True:
+            if cancel is not None and cancel.is_set():
+                raise _ReviewOperationCancelled("review_operation_cancelled")
+            try:
+                stdout, stderr = process.communicate(
+                    timeout=min(0.1, max(0, deadline - time.monotonic())))
+                return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+            except subprocess.TimeoutExpired:
+                if time.monotonic() >= deadline:
+                    raise
+    except BaseException:
+        with contextlib.suppress(OSError):
+            process.kill()
+        try:
+            process.wait(timeout=_IDENTITY_PROBE_KILL_WAIT_S)
+        except subprocess.TimeoutExpired as survived:
+            raise ProviderProcessGroupQuiescenceError(
+                "seat identity probe did not end when killed") from survived
+        raise
+    finally:
+        for pipe in (process.stdout, process.stderr):
+            if pipe is not None:
+                pipe.close()
+
+
 def _require_seat_identity(prefix: "Sequence[str]", retain_caps=(), *, pass_fds=(),
-                           deadline_at: float | None = None) -> None:
+                           deadline_at: float | None = None, cancel=None) -> None:
     """Launch only on POSITIVE evidence that the seat is the operator, locked down.
 
     The probe runs through the very prefix the provider will run through (owner wrapper,
@@ -7827,14 +8495,19 @@ def _require_seat_identity(prefix: "Sequence[str]", retain_caps=(), *, pass_fds=
     with _seat_probe_marker() as marker:
         if callable(prefix):
             prefix = prefix(marker)
+        env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
+        if ("--tmpfs", "/tmp") in zip(prefix, prefix[1:]):
+            env = _sandbox_policy.child_scratch_env(env, _sandbox_policy.CHILD_SCRATCH_PRIVATE_TMP)
+        command = [*prefix, "/bin/sh", "-c", _SEAT_PROBE, "sh", marker]
+        options = dict(
+            timeout=30 if deadline_at is None else min(30, max(0, deadline_at - time.monotonic())),
+            env=env, stdin=subprocess.DEVNULL, **({"pass_fds": pass_fds} if pass_fds else {}))
         try:
-            seen = subprocess.run(
-                [*prefix, "/bin/sh", "-c", _SEAT_PROBE, "sh", marker],
-                capture_output=True, text=True,
-                timeout=30 if deadline_at is None else min(30, max(0, deadline_at - time.monotonic())),
-                env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}, stdin=subprocess.DEVNULL,
-                **({"pass_fds": pass_fds} if pass_fds else {}),
-            ).stdout.splitlines()
+            if options["timeout"] <= 0:
+                raise subprocess.TimeoutExpired(command, 0)
+            seen = (subprocess.run(command, capture_output=True, text=True, **options)
+                    if cancel is None and deadline_at is None else
+                    _run_identity_probe(command, cancel=cancel, **options)).stdout.splitlines()
         except subprocess.TimeoutExpired as exc:
             timeout_error = exc
             seen = ["TIMEOUT"]
@@ -7979,6 +8652,9 @@ class SeatProfile:
     #: agent-harness#1682: typed seat notices from composing this profile (for example
     #: ``claude_seat_override_other_subscription`` when a stored override was ignored).
     notices: tuple[str, ...] = ()
+    compatibility_check: Callable[..., Callable[[], None] | None] | None = field(
+        default=None, repr=False, compare=False,
+    )
 
 
 _OWNED_LAUNCH = ContextVar("owned_provider_launch", default=False)
@@ -8370,6 +9046,203 @@ def _refresh_gemini_credential(home, image):
                 raise _sandbox_egress.SeatIdentityUnverified("gemini_credential_near_expiry")
 
 
+def _claude_discovery_route(argv) -> bool:
+    from . import seat_window_supply
+    from .seat_provider_compatibility import route_options
+
+    # A qualification window has no dispatch allowance for a Claude help probe.
+    if seat_window_supply.active_ledger() is not None:
+        return False
+    return not {"-p", "--print", "--tools", "--input-format", "--output-format"}.isdisjoint(
+        flag for flag, _ in route_options(argv))
+
+
+def _compatibility_subject(executable, subject, *, keep, deadline_at=None, cancel=None, sha256=None):
+    """The check a launch repeats at its spawn. An executable bound by path is copied here,
+    before anything runs it, so that discovery and the launch use the same file. ``keep``
+    registers the removal of that copy, for when the seat has ended. ``sha256`` is the digest
+    the caller already verified, which the copy must then have. Copying ends with the launch's
+    own deadline or cancellation; it does not count against the check's shorter limit. So
+    does each later verification of the subject, the one at the spawn included."""
+    from .seat_provider_compatibility import CompatibilityUnavailable, Discovery, PathSubject
+
+    budget = Discovery(deadline_at=deadline_at, cancel=cancel, timeout_s=math.inf)
+
+    @contextlib.contextmanager
+    def before_launch_ends():
+        try:
+            with budget.covering():
+                yield
+        except CompatibilityUnavailable as exc:
+            if exc.reason == "cancelled":
+                raise _ReviewOperationCancelled("review_operation_cancelled") from None
+            raise
+
+    if subject is not None:
+        def verify():
+            with before_launch_ends():
+                subject.revalidate()
+
+        return verify
+
+    def interrupted():
+        with before_launch_ends():
+            pass
+
+    def holder():
+        try:
+            directory = _seat_output_holder(Path(os.path.realpath(_sandbox_policy.program_staging_root())))
+        except (_sandbox_egress.SeatIdentityUnverified, _sandbox_policy.SandboxRamBackedError) as exc:
+            raise OSError("no private staging directory") from exc
+        keep(lambda: _remove_seat_output_holder(directory) or _note_seat_output_retained(directory))
+        return directory
+
+    with before_launch_ends():
+        path_subject = PathSubject(executable, holder, interrupted, sha256=sha256)
+        path_subject.copy()
+    return path_subject
+
+
+@contextlib.contextmanager
+def _discovery_process(process):
+    """End a discovery command by the bounded teardown, which proves it gone or raises.
+    ``Popen`` as a context would then wait for it without a limit."""
+    try:
+        yield process
+    finally:
+        try:
+            _terminate_process_group(process)
+        finally:
+            for pipe in (process.stdin, process.stdout, process.stderr):
+                if pipe is not None:
+                    pipe.close()
+
+
+def _capture_compatibility_command(prefix, argv, *, env, pass_fds, discovery):
+    """Capture metadata through the verified owner with a fresh lifecycle witness."""
+    if _sandbox_policy.decided_scratch(env) is None:
+        env = _sandbox_policy.child_scratch_env(env, _sandbox_policy.CHILD_SCRATCH_PRIVATE_TMP)
+    witness = _tree_proof.BwrapLaunch()
+    try:
+        command = [*_with_bwrap_lifecycle_fds(prefix, witness.info_fd, witness.block_fd), *argv]
+        kwargs = witness.popen_kwargs(dict(env=env, pass_fds=pass_fds, start_new_session=True,
+                                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                           stderr=subprocess.PIPE))
+        discovery.remaining()
+        process = subprocess.Popen(command, **kwargs)
+    except BaseException:
+        witness.abandon()
+        raise
+    process = _complete_bwrap_witness(witness, process, discovery=discovery)
+    with _discovery_process(process):
+        stdout, stderr = discovery.capture(process)
+    return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+
+
+def _owned_claude_discovery(prefix, argv, *, wrapper, env, pass_fds, discovery, subject):
+    from .seat_provider_compatibility import held_prefix
+
+    prefix = held_prefix(prefix, [*wrapper, *argv], subject)
+    # bwrap consumes the data descriptors. Give the help process independent offsets
+    # while keeping the approved mount destinations and immutable file contents.
+    with contextlib.ExitStack() as resources:
+        prefix = list(prefix)
+        fds = set(pass_fds)
+        for index, arg in enumerate(prefix[:-1]):
+            if arg in {"--ro-bind-data", "--file"}:
+                original = int(prefix[index + 1])
+                descriptor = os.open(f"/proc/self/fd/{original}", os.O_RDONLY | os.O_CLOEXEC)
+                resources.callback(os.close, descriptor)
+                prefix[index + 1] = str(descriptor)
+                fds.discard(original)
+                fds.add(descriptor)
+        return _capture_compatibility_command(
+            prefix, [*wrapper, *argv], env=env, pass_fds=tuple(sorted(fds)), discovery=discovery,
+        )
+
+
+def _observe_provider_cli(executable, env, commands, *, discovery, revalidate,
+                          dependency=None, standalone_runtime=None, invoke=None):
+    from .seat_provider_compatibility import PathSubject, observe_commands
+
+    if invoke is None:
+        def invoke(args, budget):
+            return run_provider(
+                [str(executable), *args], env=dict(env), capture_output=True, count_spawn=False,
+                discovery=budget,
+                **({"dependency": dependency} if dependency is not None else {}),
+                **({"standalone_runtime": standalone_runtime} if standalone_runtime is not None else {}),
+                **({"revalidate_subject": revalidate} if isinstance(revalidate, PathSubject) else {}),
+            )
+
+    return observe_commands(commands, discovery=discovery,
+                            invoke=lambda args: invoke(args, discovery), revalidate=revalidate)
+
+
+def _discover_review_cli(harness, executable, argv, env, *, dependency=None,
+                         standalone_runtime=None, deadline_at=None, cancel=None, invoke=None, keep,
+                         executable_sha256=None):
+    from . import seat_provider_compatibility as compatibility
+
+    commands = compatibility.OWNED_CODEX_COMMANDS if harness == "codex" else (("--help",),)
+
+    try:
+        revalidate = _compatibility_subject(executable, dependency or standalone_runtime,
+                                            keep=keep, deadline_at=deadline_at, cancel=cancel,
+                                            sha256=executable_sha256)
+        discovery = compatibility.Discovery(deadline_at=deadline_at, cancel=cancel)
+        with discovery.covering():
+            observations = _observe_provider_cli(
+                executable, env, commands, discovery=discovery, revalidate=revalidate,
+                dependency=dependency, standalone_runtime=standalone_runtime,
+                invoke=(lambda args, budget: invoke(args, budget, revalidate)) if invoke is not None else None,
+            )
+            if harness == "claude":
+                compatibility.require_claude(observations[0], argv)
+            else:
+                compatibility.require_owned_codex(*observations, argv)
+        return revalidate
+    except compatibility.CompatibilityUnavailable as exc:
+        if exc.reason == "cancelled":
+            raise _ReviewOperationCancelled("review_operation_cancelled") from None
+        raise
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise compatibility.CompatibilityUnavailable("transport") from exc
+
+
+def _require_agy_compatibility(image, env, argv, *, deadline_at=None, cancel=None, dependency=None):
+    from . import agy_qualification, seat_provider_compatibility as compatibility
+
+    discovery = compatibility.Discovery(deadline_at=deadline_at, cancel=cancel)
+    try:
+        token = _EXEC_OBSERVATION.set(None)
+        try:
+            with _bind_spawn_counter(None), discovery.covering():
+                if dependency is not None:
+                    if image.sha256 != dependency.subject_sha256:
+                        raise compatibility.CompatibilityUnavailable("subject_changed")
+                    # Its other files can change what the same image prints, so this is never
+                    # the admitted measurement, and it answers for this launch only.
+                    observation, = _observe_provider_cli(
+                        dependency.subject_source, env, (("--help",),), discovery=discovery,
+                        revalidate=dependency.revalidate, dependency=dependency,
+                    )
+                else:
+                    # What this check measures answers for this launch only.
+                    measured = agy_qualification.admitted_help(image, env) or agy_qualification._run_help(
+                        image, env, cancel_event=discovery.cancel, discovery=discovery)
+                    observation = compatibility.observed_help(0, measured)
+                compatibility.require_agy(observation, argv)
+        finally:
+            _EXEC_OBSERVATION.reset(token)
+    except compatibility.CompatibilityUnavailable as exc:
+        if exc.reason == "cancelled":
+            raise _ReviewOperationCancelled("review_operation_cancelled") from None
+        raise
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise compatibility.CompatibilityUnavailable("transport") from exc
+
+
 def _gemini_launch_needs_login(command, gemini_profile=None) -> bool:
     """Whether a Gemini seat launch will talk to the provider. The image's ``--help``
     measurement (``agy_qualification._run_help``) makes no request, so the state of the login
@@ -8593,7 +9466,7 @@ def seat_profile(*, harness, executable, env, cwd, readonly_paths=(), readonly_f
                  role=SeatLaunchRole.PROVIDER_REVIEW, writable_trees=(), private_dirs=(),
                  needs_login=True, dependency=None, grok_sessions=None,
                  standalone_runtime=None, research_runtime=None, has_research_seat=False,
-                 egress_proxy=None):
+                 egress_proxy=None, agy_stream_argv=None):
     """Copy declared subscription state into a per-launch private home.
 
     ``needs_login`` is False only for a launch that makes no provider request
@@ -8689,6 +9562,7 @@ def seat_profile(*, harness, executable, env, cwd, readonly_paths=(), readonly_f
 
         dependency_projection = None
         if dependency is not None:
+            check_reads()
             dependency.revalidate()
             dependency_projection = stack.enter_context(dependency.reopen_projection())
         if (harness == "gemini" and needs_login
@@ -8883,7 +9757,8 @@ def seat_profile(*, harness, executable, env, cwd, readonly_paths=(), readonly_f
                 if observation is not None:
                     observation["scan_secrets"] = tuple(item.encode() for item in redactions)
         elif harness == "gemini":
-            credential(".gemini/antigravity-cli/antigravity-oauth-token", access_only=True)
+            if needs_login:
+                credential(".gemini/antigravity-cli/antigravity-oauth-token", access_only=True)
             if gemini_profile is None:
                 data_file(".gemini/antigravity-cli/settings.json", _broker_agy_settings_bytes())
         elif harness == "opencode":
@@ -9011,6 +9886,30 @@ def seat_profile(*, harness, executable, env, cwd, readonly_paths=(), readonly_f
                 profile_env["PATH"] = f"{_research_runtime.RESEARCH_RUNTIME_BIN}:{base_path}"
         token = _SEAT_REDACTIONS.set(tuple(redactions))
         stack.callback(_SEAT_REDACTIONS.reset, token)
+        check_compatibility = None
+        if agy_stream_argv is not None:
+            if dependency_projection is not None:
+                projected = next(file for file in dependency_projection.files
+                                 if file.destination == dependency.subject_destination)
+                image = gemini_heartbeat.VerifiedImage(os.dup(projected.fd), dependency.subject_sha256)
+                stack.callback(image.close)
+            elif gemini_profile is not None:
+                image = gemini_heartbeat.VerifiedImage(
+                    os.dup(gemini_profile.image_fd), gemini_profile.evidence["provider_image_sha256"],
+                )
+                stack.callback(image.close)
+
+            def check_compatibility(*, deadline_at, cancel, launch_help=None):
+                _require_agy_compatibility(
+                    image, env, agy_stream_argv, deadline_at=deadline_at, cancel=cancel,
+                    dependency=dependency,
+                )
+                # The image is held already: with no dependency, only the launch's own end
+                # is left to check at its spawn.
+                held = dependency or SimpleNamespace(revalidate=lambda: None)
+                return _compatibility_subject(None, held, keep=None,
+                                              deadline_at=deadline_at, cancel=cancel)
+
         yield destination, SeatProfile(
             env=profile_env, mount_args=tuple(mounts), readonly_paths=tuple(readonly_paths),
             readonly_files=tuple(readonly_files),
@@ -9018,6 +9917,7 @@ def seat_profile(*, harness, executable, env, cwd, readonly_paths=(), readonly_f
             keep_fds=tuple(sorted(keep_fds)), broker_socket=broker_socket,
             writable_trees=tuple(writable_trees),
             private_dirs=tuple(private_dirs),
+            compatibility_check=check_compatibility,
             evidence=evidence,
             dependency=dependency,
             dependency_projection_digest=(
@@ -9514,8 +10414,12 @@ def _preflight_gemini_login_wait(
 def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None,
                           gemini_profile=None, role=SeatLaunchRole.PROVIDER_REVIEW,
                           readonly_paths=(), replaceable_outputs=(), grok_egress_proxy=None,
-                          standalone_runtime=None, dependency=None, research_seat=None):
+                          standalone_runtime=None, dependency=None, research_seat=None,
+                          executable_sha256=None):
     """The owned seat's command and profile for one launch.
+
+    ``executable_sha256`` is the digest the caller verified for the executable. A review then
+    starts only that content.
 
     ``grok_egress_proxy`` is the ``grok-review`` proxy a board leg holds for a grok leg on a
     frozen-basis receipt (grok tool-surface contract v1, section 4.6); the profile then
@@ -9659,6 +10563,32 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
             profile_exit.callback(
                 lambda: None if holder_exited else _remove_seat_output_holder(holder)
             )
+        check_compatibility = None
+        agy_stream_argv = None
+        if SeatLaunchRole(role) is SeatLaunchRole.PROVIDER_REVIEW and executable is not None:
+            from . import seat_window_supply
+            from .seat_provider_compatibility import codex_exec_index, route_options
+
+            discover_cli = False
+            if harness == "claude" and _claude_discovery_route(command):
+                discover_cli = True
+            elif harness == "codex":
+                discover_cli = (codex_exec_index(command) is not None
+                                and seat_window_supply.active_ledger() is None)
+            elif (harness == "gemini" and seat_window_supply.active_ledger() is None
+                  and not _measuring_qualification_candidate()
+                  and ("--input-format", "stream-json") in route_options(command)):
+                agy_stream_argv = command
+            if discover_cli:
+                def check_compatibility(*, deadline_at, cancel, launch_help=None):
+                    return _discover_review_cli(
+                        harness, executable, command, env, dependency=dependency,
+                        standalone_runtime=standalone_runtime,
+                        deadline_at=deadline_at, cancel=cancel, keep=profile_exit.callback,
+                        executable_sha256=executable_sha256,
+                        invoke=(lambda args, *rest: launch_help(provider, args, *rest))
+                        if harness == "claude" else None,
+                    )
         provider, profile = profile_exit.enter_context(seat_profile(
             harness=harness, executable=executable, env=env, cwd=cwd,
             readonly_paths=readonly,
@@ -9672,9 +10602,12 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
             standalone_runtime=standalone_runtime,
             research_runtime=research_runtime,
             has_research_seat=(research_seat is not None),
+            **({"agy_stream_argv": agy_stream_argv} if agy_stream_argv is not None else {}),
             **({"egress_proxy": grok_egress_proxy} if grok_egress_proxy is not None else {})))
         profile = replace(profile, output_dirs=tuple(
             (source, directory) for directory, source in private.items()))
+        if check_compatibility is not None:
+            profile = replace(profile, compatibility_check=check_compatibility)
         if frozen_basis:
             profile = replace(profile, grok_launch_context=_grok_surface.ProvisionalContext(
                 tuple(command)))
@@ -9958,6 +10891,7 @@ def launch_owned(argv, *, role, profile: SeatProfile, supervisor=None,
             output_dirs=tuple(destination for _source, destination in profile.output_dirs),
             broker_socket=profile.broker_socket,
         )
+        check_reads()
         profile.dependency.revalidate()
         if profile.dependency.projection_digest != profile.dependency_projection_digest:
             raise _sandbox_egress.SeatIdentityUnverified("seat_profile_unavailable")
@@ -10073,6 +11007,7 @@ def launch_owned(argv, *, role, profile: SeatProfile, supervisor=None,
                 research_probe_projection = None
                 probe_fds: list[int] = []
                 if profile.dependency is not None:
+                    check_reads()
                     probe_projection = stack.enter_context(profile.dependency.reopen_projection())
                     if (
                         probe_projection.digest != profile.dependency_projection_digest
@@ -10216,8 +11151,31 @@ def launch_owned(argv, *, role, profile: SeatProfile, supervisor=None,
                                                    set(profile.pass_fds) | {descriptor}))
                 kwargs["process_owner"] = _seat_owner(view, filtered_network=filtered_network)
                 kwargs["probe_owner"] = probe_owner
-                command = ["/usr/bin/python3", "-I", "-S", key_destination, str(descriptor),
-                           *_seat_fd_closer(profile.keep_fds, profile.terminal_fd), *command]
+                owner_wrapper = ["/usr/bin/python3", "-I", "-S", key_destination, str(descriptor)]
+                command = [*owner_wrapper, *_seat_fd_closer(profile.keep_fds, profile.terminal_fd), *command]
+            compatibility_check = getattr(profile, "compatibility_check", None)
+            owned_compatibility = revalidate_subject = None
+            if (preflight is not None
+                    and preflight.role is _seat_preflight.LaunchPreflightRole.REVIEW
+                    and compatibility_check is not None):
+                def owned_compatibility(prefix):
+                    def launch_help(provider, args, discovery, subject):
+                        return _owned_claude_discovery(
+                            prefix, [provider, *args],
+                            wrapper=[*owner_wrapper, *_seat_fd_closer()],
+                            env=kwargs["env"], pass_fds=kwargs["pass_fds"], discovery=discovery,
+                            subject=subject,
+                        )
+
+                    revalidate = None
+
+                    def check():
+                        nonlocal revalidate
+                        revalidate = compatibility_check(deadline_at=preflight.deadline_at,
+                                                         cancel=preflight.cancel, launch_help=launch_help)
+
+                    preflight.require(check, cancelled=_ReviewOperationCancelled)
+                    return revalidate
             standalone_runtime_check = None
             if profile.standalone_runtime is not None or profile.research_runtime is not None:
                 owner_for_check = tuple(kwargs.get("process_owner", ()))
@@ -10259,14 +11217,23 @@ def launch_owned(argv, *, role, profile: SeatProfile, supervisor=None,
                                if kwargs.get("probe_pass_fds") else {}),
                             **({"deadline_at": qualification_deadline_at}
                                if qualification_deadline_at is not None else {}),
+                            **({"cancel": preflight.cancel}
+                               if preflight is not None and preflight.cancel is not None else {}),
                         )
 
                     if preflight is None:
                         check_identity()
                     else:
                         preflight.require(check_identity, cancelled=_ReviewOperationCancelled)
+                if owned_compatibility is not None:
+                    revalidate_subject = owned_compatibility(prefix)
+                    owned_compatibility = None
                 if standalone_runtime_check is not None:
                     standalone_runtime_check()
+                if revalidate_subject is not None:
+                    from .seat_provider_compatibility import held_prefix
+
+                    prefix = held_prefix(prefix, command, revalidate_subject)
                 command = supervisor([*prefix, *command], kwargs.get("pass_fds", ()))
                 egress_token = _EGRESS_LAUNCH_PREFIX.set(())
                 stack.callback(_EGRESS_LAUNCH_PREFIX.reset, egress_token)
@@ -10278,6 +11245,8 @@ def launch_owned(argv, *, role, profile: SeatProfile, supervisor=None,
                 dependency=profile.dependency,
                 seat_caps=seat_caps,
                 **({"owned_preflight": preflight} if preflight is not None and supervisor is None else {}),
+                **({"owned_compatibility": owned_compatibility} if owned_compatibility is not None else {}),
+                **({"revalidate_subject": revalidate_subject} if revalidate_subject is not None else {}),
                 **({"standalone_runtime_check": standalone_runtime_check}
                    if standalone_runtime_check is not None else {}),
                 **kwargs,
@@ -10377,8 +11346,11 @@ def launch_provider(argv, *, process_owner=(), retain_caps=(), probe_owner=None,
                     trace_output: str | None = None,
                     qualification_deadline_at: float | None = None,
                     owned_preflight: "_seat_preflight.LaunchPreflight | None" = None,
+                    owned_compatibility=None,
+                    revalidate_subject: "Callable[[], None] | None" = None,
                     spawn_hook: "Callable[[], None] | None" = None,
                     standalone_runtime_check: "Callable[[], None] | None" = None,
+                    discovery=None,
                     **kwargs) -> "subprocess.Popen[bytes]":
     """THE one place a review provider process is started. Popen form.
 
@@ -10416,6 +11388,10 @@ def launch_provider(argv, *, process_owner=(), retain_caps=(), probe_owner=None,
     seat-identity probe, the bwrap witness's arguments, the capped launch's preflight -- and
     immediately before ``subprocess.Popen``. A refusal anywhere before it creates no process
     and never calls it. Only the grok rehearsal passes one.
+
+    ``revalidate_subject`` runs at that same boundary, just after it. It refuses the launch
+    when the executable is no longer the one the caller checked for compatibility. A launch
+    that is itself part of that check then confirms that its ``discovery`` budget is not spent.
     """
     # A jailed seat's jail IS its owner (agent-harness#1132); every other provider start
     # comes through `launch_owned`. Any word of the argv naming a provider counts, so a
@@ -10471,16 +11447,56 @@ def launch_provider(argv, *, process_owner=(), retain_caps=(), probe_owner=None,
                                       probe_owner.pass_fds, env)
         if process_owner.dependency is not None:
             process_owner.dependency.revalidate()
+        provider_argv0 = getattr(process_owner, "provider_argv0", None)
+        if (seat_caps and getattr(process_owner, "leg", None) == "claude"
+                and provider_argv0 and provider_argv0 in argv
+                and _claude_discovery_route(argv) and trace_output is None):
+            if (getattr(probe_owner, "provider_path", None) != process_owner.provider_path
+                    or getattr(probe_owner, "provider_argv0", None) != provider_argv0):
+                raise _seat_jail.SeatSandboxRefused(_seat_jail.refused("identity"))
+            preflight = _seat_preflight.LaunchPreflight(
+                _seat_preflight.LaunchPreflightRole.REGISTERED_JAIL,
+                qualification_deadline_at, _BOARD_CANCEL.get(),
+            )
+
+            def check_claude():
+                nonlocal revalidate_subject
+                def launch_help(args, discovery, subject):
+                    template = SimpleNamespace(jail=probe_owner, probe_jail=None)
+                    with _fresh_window_launch_jails(template) as (help_jail, _):
+                        return _owned_claude_discovery(
+                            _compose_seat_jail_prefix(help_jail),
+                            [help_jail.provider_argv0, *args], wrapper=[], env=env,
+                            pass_fds=help_jail.pass_fds, discovery=discovery, subject=subject,
+                        )
+
+                revalidate_subject = _discover_review_cli(
+                    "claude", process_owner.provider_path, argv, env,
+                    dependency=process_owner.dependency, deadline_at=preflight.deadline_at,
+                    cancel=preflight.cancel, invoke=launch_help, keep=process_owner.at_end.append,
+                )
+
+            preflight.require(check_claude, cancelled=_ReviewOperationCancelled)
         kwargs.pop("cwd", None)
         kwargs["pass_fds"] = tuple(process_owner.pass_fds)
         kwargs["close_fds"] = True
         kwargs["env"] = env
+        from .seat_provider_compatibility import held_prefix
         from .seat_resource_caps import capped_popen
+        prefix = held_prefix(prefix, argv, revalidate_subject)
         capped_command = (
             _window_trace_argv(trace_output, prefix, argv)
             if trace_output is not None else [*prefix, *argv]
         )
         jailed_before_spawn = _caps_spawn_hook(spawn_hook) if spawn_hook is not None else None
+        if revalidate_subject is not None:
+            previous_hook = jailed_before_spawn
+
+            def jailed_before_spawn():
+                if previous_hook is not None:
+                    previous_hook()
+                revalidate_subject()
+
         if process_owner.standalone_runtime is not None:
             _prev_hook = jailed_before_spawn
 
@@ -10509,17 +11525,30 @@ def launch_provider(argv, *, process_owner=(), retain_caps=(), probe_owner=None,
             probe = _compose_launch_prefix(cwd, probe_owner, retain_caps)
         def check_identity():
             deadline = owned_preflight.deadline_at if owned_preflight is not None else None
+            cancel = owned_preflight.cancel if owned_preflight is not None else None
+            if discovery is not None:
+                cancel = discovery.cancel
             _require_seat_identity(
                 probe, retain_caps, **({"pass_fds": probe_pass_fds} if probe_pass_fds else {}),
                 **({"deadline_at": deadline} if deadline is not None else {}),
+                **({"cancel": cancel} if cancel is not None else {}),
             )
 
         if owned_preflight is None:
             check_identity()
         else:
             owned_preflight.require(check_identity, cancelled=_ReviewOperationCancelled)
+    if owned_compatibility is not None:
+        revalidate_subject = owned_compatibility(prefix)
     if dependency is not None:
-        dependency.revalidate()
+        # A launch that was checked verifies this same dependency through ``revalidate_subject``,
+        # which also ends with the launch.
+        (dependency.revalidate if revalidate_subject is None else revalidate_subject)()
+    from .seat_provider_compatibility import held_prefix
+
+    prefix = held_prefix(prefix, argv, revalidate_subject)
+    last_checks = [check for check in (
+        revalidate_subject, None if discovery is None else discovery.remaining) if check is not None]
     if seat_caps is None:
         # An owned launch in its own PID namespace is witnessed by its pinned bwrap init.
         # The Gemini profile's owner already carries the lifecycle descriptors: its init is
@@ -10535,13 +11564,15 @@ def launch_provider(argv, *, process_owner=(), retain_caps=(), probe_owner=None,
                 standalone_runtime_check()
             if spawn_hook is not None:
                 spawn_hook()  # the spawn boundary: every argument above is settled
+            for check in last_checks:
+                check()
             process = subprocess.Popen(command, **spawn_kwargs)
         except BaseException:
             if witness is not None:
                 witness.abandon()
             raise
         if witness is not None:
-            process = _complete_bwrap_witness(witness, process)
+            process = _complete_bwrap_witness(witness, process, discovery=discovery)
         elif unshares_pid:
             _tree_proof.attach(process, _tree_proof.TreeProof.pending())
     else:
@@ -10555,6 +11586,15 @@ def launch_provider(argv, *, process_owner=(), retain_caps=(), probe_owner=None,
                 if _prev_owned_hook is not None:
                     _prev_owned_hook()
 
+        if last_checks:
+            preceding_hook = owned_before_spawn
+
+            def owned_before_spawn():
+                if preceding_hook is not None:
+                    preceding_hook()
+                for check in last_checks:
+                    check()
+
         process = capped_popen(
             [*prefix, *argv], seat_key=seat_caps,
             **({"before_spawn": owned_before_spawn} if owned_before_spawn is not None else {}),
@@ -10567,7 +11607,7 @@ def launch_provider(argv, *, process_owner=(), retain_caps=(), probe_owner=None,
 
 def run_provider(argv, *, child_scratch=_sandbox_policy.CHILD_SCRATCH_RELOCATE,
                  executor: bool = False, standalone_runtime=None, dependency=None,
-                 count_spawn: bool = True, **kwargs) -> "subprocess.CompletedProcess[str]":
+                 count_spawn: bool = True, discovery=None, **kwargs) -> "subprocess.CompletedProcess[str]":
     """THE one place a review provider is started and waited on. See `launch_provider`.
 
     Every argv but a trusted ``nsenter`` observer runs through the seat-launch owner, whose
@@ -10597,6 +11637,11 @@ def run_provider(argv, *, child_scratch=_sandbox_policy.CHILD_SCRATCH_RELOCATE,
     if not executor:
         # A seat never reads the operator's terminal: stdin is closed unless given.
         kwargs.setdefault("stdin", subprocess.DEVNULL)
+    if discovery is not None:
+        discovery.remaining()
+        kwargs.update(start_new_session=True, qualification_deadline_at=discovery.deadline_at,
+                      preflight_cancel=discovery.cancel,
+                      spawn_hook=discovery.remaining, discovery=discovery)
     with contextlib.ExitStack() as stack:
         if not count_spawn:
             stack.enter_context(_bind_spawn_counter(None))
@@ -10623,15 +11668,19 @@ def run_provider(argv, *, child_scratch=_sandbox_policy.CHILD_SCRATCH_RELOCATE,
                 standalone_runtime=standalone_runtime,
                 dependency=dependency,
             ))
-            process = stack.enter_context(launch_owned(
+            process = launch_owned(
                 command, role=SeatLaunchRole.PROVIDER_ADMIN, profile=profile, **kwargs,
-            ))
-        try:
-            stdout, stderr = process.communicate(input_value, timeout=timeout)
-        except BaseException:
-            process.kill()
-            process.wait()
-            raise
+            )
+            process = stack.enter_context(process if discovery is None else _discovery_process(process))
+        if discovery is None:
+            try:
+                stdout, stderr = process.communicate(input_value, timeout=timeout)
+            except BaseException:
+                process.kill()
+                process.wait()
+                raise
+        else:
+            stdout, stderr = discovery.capture(process)
         stdout = _redact_seat_credentials(stdout) if isinstance(stdout, str) else stdout
         stderr = _redact_seat_credentials(stderr) if isinstance(stderr, str) else stderr
         result = subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
@@ -13154,19 +14203,9 @@ def _claude_subscription_auth_ok(
     return unproven
 
 
-def _claude_code_version_tuple(text: str) -> tuple[int, int, int] | None:
-    match = re.search(r"\b(\d+)\.(\d+)\.(\d+)\b", text or "")
-    if not match:
-        return None
-    return tuple(int(part) for part in match.groups())
-
-
-def _claude_code_support_status(
-    claude_bin: str = "claude", *, min_version: tuple[int, int, int] | None = None,
-) -> tuple[bool, str]:
-    """``min_version`` is the route's minimum: the TUI's by default, the print route's
-    (``_CLAUDE_PRINT_MIN_VERSION``) when it asks."""
-    minimum = _CLAUDE_CODE_MIN_VERSION if min_version is None else min_version
+def _claude_code_support_status(claude_bin: str = "claude") -> tuple[bool, str]:
+    """Whether a Claude CLI is installed and starts. Its version is diagnostic: what the
+    launch needs is checked against the CLI's own help before the review starts."""
     try:
         proc = run_provider(
             [claude_bin, "--version"],
@@ -13185,18 +14224,8 @@ def _claude_code_support_status(
     output = (proc.stdout or "") + (proc.stderr or "")
     if proc.returncode != 0:
         return False, "claude_version_probe_failed"
-    version = _claude_code_version_tuple(output)
-    if version is None:
-        return False, "claude_version_unparseable"
-    if version < minimum:
-        return (
-            False,
-            f"claude_code_version_below_minimum:{'.'.join(str(part) for part in version)}",
-        )
-    return (
-        True,
-        f"claude_code_version_supported:{'.'.join(str(part) for part in version)}",
-    )
+    version = re.search(r"\b\d+\.\d+\.\d+\b", output)
+    return True, f"claude_code_version:{version[0] if version else 'unknown'}"
 
 
 def _classify_leg(
@@ -14563,12 +15592,25 @@ def _require_launch_proof(proc: subprocess.Popen[bytes], *, owned: bool = False)
 
 
 def _complete_bwrap_witness(witness: "_tree_proof.BwrapLaunch",
-                            process: subprocess.Popen[bytes]) -> subprocess.Popen[bytes]:
-    """Pin an owned bwrap launch's PID-namespace init before its command runs."""
+                            process: subprocess.Popen[bytes], *,
+                            discovery=None) -> subprocess.Popen[bytes]:
+    """Pin an owned bwrap launch's PID-namespace init before its command runs.
+
+    A compatibility launch waits no longer than its ``discovery`` budget or cancellation.
+    """
+    timeout, cancel = _tree_proof.PIN_TIMEOUT_S, None
+
+    def before_gate(started):
+        _require_launch_proof(started, owned=True)
+        if discovery is not None:
+            discovery.remaining()  # The command is held until the gate opens.
+
+    if discovery is not None:
+        timeout = min(timeout, max(0, discovery.deadline_at - time.monotonic()))
+        cancel = discovery.cancel
     try:
         return witness.complete(
-            process, timeout=_tree_proof.PIN_TIMEOUT_S,
-            before_gate=lambda started: _require_launch_proof(started, owned=True),
+            process, timeout=timeout, cancel=cancel, before_gate=before_gate,
         )
     except _tree_proof.WitnessUnavailable as exc:
         raise _sandbox_egress.SeatIdentityUnverified("seat_owner_unavailable") from exc
@@ -14702,6 +15744,8 @@ def _run_leg_with_liveness(
     duplex: "_ClaudeSdkDuplex | None" = None,
     native_run: dict[str, object] | None = None,
     research_seat: ResearchSeatConfig | None = None,
+    compatibility_discovery=None,
+    revalidate_subject: Callable[[], None] | None = None,
 ) -> "_LegRun":
     """Run a print-mode CLI leg, killing it on HEARTBEAT EXTINCTION, not a blind clock.
 
@@ -14734,6 +15778,9 @@ def _run_leg_with_liveness(
     launched, timed, stalled and torn down exactly as above, its stdin carries only the
     bytes the bridge writes from its own templates, and the bridge's stop ends the run.
     Worker traffic is not a heartbeat of the CLI.
+
+    ``revalidate_subject`` (the jailed Gemini seat) runs just before the spawn; see
+    :func:`launch_provider`.
     """
     qualification_deadline_at = (time.monotonic() + deadline_s
                                  if deadline_s is not None and review_monitor is None else None)
@@ -14758,7 +15805,7 @@ def _run_leg_with_liveness(
     if slept and review_monitor is None:
         deadline_s -= slept  # a bounded leg is charged the sleep
     proc = None
-    profile_stack = contextlib.ExitStack()
+    profile_stack = _LaunchResources()
 
     def _popen() -> subprocess.Popen[bytes]:
         nonlocal proc
@@ -14795,6 +15842,7 @@ def _run_leg_with_liveness(
                 trace_output=trace_output, seat_caps=seat_caps, qualification_deadline_at=qualification_deadline_at,
                 # GROK SL-4: passed only with a hook, so every other launch keeps its call shape.
                 **({"spawn_hook": grok_spawn_hook} if grok_spawn_hook is not None else {}),
+                **({"revalidate_subject": revalidate_subject} if revalidate_subject is not None else {}),
             )
             return proc
         # A grok leg on a frozen-basis receipt launches only under the grok-review egress its
@@ -14817,6 +15865,12 @@ def _run_leg_with_liveness(
             # An owned review launch runs only in the filtered namespace. A leg outside any
             # board leg (the agy --help measurement) holds none: it holds one for this
             # launch only, so trusted host work around it stays in the parent.
+            if compatibility_discovery is not None:
+                # Discovery runs in the namespace its review already holds. Building one
+                # would ignore the discovery budget and cancellation.
+                from .seat_provider_compatibility import CompatibilityUnavailable
+
+                raise CompatibilityUnavailable("transport")
             prefix = profile_stack.enter_context(
                 _sandbox_egress.isolated_network(timeout_s=None, required=True))
             token = _EGRESS_LAUNCH_PREFIX.set(tuple(prefix))
@@ -14824,8 +15878,11 @@ def _run_leg_with_liveness(
         proc = launch_owned(
             owned_command, role=SeatLaunchRole.PROVIDER_REVIEW, profile=profile,
             retain_caps=retain_caps, seat_caps=seat_caps,
-            qualification_deadline_at=qualification_deadline_at,
+            qualification_deadline_at=(compatibility_discovery.deadline_at
+                                       if compatibility_discovery is not None else qualification_deadline_at),
             preflight_cancel=review_monitor.cancel if review_monitor is not None else None,
+            **({"spawn_hook": compatibility_discovery.remaining, "discovery": compatibility_discovery}
+               if compatibility_discovery is not None else {}),
             # The heartbeat jail mounts its own private /tmp (agent-harness#1181); a host
             # scratch dir would not exist inside it. Every other leg is relocated unless
             # the caller names its decision (the frozen capture route).
@@ -14882,13 +15939,19 @@ def _run_leg_with_liveness(
         )
 
     try:
+        if compatibility_discovery is not None:
+            compatibility_discovery.remaining()
         if quiescence_latch is None:
             proc = _popen()
             _anchor_process_group(proc)
         else:
             proc = quiescence_latch.launch(_popen)
         if gemini_profile is not None:
-            gemini_profile.admit(proc, review_monitor.cancel)
+            gemini_profile.admit(
+                proc, review_monitor.cancel,
+                **({"admission_s": compatibility_discovery.remaining()}
+                   if compatibility_discovery is not None else {}),
+            )
             pending = _tree_proof.proof_of(proc)
             if pending is not None and pending.status == _tree_proof.PENDING and (
                     gemini_profile.init_fd is None
@@ -14906,6 +15969,9 @@ def _run_leg_with_liveness(
                         pipe.close()
         raise
     try:
+        if compatibility_discovery is not None:
+            stdout, stderr = compatibility_discovery.capture(proc)
+            return _LegRun(proc.returncode, stdout, stderr)
         if duplex is not None and duplex.attach(proc):
             # The bridge refused before the CLI said anything (its start action).
             _terminate_process_group(proc)
@@ -15903,7 +16969,7 @@ def _run_claude_tui_session(
         _note_exec_unlaunched(command, env)
         return 1, "", "claude_tui_unsupported_platform", ""
 
-    profile_stack = contextlib.ExitStack()
+    profile_stack = _LaunchResources()
     profile: SeatProfile | None = None
     session_transcript_path = broker_transcript_path
     start_monotonic = time.monotonic()
@@ -16275,10 +17341,18 @@ def _run_claude_tui_session(
         _note_exec_unlaunched(command, env)
         return 127, "", "missing_claude_cli", ""
     except Exception as exc:
-        profile_stack.close()
-        if master_fd is not None:
-            os.close(master_fd)
+        fatal = unproven_teardown(exc)
+        with teardown_outranks(fatal):
+            profile_stack.close()
+            if master_fd is not None:
+                os.close(master_fd)
+        if fatal is not None:
+            raise fatal
         _note_exec_unlaunched(command, env)
+        from .seat_provider_compatibility import CompatibilityUnavailable
+
+        if isinstance(exc, CompatibilityUnavailable):
+            raise
         if type(exc) is _seat_jail.SeatSandboxRefused:
             # A jailed launch's pre-launch refusal keeps its ONE code (J7/J13), never the
             # generic launch-error template.
@@ -16881,7 +17955,7 @@ class NativeAgentLegRequest:
       staged as ``review-instructions.md`` (``_mode_instructions(mode)``).
     * ``verdict_contract`` / ``verdict_required`` — the terminal-verdict contract
       the leg's output must satisfy to reconcile with the real legs.
-    * ``model`` — the intended seat model (Opus 5.5 by default).
+    * ``model`` — the intended seat model (Opus 5.6 by default).
     * ``reason`` / ``detail`` — WHY the runtime deferred (machine-branchable).
 
     The driver already holds the review bundle/artifact it passed to the panel;
@@ -17692,6 +18766,8 @@ def _run_claude_print_session(
     ``mode`` is accepted for parity with the TUI session; completion is judged by the
     caller's classifier on the returned text.
     """
+    from .seat_provider_compatibility import CompatibilityTimedOut
+
     del mode
     if backstop_s is None:
         backstop_s = max(1, int(timeout_s), _MAX_LEG_TIMEOUT_S)
@@ -17724,6 +18800,8 @@ def _run_claude_print_session(
             quiescence_latch=session_latch,
             **({"review_monitor": review_monitor} if review_monitor is not None else {}),
         )
+    except CompatibilityTimedOut:
+        raise
     except subprocess.TimeoutExpired:
         return 124, "", _HarnessCode(f"timeout after {backstop_s}s"), ""
     finally:
@@ -17801,7 +18879,7 @@ def _exec_claude_print_leg(
     already the seat's subscription env; ``settings_env`` is the caller's env the seat
     settings are rendered from, as on the TUI. Returns the same ``(status, text)``."""
     brokered = broker_prompt is not None
-    supported, support_detail = _claude_code_support_status(min_version=_CLAUDE_PRINT_MIN_VERSION)
+    supported, support_detail = _claude_code_support_status()
     if not supported:
         return "UNAVAILABLE", support_detail
     with _claude_seat_credential_scope():
@@ -18388,9 +19466,17 @@ def _cleanup_jailed_seat(
     """
     failures: list[BaseException] = []
     retained: list[Path] = []
+    image = getattr(seat, "compatibility_image", None)
+    if image is not None:
+        try:
+            image.close()
+        except BaseException as exc:
+            failures.append(exc)
     for jail in (seat.jail, seat.probe_jail):
         try:
             _seat_jail.close_jail_fds(jail)
+            for remove in getattr(jail, "at_end", ()):
+                remove()
         except BaseException as exc:
             failures.append(exc)
     dependencies = {
@@ -19701,7 +20787,11 @@ def _jailed_gemini_failure(exc: Exception) -> _LegFailure:
     """agent-harness#1823: a jailed Gemini seat's preparation or execution exception as its
     leg failure: a typed refusal keeps its one code (the login-freshness gate on a dependency
     route reports ``gemini_credential_near_expiry``); anything else is the unknown failure,
-    whose text goes only to the private per-leg log. The leg record keeps the closed reason."""
+    whose text goes only to the private per-leg log. The leg record keeps the closed reason.
+    A teardown failure under a cleanup error is no leg failure, and is raised."""
+    fatal = unproven_teardown(exc)
+    if fatal is not None:
+        raise fatal
     failure = _exception_failure(exc)
     _note_exec_refusal(exc, failure)
     return failure if type(failure) is _LegFailure else _LegFailure(template=failure)
@@ -19786,19 +20876,26 @@ def _window_expired_gemini_copy(copy: bytes) -> tuple[bytes, float]:
 
 @dataclass
 class _JailedGeminiSeat(_JailedSeat):
-    pass
+    compatibility_image: gemini_heartbeat.VerifiedImage | None = field(default=None, repr=False)
+    compatibility_env: Mapping[str, str] = field(default_factory=dict, repr=False)
 
 
-_AGY_JAIL_DEADLINE: ContextVar[float | None] = ContextVar("_AGY_JAIL_DEADLINE", default=None)
+_AGY_JAIL_BUDGET: ContextVar[tuple[float | None, bool]] = ContextVar(
+    "_AGY_JAIL_BUDGET", default=(None, False),
+)
 
 
 @contextmanager
-def _agy_jail_budget(timeout_s):
-    token = _AGY_JAIL_DEADLINE.set(time.monotonic() + timeout_s)
+def _agy_jail_budget(timeout_s, *, discover_compatibility=True):
+    from . import seat_window_supply
+
+    if seat_window_supply.active_ledger() is not None:
+        discover_compatibility = False
+    token = _AGY_JAIL_BUDGET.set((time.monotonic() + timeout_s, discover_compatibility))
     try:
         yield
     finally:
-        _AGY_JAIL_DEADLINE.reset(token)
+        _AGY_JAIL_BUDGET.reset(token)
 
 
 def _prepare_jailed_gemini(
@@ -19844,6 +20941,7 @@ def _prepare_jailed_gemini(
         seat_dir.mkdir(mode=0o700)
     except OSError as exc:
         raise _seat_jail.SeatSandboxRefused(_seat_jail.refused("jail_build")) from exc
+    admission = None
     try:
         tree = _approved_stage_or_refuse(review_dir, review_authorization)
         proxy_token = _require_gemini_proxy_token(egress)
@@ -19854,7 +20952,7 @@ def _prepare_jailed_gemini(
         bound = getattr(review_monitor, "agy_subject", None) or _BOARD_AGY_PREFLIGHT.get()
         if bound is not None and subject_path != bound[0]:
             raise ValueError(gemini_heartbeat._CAPABILITY)
-        agy_deadline = _AGY_JAIL_DEADLINE.get()
+        agy_deadline, discover_compatibility = _AGY_JAIL_BUDGET.get()
         # The production launch callers supply a budget. Standalone verification
         # of a composed seat, including the doctor comparison, only reads admission.
         if (agy_deadline is None or bound is not None or dependency is not None
@@ -19867,28 +20965,25 @@ def _prepare_jailed_gemini(
                 subscription_env, subject_path, cancel_event=getattr(review_monitor, "cancel", None),
                 deadline=agy_deadline,
             )
-        try:
-            if dependency is not None:
-                if admission.image.sha256 != dependency.subject_sha256:
-                    raise ValueError("gemini_heartbeat_capability_unavailable")
-                executable = Path(dependency.subject_source)
-            elif admission.path is None or subject.subject_path is None:
+        if dependency is not None:
+            if admission.image.sha256 != dependency.subject_sha256:
                 raise ValueError("gemini_heartbeat_capability_unavailable")
-            else:
-                executable = Path(os.path.realpath(admission.path))
-            image_sha256, admission_class = admission.image.sha256, admission.admission_class
-            _note_exec_stage("credential")
-            if credential != "none":
-                _await_gemini_login(
-                    ["agy"],
-                    {"HOME": str(home)},
-                    review_monitor=review_monitor,
-                    quiescence_latch=quiescence_latch,
-                )
-                if not _gemini_credential_fresh(home):
-                    _refresh_gemini_credential(home, admission.image)
-        finally:
-            admission.close()
+            executable = Path(dependency.subject_source)
+        elif admission.path is None or subject.subject_path is None:
+            raise ValueError("gemini_heartbeat_capability_unavailable")
+        else:
+            executable = Path(os.path.realpath(admission.path))
+        image_sha256, admission_class = admission.image.sha256, admission.admission_class
+        _note_exec_stage("credential")
+        if credential != "none":
+            _await_gemini_login(
+                ["agy"],
+                {"HOME": str(home)},
+                review_monitor=review_monitor,
+                quiescence_latch=quiescence_latch,
+            )
+            if not _gemini_credential_fresh(home):
+                _refresh_gemini_credential(home, admission.image)
         copy, token, expires_at = b"", b"", None
         if credential != "none":
             copy = _seat_jail.build_gemini_seat_copy(
@@ -19944,13 +21039,22 @@ def _prepare_jailed_gemini(
         except BaseException:
             _seat_jail.close_jail_fds(jail)
             raise
-        return _JailedGeminiSeat(
+        retain_image = (
+            discover_compatibility and isinstance(jail, _seat_jail.SeatJail)
+            and agy_deadline is not None and not _measuring_qualification_candidate()
+        )
+        seat = _JailedGeminiSeat(
             jail=jail, probe_jail=probe, holder_pid=holder_pid, token=token,
             review_dir=review_dir, seat_dir=seat_dir,
             source=_seat_credentials.SOURCE_LOGIN, expires_at=expires_at,
             image_sha256=image_sha256, admission_class=admission_class,
             delivered_copy=copy, private_proxy_token=proxy_token,
+            compatibility_image=admission.image if retain_image else None,
+            compatibility_env=subscription_env if retain_image else {},
         )
+        if retain_image:
+            admission = None
+        return seat
     except BaseException as primary:
         if dependency is not None:
             try:
@@ -19960,6 +21064,9 @@ def _prepare_jailed_gemini(
             if getattr(dependency, "_jailcore_owned", False):
                 dependency.close()
         raise
+    finally:
+        if admission is not None:
+            admission.close()
 
 
 _CODEX_CONTAINMENT_CODES: frozenset[str] = frozenset({
@@ -20085,7 +21192,12 @@ def _prepare_jailed_codex(
         if seat_dir_created:
             shutil.rmtree(seat_dir, ignore_errors=True)
         _note_codex_identity_cause(exc)
-        if isinstance(exc, (_seat_jail.SeatSandboxRefused, _WindowRefused,
+        from .seat_provider_compatibility import CompatibilityUnavailable
+
+        fatal = unproven_teardown(exc)
+        if fatal is not None:
+            raise fatal
+        if isinstance(exc, (_seat_jail.SeatSandboxRefused, _WindowRefused, CompatibilityUnavailable,
                             _ReviewOperationCancelled, ProviderProcessGroupQuiescenceError)):
             raise
         if isinstance(exc, ExecutableDependencyError):
@@ -21243,15 +22355,16 @@ def _window_named_refusals(allowlist_id: str) -> tuple[tuple[str, str, None], ..
     return named
 
 
-def _window_bound_image_sha256(seat: _JailedSeat) -> str:
+def _window_bound_image_sha256(seat: _JailedSeat, subject=None) -> str:
     """The projected subject digest of the image a seat's jail binds: the
     dependency's recorded subject digest, else the digest of the host file the builder bound
-    as the provider (never re-resolved)."""
+    as the provider (never re-resolved), or of ``subject``'s private copy of that file."""
+    from .seat_provider_compatibility import PathSubject
     dependency = getattr(seat.jail, "dependency", None)
     recorded = getattr(dependency, "subject_sha256", None) if dependency is not None else None
     if recorded is not None:
         return str(recorded)
-    source = getattr(seat.jail, "provider_path", "")
+    source = subject.copy() if isinstance(subject, PathSubject) else getattr(seat.jail, "provider_path", "")
     if not source:
         raise _seat_jail.SeatSandboxRefused("seat_provider_unavailable")
     fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -21261,6 +22374,8 @@ def _window_bound_image_sha256(seat: _JailedSeat) -> str:
         digest = sha256()
         while chunk := os.read(fd, 1 << 20):
             digest.update(chunk)
+            if isinstance(subject, PathSubject):
+                subject.interrupted()
         return digest.hexdigest()
     finally:
         os.close(fd)
@@ -21433,7 +22548,7 @@ def _open_window_launch(spec: WindowLaunchSpec):
         )
         latch = _ProviderQuiescenceLatch()
         if supplier is None:
-            with _agy_jail_budget(spec.timeout_s):
+            with _agy_jail_budget(spec.timeout_s, discover_compatibility=False):
                 seat = _prepare_jailed_gemini(
                     review_dir, base / "seat", authorization, seat_id,
                     _seat_uid.holder_pid_from_prefix(prefix), (artifact, ""), proxy,
@@ -21473,7 +22588,11 @@ def _open_window_launch(spec: WindowLaunchSpec):
             try:
                 fn()
             except BaseException as exc:
-                if primary is not None:
+                fatal = unproven_teardown(exc, primary)
+                if (fatal is not None and unproven_teardown(primary) is None
+                        and (primary is None or isinstance(primary, Exception))):
+                    teardown_errors.insert(0, fatal)
+                elif primary is not None:
                     primary.add_note(f"window launch teardown also failed: {type(exc).__name__}")
                 else:
                     teardown_errors.append(exc)
@@ -21725,9 +22844,11 @@ def _hold_window_fence_gap(acked_ns: int) -> None:
 
 
 def _window_launch_error(exc: BaseException) -> str:
+    from .seat_provider_compatibility import CompatibilityTimedOut
+
     if isinstance(exc, _seat_egress_proxy.EgressLayerUnavailable):
         return "proxy_unavailable"
-    if isinstance(exc, getattr(_sandbox_egress, "EgressUnavailable", ())):
+    if isinstance(exc, (getattr(_sandbox_egress, "EgressUnavailable", ()), CompatibilityTimedOut)):
         return "jail_unavailable"
     if isinstance(exc, _seat_jail.SeatSandboxRefused):
         return (
@@ -21738,6 +22859,16 @@ def _window_launch_error(exc: BaseException) -> str:
     if isinstance(exc, (OSError, subprocess.SubprocessError, ValueError)):
         return "stage_refused"
     return "launch_failed"
+
+
+def _stop_window_on_unproven_teardown(session, exc: BaseException | None = None) -> None:
+    """Raise a control launch's unproven teardown instead of recording it as one more
+    failed launch, so the window starts nothing after it. The window writes its terminal
+    record on the way out. The latch keeps a failure a step of the launch caught."""
+    if (fatal := unproven_teardown(exc)) is not None:
+        raise fatal
+    if session is not None:
+        session.quiescence_latch.raise_if_set()
 
 
 def window_control_launch(spec: WindowLaunchSpec) -> WindowLaunchResult:
@@ -21966,6 +23097,7 @@ def window_control_launch(spec: WindowLaunchSpec) -> WindowLaunchResult:
     except seat_window_supply.WindowRefused:
         raise
     except Exception as exc:
+        _stop_window_on_unproven_teardown(session, exc)
         try:
             failed_stream = _seat_egress_proxy.proxy_stream(proxy) if proxy is not None else None
         except Exception:
@@ -21983,6 +23115,7 @@ def window_control_launch(spec: WindowLaunchSpec) -> WindowLaunchResult:
             help_sha256=help_sha256, help_lists_plugin=help_lists_plugin,
             plugin_validation=plugin_validation, binding=binding,
         )
+    _stop_window_on_unproven_teardown(session)
     return result
 
 
@@ -22162,7 +23295,9 @@ def _window_control_launch_leg(spec: WindowLaunchSpec) -> WindowLaunchResult:
     except seat_window_supply.WindowRefused:
         raise
     except Exception as exc:
+        _stop_window_on_unproven_teardown(session, exc)
         error = error or _window_launch_error(exc)
+    _stop_window_on_unproven_teardown(session)
     try:
         values["stream"] = _seat_egress_proxy.proxy_stream(proxy) if proxy is not None else None
     except Exception:
@@ -22666,6 +23801,7 @@ def window_board_launch(spec: WindowBoardSpec) -> WindowBoardResult:
     run = None
     authorization = None
     scratch = None
+    fatal = None
     try:
         scratch = Path(tempfile.mkdtemp(
             prefix="pl-window-board-", dir=_sandbox_policy.staging_root()
@@ -22700,18 +23836,23 @@ def window_board_launch(spec: WindowBoardSpec) -> WindowBoardResult:
                 stream_dir=stream_dir, pointer_brief=True,
             )
         run.finalize_proxy()
-    except Exception:
+    except Exception as exc:
         if run is not None:
             run.finalize_proxy()
+        # Reported as a failed board, an unproven teardown would let the next vendor start.
+        fatal = unproven_teardown(exc)
+        if fatal is not None:
+            raise fatal
     finally:
-        if run is not None:
-            obs = run.board_post_accounting_observation()
-            sink = _BOARD_POST_ACCOUNTING_SINK.get()
-            if obs is not None and sink is not None:
-                sink.append(obs)
-        close_review_isolation_authorization(authorization)
-        if scratch is not None:
-            _review_stage.remove_review_stage(scratch)
+        with teardown_outranks(fatal):
+            if run is not None:
+                obs = run.board_post_accounting_observation()
+                sink = _BOARD_POST_ACCOUNTING_SINK.get()
+                if obs is not None and sink is not None:
+                    sink.append(obs)
+            close_review_isolation_authorization(authorization)
+            if scratch is not None:
+                _review_stage.remove_review_stage(scratch)
     records: dict[str, str | None] = {}
     for seat in board.seats:
         vendor = str(seat.harness or "")
@@ -23078,6 +24219,8 @@ def _exec_jailed_gemini_leg(
     review working, and a subagent or any event P3 did not record ends the leg typed. Every
     byte the parent keeps is scanned for the access token first. The seat directories are
     torn down in H before H exits."""
+    from .seat_provider_compatibility import CompatibilityTimedOut
+
     proc = None
     window_started = False
     try:
@@ -23093,6 +24236,37 @@ def _exec_jailed_gemini_leg(
 
             raise AgyImageUnqualified("agy_image_unqualified", reason="image_changed")
         command = _jailed_gemini_command(model)
+        revalidate_subject = None
+        image = getattr(seat, "compatibility_image", None)
+        if image is not None:
+            from . import seat_window_supply
+
+            seat.compatibility_image = None
+            try:
+                if window_board is None and seat_window_supply.active_ledger() is None:
+                    cancel = review_monitor.cancel if review_monitor is not None else _BOARD_CANCEL.get()
+                    deadline_at = None if review_monitor is not None else time.monotonic() + deadline_s
+                    revalidate_subject = _compatibility_subject(
+                        jail.provider_path, jail.dependency, keep=jail.at_end.append,
+                        deadline_at=deadline_at, cancel=cancel)
+                    preflight = _seat_preflight.LaunchPreflight(
+                        _seat_preflight.LaunchPreflightRole.REGISTERED_JAIL, deadline_at, cancel,
+                    )
+                    preflight.require(
+                        lambda: _require_agy_compatibility(
+                            image, seat.compatibility_env, command[2:],  # after ``env --chdir``
+                            deadline_at=preflight.deadline_at, cancel=preflight.cancel,
+                            dependency=jail.dependency,
+                        ),
+                        cancelled=_ReviewOperationCancelled,
+                    )
+            finally:
+                image.close()
+            # The jail runs the private copy when there is one, so that is what must be the image.
+            if window_board is None and _window_bound_image_sha256(seat, revalidate_subject) != image.sha256:
+                from .agy_integrity import AgyImageUnqualified
+
+                raise AgyImageUnqualified("agy_image_unqualified", reason="image_changed")
         protocol = _broker_gemini_stream_protocol(
             prompt, tooled=True, qualification_board=window_board is not None,
         )
@@ -23168,7 +24342,10 @@ def _exec_jailed_gemini_leg(
             seat_jail=jail, probe_jail=seat.probe_jail,
             native_run=broker_evidence,
             **({"review_monitor": review_monitor} if review_monitor is not None else {}),
+            **({"revalidate_subject": revalidate_subject} if revalidate_subject is not None else {}),
         )
+    except CompatibilityTimedOut:
+        raise
     except subprocess.TimeoutExpired as exc:
         if broker_evidence is not None and isinstance(exc.stdout, str):
             _retain_agy_stream_progress(broker_evidence, exc.stdout, protocol, tooled=True)
@@ -23729,13 +24906,23 @@ def _exec_refusal_label(exc: BaseException) -> str | None:
     return None
 
 
+def _exec_closed_code(value: object) -> str | None:
+    """``value`` as plain text when it is one of our fixed codes, else ``None``."""
+    if not isinstance(value, str):
+        return None
+    code = str.__str__(value)
+    return code if (code in _HARNESS_DETAIL_CODES or code in _PARAMETER_FREE_FAILURES
+                    or code in _compatibility_details()) else None
+
+
 def _exec_refusal(exc: BaseException, failure: object) -> str:
     """A record's closed ``refusal``: the harness code when the failure is typed, else the
     allowlisted class of ``exc`` -- or, through transparent wrappers only, of the exception
     they wrap (an `ExecutableDependencyError` with its allowlisted code). Never ``str(exc)``."""
-    if type(failure) is str and (failure in _HARNESS_DETAIL_CODES
-                                 or failure in _PARAMETER_FREE_FAILURES):
-        return failure
+    if type(failure) in (str, _ProviderCompatibilityDetail):
+        code = _exec_closed_code(failure)
+        if code is not None:
+            return code
     current: BaseException = exc
     for _ in range(_EXCEPTION_CAUSE_DEPTH):
         if not _is_transparent_wrapper(current) or current.__cause__ is None:
@@ -23747,7 +24934,7 @@ def _exec_refusal(exc: BaseException, failure: object) -> str:
 def _exec_refusal_valid(value: object) -> bool:
     if type(value) is not str:
         return False
-    if (value in _HARNESS_DETAIL_CODES or value in _PARAMETER_FREE_FAILURES
+    if (_exec_closed_code(value) is not None
             or value == _EXEC_REFUSAL_UNCLASSIFIED or value in _BUILTIN_EXCEPTION_NAMES
             or any(value == label for _known, label in _EXEC_REFUSAL_TYPES)):
         return True
@@ -23825,8 +25012,9 @@ def _parent_auth_state(leg: str, env=None) -> str:
             return "healthy"
         if result.returncode != 0 and text in {"not logged in", "not signed in"}:
             return "signed_out"
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-        pass
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        if (fatal := unproven_teardown(exc)) is not None:
+            raise fatal
     finally:
         _EGRESS_LAUNCH_PREFIX.reset(token)
     return "unavailable"
@@ -23915,10 +25103,7 @@ def _exec_returned_reason(result: object) -> str | None:
         return None
     if isinstance(detail, _LegFailure):
         detail = None if detail.unknown else detail.template
-    if not isinstance(detail, str):
-        return None
-    code = str.__str__(detail)
-    return code if code in _HARNESS_DETAIL_CODES or code in _PARAMETER_FREE_FAILURES else None
+    return _exec_closed_code(detail)
 
 
 def leg_exec_record(leg, rc, argv, *, auth_state="unavailable", model_turn=None,
@@ -24097,6 +25282,7 @@ def _retained_leg_exec(function):
                         duration_ms = int((time.perf_counter() - started) * 1000)
                     except Exception:
                         pass
+                probe_fatal = None
                 seat_memory, seat_memory_notice = memory_attempt.finish()
                 observation["seat_memory"] = seat_memory
                 rc = observation["returncode"]
@@ -24108,7 +25294,10 @@ def _retained_leg_exec(function):
                         host_env = signature.bind_partial(leg, *args, **kwargs).arguments.get("env")
                     except TypeError:
                         host_env = None
-                    observation["auth_state"] = _parent_auth_state(leg, host_env)
+                    try:
+                        observation["auth_state"] = _parent_auth_state(leg, host_env)
+                    except ProviderProcessGroupQuiescenceError as exc:
+                        probe_fatal = exc  # raised below, once the leg's record is written
                 # A refusal counts only when the leg did not end accepted after all.
                 accepted = result is not None and (
                     result[0] == "OK" or (type(result[0]) is int and result[0] == 0))
@@ -24277,6 +25466,13 @@ def _retained_leg_exec(function):
                                 result.leg_exec_metadata = memory_metadata
                     elif memory_metadata and leg_error is not None:
                         setattr(leg_error, "_leg_exec_metadata", memory_metadata)
+                if (probe_fatal is not None and unproven_teardown(leg_error) is None
+                        and (leg_error is None or isinstance(leg_error, Exception))):
+                    recorded = (getattr(leg_error, "_leg_exec_metadata", None) if result is None
+                                else getattr(result, "leg_exec_metadata", None))
+                    if recorded is not None:
+                        setattr(probe_fatal, "_leg_exec_metadata", recorded)
+                    raise probe_fatal
             return result
     return retained
 
@@ -25022,6 +26218,8 @@ def _exec_leg(
     renders through ``render_seat_invocation`` (incl. the agy leg, where effort is
     baked into the model string). ``env is None`` keeps ``_subscription_env()``.
     """
+    from .seat_provider_compatibility import CompatibilityTimedOut
+
     if quiescence_latch is not None:
         quiescence_latch.raise_if_set()
     brokered = broker_prompt is not None
@@ -25209,6 +26407,8 @@ def _exec_leg(
                     **({"review_monitor": review_monitor} if review_monitor is not None else {}),
                     **({"research_seat": research_seat} if research_seat is not None else {}),
                 )
+            except CompatibilityTimedOut:
+                raise
             except subprocess.TimeoutExpired:
                 return 124, "", _HarnessCode(f"timeout after {deadline_s}s")
             if quiescence_latch is not None:
@@ -25470,6 +26670,8 @@ def _exec_leg(
                         input_text=None, quiescence_latch=quiescence_latch,
                         child_scratch=leg_scratch,
                     )
+            except CompatibilityTimedOut:
+                raise
             except subprocess.TimeoutExpired as exc:
                 if quiescence_latch is not None:
                     quiescence_latch.raise_if_set()
@@ -26443,7 +27645,7 @@ def _default_spawn(
     # The leg's state behind the placement seam (agent-harness#896). Initialised before the
     # `try` so the `finally` releases whatever exists, however the leg exits.
     placement: "_sandbox_placement.LegPlacement | None" = None
-    egress_stack = contextlib.ExitStack()
+    egress_stack = _LaunchResources()
     if jailed:
         egress_stack.callback(_release_seat_route, seat_route)
     gemini_egress: "_seat_egress_proxy.SeatEgressProxy | None" = None
@@ -27095,7 +28297,7 @@ def _default_spawn(
                         if window_board is not None:
                             window_board.proxy = gemini_egress
                         try:
-                            with _agy_jail_budget(leg_deadline):
+                            with _agy_jail_budget(leg_deadline, discover_compatibility=window_board is None):
                                 seat = _prepare_jailed_gemini(
                                     review_dir, base / "seat", review_authorization, seat_id,
                                     _seat_uid.holder_pid_from_prefix(_EGRESS_LAUNCH_PREFIX.get()),
@@ -27167,6 +28369,9 @@ def _default_spawn(
                     except Exception as exc:
                         if leg != "gemini":
                             raise
+                        fatal = unproven_teardown(exc)
+                        if fatal is not None:
+                            raise fatal
                         # A typed seat refusal (admission, jail, egress) keeps its code and
                         # notice here exactly as off the broker (the outer handler below).
                         failure = _exception_failure(exc)
@@ -27184,7 +28389,7 @@ def _default_spawn(
                             ).value
                         gemini_detail = (
                             "review_monitoring_write_failed" if review_monitor is not None and review_monitor.write_failed
-                            else failure if typed
+                            else failure if typed or type(failure) is _ProviderCompatibilityDetail
                             else str(exc) if str(exc) in _GEMINI_BROKER_DETAILS
                             else "Gemini broker local provider failure"
                         )
@@ -27210,11 +28415,25 @@ def _default_spawn(
                     elif qualify_agy:
                         broker.evidence.setdefault("provider_error_class", ProviderErrorClass.UNKNOWN.value)
                     return status, text
+                infer_ended = threading.Event()
+                # The broker allows a little longer, so a check that runs out of time is
+                # reported as that, not as the broker's failure.
+                infer_deadline_at = (None if review_monitor is not None
+                                     else time.monotonic() + float(leg_deadline))
+
+                def _infer_until_ended() -> tuple[str, str]:
+                    from .seat_provider_compatibility import launch_ended_by
+
+                    with launch_ended_by(infer_ended, deadline_at=infer_deadline_at):
+                        return _parent_infer()
+
                 def _cancel_parent_infer() -> None:
-                    # Expiry requests cancellation; only failed cleanup is fatal.
+                    # Expiry requests cancellation; only failed cleanup is fatal. A launch
+                    # holds the latch while its CLI is checked, so the check is ended first.
+                    infer_ended.set()
                     broker_latch.cancel()
                 adapter = _make_broker_inference_adapter(
-                    _exec_in_context(_parent_infer),
+                    _exec_in_context(_infer_until_ended),
                     _cancel_parent_infer,
                     broker_latch.is_quiescent,
                 )
@@ -27237,13 +28456,25 @@ def _default_spawn(
                 except ProviderProcessGroupQuiescenceError:
                     raise
                 except ValueError as exc:
-                    if type(exc) is not ValueError or not ((leg == "codex" and jailed) or claude_tui_disposition):
-                        raise
                     disposition = broker.evidence.get("broker_failure_disposition")
+                    # Cleaning up after a Gemini check can outlast the broker, which then knows
+                    # only its own deadline. The check's own reason is kept: a timeout or a
+                    # refusal.
+                    late_check = next((detail for detail in (gemini_detail, leg_detail) if type(
+                        getattr(detail, "template", detail)) is _ProviderCompatibilityDetail), None)
+                    if leg != "gemini" or disposition != "deadline_exceeded":
+                        late_check = None
+                    if type(exc) is not ValueError or not (
+                            late_check or (leg == "codex" and jailed) or claude_tui_disposition):
+                        raise
                     containment_codes = (
                         _CODEX_CONTAINMENT_CODES if leg == "codex" else _CLAUDE_CONTAINMENT_CODES
                     )
-                    if disposition == "operation_cancelled":
+                    if late_check is not None:
+                        with contextlib.suppress(_ReviewOperationCancelled):
+                            broker_latch.raise_if_set()
+                        broker_disposition_result = ("DEGRADED", late_check)
+                    elif disposition == "operation_cancelled":
                         try:
                             broker_latch.raise_if_set()
                         except _ReviewOperationCancelled:
@@ -27280,6 +28511,10 @@ def _default_spawn(
                                     "TIMEOUT",
                                     _LegFailure(template="codex leg deadline exceeded"),
                                 )
+                            elif leg_detail.template == "codex_seat_cli_shape":
+                                # The help check refused before the leg's deadline; only its
+                                # cleanup outlasted the broker.
+                                broker_disposition_result = ("DEGRADED", leg_detail)
                             else:
                                 raise
                         else:
@@ -27453,12 +28688,11 @@ def _default_spawn(
         if detail:
             return _with_placement((status, review_text, detail))
         return _with_placement((status, review_text))
-    except (ProviderProcessGroupQuiescenceError, gemini_heartbeat.GeminiQuiescenceError) as exc:
-        quiescence_failed = True
-        if isinstance(exc, gemini_heartbeat.GeminiQuiescenceError):
-            raise ProviderProcessGroupQuiescenceError(str(exc)) from exc
-        raise
     except Exception as exc:  # fail-closed
+        fatal = unproven_teardown(exc)
+        if fatal is not None:
+            quiescence_failed = True
+            raise fatal
         # THE REASON GOES IN `detail`, NEVER IN `text`. Three comments in this file say so
         # already, and this handler was violating all three: a 2-tuple puts the message in
         # `text`, and `governed_review._findings_from_panel` keys BLOCK-vs-WARN on
@@ -28024,8 +29258,8 @@ def invoke_panel(
     required — substantial prose is a real leg.
 
     ``models`` (#66): per-leg model override, e.g. ``{"claude": "claude-sonnet-5"}`` — any
-    subset; unset legs use ``DEFAULT_LEG_MODELS`` (the claude leg defaults to Opus 5.5,
-    ``claude-opus-5-5`` — the review-path model, decoupled from the implementer
+    subset; unset legs use ``DEFAULT_LEG_MODELS`` (the claude leg defaults to Opus 5.6,
+    ``claude-opus-5-6`` — the review-path model, decoupled from the implementer
     ``CLAUDE_IMPLEMENTER_MODEL``). Replaces the prior need to monkeypatch a leg's model.
 
     ``max_concurrency``: legs run in PARALLEL by default (``None`` → bounded by
@@ -28798,6 +30032,8 @@ def invoke_board(
         if policy is not None and policy.requires_president:
             assert president_invoke is not None
             findings_ = president_findings_from_legs(board.seats, results_)
+            if _no_eligible_review(results_):
+                return _no_usable_review_result(results_, findings_, stream_dir)
             try:
                 ruling_ = invoke_president(
                     findings=findings_, invoke=president_invoke,
@@ -29102,6 +30338,17 @@ def invoke_board(
                         ),
                         ladder=effective_president_ladder(president_invoke),
                         seat_aliases=review_seat_aliases,
+                        native_request=lambda seat, reason: native_agent_leg_request(
+                            leg=(seat.harness or "").lower(), mode=mode,
+                            # The recorded deferral reason, not this host's environment.
+                            env=({"CLAUDECODE": "1"}
+                                 if reason == _CLAUDE_LEG_DEFERRED_UNDER_CLAUDE_CODE else {}),
+                            model=seat.model, seat_key=seat.seat_key, effort=seat.effort,
+                            lens=seat.lens,
+                            artifact_ref=str(artifact_ref) if isinstance(artifact_ref, str) else None,
+                            brief_ref=str(brief_ref) if isinstance(brief_ref, str) else None,
+                            instructions=_resolve_brief(mode, brief_ref),
+                        ),
                     )
                 )
             # Native-host deferral is a typed data result, never a path to host
@@ -29156,11 +30403,11 @@ def invoke_board(
                 if native_leg_fills:
                     deferred = apply_native_leg_fills(deferred, native_leg_fills)
                 attach_seat_preflight_notices(deferred, early_preflight)
-                if native_leg_fills:
-                    # A filled early-deferral board joins the common president tail instead
-                    # of returning before the ruling (plan agent-harness#918 D2).
-                    return review_exit(_finalize_with_president(deferred))
-                return review_exit(PanelResult(tuple(deferred)))
+                # An early-deferral board joins the common president tail instead of
+                # returning before the ruling (plan agent-harness#918 D2). With no seat
+                # filled, a president tier reports the no-eligible-seat block and keeps
+                # each seat's fill request; any other tier returns the legs unchanged.
+                return review_exit(_finalize_with_president(deferred))
             # This validates a host/native pairing before a gateway catalog, support
             # check, or a capability probe can be reached.
             host_seat = enforce_native_host_leg(board, host)
@@ -29915,44 +31162,47 @@ def invoke_board(
             # is non-None here (the policy block refused otherwise).
             assert president_invoke is not None
             findings = president_findings_from_legs(board.seats, results)
-            try:
-                ruling = invoke_president(
-                    findings=findings,
-                    invoke=president_invoke,
-                    max_substantive_rounds=PRESIDENT_MAX_SUBSTANTIVE_ROUNDS,
+            if _no_eligible_review(results):
+                panel_result = _no_usable_review_result(results, findings, stream_dir)
+            else:
+                try:
+                    ruling = invoke_president(
+                        findings=findings,
+                        invoke=president_invoke,
+                        max_substantive_rounds=PRESIDENT_MAX_SUBSTANTIVE_ROUNDS,
+                    )
+                except PresidentNativeFillDeferred as deferred:
+                    return _resolve_native_president(
+                        board, results, findings, deferred,
+                        stream_dir=stream_dir, fill=native_president_fill,
+                        binding=_president_run_binding(
+                            board, authorization_artifact, mode=mode, policy=policy,
+                            landing_tier=landing_tier, brief_sha256=president_brief_sha256,
+                            seat_aliases=review_seat_aliases,
+                            pointer_brief=pointer_brief,
+                            ladder=effective_president_ladder(president_invoke),
+                        ),
+                    )
+                except PresidentPolicyError as exc:
+                    if exc.code not in _PRESIDENT_REFUSAL_CODES:
+                        raise
+                    # No valid ruling exists: refuse every seat so the unadjudicated
+                    # verdicts cannot be read as a landing, keeping the finding list
+                    # the ladder was asked to rule on for the durable record.
+                    refused_panel = replace(
+                        review_refusal(_HarnessCode(f"president_ruling_missing:{exc.code}")),
+                        president_findings=findings,
+                    )
+                    if exc.diagnostic is not None:
+                        object.__setattr__(refused_panel, "_president_diagnostic", exc.diagnostic)
+                    return refused_panel
+                panel_result = PanelResult(
+                    legs=tuple(results), president=ruling, president_findings=findings
                 )
-            except PresidentNativeFillDeferred as deferred:
-                return _resolve_native_president(
-                    board, results, findings, deferred,
-                    stream_dir=stream_dir, fill=native_president_fill,
-                    binding=_president_run_binding(
-                        board, authorization_artifact, mode=mode, policy=policy,
-                        landing_tier=landing_tier, brief_sha256=president_brief_sha256,
-                        seat_aliases=review_seat_aliases,
-                        pointer_brief=pointer_brief,
-                        ladder=effective_president_ladder(president_invoke),
-                    ),
+                _persist_president_ruling(
+                    stream_dir, board, ruling, findings, effective_president_ladder(president_invoke),
+                    review_seat_aliases,
                 )
-            except PresidentPolicyError as exc:
-                if exc.code not in _PRESIDENT_REFUSAL_CODES:
-                    raise
-                # No valid ruling exists: refuse every seat so the unadjudicated
-                # verdicts cannot be read as a landing, keeping the finding list
-                # the ladder was asked to rule on for the durable record.
-                refused_panel = replace(
-                    review_refusal(_HarnessCode(f"president_ruling_missing:{exc.code}")),
-                    president_findings=findings,
-                )
-                if exc.diagnostic is not None:
-                    object.__setattr__(refused_panel, "_president_diagnostic", exc.diagnostic)
-                return refused_panel
-            panel_result = PanelResult(
-                legs=tuple(results), president=ruling, president_findings=findings
-            )
-            _persist_president_ruling(
-                stream_dir, board, ruling, findings, effective_president_ladder(president_invoke),
-                review_seat_aliases,
-            )
         if agy_canary_capture is not None:
             object.__setattr__(panel_result, "_agy_canary_capture", capture_summary(agy_canary_capture))
         return panel_result

@@ -226,7 +226,9 @@ fixed before round one, bound it:
 
 1. **Delta review.** After a fix round, the seats that dissented — `DISAGREE`,
    `PARTIALLY AGREE`, or any blocking finding — review again, and they review the delta since
-   the round they dissented on; the round record names that delta's base and head. A seat's
+   the round they dissented on; the round record names that delta's base and head.
+   (`phase-loop review-packet` is one way to build that delta for a pull request; see
+   `docs/phase-loop/pr-review-packet.md`.) A seat's
    standing verdict is the usable verdict from its most recent run; a run that errored, timed
    out, or returned nothing leaves no standing verdict, and that seat is re-run until it has
    one — never carried. A seat is carried forward, marked as carried, only when its standing
@@ -255,6 +257,13 @@ fixed before round one, bound it:
    (below). It never means merging with a blocking finding waived: a blocker under rule 3 that
    survives the cap and cannot be removed with its scope halts the change for the operator.
    When each round's fix adds a new falsifiable number, cut the number and keep the rule.
+
+In this repository's governed runs the runtime applies rules 1 and 4 to the planning, closeout
+and train-delta reviews: it asks only the seats with an open dissent, each over its own
+delta, or with no usable verdict, then runs one full board on the exact candidate. Where the
+tier policy is not in force, a `PARTIALLY AGREE` with no blocking finding passes and is not
+asked again. It stops after three rounds per run, phase and stage. That cap ends a loop; it is not a spending limit, because a new run starts a
+new count. Descoping stays your decision.
 
 ## Exceptions, and how to take one
 

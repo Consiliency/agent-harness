@@ -174,7 +174,8 @@ class SkillsCanonParityTest(unittest.TestCase):
                 self.assertIn("phase_loop_runtime.panel_invoker", text)
                 self.assertNotIn("run_cli_panels.sh", text)
                 for literal in (
-                    "Claude Opus 5.5",
+                    "Claude Opus 5.6",
+                    "claude-opus-5-6",
                     "claude-opus-5-5",
                     "GPT-6.3 Astra",
                     "gpt-6.3-astra",
@@ -270,12 +271,14 @@ class SkillsCanonParityTest(unittest.TestCase):
 
         sample = (
             "Run `claude-execute-phase`; route via `claude-config/claude-skills`. "
-            "Models: claude-opus-5, claude-sonnet-5, claude-haiku-4-5-20251001. "
+            "Models: claude-opus-5, claude-sonnet-5, claude-haiku-5-5, claude-haiku-4-5-20251001. "
             "Screenshot with claude-in-chrome. Claude Code drives it."
         )
         out = _neutralize_skill(sample, harness="claude", skill="execute-phase")
         # Concrete literals preserved verbatim.
-        for literal in ("claude-opus-5", "claude-sonnet-5", "claude-haiku-4-5-20251001", "claude-in-chrome"):
+        for literal in (
+            "claude-opus-5", "claude-sonnet-5", "claude-haiku-5-5", "claude-haiku-4-5-20251001", "claude-in-chrome",
+        ):
             self.assertIn(literal, out, f"{literal} must survive neutralization")
         # Harness-variant tokens collapsed.
         self.assertIn("<harness>-execute-phase", out)
@@ -322,7 +325,7 @@ class SkillsCanonParityTest(unittest.TestCase):
     # PRESERVE_LITERALS enumeration backstop (#26 item 4).
     #
     # PRESERVE_LITERALS is a hardcoded tuple. A NEW concrete `claude-…` literal
-    # (a future model id like `claude-haiku-5-0`, an `@anthropic-ai/claude-foo`
+    # (a future model id like `claude-haiku-9-0`, an `@anthropic-ai/claude-foo`
     # package, etc.) that lands in skills-src but is NOT added to the tuple would
     # be silently collapsed to `<harness>-…` by the neutralizer — a content
     # regression the parity gate cannot see (both committed + build agree on the

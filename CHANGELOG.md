@@ -6,13 +6,165 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
-- While offline Pi plan publication is pending, `phase-loop status` exits 2
-  with inspection guidance. JSON callers receive `pi_plan_publication_pending`
-  and no provisional phase status (Consiliency/agent-harness#2700).
+### Added
+
+- Add `phase-loop skill-closeout`, which checks and writes a skill run's reflection,
+  handoff and `latest.md` from text the session already wrote. The Claude detailed
+  planner, skill editor and skill improvement planner use it instead of launching a
+  frontier agent for close-out. Their handoffs now start with frontmatter and carry
+  the repo, branch and run fields. A failed write keeps the previous `latest.md`.
+- Apply already-decided skill edits on the implementer tier. The Claude skill editor
+  makes one pass per target skill and escalates unresolved edits at most once per
+  skill. `maintain-skills --apply-skill-edits` defaults to `gpt-6.2-sol` at medium
+  effort through the new `skill-edit` profile. Skill planning stays on
+  `gpt-6.3-astra` at high effort, and explicit model options still win.
+- Fix `maintain-skills --allow-skill`, which crashed during argument parsing.
+- Default the Claude lite tier to Haiku 5.5 (`claude-haiku-5-5`). The dated Haiku 4.5
+  model remains available as an explicit selection.
+- Add `phase-loop review-packet <PR> --since <sha>` to prepare a review of
+  changes since a previous commit. It checks the PR identity and records the
+  full PR inventory separately from the delta. Use `--pr-metadata FILE` offline.
+  The packet grants no approval.
+
+### Changed
+
+- On 2026-12-26 the owner approved a second renewal of the jailed Claude seat's
+  open-egress exception, through 2027-02-02T00:00Z (exclusive), ending sooner when
+  the allowlist is registered. Installs older than this release refuse that seat from
+  2027-01-03T00:00Z with `seat_route_exception_expired`. The CLAUDENET allowlist
+  remains the permanent fix (agent-harness#1804).
+- Governed planning, closeout and train-delta reviews now run on the authorized
+  review board instead of a route whose seats were refused at launch. **Governed
+  runs in a repository without the tier policy start real reviewer sessions for
+  these gates**, up to three rounds per run, phase and stage. One round can use the
+  board twice: the seats asked again, then the full board. Autonomous runs are
+  unchanged, and a governed dry run no longer starts a planning review.
+- Each of those reviews is bound to one exact base and candidate. A governed
+  closeout now holds on a binary change, an unrelated dirty or untracked file, or
+  a missing plan, and a plan edited after its approval is not executed.
+- In governed mode, direct lanes, delegated children and resumed work units launch only
+  a plan with a recorded approval. An approved plan is not reviewed again when a run
+  stops before launch.
+- Review diffs and patch digests include submodule pointer changes whatever the
+  repository's submodule display settings are.
+- Where the tier policy is in force, these gates hold before launch when the
+  policy cannot be met: a docs-only or tests-only change, or a phase authored by
+  codex, claude, gemini or grok. Holds report a typed reason such as
+  `governed_tier_lineup_unavailable`. See GOVROUND in
+  `advisor_board/CONTRACTS.md`.
+
+- A president-tier review board with no seat that counts toward landing is now blocked
+  with `no_usable_review` and no president is asked. Every seat result, dissent and
+  pending native request is kept.
+- Resuming a native president request restores each seat's admission, monitoring and
+  pending native request, so a Gemini review that did not count toward landing cannot
+  become a vote. Run the board again if an older request cannot establish whether a
+  Gemini or custom seat's dissent counted.
+- President findings keep a heading with the text it introduces, and a review that is only
+  a typed `FINDINGS:` block and a bare `AGREE` is read item by item.
+- President rulings with formatting slips that cannot change their meaning are repaired
+  locally instead of using the one re-ask. A formatted line that contradicts the plain
+  ruling lines is refused.
+- An enabled Tier 3 evidence audit that never sends its judgment request, for example
+  because the endpoint is invalid or a placeholder, now records
+  `tier3_status: not_evaluated` and blocks the closeout. A connection failure counts as a
+  sent request: it uses the budget and stays `uncertain`. To close out without Tier 3,
+  omit `--enable-tier-3`, set `tier3_enabled: false`, or list the phase in
+  `phase_aliases_exclude_tier3`.
+
+- Thin OpenShell Pi OAuth lanes now pin the agent-toolkit sandbox files at
+  `a02153a805a11ee41ccbd88715633ac0f4664bdf`. `plan.mjs` and `writer-consumer.mjs`
+  changed. A toolkit copy that still has the earlier versions is refused before
+  launch, so update it together with this package.
+
+- Publishing now commits with your configured Git author and committer instead of a fixed
+  placeholder, and stops before committing if either is missing or uses a reserved address.
+  The message names the settings to fix. Git may build an address from your login and host
+  name when none is set, and that address may be accepted, so set `user.name` and
+  `user.email` to be sure. `PHASE_LOOP_ALLOW_SYNTHETIC_GIT_IDENTITY=1` still permits a configured test
+  identity (agent-harness#2759).
+
+### Fixed
+
+- Refreshing installed skills preserves each skill's top-level `reflections/`
+  and rejects source bundles containing runtime notes in that location
+  (Consiliency/agent-harness#2685).
+
+- A blocked phase keeps its own blocker when another phase records an event, or when the
+  runner only notes an operator stop, a coordinator step, a `--max-phases` hint or a dry
+  run. Before, the next run could start a repair on a phase that needs a person.
+  `run --phase X` and `dry-run --phase X` now report and exit by X's own state: exit 5 if X
+  is blocked, but not because another phase is. `run --phase X` can also repair X while an
+  earlier phase is blocked, and closes X out with X's own files (agent-harness#2744).
+- When a stale blocker is cleared and another phase becomes current, that phase keeps its
+  recorded files and summaries, so its closeout no longer stops with
+  `missing_phase_owned_dirty_paths`.
+- A blocker recorded as needing a person (`human_required: true`) stays when a run cannot
+  start because of another phase's dirty files, a second runner, invalid rotation options or
+  unfinished lane recovery. Ledgers that already hold such a refusal are read correctly too.
+  The start gate names the phase that recorded the dirty file, so two phases no longer
+  refuse each other over one file (agent-harness#2748).
+- The start gate protects files left by failed or finished lanes: other phases wait until
+  those files are committed or the gate is bypassed. Repeated refusals no longer make it
+  forget which phase owns a file. A blocker recorded as needing a person also survives a
+  stale Pipeline plan and an active maintenance loop (agent-harness#2760).
+- A failed launch is reported as an account or billing problem only when its output shows a
+  login, quota or billing failure. A child killed by a signal is reported by that signal. If
+  the phase has no plan yet, it stays blocked and the message names the `phase-loop reopen`
+  command that clears it (agent-harness#2746).
+- `--phase-scheduler concurrent` no longer starts the dependents of a blocked phase, and no
+  longer relaunches a blocked phase that needs a person. Independent phases can run while
+  another phase waits for a person, one at a time if their files overlap
+  (agent-harness#2737).
+- With `--phase-scheduler concurrent`, a run that finds every unfinished phase blocked now
+  tries to repair them in roadmap order, each at most once, until one stays blocked. Before,
+  it started nothing. A phase that needs a person is still not relaunched
+  (agent-harness#2783).
+- With `--phase-scheduler concurrent`, a blocked phase is repaired at most once per run, also
+  while other phases wait for it. If its repair corrects only the plan, the phase is executed
+  in the same run only when another phase waits for it. A blocker that only a person can
+  clear, such as a failed sign-in, now holds its phase when the phase's plan also has lane
+  errors, in serial and concurrent runs. A refused start or an older `planned` event no longer
+  replaces it either. Once the cause is resolved, `phase-loop reopen` or `phase-loop reconcile
+  --to-status planned --force` clears it, also when the roadmap changes elsewhere and the
+  phase's plan is renewed afterwards (agent-harness#2785).
+- An old report "verified, files left to commit" no longer finishes a later failed repair of the
+  same phase. Before, the half-done files were committed, the phase was marked `complete` and its
+  dependents were started. Now only the phase's newest report counts, and only if the phase was
+  not launched again, completed or reopened since. One exception stays as before: a repair that is
+  killed together with the runner leaves no record, so an older report can still count. Reports of
+  another roadmap with the same phase name are ignored (agent-harness#2789).
+- `phase-loop dry-run` and `maintain-skills --dry-run` no longer rewrite
+  `plans/manifest.json` (agent-harness#2747).
+- Errors about which roadmap is active, or about `specs/roadmap-status.json` not matching
+  the tracked roadmaps and their banners, now say how to fix them (agent-harness#2757).
+- OpenShell namespace verification works on Python builds without `os.PIDFD_NONBLOCK`
+  (agent-harness#2740).
+- OpenShell no longer occasionally refuses a valid time limit with `worker_mapping_invalid`
+  because of rounding (agent-harness#2735).
+
+## [0.7.63] - 2026-12-25
+
+- Claude roadmap, planning and review now default to Opus 5.6
+  (`claude-opus-5-6`), including the Anthropic review and president seats.
+  Routine implementation and repair use Sonnet 5.6 at medium effort. Existing `fable`
+  policies and explicit model selections remain supported
+  (Consiliency/agent-harness#2723).
+
+- While offline Pi plan publication is pending, the `phase-loop` commands
+  `status`, `state`, `handoff` and `monitor` exit 2 with inspection guidance.
+  JSON callers receive `pi_plan_publication_pending` and no provisional phase
+  status. A refused poll sends no notification (Consiliency/agent-harness#2700
+  and Consiliency/agent-harness#2702). Before dispatch, `run`, `resume` and
+  `dry-run` now return the same refusal for a pending publication
+  (Consiliency/agent-harness#2705).
 - Thin OpenShell Pi OAuth lanes report upstream usage limits as a typed quota
   refusal, with a bounded retry delay when supplied by the provider. Pi handles
   ordinary rate limits unless the provider requests a wait longer than 60
   seconds (Consiliency/agent-harness#2666).
+- The `skills-parity` workflow runs all four test files in one serial pytest
+  session and still fails if any file collects no tests
+  (Consiliency/agent-harness#2707).
 
 - Default OpenAI heavy, planner, reviewer and board seats to `gpt-6.3-astra`.
   Codex implementation continues to use `gpt-6.2-sol`, and explicit
@@ -21,13 +173,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   The validator verdict vector, agy profile, and seat QCI retain their existing
   identities, so current qualification records and receipts remain valid.
 
-- Check active manifest frozen-input seals against live files, preserve
-  explicitly marked historical seals, and align the HOLD seal with its roadmap
+- Plan manifest lifecycle updates accept a frozen-input seal marked
+  `"historical": true` and keep it. A repository test checks this repository's
+  other active seals against live files, and the HOLD seal matches its roadmap
   (Consiliency/agent-harness#2656).
 
 - The per-seat resource caps notice names missing delegated cgroup controllers
   and points operators to the user manager's `Delegate=` setting in a
-  `user@.service` drop-in (agent-harness#2647).
+  `user@.service` drop-in (Consiliency/agent-harness#2647).
 
 ### Changed
 
@@ -35,14 +188,57 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   each launch. Registered jails retain their boundary passes and can be warmed
   with `phase-loop seat-sandbox qualify` (Consiliency/agent-harness#2622).
 
+- Claude seats no longer require a minimum Claude Code version. The version is
+  diagnostic, and the installed CLI's own help decides. The details
+  `claude_version_unparseable` and `claude_code_version_below_minimum` are gone
+  (Consiliency/agent-harness#2657).
+
+- A skill evaluation trial is refused when the private copy of its Codex
+  executable does not have the pinned digest (Consiliency/agent-harness#2657).
+
+- Claude SDK admission requires a fresh boundary proof, because its recorded
+  inputs changed (Consiliency/agent-harness#2657).
+
+### Added
+
+- Discover local Claude, Codex and Gemini review transport capabilities against
+  the admitted executable with bounded output and a shared probe deadline.
+  An incompatible transport degrades its own seat. A check that runs out of time
+  is reported as `provider_compatibility_timed_out`. The options the runtime
+  writes in a Claude or `codex exec` review command, whether they take a value,
+  the framing, permission and effort values the help lists, and the Codex
+  features the command names must match the CLI's own help and feature list.
+  Other options and other Codex commands go to the CLI unchecked. The check does
+  not cover every value a CLI may reject, a Gemini review without stream input,
+  or, for a jailed Codex seat, the top-level Codex help
+  (Consiliency/agent-harness#2622, EC-JAILCORE-4).
+
+- A Claude, Codex or jailed Gemini review that uses the CLI from its installed
+  path makes one private copy and runs it. The Claude and Codex checks run that
+  copy too. The Gemini check runs the admitted image, and the copy must match it.
+  A CLI update during startup cannot make the review run a different build from
+  the one checked. A seat that already runs a verified projection of its CLI,
+  such as a jailed Codex seat, needs no copy. Allow up to about 380 MB for each
+  copy while its seat runs. The copy is on disk, or in memory when no disk folder
+  can run programs. If no private folder can hold and run the copy, the seat is
+  refused with `provider_compatibility_staging`, which names
+  `PHASE_LOOP_SANDBOX_STAGING_DIR` (Consiliency/agent-harness#2657).
+
 ### Fixed
 
-- Refreshing installed skills preserves each skill's top-level `reflections/`
-  and rejects source bundles containing runtime notes in that location
-  (Consiliency/agent-harness#2685).
+- Owned Gemini heartbeat, review profile and concrete jail launches qualify a
+  cold agy image automatically. Credential refresh and launch use the admitted
+  image identity, and a failed image qualification can leave other board seats
+  running (Consiliency/agent-harness#2622).
 
-- Hosted CI installs sandbox prerequisites from Ubuntu archives so third-party
-  apt outages no longer interrupt setup (Consiliency/agent-harness#2672).
+- The `test.yml` jobs that need sandbox prerequisites install them from Ubuntu
+  archives, so third-party apt outages no longer interrupt their setup.
+  `publish-pypi.yml`, `seat-caps-gate.yml` and `seat-portable-qualify.yml` still
+  use every configured apt source (Consiliency/agent-harness#2672).
+
+- The release build and the clean-room test may run for 300 minutes instead of
+  210, because recent full runs came within minutes of the old limit
+  (Consiliency/agent-harness#2671).
 
 - Default Gemini worker execution to Neon High (`gemini-4-neon-high`).
   Explicit model selections retain their existing precedence
@@ -67,11 +263,6 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   passes remain available to historical readers and require first use in the new store.
 
 ### Fixed
-
-- Owned Gemini heartbeat, review profile and concrete jail launches qualify a
-  cold agy image automatically. Credential refresh and launch use the admitted
-  image identity, and a failed image qualification can leave other board seats
-  running (Consiliency/agent-harness#2622).
 
 - Gemini executor and canary launches automatically qualify a newly installed agy
   image on first use and refuse an image that fails qualification

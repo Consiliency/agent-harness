@@ -57,12 +57,14 @@ module is fully testable without live network access.
 """
 from __future__ import annotations
 
+from .governed_review import GOVERNED_REVIEW_HOLD_REASONS
 from .governed_premerge import (
     LoopResult,
     REVIEW_POLICY_VERSION,
     _MIN_USABLE_REVIEWERS,
 )
 
+import functools
 import json
 import math
 import os
@@ -990,8 +992,12 @@ def _paths_covered_by_owned(changed_paths, owned_paths) -> bool:
     return all(GitHubBrokerAdapter._covered_by_owned(p, owned) for p in changed_paths)
 
 
-# agent-harness#2051: delta-review refusals the train reports under their own reason.
-_PROVIDER_EVIDENCE_REFUSALS = frozenset({"author_provider_unknown", "reviewer_provider_unknown"})
+# Delta-review refusals the train reports under their own reason (agent-harness#2051 for
+# the routed-provider ones); any other refusal stays ``readmission_refused``.
+_TYPED_DELTA_REFUSALS = GOVERNED_REVIEW_HOLD_REASONS | {
+    "author_provider_unknown", "reviewer_provider_unknown",
+    "unknown_author", "no_disjoint_reviewer", "no_usable_review", "below_reviewer_floor",
+}
 
 
 def _delta_review_refusal(review) -> dict:
@@ -1003,7 +1009,11 @@ def _delta_review_refusal(review) -> dict:
     return {"reason": reason, "detail": detail}
 
 
-def _default_delta_review(workspace: Path, diff_text: str, author_vendors=frozenset()):
+def _default_delta_review(
+    workspace: Path, diff_text: str, author_vendors=frozenset(),
+    *, base_sha: Optional[str] = None, head_sha: Optional[str] = None,
+    train: Optional[str] = None, node_id: Optional[str] = None,
+):
     """The production committed-range delta review — renders a governed bundle over
     the delta diff and runs the real cross-vendor panel (`governed_premerge_for_
     run`), excluding ``author_vendors`` from the review board (reviewer≠author, the
@@ -1012,14 +1022,29 @@ def _default_delta_review(workspace: Path, diff_text: str, author_vendors=frozen
     so tests drive the handled branch without spawning CLIs. An empty
     ``author_vendors`` means the authorship is unknown → `governed_premerge_for_run`
     fails closed (no disjoint reviewer / unknown author), matching the candidate
-    path's posture."""
+    path's posture.
+
+    The train binds ``base_sha`` (admitted) and ``head_sha`` (live). The review is over
+    exactly that pair, from a private snapshot of the live commit: the workspace's own
+    checkout is neither consulted nor changed. Without both, the authorized gate holds
+    before any launch.
+
+    ``train`` and ``node_id`` name the review's record and round count, so two trains, or two
+    nodes that share a workspace, never share either."""
     from .governed_bundle import render_governed_bundle
     from .panel_invoker import available_panel_legs
     from .runner import governed_premerge_for_run
 
     bundle = render_governed_bundle(phase_alias="fab-delta", terminal={}, plan_path=None, diff_text=diff_text)
     from .governed_review import coerce_author_vendors
+    from .review_rounds import DeltaReview
 
+    review_round = None
+    if base_sha and head_sha:
+        review_round = DeltaReview(
+            workspace=Path(workspace), base=base_sha, head=head_sha, diff_text=diff_text,
+            **({"roadmap": train} if train else {}), **({"phase": node_id} if node_id else {}),
+        )
     return governed_premerge_for_run(
         artifact=bundle,
         author_executor="",
@@ -1028,6 +1053,7 @@ def _default_delta_review(workspace: Path, diff_text: str, author_vendors=frozen
         author_vendors=coerce_author_vendors(author_vendors),
         run_mode="governed",
         available_legs=available_panel_legs(),
+        review_round=review_round,
     )
 
 
@@ -1323,6 +1349,12 @@ def _fab_delta_readmit(
 
         _delta_authors = _delta_commit_author_vendors(workspace, admitted_head_sha, live_head_sha)
         if not _delta_authors:
+            if refusal_out is not None:
+                refusal_out.update({
+                    "reason": "unknown_author",
+                    "detail": "no commit in the delta names a known author vendor, so no "
+                              "reviewer is provably a different vendor; holding (non-human)",
+                })
             return None
         # agent-harness#2051: this reads the whole workspace's history, so the cutover
         # matters here. A Pi selection marked ``routed_provider_required`` with no valid
@@ -3925,11 +3957,17 @@ def _run_train_unfenced(
                         admitted = _fab_delta_readmit(workspace, ledger_path, node_id=nid, run_id=rec.fab_run_id,
                             branch=rec.branch, pr_url=rec.pr_url, merge_order=rec.merge_order,
                             admitted_head_sha=rec.head_sha, live_head_sha=proposed_heads[nid],
-                            delta_review_fn=_delta_review_fn or _default_delta_review, owned_paths=owned,
+                            delta_review_fn=_delta_review_fn or functools.partial(
+                                _default_delta_review,
+                                base_sha=rec.head_sha, head_sha=proposed_heads[nid],
+                                # The ledger is one train's identity across resumes.
+                                train=str(Path(ledger_path).resolve()), node_id=nid,
+                            ),
+                            owned_paths=owned,
                             fab_fetch_origin=fab_fetch_origin, coordinator_runtime=coordinator_runtime,
                             evidence_store=store, refusal_out=refusal)
                         if admitted != proposed_heads[nid]:
-                            if refusal.get("reason") in _PROVIDER_EVIDENCE_REFUSALS:
+                            if refusal.get("reason") in _TYPED_DELTA_REFUSALS:
                                 # agent-harness#2051: report the review's own reason and remedy.
                                 raise PacketError(f"{refusal['reason']}: {nid}: {refusal['detail']}")
                             raise PacketError("readmission_refused: " + nid)
@@ -4363,7 +4401,16 @@ def _heartbeat_review_refusal(policy: str, *, run_mode: str, native_route: bool)
 
 
 def run_train(*args, **kwargs):
-    """Generation-fenced public boundary for every CLI and direct train run."""
+    """Public boundary for every CLI and direct train run. Each run counts its own governed
+    review rounds."""
+    from .review_rounds import review_round_scope
+
+    with review_round_scope():
+        return _run_train_fenced(*args, **kwargs)
+
+
+def _run_train_fenced(*args, **kwargs):
+    """The generation fence around one train run."""
     # Before the fence: its generation leases are an effect a refused review must not take.
     refused = _heartbeat_review_refusal(
         kwargs.get("review_monitoring_policy", "bounded"),

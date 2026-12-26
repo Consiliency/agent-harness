@@ -258,15 +258,14 @@ _MODEL_DEFS: tuple[tuple[str, str, str], ...] = (
     ("gpt-6-sol", "codex", "max"),  # explicit seat (codex's own default model); not a board default
     ("gpt-6.1-sol", "codex", "max"),  # explicit seat (prior codex implementer default); not a board default
     ("claude-sonnet-5", "claude", "max"),
+    ("claude-sonnet-5-6", "claude", "max"),  # implementation and repair
     ("claude-sonnet-5-5", "claude", "max"),  # explicit seat, selected by board config; not a board default
     ("claude-opus-4-8", "claude", "max"),
-    # design-model-tier-taxonomy.md: claude-opus-5 is the new Claude heavy model.
-    # opus-4-8 is retained above — still referenced by tests (advisor_board_schema) —
-    # so both are registered during the migration. (The build_bundle PRESERVE_LITERALS
-    # referent was retired in CR round 1; the test reference is what keeps this justified.)
-    ("claude-opus-5-5", "claude", "max"),
+    ("claude-opus-5-6", "claude", "max"),  # panel/board default Claude seat
+    ("claude-opus-5-5", "claude", "max"),  # prior default, explicit seat
     ("claude-opus-5", "claude", "max"),
-    ("claude-haiku-4-5-20251001", "claude", "max"),
+    ("claude-haiku-5-5", "claude", "max"),  # lite tier; not a board default
+    ("claude-haiku-4-5-20251001", "claude", "max"),  # prior lite tier, explicit seat
     ("claude-fable-5-1", "claude", "max"),
     ("claude-fable-5", "claude", "max"),
     ("Gemini 3.1 Pro", "gemini", "max"),

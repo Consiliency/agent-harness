@@ -54,6 +54,17 @@ def test_final_response_schema_excludes_interim_without_changing_lifecycle(tmp_p
 
 def test_golden_delta_is_only_final_schema_exclusion():
     golden = json.loads((Path(__file__).parent / "data/launchspec_golden/launchspec_golden.json").read_text())
+    # Consiliency/agent-harness#2723 updates the team default and execution model.
+    pre_2723 = json.loads(
+        (Path(__file__).parent / "data/launchspec_golden/pre_2723_claude_56_defaults.json").read_text()
+    )
+    for change in pre_2723["changes"]:
+        case = golden[change["case"]]
+        field = change["field"]
+        if "index" in change:
+            case, field = case[field], change["index"]
+        assert case[field] == change["current"]
+        case[field] = change["pre_2723"]
     # Consiliency/agent-harness#2658 changes only the command executor's selected_model.
     pre_2658 = json.loads(
         (Path(__file__).parent / "data/launchspec_golden/pre_2658_openai_63_defaults.json").read_text()

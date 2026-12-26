@@ -2880,7 +2880,7 @@ def _fabpub_git(repo: Path, *args: str) -> str:
 def _fabpub_repo(path: Path) -> Path:
     path.mkdir(parents=True, exist_ok=True)
     _fabpub_subprocess.run(["git", "init", "-q", "-b", "main", str(path)], check=True, timeout=60)
-    _fabpub_git(path, "config", "user.email", "fabpub@example.invalid")
+    _fabpub_git(path, "config", "user.email", "fabpub@phase-loop-fixture.dev")
     _fabpub_git(path, "config", "user.name", "FABPUB Test")
     _fabpub_git(path, "config", "commit.gpgsign", "false")
     (path / "seed.txt").write_text("seed\n", encoding="utf-8")

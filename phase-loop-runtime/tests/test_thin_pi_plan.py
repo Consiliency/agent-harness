@@ -404,6 +404,100 @@ def test_pending_status_is_read_only(tmp_path, args, capsys):
         assert ROADMAP in out and "phase-loop handoff" not in out
 
 
+@pytest.mark.parametrize("command", ["state", "handoff", "monitor"])
+@pytest.mark.parametrize("mode", ["text", "global", "local"])
+def test_pending_reader_preserves_evidence(tmp_path, command, mode, capsys):
+    from phase_loop_runtime import cli
+    from phase_loop_runtime.handoff import tui_handoff_path
+    from phase_loop_runtime.state import state_path
+
+    peer, _, _ = setup(tmp_path)
+    repo = peer.repo
+    prefix = ["--repo", str(repo), "--roadmap", ROADMAP]
+    plan = repo / PLAN
+    plan.write_bytes(plan_bytes(peer.roadmap))
+    # Seed a stale planned snapshot and handoff that must not escape on refusal.
+    assert cli.main([*prefix, "handoff", "--json"]) == 0
+    capsys.readouterr()
+    assert json.loads(state_path(repo).read_text())["phases"][ALIAS] == "planned"
+    marker = thin.intent_path(repo, peer.roadmap)
+    marker.write_text("malformed-private-marker")
+    listing = repo / "plans/manifest.json"
+    listing.write_text('{"schema_version":1,"plans":[]}')
+    watched = [state_path(repo), tui_handoff_path(repo), events.event_path(repo), listing, plan, marker]
+    # State and monitor do ordinary topology and stale-loop housekeeping before reconciliation.
+    if command == "handoff":
+        lock = repo / ".git/index.lock"
+        lock.write_bytes(b"held")
+        watched.extend([repo / ".git/index", lock])
+
+    def evidence():
+        return [(p.read_bytes(), p.stat().st_mtime_ns) if p.exists() else None for p in watched]
+
+    before = evidence()
+    args = ["--json", command] if mode == "global" else [command]
+    if mode == "local":
+        args.append("--json")
+    if command == "monitor":
+        args.extend(["--once", "--notify-command", "unused"])
+    with patch.multiple(cli, write_state=trapped, write_tui_handoff=trapped, run_notification_command=trapped):
+        assert cli.main([*prefix, *args]) == 2
+    out, err = capsys.readouterr()
+    assert evidence() == before
+    assert "Traceback" not in out + err and "malformed-private-marker" not in out + err
+    assert str(marker) not in out + err and "planned" not in out
+    assert ROADMAP in out and f".phase-loop/{marker.name}" in out and "exclusive dispatch ownership" in out
+    if mode != "text":
+        payload = json.loads(out)
+        assert payload["roadmap"] == ROADMAP and payload["runnable"] is False
+        assert payload["error_code"] == "pi_plan_publication_pending"
+        assert payload["human_required"] is False and payload["blocker_class"] == "concurrent_dispatch"
+        assert "tui_handoff_path" not in payload and not payload.get("phases")
+        if command == "monitor":
+            assert payload["state"] is None and payload["notifications"] == []
+            status = payload["monitor_status"]
+            assert status["event_kind"] == status["current_status"] == "blocked"
+            assert status["current_phase"] is None and status["human_required"] is False
+            assert marker.name in status["recommended_action"]
+
+
+@pytest.mark.parametrize("command", ["state", "handoff", "monitor"])
+def test_pending_reader_only_handles_publication_error(tmp_path, command):
+    from phase_loop_runtime import cli
+
+    peer, _, _ = setup(tmp_path)
+    reader = "reconcile" if command == "handoff" else "inspect_state"
+    with patch.object(cli, reader, side_effect=ValueError("different error")):
+        with pytest.raises(ValueError, match="different error"):
+            cli.main(["--repo", str(peer.repo), command])
+
+
+def test_pending_reader_stops_on_later_monitor_poll(tmp_path, capsys):
+    from phase_loop_runtime import cli
+    from phase_loop_runtime.pi_plan_publication import PendingPublication
+
+    peer, _, _ = setup(tmp_path)
+    first = {"monitor_status": {"event_kind": "terminal_exit"}}
+    receipt = {"returncode": 0}
+    original_sleep = time.sleep
+    with (
+        patch.object(cli, "inspect_state", side_effect=[first, PendingPublication("private")]) as read,
+        patch.object(cli, "run_notification_command", return_value=receipt) as notify,
+        patch.object(cli, "time", wraps=time) as clock,
+        patch.object(clock, "sleep") as sleep,
+    ):
+        assert time.sleep is original_sleep
+        assert cli.main([
+            "--repo", str(peer.repo), "monitor", "--json", "--notify-command", "unused",
+            "--notify-on", "terminal_exit", "--notify-on", "blocked",
+        ]) == 2
+    out, _ = capsys.readouterr()
+    assert "private" not in out and read.call_count == 2
+    assert json.loads(out)["notifications"] == [receipt]
+    notify.assert_called_once()
+    sleep.assert_called_once_with(60)
+
+
 def test_pending_status_only_handles_publication_error(tmp_path):
     from phase_loop_runtime import cli
 
@@ -413,7 +507,8 @@ def test_pending_status_only_handles_publication_error(tmp_path):
             cli.main(["--repo", str(peer.repo), "status"])
 
 
-def test_pending_status_follows_bound_closeout(tmp_path):
+@pytest.mark.parametrize("command", ["status", "state", "monitor", "handoff"])
+def test_pending_status_follows_bound_closeout(tmp_path, command):
     from phase_loop_runtime import cli
 
     peer, policy, package = setup(tmp_path)
@@ -424,9 +519,23 @@ def test_pending_status_follows_bound_closeout(tmp_path):
     def observe():
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            code = cli.main(["--repo", str(peer.repo), "status", "--json"])
+            args = [command, "--json"]
+            if command == "monitor":
+                args.append("--once")
+            code = cli.main(["--repo", str(peer.repo), *args])
         payload = json.loads(out.getvalue())
-        observations.append((code, payload["phases"].get(ALIAS), marker.exists()))
+        if code == 2:
+            assert payload["error_code"] == "pi_plan_publication_pending"
+            assert not payload.get("phases") and not payload.get("state")
+            phase = None
+        elif command == "handoff":
+            assert payload["tui_handoff_exists"]
+            assert "Current status: planned" in Path(payload["tui_handoff_path"]).read_text()
+            phase = "planned"
+        else:
+            state = payload["state"] if command == "monitor" else payload
+            phase = state["phases"].get(ALIAS)
+        observations.append((code, phase, marker.exists()))
 
     def write(path, payload):
         if payload["action"] == "executor.closeout" and payload["status"] == "planned":
@@ -444,6 +553,143 @@ def test_pending_status_follows_bound_closeout(tmp_path):
     assert observations == [(2, None, True), (0, "planned", True), (0, "planned", False)]
 
 
+@pytest.fixture
+def admission_cli(tmp_path, monkeypatch):
+    from phase_loop_runtime import cli, output_retention
+
+    peer, _, _ = setup(tmp_path)
+    monkeypatch.setattr(output_retention, "configured_sweep", lambda: None)
+    for module, names in (
+        (runner, ("launch_with_spec", "run_auth_preflight")),
+        (panel_invoker, ("run_provider",)),
+        (cli, ("run_notification_command",)),
+        (thin, ("_cli", "_cli_env")),
+        (thin.PiPlanRun, ("_publish",)),
+        (thin.thin_pi_oauth, ("run", "stage_relay")),
+    ):
+        for name in names:
+            monkeypatch.setattr(module, name, trapped)
+
+    def invoke(*args):
+        return cli.main(["--repo", str(peer.repo), "--roadmap", ROADMAP, *args])
+
+    return peer, invoke
+
+
+@pytest.mark.parametrize("args,late", [
+    (["run", "--json"], False),
+    (["--json", "resume"], False),
+    (["dry-run"], False),
+    (["--json"], False),
+    (["--dry-run", "--json"], False),
+    (["run", "--rotate-executors", "invalid", "--json"], False),
+    (["run"], True),
+    (["resume", "--json"], True),
+    (["run", "--no-dispatch-lock", "--json"], True),
+    (["run", "--dry-run", "--json"], True),
+    (["dry-run", "--json"], True),
+])
+def test_pending_admission_refuses_before_dispatch(admission_cli, args, late, capsys, monkeypatch):
+    from phase_loop_runtime import maintenance
+    from phase_loop_runtime.handoff import tui_handoff_path
+    from phase_loop_runtime.state import state_path
+
+    peer, invoke = admission_cli
+    repo = peer.repo
+    marker = thin.intent_path(repo, peer.roadmap)
+    marker.parent.mkdir(exist_ok=True)
+    active = maintenance._active_loop_path(repo)
+    watched = [state_path(repo), tui_handoff_path(repo), events.event_path(repo), repo / "plans/manifest.json", repo / PLAN]
+    locks = []
+    acquire = runner.DispatchLock.acquire
+    check = runner.require_settled
+    dry = "--dry-run" in args or "dry-run" in args
+    locked = late and not dry and "--no-dispatch-lock" not in args
+
+    def evidence(paths):
+        return [(p.read_bytes(), p.stat().st_mtime_ns) if p.exists() else None for p in paths]
+
+    def acquire_lock(lock):
+        locks.append(acquire(lock))
+        return locks[-1]
+
+    def add_marker():
+        marker.write_text("private-marker")
+        return evidence([marker])
+
+    def at_entry(*a, **kw):
+        nonlocal marker_before
+        assert late and active.exists() == (not dry)
+        if locked:
+            assert len(locks) == 1 and locks[0]._handle is not None
+        marker_before = add_marker()
+        return check(*a, **kw)
+
+    monkeypatch.setattr(runner.DispatchLock, "acquire", acquire_lock)
+    monkeypatch.setattr(runner, "require_settled", at_entry)
+    marker_before = None if late else add_marker()
+    before = evidence(watched)
+    assert invoke(*args) == 2
+    out, err = capsys.readouterr()
+    assert evidence(watched) == before and evidence([marker]) == marker_before
+    assert not active.exists() and len(locks) == int(locked)
+    if locked:
+        # Keep the first object alive. Same-PID reentry alone does not prove release.
+        with runner.DispatchLock(repo, peer.roadmap) as fresh:
+            assert not fresh.reentrant and fresh._handle is not None
+    assert "private-marker" not in out + err and str(marker) not in out + err
+    assert ROADMAP in out and f".phase-loop/{marker.name}" in out and "exclusive dispatch ownership" in out
+    if "--json" in args:
+        diag = json.loads(out)
+        assert diag["error_code"] == "pi_plan_publication_pending"
+        assert diag["blocker_class"] == "concurrent_dispatch"
+        assert diag["runnable"] is False and diag["human_required"] is False
+        assert "phases" not in diag
+
+
+@pytest.mark.parametrize("args", [["execute", ALIAS, "--output", "result.md"], ["maintain-skills"]])
+def test_pending_admission_excludes_other_commands(admission_cli, args):
+    from phase_loop_runtime import cli
+    from phase_loop_runtime.pi_plan_publication import PendingPublication
+
+    peer, invoke = admission_cli
+    marker = thin.intent_path(peer.repo, peer.roadmap)
+    marker.parent.mkdir(exist_ok=True)
+    marker.write_text("pending")
+    with patch.object(cli, "run_loop", wraps=runner.run_loop) as called:
+        with pytest.raises(PendingPublication):
+            invoke(*args)
+        called.assert_called_once()
+
+
+def test_pending_admission_does_not_relabel_later_faults(admission_cli, capsys):
+    from phase_loop_runtime import cli
+    from phase_loop_runtime.pi_plan_publication import PendingPublication
+
+    _, invoke = admission_cli
+    for error in (PendingPublication("later failure"), ValueError("other")):
+        with patch.object(cli, "run_loop", side_effect=error), pytest.raises(type(error)) as raised:
+            invoke("run", "--json")
+        assert raised.value is error
+        assert not capsys.readouterr().out
+
+
+def test_pending_admission_preserves_preexisting_hint(admission_cli, monkeypatch, capsys):
+    peer, invoke = admission_cli
+    marker = thin.intent_path(peer.repo, peer.roadmap)
+    check = runner.require_settled
+
+    def at_entry(*a, **kw):
+        marker.write_text("pending")
+        return check(*a, **kw)
+
+    monkeypatch.setattr(runner, "require_settled", at_entry)
+    assert invoke("run", "--max-phases", "2", "--json") == 2
+    assert json.loads(capsys.readouterr().out)["error_code"] == "pi_plan_publication_pending"
+    event, = read_events(peer.repo)
+    assert event["metadata"]["max_phases_hint"]["status"] == "emitted"
+
+
 @pytest.mark.parametrize("manifest", [False, True])
 def test_pending_plan_visibility(tmp_path, manifest):
     peer, policy, package = setup(tmp_path)
@@ -457,6 +703,10 @@ def test_pending_plan_visibility(tmp_path, manifest):
     observations = []
 
     def observe(stage):
+        from phase_loop_runtime.pi_plan_publication import PendingPublicationAtAdmission
+
+        with pytest.raises(PendingPublicationAtAdmission):
+            runner._admission_snapshot(peer.repo, peer.roadmap)
         for read_only in (True, False):
             try:
                 state = runner.reconcile(peer.repo, peer.roadmap, read_only=read_only)
@@ -553,8 +803,14 @@ def test_orphan_marker_refuses_before_dispatch(tmp_path, when):
 
     if when == "before":
         marker.write_bytes(b"{")
-    with patch.object(runner.DispatchLock, "acquire", interleave), pytest.raises(ValueError, match="Pi publication"):
+    # An existing marker is caught by the Pi target's earlier destination check.
+    from phase_loop_runtime.pi_plan_publication import PendingPublication, PendingPublicationAtAdmission
+
+    expected = thin._Refused if when == "before" else PendingPublicationAtAdmission
+    with patch.object(runner.DispatchLock, "acquire", interleave), pytest.raises(expected, match="Pi publication") as exc:
         run_fixture(peer, target_for(peer, policy, package))
+    if when == "after_lock":
+        assert type(exc.value.__cause__) is PendingPublication
     assert marker.read_bytes() == b"{"
     assert not peer.calls and not peer.spawn
     with pytest.raises(ValueError, match="Pi publication"):
@@ -570,6 +826,7 @@ def test_committed_marker_survives_retirement_error_and_rejects_stale_evidence(t
         assert_accepted(peer, target_for(peer, policy, package))
     raw = marker.read_bytes()
     plan = peer.repo / PLAN
+    assert runner._admission_snapshot(peer.repo, peer.roadmap).phases[ALIAS] == "planned"
     assert runner.reconcile(peer.repo, peer.roadmap, read_only=True).phases[ALIAS] == "planned"
     assert marker.read_bytes() == raw
     alias = tmp_path / "linked-checkout"

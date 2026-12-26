@@ -65,7 +65,10 @@ DEFAULT_PROFILES = {
     "execute": (OPENAI_HEAVY_MODEL, "medium"),
     "repair": (OPENAI_HEAVY_MODEL, "medium"),
     "review": (OPENAI_HEAVY_MODEL, "high"),
+    # maintain-skills planning (judgment over the reflection corpus).
     "skill-maintenance": (OPENAI_HEAVY_MODEL, "high"),
+    # maintain-skills --apply-skill-edits (edits an approved plan already decided).
+    "skill-edit": (OPENAI_IMPLEMENTER_MODEL, "medium"),
 }
 
 ACTION_WORK_UNITS = {
@@ -80,7 +83,7 @@ ACTION_WORK_UNITS = {
 EXECUTOR_MODEL_OVERRIDES = {
     "claude": {
         # Consiliency/agent-harness#310: authoring/supervision use heavy Opus,
-        # review/advice/security use the ultra model (Opus 5.5), and implementation stays regular.
+        # review/advice/security use the ultra model (Opus 5.6), and implementation stays regular.
         "roadmap": CLAUDE_HEAVY_MODEL,
         "plan": CLAUDE_HEAVY_MODEL,
         "execute": CLAUDE_REGULAR_MODEL,
@@ -138,11 +141,8 @@ EXECUTOR_MODEL_OVERRIDES = {
     },
 }
 
-# Implementation effort per executor -- the 0.7.27 implementer roster (maintainer,
-# 2026-10-14): Gemini 3.8 Flash high, Sol 6.1 medium, Sonnet 5.5 medium, Grok 4.7
-# high. ONE source for both resolution paths: the executor defaults below and the
-# runner's shipped model policy (shipped_model_policy_rule). An executor not listed
-# keeps the shipped policy's own implementation effort.
+# Executor defaults and shipped model policy share these implementation efforts.
+# Unlisted executors keep the shipped policy's own implementation effort.
 IMPLEMENTER_EFFORTS: dict[str, str] = {
     "gemini": "high",
     "codex": "medium",
@@ -168,8 +168,9 @@ EXECUTOR_EFFORT_OVERRIDES["claude"].update({"roadmap": "max", "plan": "max", "re
 # literal) so the two can never drift (CR nit F) — kept as a named symbol only
 # because panel_invoker imports it. The old CLAUDE_WORKER_MODEL (undated
 # `claude-haiku-4-5`) is RETIRED — the worker class now derives to the lite tier's
-# DATED pin (CLAUDE_LITE_MODEL); an undated id is the floating-alias shape the
-# pin-only rule rejects (design-model-tier-taxonomy.md).
+# snapshot pin (CLAUDE_LITE_MODEL). For Haiku 4.5 the undated id is the floating alias
+# the pin-only rule rejects (design-model-tier-taxonomy.md); `claude-haiku-5-5` is itself
+# the fixed snapshot id and has no dated form.
 CLAUDE_IMPLEMENTER_MODEL = CLAUDE_REGULAR_MODEL
 # OPENAI_IMPLEMENTER_MODEL is defined near OPENAI_HEAVY_MODEL at the top of this
 # module (hoisted so EXECUTOR_MODEL_OVERRIDES can reference it).
@@ -201,12 +202,8 @@ GEMINI_WORKER_MODEL = "gemini-4-neon-high"
 # ships no dated snapshot; bare ids float to latest stable — blocker 2). A version
 # bump is a single-line edit to one of these constants.
 #
-# NON-CLAUDE ULTRA: only Claude ships a distinct ultra model. For codex/gemini/grok
-# the "ultra" band IS the heavy model run at `effort=max` (OpenAI Sol-Pro, grok
-# high-reasoning, etc. are reasoning MODES, not separate catalog ids). So the
-# vendor matrices below omit an `"ultra"` entry and `resolve()` falls back to
-# `(heavy_model, effort="max")` — the operator rule "ultra when available for that
-# vendor, otherwise heavy".
+# Claude defines both tiers explicitly with the same model. Other vendors
+# omit the ultra entry and resolve it through the heavy model at max effort.
 # ===========================================================================
 
 # Per-tier advisory defaults remain part of resolve(). Action launches use the
@@ -300,7 +297,7 @@ TIER_VENDORS: tuple[str, ...] = tuple(TIER_MODELS.keys())
 # is no programmatic coordinator launch that sets a model — the coordinator IS the
 # ambient CLI session (per-node run_loop launches its own phase executors). This tier is
 # recorded on the coordinator's review artifact via supervise_selection(); an operator
-# running the supervisor session should be on the heavy model (Opus 5).
+# running the supervisor session should be on the heavy model (Opus 5.6).
 SUPERVISOR_TIER = "heavy"
 
 # Role -> tier. Roles are the product-loop actions plus `supervise` and the
@@ -371,7 +368,7 @@ def supervise_selection(vendor: str = "claude") -> TierResolution:
     phase-loop-runner orchestrator is CLI/ambient-invoked with an OPERATOR-selected
     model. So this does not BIND a launch; the run-train coordinator records the
     supervise tier on its review artifact as provenance (the operator running the
-    supervisor session should be on the heavy model, Opus 5)."""
+    supervisor session should be on the heavy model, Opus 5.6)."""
     return resolve(SUPERVISOR_TIER, vendor)
 
 
@@ -414,10 +411,12 @@ def supervise_selection(vendor: str = "claude") -> TierResolution:
 #     selected_model while binding nothing, with no unbound stamp — operator-authored, not a
 #     production default; stamping it is tracked as agent-harness#307.
 #   • MAINTENANCE seam (CR round-5 finding 1) — `maintain-skills` runs via
-#     maintenance.py:run_maintenance, which calls resolve_profile("skill-maintenance")
-#     → DEFAULT_PROFILES = (gpt-6.3-astra, high) → build_codex_command, bypassing BOTH the
-#     class path and the executor path (no resolve_profile_for_executor, no policy layer).
-#     It hardwires codex on the HEAVY model. ACCEPTED: maintain-skills is not execute/repair,
+#     maintenance.py:run_maintenance, which calls resolve_profile() on a DEFAULT_PROFILES
+#     entry → build_codex_command, bypassing BOTH the class path and the executor path (no
+#     resolve_profile_for_executor, no policy layer). Planning uses "skill-maintenance" =
+#     (gpt-6.3-astra, high). `--apply-skill-edits` uses "skill-edit" = (gpt-6.2-sol, medium),
+#     because the approved plan already made the decisions. An explicit --model-profile,
+#     --model or --effort wins in both modes. ACCEPTED: maintain-skills is not execute/repair,
 #     ROLE_TIERS defines no tier for it, and it is seam-consistent (fixed codex). Latent
 #     note: resolve_profile_for_executor("maintain-skills", executor≠codex) would return
 #     gpt-6.3-astra via DEFAULT_PROFILES — unreachable today (maintain-skills is codex-fixed)
@@ -429,16 +428,9 @@ def supervise_selection(vendor: str = "claude") -> TierResolution:
 #     TRANSPORT-INHERENT carve-out (same logic as the supervise carve-out). The channel
 #     LaunchSpec stamps a `session_model_unbound` provenance warning so selected_model is not
 #     read as a bound guarantee (see launcher._CHANNEL_SESSION_MODEL_UNBOUND_WARNING).
-#   • ESCALATION-CEILING divergence (CR round-8/9 finding A-ii) — NAMED, not aligned, because the
-#     two ladders are DIFFERENT with different CEILINGS: (1) the class-escalation ladder
-#     (governed_premerge.next_escalation / _NEXT_CLASS: worker→implementer→planner) is applied
-#     by the repair-loop policy boundary after repeated governed failures, unless an explicit
-#     operator model wins; its ceiling is the PLANNER class = the HEAVY model
-#     (claude-opus-5). (2) the
-#     claude-execute-phase skill's in-lane retry-tier ladder (fast→strong→frontier) has a
-#     ceiling of `frontier` = the HEAVY model (claude-opus-5). This comment states the two
-#     CEILINGS only — it makes NO claim about when/whether the retry-tier ladder takes effect
-#     (that is skill/runner behavior it does not own; see the skill for its retry semantics).
+#   • Governed repair escalation (worker → implementer → planner) and the
+#     claude-execute-phase retry ladder (fast → strong → frontier) both top
+#     out at the heavy tier. Each path retains its own escalation rules.
 # MODEL-PATH BYPASS CLASS — CLOSED or NAMED across the FOUR phase-executor RESOLUTION seams
 # (main-loop, delegated-child runner.py:4894, harness-lane runner.py:5554, maintenance). These
 # are the only four seams that RESOLVE a model; worker_pool.py executes LaunchSpecs the main
@@ -452,7 +444,7 @@ def supervise_selection(vendor: str = "claude") -> TierResolution:
 # implementation on grok-4.7 (its HEAVY cell) — NAMED above; the taxonomy's grok-4.3 regular
 # target is not yet live. There are TWO named model disagreements (grok single-model; gemini
 # LITE aspirational — agy exposes no flash-lite), not one. Panel/advisor legs
-# (panel_invoker.DEFAULT_LEG_MODELS = claude-opus-5-5 / gpt-6.3-astra / gemini-4-neon-high / grok-4.7) are a SEPARATE
+# (panel_invoker.DEFAULT_LEG_MODELS = claude-opus-5-6 / gpt-6.3-astra / gemini-4-neon-high / grok-4.7) are a SEPARATE
 # model-bearing surface (review-only), NOT a phase-executor resolution seam — their defaults
 # are the ultra-else-heavy reviewer set, tier-correct and not a routing bypass.
 # Effort is bound by shipped action policy and recorded at requested, policy,

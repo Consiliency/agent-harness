@@ -1,0 +1,58 @@
+{
+  "changes": [
+    {
+      "case": "claude_agent_view_solo",
+      "current": "claude-opus-5-6",
+      "field": "claude_team_policy",
+      "index": "default_model",
+      "pre_2723": "claude-opus-5"
+    },
+    {
+      "case": "claude_agent_view_solo",
+      "current": "claude-sonnet-5-6",
+      "field": "command",
+      "index": 3,
+      "pre_2723": "claude-sonnet-5-5"
+    },
+    {
+      "case": "claude_agent_view_solo",
+      "current": "claude-sonnet-5-6",
+      "field": "selected_model",
+      "pre_2723": "claude-sonnet-5-5"
+    },
+    {
+      "case": "claude_channel_solo",
+      "current": "claude-opus-5-6",
+      "field": "claude_team_policy",
+      "index": "default_model",
+      "pre_2723": "claude-opus-5"
+    },
+    {
+      "case": "claude_channel_solo",
+      "current": "claude-sonnet-5-6",
+      "field": "selected_model",
+      "pre_2723": "claude-sonnet-5-5"
+    },
+    {
+      "case": "claude_print_solo",
+      "current": "claude-opus-5-6",
+      "field": "claude_team_policy",
+      "index": "default_model",
+      "pre_2723": "claude-opus-5"
+    },
+    {
+      "case": "claude_print_solo",
+      "current": "claude-sonnet-5-6",
+      "field": "command",
+      "index": 22,
+      "pre_2723": "claude-sonnet-5-5"
+    },
+    {
+      "case": "claude_print_solo",
+      "current": "claude-sonnet-5-6",
+      "field": "selected_model",
+      "pre_2723": "claude-sonnet-5-5"
+    }
+  ],
+  "issue": "Consiliency/agent-harness#2723"
+}

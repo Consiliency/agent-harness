@@ -24,6 +24,7 @@ from .pi_plan_publication import PendingPublication, Publication, require_settle
 from .models import (
     BLOCKER_CLASSES,
     EPOCH_UTC_ISO,
+    STICKY_BLOCKER_CLASSES,
     WORK_UNIT_STATUSES,
     StateSnapshot,
     WorkUnitIdentity,
@@ -749,34 +750,30 @@ def _reconcile_timestamp(repo: Path, roadmap: Path, *, read_only: bool) -> str:
 
 
 def reconcile(
-    repo: Path, roadmap: Path, *, read_only: bool = False, _publication: Publication | None = None,
+    repo: Path, roadmap: Path, *, read_only: bool = False, blocker_for: str | None = None,
+    _publication: Publication | None = None,
 ) -> StateSnapshot:
+    """Rebuild the snapshot from the saved state and the event ledger.
+
+    Each phase keeps its own blocker until an event of that phase changes it. The
+    snapshot reports the current phase's blocker, dirty paths and summaries, or those of
+    ``blocker_for`` when a caller acts on another phase. ``current_phase`` never changes,
+    so do not save a snapshot read with ``blocker_for``.
+    """
     observed_timestamp = _reconcile_timestamp(repo, roadmap, read_only=read_only)
     phases = classify_all(repo, roadmap)
     require_settled(repo, roadmap, owner=_publication if read_only else None)
     current_roadmap_sha = roadmap_sha256(roadmap)
     current_phase_sha = phase_provenance_map(roadmap)
     snapshot = load_state(repo)
-    human_required = False
-    blocker_class = None
-    blocker_summary = None
-    required_human_inputs: tuple[str, ...] = ()
-    access_attempts: tuple[dict, ...] = ()
-    dirty_paths: tuple[str, ...] = ()
-    phase_owned_dirty_paths: tuple[str, ...] = ()
-    previous_phase_owned_paths: tuple[str, ...] = ()
-    unowned_dirty_paths: tuple[str, ...] = ()
-    pre_existing_dirty_paths: tuple[str, ...] = ()
-    phase_owned_dirty = False
-    terminal_summary = None
-    closeout_terminal_status = None
+    blockers: dict[str, dict] = {}
+    restored_blocker_phase: str | None = None
     closeout_summary = None
     latest_closeout_summary = None
     latest_terminal_summary = None
     ledger_warnings: list[dict] = []
     ledger_duplicates_skipped: list[dict] = []
     seen_event_keys: set[tuple[object, ...]] = set()
-    blocker_phase: str | None = None
     dirty_summary_by_phase: dict[str, dict[str, object]] = {}
     closeout_summary_by_phase: dict[str, dict[str, object]] = {}
     terminal_summary_by_phase: dict[str, dict[str, object]] = {}
@@ -840,12 +837,16 @@ def reconcile(
                     closeout_summary_by_phase[snapshot.current_phase] = dict(snapshot.closeout_summary)
                 if snapshot.terminal_summary:
                     terminal_summary_by_phase[snapshot.current_phase] = dict(snapshot.terminal_summary)
-        if same_roadmap and snapshot.human_required and _snapshot_blocker_trusted(snapshot, current_roadmap_sha, current_phase_sha):
-            human_required = snapshot.human_required
-            blocker_class = snapshot.blocker_class
-            blocker_summary = snapshot.blocker_summary
-            required_human_inputs = snapshot.required_human_inputs
-            access_attempts = snapshot.access_attempts
+        if same_roadmap and snapshot.human_required:
+            restored_blocker_phase = _snapshot_blocker_phase(snapshot, current_roadmap_sha, current_phase_sha)
+            if restored_blocker_phase:
+                blockers[restored_blocker_phase] = {
+                    "human_required": True,
+                    "blocker_class": snapshot.blocker_class,
+                    "blocker_summary": snapshot.blocker_summary,
+                    "required_human_inputs": snapshot.required_human_inputs,
+                    "access_attempts": snapshot.access_attempts,
+                }
     pending_event_warnings: dict[str, list[dict]] = {}
     latest_untrusted_terminal_event: dict[str, dict] = {}
     legacy_executor_closeout_action_warned = False
@@ -942,6 +943,14 @@ def reconcile(
             if phases.get(phase) == "blocked" and status in {"planned", "unplanned"} and not _planned_event_clears_blocker(event):
                 ledger_warnings.append(_ledger_warning("event", phase, str(status), "blocker_supersession", raw_event=event))
                 continue
+            if (
+                phases.get(phase) == "blocked"
+                and _needs_person(blockers.get(phase, {}))
+                and _event_refused_before_launch(event)
+            ):
+                # agent-harness#2743: nothing ran, so the phase still waits for a person.
+                ledger_warnings.append(_ledger_warning("event", phase, str(status), "blocker_supersession", raw_event=event))
+                continue
             closeout_summary = _event_closeout_summary(event)
             if _closeout_completed(status, closeout_summary):
                 status = "complete"
@@ -979,20 +988,17 @@ def reconcile(
                 terminal_summary_by_phase.pop(phase, None)
             blocker = _event_blocker(event)
             preserve_human_blocker = (
-                human_required
-                and blocker_phase == phase
+                phase in blockers
+                and blockers[phase]["human_required"]
+                and restored_blocker_phase != phase
                 and (
                     status == "executed"
                     or (status == "blocked" and _event_has_verified_dirty_closeout_recovery(event))
                 )
             )
-            if not preserve_human_blocker and not (status == "blocked" and blocker):
-                human_required = False
-                blocker_class = None
-                blocker_summary = None
-                required_human_inputs = ()
-                access_attempts = ()
-                blocker_phase = None
+            keeps_blocker = status == "blocked" and (blocker or _event_only_repeats_status(event))
+            if not preserve_human_blocker and not keeps_blocker:
+                blockers.pop(phase, None)
         blocker = _event_blocker(event)
         if (
             blocker
@@ -1000,12 +1006,9 @@ def reconcile(
             and (phases.get(phase) == "blocked" or (status == "executed" and _truthy(blocker.get("human_required"))))
             and _event_status_provenance_matches(event, str(status), current_roadmap_sha, current_phase_sha.get(phase))
         ):
-            human_required = _truthy(blocker.get("human_required"))
-            blocker_class = blocker.get("blocker_class")
-            blocker_summary = blocker.get("blocker_summary")
-            required_human_inputs = tuple(blocker.get("required_human_inputs", ()))
-            access_attempts = tuple(blocker.get("access_attempts", ()))
-            blocker_phase = phase
+            blockers[phase] = blocker
+            if restored_blocker_phase == phase:
+                restored_blocker_phase = None
     for warnings in pending_event_warnings.values():
         ledger_warnings.extend(warnings)
     for phase, event in latest_untrusted_terminal_event.items():
@@ -1019,53 +1022,69 @@ def reconcile(
                     "newer_untrusted_terminal_event",
                 )
             )
+    replayed = dict(phases)
+
+    def recorded(phase: str | None) -> dict[str, object]:
+        """One phase's dirty paths and terminal summary, as snapshot fields. A phase that one
+        of the passes below cleared has nothing left to report."""
+        unchanged = phase is not None and phases.get(phase) == replayed.get(phase)
+        dirty = dirty_summary_by_phase.get(phase, {}) if unchanged else {}
+        terminal = terminal_summary_by_phase.get(phase) if unchanged else None
+        return {
+            **{
+                key: tuple(dirty.get(key, ()))
+                for key in (
+                    "dirty_paths", "phase_owned_dirty_paths", "previous_phase_owned_paths",
+                    "unowned_dirty_paths", "pre_existing_dirty_paths",
+                )
+            },
+            "phase_owned_dirty": bool(dirty.get("phase_owned_dirty", False)),
+            "terminal_summary": {"phase": phase, **terminal} if terminal else None,
+            "closeout_terminal_status": _optional_text(dirty.get("terminal_status"))
+            or _optional_text((terminal or {}).get("terminal_status")),
+        }
+
+    def closeout_for(phase: str, latest: dict[str, object] | None) -> dict[str, object] | None:
+        """The current phase's closeout summary, or the latest one when it has none."""
+        summary = closeout_summary_by_phase.get(phase) or latest
+        if not summary and phases.get(phase) == "awaiting_phase_closeout":
+            summary = _default_closeout_summary(own["closeout_terminal_status"])
+        return summary
+
+    def report(result: StateSnapshot) -> StateSnapshot:
+        named = (blocker_for or "").upper()
+        if not named or named == result.current_phase:
+            return result
+        unchanged = phases.get(named) == replayed.get(named)
+        return replace(
+            result,
+            **_phase_blocker(repo, roadmap, phases, named, blockers),
+            **recorded(named),
+            closeout_summary=closeout_summary_by_phase.get(named) if unchanged else None,
+        )
+
     current = _current_phase(phases)
+    own = recorded(current)
     if current:
-        latest_dirty = dirty_summary_by_phase.get(current, {})
-        dirty_paths = tuple(latest_dirty.get("dirty_paths", ()))
-        phase_owned_dirty_paths = tuple(latest_dirty.get("phase_owned_dirty_paths", ()))
-        previous_phase_owned_paths = tuple(latest_dirty.get("previous_phase_owned_paths", ()))
-        unowned_dirty_paths = tuple(latest_dirty.get("unowned_dirty_paths", ()))
-        pre_existing_dirty_paths = tuple(latest_dirty.get("pre_existing_dirty_paths", ()))
-        phase_owned_dirty = bool(latest_dirty.get("phase_owned_dirty", False))
-        phase_terminal_summary = terminal_summary_by_phase.get(current)
-        terminal_summary = {"phase": current, **phase_terminal_summary} if phase_terminal_summary else None
-        closeout_terminal_status = _optional_text(latest_dirty.get("terminal_status"))
-        if closeout_terminal_status is None and terminal_summary:
-            closeout_terminal_status = _optional_text(terminal_summary.get("terminal_status"))
-        closeout_summary = closeout_summary_by_phase.get(current) or latest_closeout_summary
-        if not closeout_summary and phases.get(current) == "awaiting_phase_closeout":
-            closeout_summary = _default_closeout_summary(closeout_terminal_status)
+        closeout_summary = closeout_for(current, latest_closeout_summary)
     else:
-        terminal_summary = None if phases and all(status == "complete" for status in phases.values()) else latest_terminal_summary
+        if not phases or any(status != "complete" for status in phases.values()):
+            own["terminal_summary"] = latest_terminal_summary
         closeout_summary = latest_closeout_summary
-    if current and phases.get(current) == "blocked" and not human_required:
-        plan_blocker = _plan_blocker(repo, roadmap, current)
-        if plan_blocker:
-            human_required = _truthy(plan_blocker.get("human_required"))
-            blocker_class = plan_blocker.get("blocker_class")
-            blocker_summary = plan_blocker.get("blocker_summary")
-            required_human_inputs = tuple(plan_blocker.get("required_human_inputs", ()))
+    blocker = _phase_blocker(repo, roadmap, phases, current, blockers)
     if (
         current
         and phases.get(current) == "blocked"
-        and not human_required
+        and (not _needs_person(blocker) or _cleared_by_a_person(pending_event_warnings.get(current, ())))
         and _clean_planned_artifact_supersedes_blocker(repo, roadmap, current, pending_event_warnings.get(current, ()))
     ):
         phases[current] = "planned"
-        blocker_class = None
-        blocker_summary = None
-        required_human_inputs = ()
-        access_attempts = ()
-        dirty_paths = ()
-        phase_owned_dirty_paths = ()
-        previous_phase_owned_paths = ()
-        unowned_dirty_paths = ()
-        pre_existing_dirty_paths = ()
-        phase_owned_dirty = False
-        terminal_summary = None
-        closeout_terminal_status = None
         ledger_warnings.append(_ledger_warning("plan", current, "planned", "clean_plan_superseded_nonhuman_blocker"))
+        cleared_phase, current = current, _current_phase(phases)
+        blocker = _phase_blocker(repo, roadmap, phases, current, blockers)
+        own = recorded(current)
+        if current and current != cleared_phase:
+            closeout_summary = closeout_for(current, latest_closeout_summary)
     reconciled_work_units, reconciled_latest_work_unit = _reconcile_work_units(
         repo,
         roadmap,
@@ -1076,7 +1095,7 @@ def reconcile(
         current_phase_sha=current_phase_sha,
         ledger_warnings=ledger_warnings,
     )
-    if current and phases.get(current) == "blocked" and not human_required:
+    if current and phases.get(current) == "blocked" and not blocker["human_required"]:
         recovery_closeout = _clean_verified_dirty_closeout_recovery_supersedes_blocker(
             repo,
             roadmap,
@@ -1088,51 +1107,32 @@ def reconcile(
             repaired_phase = current
             phases[repaired_phase] = "complete"
             current = _current_phase(phases)
-            blocker_class = None
-            blocker_summary = None
-            required_human_inputs = ()
-            access_attempts = ()
-            dirty_paths = ()
-            phase_owned_dirty_paths = ()
-            previous_phase_owned_paths = ()
-            unowned_dirty_paths = ()
-            pre_existing_dirty_paths = ()
-            phase_owned_dirty = False
-            terminal_summary = None
-            closeout_terminal_status = None
+            blocker = _phase_blocker(repo, roadmap, phases, current, blockers)
             closeout = recovery_closeout.get("closeout_summary")
             if isinstance(closeout, dict) and closeout:
                 closeout_summary = {"phase": repaired_phase, **closeout}
+            own = recorded(current)
+            if current:
+                closeout_summary = closeout_for(current, closeout_summary)
             ledger_warnings.append(
                 _ledger_warning("event", repaired_phase, "complete", "clean_verified_dirty_closeout_recovery_superseded_nonhuman_blocker")
             )
-            return StateSnapshot(
+            return report(StateSnapshot(
                 timestamp=observed_timestamp,
                 repo=str(repo),
                 roadmap=str(roadmap),
                 phases=phases,
                 current_phase=current,
                 last_action="reconcile",
-                human_required=human_required,
-                blocker_class=blocker_class,
-                blocker_summary=blocker_summary,
-                required_human_inputs=required_human_inputs,
-                access_attempts=access_attempts,
-                dirty_paths=dirty_paths,
-                phase_owned_dirty_paths=phase_owned_dirty_paths,
-                previous_phase_owned_paths=previous_phase_owned_paths,
-                unowned_dirty_paths=unowned_dirty_paths,
-                pre_existing_dirty_paths=pre_existing_dirty_paths,
-                phase_owned_dirty=phase_owned_dirty,
-                terminal_summary=terminal_summary,
-                closeout_terminal_status=closeout_terminal_status,
+                **blocker,
+                **own,
                 closeout_summary=closeout_summary,
                 work_units=reconciled_work_units,
                 latest_work_unit=reconciled_latest_work_unit,
                 ledger_warnings=tuple(ledger_warnings),
                 ledger_duplicates_skipped=tuple(ledger_duplicates_skipped),
                 **snapshot_provenance(roadmap),
-            )
+            ))
         repair_closeout = _clean_manual_repair_complete_supersedes_blocker(
             repo,
             roadmap,
@@ -1144,21 +1144,13 @@ def reconcile(
             repaired_phase = current
             phases[repaired_phase] = "complete"
             current = _current_phase(phases)
-            blocker_class = None
-            blocker_summary = None
-            required_human_inputs = ()
-            access_attempts = ()
-            dirty_paths = ()
-            phase_owned_dirty_paths = ()
-            previous_phase_owned_paths = ()
-            unowned_dirty_paths = ()
-            pre_existing_dirty_paths = ()
-            phase_owned_dirty = False
-            terminal_summary = None
-            closeout_terminal_status = None
+            blocker = _phase_blocker(repo, roadmap, phases, current, blockers)
             closeout = repair_closeout.get("closeout_summary")
             if isinstance(closeout, dict) and closeout:
                 closeout_summary = {"phase": repaired_phase, **closeout}
+            own = recorded(current)
+            if current:
+                closeout_summary = closeout_for(current, closeout_summary)
             ledger_warnings.append(
                 _ledger_warning("event", repaired_phase, "complete", "clean_manual_repair_superseded_nonhuman_blocker")
             )
@@ -1185,27 +1177,14 @@ def reconcile(
     if (
         current
         and phases.get(current) == "blocked"
-        and blocker_class
-        and not human_required
+        and blocker["blocker_class"]
+        and not blocker["human_required"]
         and _blocker_precondition_cleared(
-            repo, str(blocker_class), blocker_summary=str(blocker_summary or "")
+            repo, str(blocker["blocker_class"]), blocker_summary=str(blocker["blocker_summary"] or "")
         )
     ):
-        cleared_class = str(blocker_class)
+        cleared_class = str(blocker["blocker_class"])
         phases[current] = "planned" if find_plan_artifact(repo, current, roadmap=roadmap) else "unplanned"
-        human_required = False
-        blocker_class = None
-        blocker_summary = None
-        required_human_inputs = ()
-        access_attempts = ()
-        dirty_paths = ()
-        phase_owned_dirty_paths = ()
-        previous_phase_owned_paths = ()
-        unowned_dirty_paths = ()
-        pre_existing_dirty_paths = ()
-        phase_owned_dirty = False
-        terminal_summary = None
-        closeout_terminal_status = None
         ledger_warnings.append(
             _ledger_warning(
                 "blocker",
@@ -1215,34 +1194,27 @@ def reconcile(
                 value=cleared_class,
             )
         )
-        current = _current_phase(phases)
-    return StateSnapshot(
+        cleared_phase, current = current, _current_phase(phases)
+        blocker = _phase_blocker(repo, roadmap, phases, current, blockers)
+        own = recorded(current)
+        if current and current != cleared_phase:
+            closeout_summary = closeout_for(current, latest_closeout_summary)
+    return report(StateSnapshot(
         timestamp=observed_timestamp,
         repo=str(repo),
         roadmap=str(roadmap),
         phases=phases,
         current_phase=current,
         last_action="reconcile",
-        human_required=human_required,
-        blocker_class=blocker_class,
-        blocker_summary=blocker_summary,
-        required_human_inputs=required_human_inputs,
-        access_attempts=access_attempts,
-        dirty_paths=dirty_paths,
-        phase_owned_dirty_paths=phase_owned_dirty_paths,
-        previous_phase_owned_paths=previous_phase_owned_paths,
-        unowned_dirty_paths=unowned_dirty_paths,
-        pre_existing_dirty_paths=pre_existing_dirty_paths,
-        phase_owned_dirty=phase_owned_dirty,
-        terminal_summary=terminal_summary,
-        closeout_terminal_status=closeout_terminal_status,
+        **blocker,
+        **own,
         closeout_summary=closeout_summary,
         work_units=reconciled_work_units,
         latest_work_unit=reconciled_latest_work_unit,
         ledger_warnings=tuple(ledger_warnings),
         ledger_duplicates_skipped=tuple(ledger_duplicates_skipped),
         **snapshot_provenance(roadmap),
-    )
+    ))
 
 
 def _manifest_file_phase_key(entry) -> tuple[str, str]:
@@ -1698,6 +1670,18 @@ def _closeout_allow_unowned_attested(repo: Path, roadmap: Path, phase: str) -> b
             if plan_path is not None and resolved_event_plan != plan_path:
                 continue
         return True
+    return False
+
+
+def _cleared_by_a_person(warnings: list[dict] | tuple[dict, ...]) -> bool:
+    """The last thing recorded about the phase's blocker is ``reopen`` or ``reconcile --to-status
+    planned``. ``warnings`` are the phase's events since its last trusted one, set aside because
+    the roadmap changed. A blocker does not lose its trust that way, so it would come back."""
+    for warning in reversed(warnings):
+        if warning.get("status") == "blocked":
+            return False
+        if warning.get("action") in {"phase_reopen", "manual_recovery"}:
+            return True
     return False
 
 
@@ -2404,6 +2388,39 @@ def _event_terminal_summary(event: dict) -> dict[str, object]:
     return {key: value for key, value in summary.items() if value is not None}
 
 
+def _event_only_repeats_status(event: dict) -> bool:
+    """A note the runner writes with the phase's status at that moment: an operator stop,
+    a coordinator step, the ``--max-phases`` hint or a dry run. It is not an outcome of the
+    phase, so ``blocked`` with no blocker does not mean the blocker is gone."""
+    action = str(event.get("action") or "")
+    metadata = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
+    return (
+        action == "operator_halt"
+        or action.startswith("coordinator.")
+        or "max_phases_hint" in metadata
+        or metadata.get("dry_run_only") is True
+    )
+
+
+def _event_refused_before_launch(event: dict) -> bool:
+    """A blocked event that only says a run could not start: another phase's dirty files, a
+    second runner, a maintenance loop, invalid rotation options or unfinished lane recovery.
+    The runner writes these before it looks at the phase's own blocker. Lanes that ran and
+    then failed give the same lane reason, but that event has a terminal summary."""
+    metadata = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
+
+    def reason(key: str) -> object:
+        return metadata[key].get("reason") if isinstance(metadata.get(key), dict) else None
+
+    return event.get("status") == "blocked" and (
+        event.get("action") == "start_gate_refused"
+        or "dispatch_lock" in metadata
+        or "active_loop" in metadata
+        or reason("rotation") == "invalid_rotation_options"
+        or (reason("lane_scheduler") == "lane_recovery_required" and "terminal_summary" not in metadata)
+    )
+
+
 def _event_terminal_summary_is_event_only(event: dict, terminal: dict[str, object]) -> bool:
     if terminal.get("terminal_status") != "dry_run":
         return False
@@ -2520,11 +2537,51 @@ def _optional_text(value: object) -> object | None:
     return value
 
 
-def _snapshot_blocker_trusted(snapshot: StateSnapshot, current_roadmap_sha: str, current_phase_sha: dict[str, str]) -> bool:
-    for phase, status in snapshot.phases.items():
-        if status == "blocked" and status_provenance_matches(status, snapshot.roadmap_sha256, snapshot.phase_sha256.get(phase), current_roadmap_sha, current_phase_sha.get(phase)):
-            return True
-    return False
+def _snapshot_blocker_phase(
+    snapshot: StateSnapshot, current_roadmap_sha: str, current_phase_sha: dict[str, str]
+) -> str | None:
+    """The blocked phase a saved snapshot's blocker belongs to, or None if it is stale.
+
+    A snapshot reports its current phase's blocker. If that phase is not blocked there,
+    the first trusted blocked phase takes it, so a saved human stop is not lost.
+    """
+    trusted = [
+        phase
+        for phase, status in snapshot.phases.items()
+        if status == "blocked"
+        and status_provenance_matches(status, snapshot.roadmap_sha256, snapshot.phase_sha256.get(phase), current_roadmap_sha, current_phase_sha.get(phase))
+    ]
+    if snapshot.phases.get(snapshot.current_phase) == "blocked":
+        return snapshot.current_phase if snapshot.current_phase in trusted else None
+    return trusted[0] if trusted else None
+
+
+def _needs_person(blocker: dict) -> bool:
+    """The flag says so, or the class is one that only a person can clear. The runner
+    records a failed sign-in without the flag (agent-harness#2785)."""
+    return _truthy(blocker.get("human_required")) or blocker.get("blocker_class") in STICKY_BLOCKER_CLASSES
+
+
+def _phase_blocker(
+    repo: Path, roadmap: Path, phases: dict[str, str], phase: str | None, blockers: dict[str, dict]
+) -> dict:
+    """One phase's blocker as the snapshot's five blocker fields, empty when the phase
+    is not stopped. A blocker in the phase's plan replaces a recorded one, unless only the
+    recorded one needs a person."""
+    status = phases.get(phase) if phase else None
+    recorded = blockers.get(phase, {}) if status in {"blocked", "executed"} else {}
+    blocker = recorded
+    if status == "blocked" and not recorded.get("human_required"):
+        in_plan = _plan_blocker(repo, roadmap, phase)
+        if in_plan and (_needs_person(in_plan) or not _needs_person(recorded)):
+            blocker = in_plan
+    return {
+        "human_required": _truthy(blocker.get("human_required")),
+        "blocker_class": blocker.get("blocker_class"),
+        "blocker_summary": blocker.get("blocker_summary"),
+        "required_human_inputs": tuple(blocker.get("required_human_inputs", ())),
+        "access_attempts": tuple(recorded.get("access_attempts", ())),
+    }
 
 
 def _current_phase(phases: dict[str, str]) -> str | None:
