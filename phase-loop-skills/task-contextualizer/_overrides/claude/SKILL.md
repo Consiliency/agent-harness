@@ -19,9 +19,10 @@ Before EVERY Agent tool call, verify:
 
 - [ ] **File paths**: Listed the specific files the subagent needs to read or modify
 - [ ] **Architecture context**: Explained how the relevant module fits into the larger system (1-2 sentences)
-- [ ] **Scope boundary**: Told the subagent what NOT to touch
+- [ ] **Scope boundary**: Told the subagent which files it may edit (or that it is read-only) and what NOT to touch
 - [ ] **Expected output**: Specified what the subagent should produce (file changes, report, answer)
 - [ ] **Related files**: Mentioned test files, config files, type definitions
+- [ ] **Coordination rule** (subagents that may edit): Included "You are not alone in the codebase; do not revert edits made by others."
 
 ## Bad vs Good
 
@@ -45,6 +46,7 @@ Architecture: chatService extends BaseApiService and handles WebSocket
 messages. ChatEvent is the raw event type; ChatMessage is the processed type.
 
 Scope: Only modify chatService.ts and chat.ts. Do not change apiClient.ts.
+You are not alone in the codebase; do not revert edits made by others.
 
 Expected output: The edited files, plus a short report of the cause, the change
 and the result of running chatService.test.ts.
