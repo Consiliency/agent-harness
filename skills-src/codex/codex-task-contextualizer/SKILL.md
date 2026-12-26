@@ -98,7 +98,7 @@ This skill normally writes no reflection or handoff. If a future workflow adds s
 - Handoff: `$(phase-loop skill-paths handoff-root --repo .)/codex-task-contextualizer/<run_id>.md`
 - Latest handoff pointer: `$(phase-loop skill-paths handoff-root --repo .)/codex-task-contextualizer/latest.md`
 
-Handoff frontmatter must include `from: codex-task-contextualizer`, `timestamp:`, `repo:`, `repo_root:`, `branch:`, `branch_slug:`, `commit:`, `run_id:`, and `artifact:`. Update `latest.md` with the same handoff content.
+Handoff frontmatter must include `from: codex-task-contextualizer`, `timestamp:`, `repo:`, `repo_root:`, `branch:`, `branch_slug:`, `commit:`, `run_id:`, and `artifact:`. Put every value except `from` in double quotes, and write any double quote inside a value as `\"` and any backslash as `\\`: an unquoted branch such as `#12` reads as empty, and an unquoted reason that contains a colon makes the frontmatter invalid. Update `latest.md` with the same handoff content.
 
 
 Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for harness skill roots, handoff roots, helper roots, and reflection roots.

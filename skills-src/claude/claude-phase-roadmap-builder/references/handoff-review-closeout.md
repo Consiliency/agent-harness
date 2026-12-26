@@ -89,21 +89,21 @@ Outside `## Run context`, do NOT reference this project, codebase, filenames, or
 
 FILE 2 — REPO-SPECIFIC handoff → write to `<REPO_LOCAL_HANDOFF>` (per-repo slot; overwrites any prior handoff from this skill in the same repo)
 
-Keep `next_command` and `next_phase` in double quotes, and write any double quote inside them as `\"` and any backslash as `\\`: an unquoted reason that contains a colon makes the frontmatter invalid.
+Put every value except `from` in double quotes, and write any double quote inside a value as `\"` and any backslash as `\\`: an unquoted branch such as `#12` reads as empty, and an unquoted reason that contains a colon makes the frontmatter invalid.
 
 ```
 ---
 from: claude-phase-roadmap-builder
-timestamp: <ISO>
-repo: <REPO_HASH>
-repo_root: <absolute repository root>
-branch: <branch>
-branch_slug: <BRANCH_SLUG>
-commit: <HEAD commit SHA>
-run_id: <RUN_ID>
-artifact: <absolute path(s) to roadmap spec + any reviews written>
-artifact_state: <staged|tracked|modified|unstaged|untracked|blocked>
-next_skill: <claude-plan-phase|none>
+timestamp: "<ISO>"
+repo: "<REPO_HASH>"
+repo_root: "<absolute repository root>"
+branch: "<branch>"
+branch_slug: "<BRANCH_SLUG>"
+commit: "<HEAD commit SHA>"
+run_id: "<RUN_ID>"
+artifact: "<absolute path(s) to roadmap spec + any reviews written>"
+artifact_state: "<staged|tracked|modified|unstaged|untracked|blocked>"
+next_skill: "<claude-plan-phase|none>"
 next_command: "</claude-plan-phase roadmap-path ALIAS|none - reason>"
 next_phase: "<ALIAS - phase name|none - reason>"
 ---

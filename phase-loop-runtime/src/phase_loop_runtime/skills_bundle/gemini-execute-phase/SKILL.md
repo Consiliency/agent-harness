@@ -188,7 +188,7 @@ Resolve closeout writes through `phase-loop skill-paths` (backed by `phase_loop_
 - Handoff: `$(phase-loop skill-paths handoff-root --repo .)/<harness>-execute-phase/<run_id>.md`
 - Latest handoff pointer: `$(phase-loop skill-paths handoff-root --repo .)/<harness>-execute-phase/latest.md`
 
-Handoff frontmatter must include `from: <harness>-execute-phase`, `timestamp:`, `repo:`, `repo_root:`, `branch:`, `branch_slug:`, `commit:`, `run_id:`, `artifact:`, `artifact_state:`, `next_skill:`, `next_command:`, and `next_phase:`. Keep `next_command` and `next_phase` in double quotes, and write any double quote inside them as `\"` and any backslash as `\\`: an unquoted reason that contains a colon makes the frontmatter invalid. Put open follow-up items in the body, and update `latest.md` with the same handoff content.
+Handoff frontmatter must include `from: <harness>-execute-phase`, `timestamp:`, `repo:`, `repo_root:`, `branch:`, `branch_slug:`, `commit:`, `run_id:`, `artifact:`, `artifact_state:`, `next_skill:`, `next_command:`, and `next_phase:`. Put every value except `from` in double quotes, and write any double quote inside a value as `\"` and any backslash as `\\`: an unquoted branch such as `#12` reads as empty, and an unquoted reason that contains a colon makes the frontmatter invalid. Put open follow-up items in the body, and update `latest.md` with the same handoff content.
 
 
 ## Publication mode

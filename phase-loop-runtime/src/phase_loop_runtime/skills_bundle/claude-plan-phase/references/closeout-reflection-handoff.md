@@ -63,21 +63,21 @@ Apart from the fields under `## Run context`, do NOT reference this project, cod
 
 FILE 2 — REPO-SPECIFIC handoff → `<REPO_LOCAL_HANDOFF>` (per-repo slot; overwrites any prior handoff from this skill in the same repo):
 
-Keep `next_command` and `next_phase` in double quotes, and write any double quote inside them as `\"` and any backslash as `\\`: an unquoted reason that contains a colon makes the frontmatter invalid.
+Put every value except `from` in double quotes, and write any double quote inside a value as `\"` and any backslash as `\\`: an unquoted branch such as `#12` reads as empty, and an unquoted reason that contains a colon makes the frontmatter invalid.
 
 ```markdown
 ---
 from: claude-plan-phase
-timestamp: <ISO>
-repo: <REPO_HASH>
-repo_root: <absolute repository root>
-branch: <branch>
-branch_slug: <BRANCH_SLUG>
-commit: <HEAD commit SHA>
-run_id: <RUN_ID>
-artifact: <absolute path to plan doc + reviews if any>
-artifact_state: <staged|tracked|modified|unstaged|blocked>
-next_skill: <claude-execute-phase|none>
+timestamp: "<ISO>"
+repo: "<REPO_HASH>"
+repo_root: "<absolute repository root>"
+branch: "<branch>"
+branch_slug: "<BRANCH_SLUG>"
+commit: "<HEAD commit SHA>"
+run_id: "<RUN_ID>"
+artifact: "<absolute path to plan doc + reviews if any>"
+artifact_state: "<staged|tracked|modified|unstaged|blocked>"
+next_skill: "<claude-execute-phase|none>"
 next_command: "</claude-execute-phase <plan-doc-path>|none - reason>"
 next_phase: "<PHASE_ALIAS - execution ready|PHASE_ALIAS - blocked: reason>"
 ---

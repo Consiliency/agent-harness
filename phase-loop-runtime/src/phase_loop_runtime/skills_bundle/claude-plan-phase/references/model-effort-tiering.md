@@ -12,9 +12,11 @@ The normalized effort ladder, cheapest first, is:
 
 Not every executor accepts every level: `claude` accepts `low`, `medium`,
 `high` and `max`; `gemini` accepts `medium` and `high`; `pi` accepts `low`,
-`medium` and `high`; the others accept all. An unsupported level on an action or
-default rule stops the launch unless the rule also sets `unsupported=fallback`
-and `fallback=<supported level>`.
+`medium` and `high`; the others accept all. An unsupported level for `execute` or
+`repair` stops the launch, unless the rule also sets either `unsupported=fallback`
+with `fallback=<supported level>`, or `unsupported=inherit_default` with
+`inherit-default=true`. For `roadmap`, `plan` and `review` it becomes `high`
+unless the rule names another supported fallback.
 
 Registry action defaults today are blunt — for this executor `plan`/`roadmap`/`review`
 resolve to `max` and `execute`/`repair` to `medium` (`EXECUTOR_EFFORT_OVERRIDES` in
