@@ -795,8 +795,8 @@ Blocked-state recovery:
 
 `phase-loop reconcile --phase <ALIAS> --to-status planned --reason <text>`
 
-This is an explicit blocked-state recovery transition. It is for stale
-non-human dirty-state blockers only, and it records an auditable
+This is an explicit blocked-state recovery transition. Without `--force`, it is
+for stale non-human dirty-state blockers only. It records an auditable
 `manual_recovery` event with `from=blocked`, `to=planned` or `to=unplanned`,
 `trigger=cli`, `clears_blocker=true`, and `verification_status=not_run`.
 It does not mark verification passed and is mutually exclusive with

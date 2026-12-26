@@ -82,10 +82,12 @@ def _run(tmp_path, dependencies, recorded, *, failing=(), full_phase=False, shar
 
 
 def _loop(
-    tmp_path, repo, roadmap, plans, *, failing=(), full_phase=False, max_phases=None, scheduler="concurrent", replies=None
+    tmp_path, repo, roadmap, plans, *, failing=(), full_phase=False, max_phases=None, scheduler="concurrent", replies=None,
+    closeout_mode="manual", leaves=None,
 ):
     """``replies``: what a phase's launches report, in order, before ``failing`` decides.
-    ``max_phases``: an explicit limit instead of the number of phases."""
+    ``max_phases``: an explicit limit instead of the number of phases. ``leaves``: the file that
+    the replies "uncommitted", "half-done" and "no-report" write, by default the phase's own."""
     launched, probed = [], []
     replies = {phase: list(items) for phase, items in (replies or {}).items()}
     reports = {
@@ -94,6 +96,9 @@ def _loop(
         "dirty": {"status": "blocked", "verification_status": "blocked", "blocker_class": "dirty_worktree_conflict"},
         # verified work, left uncommitted in the repository
         "uncommitted": {"status": "blocked", "verification_status": "passed", "blocker_class": "dirty_worktree_conflict"},
+        # a failed launch that also left a file; "no-report" ends without any closeout
+        "half-done": {"status": "blocked", "verification_status": "blocked", "blocker_class": "contract_bug"},
+        "no-report": {"status": "blocked", "verification_status": "blocked"},
         "planned": {"status": "planned", "verification_status": "not_run"},
         "complete": {"status": "complete", "verification_status": "passed"},
     }
@@ -108,9 +113,12 @@ def _loop(
         launched.append(phase)
         reply = replies[phase].pop(0) if replies.get(phase) else "blocked" if phase in failing else "complete"
         status = dict(reports[reply], **({"blocker_summary": f"{phase} stopped"} if reports[reply]["status"] == "blocked" else {}))
-        if reply == "uncommitted":
-            (repo / "src").mkdir(exist_ok=True)
-            (repo / "src" / f"{phase.lower()}.py").write_text("done\n", encoding="utf-8")
+        if reply in {"uncommitted", "half-done", "no-report"}:
+            left = repo / (leaves or f"src/{phase.lower()}.py")
+            left.parent.mkdir(exist_ok=True)
+            left.write_text("done\n" if reply == "uncommitted" else "half done\n", encoding="utf-8")
+        if reply == "no-report":
+            return LaunchResult(command=spec.command, returncode=1, executor=spec.executor, output="stopped")
         output = build_fake_automation_output(**status, artifact=str(plans[phase]), artifact_state="tracked")
         if reply == "planned":  # only the JSON closeout reports a clean tree, which this reply needs
             output = json.dumps({
@@ -134,7 +142,7 @@ def _loop(
     ):
         snapshot, _results = runner.run_loop(
             repo, roadmap, phase_scheduler_mode=scheduler, max_phases=max_phases or 1,
-            max_phases_explicit=max_phases is not None, full_phase=full_phase,
+            max_phases_explicit=max_phases is not None, full_phase=full_phase, closeout_mode=closeout_mode,
             # One fixed executor and no fallback: the runner would otherwise probe the
             # host's provider tools to choose one.
             executor="codex", disabled_executors=tuple(item for item in EXECUTORS if item != "codex"),

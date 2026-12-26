@@ -119,6 +119,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   replaces it either. Once the cause is resolved, `phase-loop reopen` or `phase-loop reconcile
   --to-status planned --force` clears it, also when the roadmap changes elsewhere and the
   phase's plan is renewed afterwards (agent-harness#2785).
+- An old report "verified, files left to commit" no longer finishes a later failed repair of the
+  same phase. The half-done files were committed, the phase was marked `complete` and its
+  dependents were started. Now only the phase's newest report counts, and only if the phase was
+  not launched again, completed or reopened since. Reports of another roadmap with the same phase
+  name are ignored (agent-harness#2789).
 - `phase-loop dry-run` and `maintain-skills --dry-run` no longer rewrite
   `plans/manifest.json` (agent-harness#2747).
 - Errors about which roadmap is active, or about `specs/roadmap-status.json` not matching
