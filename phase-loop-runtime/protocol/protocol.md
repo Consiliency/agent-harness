@@ -619,6 +619,8 @@ line, surfaced through `phase-loop status` and `phase-loop handoff`. The runner
 stays alive and exits with code `5` (blocked), distinct from `1` (child launch
 failure) and `0` (success), so operator rotation wrappers can branch on the
 exit code instead of grepping stdout for `Terminal status: blocked`.
+`run --phase X` and `dry-run --phase X` exit by X's own state, so a `0` from
+them does not mean that no other phase is blocked.
 
 `phase-loop status --json` exposes `pipeline_mode` at the top level and the
 resolved per-phase execution policy under an `execution_policy` block keyed by

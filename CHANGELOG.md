@@ -75,8 +75,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 - Publishing now commits with your configured Git author and committer instead of a fixed
   placeholder, and stops before committing if either is missing or uses a reserved address.
   The message names the settings to fix. Git may build an address from your login and host
-  name when none is set, and that address is accepted, so set `user.name` and `user.email`
-  to be sure. `PHASE_LOOP_ALLOW_SYNTHETIC_GIT_IDENTITY=1` still permits a configured test
+  name when none is set, and that address may be accepted, so set `user.name` and
+  `user.email` to be sure. `PHASE_LOOP_ALLOW_SYNTHETIC_GIT_IDENTITY=1` still permits a configured test
   identity (agent-harness#2759).
 
 ### Fixed
@@ -90,15 +90,15 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 - When a stale blocker is cleared and another phase becomes current, that phase keeps its
   recorded files and summaries, so its closeout no longer stops with
   `missing_phase_owned_dirty_paths`.
-- A phase that needs a person keeps that blocker when a run cannot start because of another
-  phase's dirty files, a second runner, invalid rotation options or unfinished lane
-  recovery. Ledgers that already hold such a refusal are read correctly too. The start gate
-  names the phase that recorded the dirty file, so two phases no longer refuse each other
-  over one file (agent-harness#2748).
+- A blocker recorded as needing a person (`human_required: true`) stays when a run cannot
+  start because of another phase's dirty files, a second runner, invalid rotation options or
+  unfinished lane recovery. Ledgers that already hold such a refusal are read correctly too.
+  The start gate names the phase that recorded the dirty file, so two phases no longer
+  refuse each other over one file (agent-harness#2748).
 - The start gate protects files left by failed or finished lanes: other phases wait until
   those files are committed or the gate is bypassed. Repeated refusals no longer make it
-  forget which phase owns a file. A blocker that needs a person also survives a stale
-  Pipeline plan and an active maintenance loop (agent-harness#2760).
+  forget which phase owns a file. A blocker recorded as needing a person also survives a
+  stale Pipeline plan and an active maintenance loop (agent-harness#2760).
 - A failed launch is reported as an account or billing problem only when its output shows a
   login, quota or billing failure. A child killed by a signal is reported by that signal. If
   the phase has no plan yet, it stays blocked and the message names the `phase-loop reopen`
