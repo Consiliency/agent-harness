@@ -20,7 +20,7 @@ whether you use one machine or a fleet, inside or outside a tailnet. Agents shou
 start there too: establish the user's executor, governance needs and publishing
 authority before the first real run.
 
-The 0.7.31 candidate runtime requires Python 3.12+ (agent-harness#1549); older runtime
+The runtime requires Python 3.12+ since 0.7.27 (agent-harness#1549); older runtime
 interpreters must be upgraded. Host-side jail helpers retain their separate
 3.10-compatible contract. Governed falsifier nodes importing this runtime under an
 older host interpreter fail closed and remain blocking receipts. See the
@@ -92,16 +92,19 @@ engine (it ships no code and no console script of its own; the obvious PyPI name
   `--governed` (on `run`, `resume`, `dry-run` and `run-train`) when required; a
   Python caller passes `run_mode="governed"` to `run_loop`. The CLI does not apply
   `PHASE_LOOP_RUN_MODE`; exporting it does not activate governed mode. Only the
-  standalone direct-lane and work-unit resume APIs fall back to it, when no
+  standalone direct-lane, delegated-child and work-unit resume APIs fall back to it, when no
   `run_mode` is passed and no enclosing run sets one. Governed runs refuse the Pi executor
   (`governed_executor_unrecorded_provider`); use codex, claude or gemini. In a
   repository that has switched to the tier policy, planning and production-code reviews
   need codex, claude, gemini and grok as reviewers, so a governed phase authored by any of
-  them holds before launch. The selected executor still needs its own authentication; a
+  them holds before launch. Docs-only and tests-only changes hold too: their policy asks for
+  one reviewer, below the governed floor of three. The selected executor still needs its own authentication; a
   single provider cannot satisfy independent cross-vendor review.
-- **Degraded-CLI tolerant.** Missing or unbilled executor CLIs (codex / claude /
-  gemini / grok / opencode / pi) are **skipped, not fatal** — a run continues on whatever
-  is installed and authed.
+- **Picks an executor, but does not switch when it fails.** With no `--executor` and no
+  plan or roadmap preference, a run uses the harness it was started from if that is usable,
+  else the only installed and authenticated executor, else codex. If the selected executor's
+  CLI is missing or not authenticated, the phase is **blocked and the run stops**; pass
+  `--executor` to choose another.
 - **Skills already inside the wheel.** `phase-loop run` / `dry-run` resolve their
   workflow skill packs from `skills_bundle/**` shipped **in the wheel** — no
   dotfiles checkout. (A custom `PHASE_LOOP_SKILL_SOURCE_PLUGINS` provider, if you
@@ -151,8 +154,7 @@ first — re-running a stale checkout reinstalls its own `RELEASE_PIN`, not the 
 > [!IMPORTANT]
 > **The install-friendly name is `consiliency-harness`; the engine is
 > `phase-loop-runtime`.** Do **not** `pip install agent-harness` — the
-> `agent-harness` project on PyPI is an **unrelated third party** (coincidentally
-> similar version numbers), not this CLI. `consiliency-harness` is a pure dependency
+> `agent-harness` project on PyPI is an **unrelated third party**, not this CLI. `consiliency-harness` is a pure dependency
 > shim (sole dep `phase-loop-runtime>=0.6.1`, zero `[project.scripts]`) that resolves
 > to the real engine; `pip install phase-loop-runtime==X.Y.Z` installs that engine
 > directly. Both are built by trusted-publishing release workflows under
@@ -173,16 +175,24 @@ validator evidence after maintainers publish or pin the runtime.
 
 The runner is built to drive phases **unattended**. Closeout review gates
 (doc-delta, verification-evidence, visual-evidence) default to recording a
-finding and continuing rather than halting, and never require a human. (A
-nonzero verification exit is separate and does block — a red suite is not a
-warning.) Dial
-strictness with `PHASE_LOOP_REVIEW`:
+finding and continuing rather than halting, and never require a human.
+
+Three closeout checks are separate and block by default, whatever `PHASE_LOOP_REVIEW` says:
+
+- A nonzero verification exit always blocks; a red suite is not a warning.
+- A phase reported as passed blocks when its verification evidence is invalid, or is missing
+  although the plan declares `automation.suite_command`. `PHASE_LOOP_VERIFY_ENFORCE=warn`
+  relaxes some of these findings.
+- Stale placeholders in public docs block a phase whose plan declares it a release phase,
+  unless `PHASE_LOOP_DOCS_FRESHNESS` is `warn` or `off`.
+
+Dial the strictness of the review gates with `PHASE_LOOP_REVIEW`:
 
 - `warn` (default) — record findings to the closeout, the loop continues.
 - `block` — a finding refuses `complete` (with an agent-recoverable, non-human
   blocker; the agent fixes it by updating docs, attaching a verification log or
   screenshot, or recording a justified opt-out).
-- `off` — skip the gates entirely.
+- `off` — skip these review gates. The three separate checks above still apply.
 
 For periodic human review, bound the run (`--max-phases N`) and read the findings
 summary between runs rather than blocking mid-loop. See `CHANGELOG.md` (rigor-v1)
@@ -208,16 +218,18 @@ another repository: most of the advice needs only a text editor and one CI job.
 Model selection has two independent axes:
 
 - **`model_policy`** — *what model*. A `model_class` role layer
-  (`planner`/`implementer`/`worker`) resolves to a concrete model per executor.
-  This repo ships a default (planning at `max` effort, implementation at the
-  implementer model); a checkout with no policy keeps the legacy resolution.
+  (`planner`/`reviewer`/`implementer`/`worker`) resolves to a concrete model per executor.
+  The runtime ships a default and applies it in every repository (planning and review at
+  `max` effort, or the provider's ceiling where that is lower; implementation at the
+  implementer model). Plan and roadmap execution policies, `--model` and `--effort`
+  override it.
 - **`run_mode`** — *how governed*. `autonomous` (default) runs unattended with no
   panel; `governed` (opt-in with `--governed`) adds a
   cross-vendor advisor-board review at planning and pre-merge, bounded, with a
   non-human escalation terminal. Candidate seats are codex / gemini / claude / grok;
-  a seat joins when its CLI is present on `PATH`, and pre-merge still holds when too
-  few usable, independent reviewers remain. **Live on the serial path** (model-routing-v2);
-  concurrent-wave dispatch is not governed yet.
+  a seat joins when its CLI is on `PATH` and authenticated and its vendor is not the
+  author's, and a review holds when too few usable, independent reviewers remain. Governed review applies to
+  serial dispatch and to concurrent phase and lane waves.
 
 "Autonomous default" means the **run_mode**, not the absence of a policy — the
 tiered `model_policy` is on by default; the panel is what's opt-in. See
@@ -234,7 +246,9 @@ downstream re-verified against the upstream **MERGED SHA** before its own merge.
 
 ```sh
 phase-loop run-train --train train-roadmap.md            # P3: open all draft PRs
-phase-loop run-train --train train-roadmap.md --governed # P4: review + sequential merge
+# P4: review + sequential merge. Each new governed review needs a review-material
+# manifest; see docs/phase-loop/cross-repo-train-authoring.md.
+phase-loop run-train --train train-roadmap.md --governed --review-material material.json
 ```
 
 ### Train roadmap format
