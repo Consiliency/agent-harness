@@ -10,8 +10,10 @@ For the authority decisions to settle before a first run, see
 
 ## The short version
 
-Git work happens on a feature branch, never directly on `main`. Which actor pushes
-and publishes depends on how the phase was started:
+Work on a feature branch. In an ordinary repository `phase-loop run` does not check this:
+it commits on the branch you have checked out and, by default, pushes to that branch's
+upstream, even when that is `main` (see [Branches and worktrees](#branches-and-worktrees)).
+Which actor pushes and publishes depends on how the phase was started:
 
 | How the phase runs | Who commits/pushes | Your control |
 |---|---|---|
@@ -31,7 +33,13 @@ Three modes:
 |---|---|---|
 | `manual` | no | no |
 | `commit` | yes | no |
-| `push` (default when no mode is given) | yes | yes |
+| `push` (default when no mode is given) | yes | yes, to the current branch's upstream |
+
+Push mode does not create an upstream. Nothing is pushed when the branch has none (unless
+`PHASE_LOOP_TARGET_PUSH_REF` names a push target), when it is behind its upstream, or when the
+tree is still dirty after the commit. The commit then stays local and the closeout
+records `closeout_action: push_refused` with a `closeout_refusal_reason`. Set the upstream
+first with `git push -u origin <branch>`.
 
 ```sh
 # nothing leaves the working tree
@@ -52,17 +60,29 @@ run inside its pre-merge review gate.
 
 ## Branches and worktrees
 
-- **Never `main`.** Before any lane work or merge, a merge-target safety gate stops the
-  run if the resolved target is `main` or a protected branch. Interactively you create a
-  feature branch and re-resolve; under the runner, the runner resolves a runner-managed
-  branch. This gate covers lane merges, not pushes; the publication mode below governs
-  pushes on the interactive path.
+- **Interactively, never `main`.** The execute-phase skill has a merge-target safety gate:
+  before any lane work or merge, the agent stops if the resolved target is `main` or a
+  protected branch, creates a feature branch and re-resolves. This gate covers lane merges,
+  not pushes; the publication mode below governs pushes on the interactive path.
+- **Under the runner, choose the branch yourself.** In an ordinary repository the runner
+  stays on the branch you have checked out, `main` included. Before a run that pushes, also
+  check the upstream (`git rev-parse --abbrev-ref @{upstream}`): a branch created from
+  `origin/main` usually tracks `main`, so its commits would be pushed to `main`.
+  `git push -u origin <branch>` gives it its own upstream.
+- **With pipeline branch governance, the runner manages the branch.** It switches to
+  `consiliency/pipeline/<roadmap-version>` and refuses closeout commits on the default
+  branch. This is active when the repository has `.pipeline` or
+  `.github/workflows/pipeline-bootstrap.yml`, or `PHASE_LOOP_PIPELINE_MODE=true` is set,
+  unless `PHASE_LOOP_BRANCHGOV_ENABLE=false`.
 - **One worktree per lane.** Parallel lanes get isolated git worktrees with disjoint file
   ownership, so two lanes never write the same path. Under the runner the **scheduler**
   assigns them; you do not create them yourself.
-- **Cleanup keeps your work.** Worktree reclamation removes a worktree only when it is
-  both merged **and** clean. A worktree with uncommitted work is kept, untracked files
-  included (agent-harness#1300).
+- **Cleanup keeps uncommitted work.** The worktree sweeps remove a worktree only when it is
+  merged, clean **and** inactive (no lock, no live process inside, no activity for 24 hours
+  by default). A worktree with uncommitted work is kept, untracked files included
+  (agent-harness#1300). The lane cleanup script (`cleanup_lane_worktrees.sh`) also keeps
+  dirty and locked worktrees, but it does not check that a lane was merged and it deletes
+  `worktree-*` and `phase/*/sl-*` branches. Run it only after the lanes are merged.
 
 ## Draft pull requests
 
@@ -71,8 +91,9 @@ and is in progress", not "please review this". It is a visibility signal: on a r
 several agents working at once, a branch that is never pushed is invisible, and
 in-flight work silently collides. The PR is flipped to ready once verification is green.
 
-Draft status is read, not just displayed: the runner inspects it when reconciling PR
-state, and `governed-pipeline` records it when ingesting open PRs.
+Draft status is read, not just displayed: the release-train coordinator
+(`run-train`) marks a draft ready before merging it, the publication broker compares it
+when reconciling an existing PR, and `governed-pipeline` records it when ingesting open PRs.
 
 If your project would rather not have in-progress branches or draft PRs appear, commit
 `mode = "none"` (nothing is pushed) or `mode = "draft-only"` (PRs stay drafts) for the
