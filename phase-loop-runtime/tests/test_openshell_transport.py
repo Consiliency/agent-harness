@@ -1,6 +1,7 @@
 """Offline coordinator wire tests; no live qualification."""
 import asyncio
 import threading
+from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 import pytest
@@ -151,27 +152,44 @@ def test_coordinator_snapshot_restarts_without_partial_result(mtls_material, mod
 
 
 def test_coordinator_shared_budget_silence_and_cancellation(mtls_material):
+    # The budget runs on the test's clock, which only the fake coordinator moves, so a slow
+    # runner cannot use it up (agent-harness#2788). The real 30 s only bound a hang.
+    now = [1000.0]
+    lease = wire('reserved')['lease_id']
+
     async def scenario():
-        async def delay():
-            await asyncio.sleep(.07)
+        in_flight = asyncio.Event()
+
+        async def answer_after_15_s():
+            now[0] += 15
             return wire('reserved')
-        async with json_coordinator(mtls_material, [delay, delay]) as (config, calls):
-            allowance = ot.CallerAllowance(bound(.11))
+
+        async def silence_until_the_budget_ends():
+            now[0] += 10
+            await asyncio.Event().wait()
+
+        async def silence():
+            in_flight.set()
+            await asyncio.Event().wait()
+
+        async with json_coordinator(mtls_material, [answer_after_15_s, silence_until_the_budget_ends]) as (config, calls):
+            allowance = ot.CallerAllowance(bound(25))
             client = coordinator(config)
-            await client.status(wire('reserved')['lease_id'], allowance)
+            await client.status(lease, allowance)
             with pytest.raises(ot.TransportError, match='operation_timeout'):
-                await client.status(wire('reserved')['lease_id'], allowance)
-            assert len(calls) == 2
-            assert int(calls[1][1]['X-Deadline-Ms']) < 60
-        async with json_coordinator(mtls_material, [delay]) as (config, calls):
+                await client.status(lease, allowance)
+            assert [int(call[1]['X-Deadline-Ms']) for call in calls] == [25000, 10000]
+        async with json_coordinator(mtls_material, [silence]) as (config, calls):
             allowance = ot.CallerAllowance(bound())
-            task = asyncio.create_task(coordinator(config).status(wire('reserved')['lease_id'], allowance))
-            await asyncio.sleep(.02)
+            task = asyncio.create_task(coordinator(config).status(lease, allowance))
+            await in_flight.wait()
             allowance.cancelled.set()
             with pytest.raises(ot.TransportError, match='operation_timeout'):
                 await task
-            assert len(calls) <= 1
-    run(scenario())
+            assert len(calls) == 1
+
+    with patch.object(ot, 'time', SimpleNamespace(monotonic=lambda: now[0])):
+        run(asyncio.wait_for(scenario(), 30))
 
 
 @pytest.mark.parametrize('vector', [v for v in _WIRE['invalid'] if v['type'] in ('LeaseStatus', 'ErrorBody', 'InventoryPage')], ids=lambda v: v['name'])
