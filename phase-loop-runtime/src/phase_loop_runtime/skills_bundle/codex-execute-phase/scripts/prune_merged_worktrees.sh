@@ -4,7 +4,7 @@
 # Prunes SIBLING git worktrees (typically under the workspace worktrees base or a
 # repo sibling) whose branch has MERGED, whose tree is CLEAN, and which show no
 # signs of live or recent activity, then deletes the now-dead branch ONLY after
-# confirming the local tip is still incorporated into origin/main or the merged
+# confirming the local tip is still incorporated into origin's main or the merged
 # PR's headRefOid. Unlike sweep_stale_worktrees.sh (which keys off local
 # incorporation into HEAD and keeps human-named branches), this sweep is keyed off
 # the PR having merged to origin/main, so the branch ref is dead and is deleted
@@ -12,7 +12,10 @@
 # (Consiliency/agent-harness#1354).
 #
 # SAFE to prune  = MERGED and CLEAN and INACTIVE.
-#   MERGED   = `git merge-base --is-ancestor <local tip> origin/main` (fetch first)
+#   MERGED   = the local tip is an ancestor of the commit that `git ls-remote origin`
+#              reports for refs/heads/main now. The cached origin/main is never proof:
+#              if origin cannot be asked, or the commit is not available locally, this
+#              check is skipped (Consiliency/agent-harness#2827).
 #              OR `gh pr view <branch> --json state,headRefOid` reports state MERGED
 #                 AND local tip equals headRefOid or is an ancestor of headRefOid.
 #   CLEAN    = `git -C <path> status --porcelain` is empty.
@@ -205,6 +208,18 @@ branch_not_in_use_anywhere() {
   return "$rc"
 }
 
+# remote_main_oid — prints the commit origin's refs/heads/main points to right now, if
+# that commit is available locally. Fails otherwise, so a failed fetch, a fetch that did
+# not move the tracking ref, or a local ref named `origin/main` can never prove a merge.
+remote_main_oid() {
+  local oid
+  oid=$(git ls-remote origin refs/heads/main 2>/dev/null) || return 1
+  oid=$(awk '$2 == "refs/heads/main" {print $1; exit}' <<<"$oid")
+  [[ "$oid" =~ ^[0-9a-fA-F]{40}$ ]] || return 1
+  git cat-file -e "$oid^{commit}" 2>/dev/null || return 1
+  printf '%s' "$oid"
+}
+
 # delete_branch_if_safe <branch> <expected_tip> <proof_kind> <proof_oid> — verifies
 # the branch is not in use by any worktree (including detached rebase/bisect) and
 # <expected_tip> satisfies the merge proof, then atomically deletes
@@ -217,7 +232,8 @@ delete_branch_if_safe() {
   [[ "$expected_tip" =~ ^[0-9a-fA-F]{40}$ ]] || return 1
   case "$proof_kind" in
     ancestor_main)
-      git merge-base --is-ancestor "$expected_tip" origin/main 2>/dev/null || return 1
+      [[ "$proof_oid" =~ ^[0-9a-fA-F]{40}$ ]] || return 1
+      git merge-base --is-ancestor "$expected_tip" "$proof_oid" 2>/dev/null || return 1
       ;;
     pr_head)
       tip_incorporated_in_head "$expected_tip" "$proof_oid" || return 1
@@ -285,8 +301,13 @@ NOW_EPOCH=$(date +%s)
 PRUNED=0
 KEPT=0
 
-# Best-effort refresh of origin/main so the ancestor check is accurate. Non-fatal.
+# Best-effort fetch of main's objects. Non-fatal: only the commit origin itself reports
+# is used as proof, and without it the sweep relies on merged-PR evidence alone.
 git fetch --quiet origin main 2>/dev/null || true
+if ! MAIN_OID=$(remote_main_oid); then
+  MAIN_OID=""
+  echo "WARN:  could not confirm main on origin; only merged-PR evidence will be used" >&2
+fi
 
 resolve_worktree_git_dir() {
   local wt="$1" gd
@@ -393,7 +414,7 @@ MERGED_PROOF_OID=""
 UNMERGED_REASON=""
 
 # check_merged_proof <branch> <local_tip> — returns 0 iff <local_tip> is proven
-# incorporated into origin/main or the merged PR's headRefOid. Sets
+# incorporated into origin's main ($MAIN_OID) or the merged PR's headRefOid. Sets
 # MERGED_PROOF_KIND, MERGED_PROOF_OID, and (on failure) UNMERGED_REASON.
 check_merged_proof() {
   local branch="$1" local_tip="$2"
@@ -401,9 +422,10 @@ check_merged_proof() {
   MERGED_PROOF_OID=""
   UNMERGED_REASON=""
 
-  # (1) branch tip is an ancestor of origin/main → its PR merged (or fast-forwarded).
-  if git merge-base --is-ancestor "$local_tip" origin/main 2>/dev/null; then
+  # (1) branch tip is an ancestor of origin's main → its PR merged (or fast-forwarded).
+  if [[ -n "$MAIN_OID" ]] && git merge-base --is-ancestor "$local_tip" "$MAIN_OID" 2>/dev/null; then
     MERGED_PROOF_KIND="ancestor_main"
+    MERGED_PROOF_OID="$MAIN_OID"
     return 0
   fi
 

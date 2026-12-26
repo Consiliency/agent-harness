@@ -103,8 +103,10 @@ def worktree_layout(tmp_path: Path) -> dict[str, Path]:
     (primary / "f").write_text("x")
     _git(primary, "add", ".")
     _git(primary, "commit", "-qm", "init")
-    # Fake an origin/main ref so is_merged's ancestor check has a target.
-    _git(primary, "update-ref", "refs/remotes/origin/main", "HEAD")
+    # A real origin: the ancestor check trusts only what the remote itself reports.
+    _git(tmp_path, "clone", "-q", "--bare", str(primary), str(tmp_path / "origin.git"))
+    _git(primary, "remote", "add", "origin", str(tmp_path / "origin.git"))
+    _git(primary, "fetch", "-q", "origin")
     linked = tmp_path / "wtbase" / "linked"
     linked.parent.mkdir()
     # Linked worktree on a NEW branch whose tip is an ancestor of origin/main
@@ -394,12 +396,13 @@ def test_delete_branch_if_safe_refuses_moved_tip_and_checked_out_branch(worktree
     primary = worktree_layout["primary"]
     linked = worktree_layout["linked"]
     old_tip = _git(primary, "rev-parse", "refs/heads/feat/merged").strip()
+    main_oid = _git(primary, "rev-parse", "refs/remotes/origin/main").strip()
 
     # 1. While checked out in `linked`, delete_branch_if_safe must refuse.
     res_co = subprocess.run(
         ["bash", "-c",
          f'PRUNE_MERGED_WORKTREES_LIB=1 source "{_SCRIPT}"\n'
-         f'delete_branch_if_safe feat/merged "{old_tip}" ancestor_main "" && echo DEL || echo REFUSED\n'],
+         f'delete_branch_if_safe feat/merged "{old_tip}" ancestor_main "{main_oid}" && echo DEL || echo REFUSED\n'],
         cwd=primary, capture_output=True, text=True,
     )
     assert res_co.returncode == 0, res_co.stderr
@@ -419,7 +422,7 @@ def test_delete_branch_if_safe_refuses_moved_tip_and_checked_out_branch(worktree
     res_moved = subprocess.run(
         ["bash", "-c",
          f'PRUNE_MERGED_WORKTREES_LIB=1 source "{_SCRIPT}"\n'
-         f'delete_branch_if_safe feat/merged "{old_tip}" ancestor_main "" && echo DEL || echo REFUSED\n'],
+         f'delete_branch_if_safe feat/merged "{old_tip}" ancestor_main "{main_oid}" && echo DEL || echo REFUSED\n'],
         cwd=primary, capture_output=True, text=True,
     )
     assert res_moved.returncode == 0, res_moved.stderr
@@ -431,11 +434,78 @@ def test_delete_branch_if_safe_refuses_moved_tip_and_checked_out_branch(worktree
     res_ok = subprocess.run(
         ["bash", "-c",
          f'PRUNE_MERGED_WORKTREES_LIB=1 source "{_SCRIPT}"\n'
-         f'delete_branch_if_safe feat/merged "{old_tip}" ancestor_main "" && echo DEL || echo REFUSED\n'],
+         f'delete_branch_if_safe feat/merged "{old_tip}" ancestor_main "{main_oid}" && echo DEL || echo REFUSED\n'],
         cwd=primary, capture_output=True, text=True,
     )
     assert res_ok.returncode == 0, res_ok.stderr
     assert res_ok.stdout.strip() == "DEL"
+    assert "feat/merged" not in _git(primary, "branch", "--list", "feat/merged")
+
+    # 4. Without the proven main commit there is no proof, even for a merged tip.
+    _git(primary, "update-ref", "refs/heads/feat/merged", old_tip)
+    res_unproven = subprocess.run(
+        ["bash", "-c",
+         f'PRUNE_MERGED_WORKTREES_LIB=1 source "{_SCRIPT}"\n'
+         f'delete_branch_if_safe feat/merged "{old_tip}" ancestor_main "" && echo DEL || echo REFUSED\n'],
+        cwd=primary, capture_output=True, text=True,
+    )
+    assert res_unproven.stdout.strip() == "REFUSED"
+
+
+def _sweep_env(layout: dict[str, Path], tmp_path: Path) -> dict[str, str]:
+    env = _install_fake_gh(tmp_path, "{}")
+    env["PHASE_LOOP_WORKTREES_BASE"] = str(layout["base"])
+    return env
+
+
+@pytest.mark.parametrize("case", ["fetch_fails", "narrow_refspec", "shallow_remote", "shadowing_branch"])
+def test_prune_never_trusts_a_local_origin_main(worktree_layout, tmp_path: Path, case: str):
+    """Consiliency/agent-harness#2827: a local origin/main that holds an unmerged commit
+    must not prove a merge, whatever the fetch did or did not update."""
+    primary, linked = worktree_layout["primary"], worktree_layout["linked"]
+    origin = tmp_path / "origin.git"
+    _git(linked, "commit", "-q", "--allow-empty", "-m", "unmerged")
+    tip = _git(linked, "rev-parse", "HEAD").strip()
+    _git(primary, "update-ref", "refs/remotes/origin/main", tip)
+    if case == "fetch_fails":
+        _git(primary, "remote", "set-url", "origin", str(tmp_path / "missing.git"))
+    elif case == "narrow_refspec":
+        _git(primary, "config", "remote.origin.fetch", "+refs/heads/other:refs/remotes/origin/other")
+    elif case == "shallow_remote":
+        # The new commits exist only on the remote, so Git refuses to move origin/main to a
+        # shallow history but still reports the fetch as successful.
+        _git(tmp_path, "clone", "-q", str(origin), "peer")
+        for name in ("second", "third"):
+            _git(tmp_path / "peer", "commit", "-q", "--allow-empty", "-m", name)
+        _git(tmp_path / "peer", "push", "-q", "origin", "main")
+        _git(tmp_path, "clone", "-q", "--bare", "--depth=1", origin.as_uri(), "shallow.git")
+        _git(primary, "remote", "set-url", "origin", (tmp_path / "shallow.git").as_uri())
+    else:
+        _git(primary, "branch", "origin/main", tip)
+    _age_wt(linked)
+
+    res = subprocess.run(
+        ["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True,
+        env=_sweep_env(worktree_layout, tmp_path),
+    )
+    assert res.returncode == 0, res.stderr
+    assert linked.exists(), res.stdout + res.stderr
+    assert _git(primary, "rev-parse", "refs/heads/feat/merged").strip() == tip
+
+
+def test_prune_sees_a_merge_that_only_the_remote_has(worktree_layout, tmp_path: Path):
+    """Positive control: the branch was merged on origin after the last local fetch."""
+    primary, linked = worktree_layout["primary"], worktree_layout["linked"]
+    _git(linked, "commit", "-q", "--allow-empty", "-m", "work")
+    _git(linked, "push", "-q", str(tmp_path / "origin.git"), "HEAD:main")
+    _age_wt(linked)
+
+    res = subprocess.run(
+        ["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True,
+        env=_sweep_env(worktree_layout, tmp_path),
+    )
+    assert res.returncode == 0, res.stderr
+    assert not linked.exists(), res.stdout + res.stderr
     assert "feat/merged" not in _git(primary, "branch", "--list", "feat/merged")
 
 
