@@ -1485,10 +1485,10 @@ def _in_review_round_scope(fn):
     return wrapper
 
 
-def _admission_snapshot(repo: Path, roadmap: Path) -> StateSnapshot:
+def _admission_snapshot(repo: Path, roadmap: Path, *, read_only: bool = False) -> StateSnapshot:
     # Later reconciliations may follow real work. Never label those safe to retry.
     try:
-        return reconcile(repo, roadmap)
+        return reconcile(repo, roadmap, read_only=read_only)
     except PendingPublication as exc:
         raise PendingPublicationAtAdmission(*exc.args) from exc
 
@@ -1680,7 +1680,7 @@ def run_loop(
             "blocker_summary": f"Invalid executor rotation options: {exc}",
             "required_human_inputs": (),
         }
-        snapshot = _admission_snapshot(repo, roadmap)
+        snapshot = _admission_snapshot(repo, roadmap, read_only=dry_run)
         selected = _select_ready_phase(repo, roadmap, snapshot.phases, phase)
         snapshot = StateSnapshot(
             timestamp=utc_now(),
@@ -1769,7 +1769,7 @@ def run_loop(
             heartbeat_enabled=heartbeat_enabled,
         )
 
-    snapshot = _admission_snapshot(repo, roadmap)
+    snapshot = _admission_snapshot(repo, roadmap, read_only=dry_run)
     classifications = snapshot.phases
     if pi_plan is not None and classifications.get(phase) != "unplanned":
         raise ValueError("offline Pi planning requires an unplanned phase")
@@ -6709,7 +6709,7 @@ def run_loop(
 
         while iterations_remaining > 0 and (not full_phase or phase_cycles_completed < max_phases):
             iterations_remaining -= 1
-            snapshot = reconcile(repo, roadmap)
+            snapshot = reconcile(repo, roadmap, read_only=dry_run)
             classifications = snapshot.phases
             if (
                 phase_scheduler_mode == "concurrent"
@@ -6776,7 +6776,7 @@ def run_loop(
             if phase:
                 break
 
-    snapshot = reconcile(repo, roadmap)
+    snapshot = reconcile(repo, roadmap, read_only=dry_run)
     classifications = snapshot.phases
     current = snapshot.current_phase
     snapshot = StateSnapshot(
