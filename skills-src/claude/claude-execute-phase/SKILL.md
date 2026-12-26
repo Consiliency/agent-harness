@@ -245,8 +245,8 @@ clear interactive signal is present** — a run missing BOTH the adapter prompt 
 
 - (a) Runner-managed closeout (incl. governed mode), OR ambiguous mode. If this is the
   phase-loop adapter (the prompt begins with `<harness>-execute-phase <plan>` from a
-  pipeline run dir), or `PHASE_LOOP_RUN_MODE` is set (a sign that a runner started
-  this session; it does not turn governed mode on), OR neither
+  pipeline run dir), or `PHASE_LOOP_RUN_MODE` is set (the `phase-loop` CLI ignores it;
+  here it only means that you must not publish), OR neither
   interactive signal is clearly present, the RUNNER owns closeout and commit. Do NOT
   independently publish — defer entirely to runner closeout (`awaiting_phase_closeout` /
   runner commit). Publishing here would bypass the governed pre-merge review panel.

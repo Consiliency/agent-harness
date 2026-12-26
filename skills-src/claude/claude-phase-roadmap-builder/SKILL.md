@@ -226,7 +226,7 @@ This is non-gating pre-implementation advice. Do not combine it with
 
 ### Step 9 — Write and exit
 
-Outside plan mode, write the roadmap to the resolved output path before Step 8. In plan mode (a plan-mode system reminder is present), draft it in the plan-mode scratch file, run Step 8 on that file, then call `ExitPlanMode` — the roadmap is the approval surface. After approval, write it to the resolved output path and rerun Step 8. If you are NOT in plan mode (adapter/non-interactive or default invocation), do not call `ExitPlanMode`; the written roadmap file is itself the deliverable — present its path and a one-line summary instead. After approval (or after writing, when not in plan mode), the hand-off message is: "Run `/claude-plan-phase <ALIAS>` for each phase. Phases with no dependency path between them in the DAG (e.g., `<list them>`) can be planned concurrently."
+Outside plan mode, write the roadmap to the resolved output path before Step 8. In plan mode (a plan-mode system reminder is present), draft it in the plan-mode scratch file, run Step 8 on that file, then call `ExitPlanMode` — the roadmap is the approval surface. After approval, write it to the resolved output path and rerun Step 8. If you are NOT in plan mode (adapter/non-interactive or default invocation), do not call `ExitPlanMode`; the written roadmap file is itself the deliverable — present its path and a one-line summary instead. After approval (or after writing, when not in plan mode), the hand-off message is: "Run `/claude-plan-phase <output-path> <ALIAS>` for each phase. Phases with no dependency path between them in the DAG (e.g., `<list them>`) can be planned concurrently."
 
 ## Workflow — append mode
 

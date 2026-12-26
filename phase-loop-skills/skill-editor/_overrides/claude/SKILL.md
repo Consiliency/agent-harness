@@ -165,7 +165,7 @@ Use the actual contributing model in attribution; for example, `Claude Opus 4.8`
 
 `git push` the feature branch unless `--no-push`. Opening and merging the PR follow the repo's own review rules.
 
-Append the plan's timestamp + path to `$(phase-loop skill-paths bundle-root --harness=<harness>)/<harness>-skill-editor/applied-plans.log` so Step 2's double-apply check has state to read. Reinstalling the skills (`phase-loop install --apply` or `install-agent-harness.sh`) deletes this log and each skill's `reflections/` and `plans/`; back them up first and restore them afterwards.
+Append the plan's timestamp + path to `$(phase-loop skill-paths bundle-root --harness=<harness>)/<harness>-skill-editor/applied-plans.log` so Step 2's double-apply check has state to read. Reinstalling the skills (an applied `phase-loop install`, or `install-agent-harness.sh`) deletes this log and each skill's `reflections/` and `plans/`; back them up first and restore them afterwards.
 
 ### Step 7 — Close-out (standard pattern)
 

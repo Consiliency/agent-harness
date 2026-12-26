@@ -26,7 +26,7 @@ Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for ha
 - `--target <skill-name>`: plan for one skill. Also write a copy of `manifest.json` beside it (for example `manifest-<skill>.json`) whose `reflections_consumed` keeps only the paths of `reflections` entries with that `bare_skill` (`plan-phase`, not `gemini-plan-phase`). Use the copy as the plan's `corpus_manifest` and copy its `reflections_consumed` into the frontmatter; the original would archive every other ready skill's reflections unread.
 - `--min-reflections <N>`: default `2`.
 - `--corpus <dir>`: a collector output directory (`bundle.md`, `manifest.json`, `rule_enforcement.md`); default is to run the collector.
-- `--output <path>`: default `$(phase-loop skill-paths bundle-root --harness=gemini)/gemini-skill-improvement-planner/plans/plan-v<N>-<ISO>.md`. Reinstalling the skills (`phase-loop install --apply` or `install-agent-harness.sh`) deletes each skill's `reflections/` and `plans/`; back them up first and restore them afterwards.
+- `--output <path>`: default `$(phase-loop skill-paths bundle-root --harness=gemini)/gemini-skill-improvement-planner/plans/plan-v<N>-<ISO>.md`. Reinstalling the skills (an applied `phase-loop install`, or `install-agent-harness.sh`) deletes each skill's `reflections/` and `plans/`; back them up first and restore them afterwards.
 
 ## Workflow
 

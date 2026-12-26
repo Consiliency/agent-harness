@@ -50,7 +50,7 @@ Verdicts (emitted on stdout; details on stderr):
   2. Clean the parent: `git checkout -- <modified>` for tracked changes; `rm <untracked>` for new files. Do NOT `git stash`.
   3. Record in `.claude/claude-execute-phase-state.json` under the lane's `notes`.
   4. Run the leakage check again and follow its new verdict.
-- **`UNRELATED_DIRTY_TREE`** (dirty files outside the lane's globs) → run `git status --porcelain --untracked-files=all`. The script has no allowlist: if the only entries are under `.claude/worktrees/` or are `.claude/claude-execute-phase-state.json`, and `git branch --show-current` prints the merge target, proceed to Step 7. Otherwise, including on any other branch, STOP. Ask via `AskUserQuestion` whether to stash, commit, or abort.
+- **`UNRELATED_DIRTY_TREE`** (dirty files outside the lane's globs) → run `git status --porcelain --untracked-files=all`. The script has no allowlist: if every line is an untracked entry (`??`) that is under `.claude/worktrees/` or is `.claude/claude-execute-phase-state.json`, and `git branch --show-current` prints the merge target, proceed to Step 7. Otherwise, including for any tracked or staged change or on any other branch, STOP. Ask via `AskUserQuestion` whether to stash, commit, or abort.
 - **`PARENT_ON_WRONG_BRANCH`** (tree clean but parent on a non-merge-target branch — `EnterWorktree` fell back to in-place branch creation):
   1. Run `git checkout <merge-target>` in the parent and confirm that `git branch --show-current` prints the merge target. If either fails, STOP. Merging before this would merge the lane into its own branch and leave the target unchanged.
   2. Merge by SHA per Step 7.
@@ -131,7 +131,7 @@ fi
 
 On non-zero exit, diagnose the import failure against the merge and base. Preserve the failed state and report it; do not reset away work. Repair within the active lane or follow explicitly authorized recovery, then re-run the same check. A second failure halts the phase.
 
-**Post-merge cleanup.** First, `cd "$(git rev-parse --show-toplevel)"` so subsequent Bash calls survive. Then `git worktree remove --force` any worktrees the lane used. `git branch -D` (not `-d`) every lane branch — salvaged work leaves branches unreachable from the merge target. If Step 6.5 returned `PARENT_ON_WRONG_BRANCH`, `git checkout <merge-target>` in the parent BEFORE removing worktrees.
+**Post-merge cleanup.** First, `cd "$(git rev-parse --show-toplevel)"` so subsequent Bash calls survive. Then `git worktree remove --force` any worktrees the lane used. `git branch -D` (not `-d`) every lane branch — salvaged work leaves branches unreachable from the merge target. If Step 6.5 returned `PARENT_ON_WRONG_BRANCH`, do this only after its step 3 has confirmed that the lane's work is on the merge target.
 
 ## Step 8 — Retry-once, then halt
 

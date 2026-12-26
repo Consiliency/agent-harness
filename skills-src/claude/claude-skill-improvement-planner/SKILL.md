@@ -281,7 +281,7 @@ New convention introduced by this skill (the downstream editor performs the move
 - Directory created lazily on first archive.
 - The collector excludes `archive/` when scanning.
 - Reflections live only in installed runtime roots, never in `skills-src/`.
-- Reinstalling the skills (`phase-loop install --apply` or `install-agent-harness.sh`) deletes each skill's `reflections/` and `plans/`; back them up first and restore them afterwards.
+- Reinstalling the skills (an applied `phase-loop install`, or `install-agent-harness.sh`) deletes each skill's `reflections/` and `plans/`; back them up first and restore them afterwards.
 
 ## Best practices followed
 

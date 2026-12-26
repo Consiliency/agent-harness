@@ -65,7 +65,7 @@ Do NOT reference this project, codebase, filenames, or domain.
 
 FILE 2 — REPO-SPECIFIC handoff → write to `<REPO_LOCAL_HANDOFF>` (per-repo slot; overwrites any prior handoff from this skill in the same repo)
 
-Keep `next_command` and `next_phase` in double quotes, and write any double quote inside them as `\"`: an unquoted reason that contains a colon makes the frontmatter invalid.
+Keep `next_command` and `next_phase` in double quotes, and write any double quote inside them as `\"` and any backslash as `\\`: an unquoted reason that contains a colon makes the frontmatter invalid.
 
 ```
 ---
