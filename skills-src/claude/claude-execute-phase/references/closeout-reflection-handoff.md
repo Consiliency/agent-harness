@@ -66,6 +66,21 @@ Do NOT reference this project, codebase, filenames, or domain.
 FILE 2 — REPO-SPECIFIC handoff → write to `<REPO_LOCAL_HANDOFF>` (per-repo slot; overwrites any prior handoff from this skill in the same repo)
 
 ```
+---
+from: claude-execute-phase
+timestamp: <ISO>
+repo: <REPO_HASH>
+repo_root: <absolute repository root>
+branch: <branch>
+branch_slug: <BRANCH_SLUG>
+commit: <HEAD commit SHA>
+run_id: <RUN_ID>
+artifact: <absolute path to the executed phase plan>
+artifact_state: <staged|tracked|modified|unstaged|blocked>
+next_skill: <claude-execute-phase|claude-plan-phase|claude-phase-roadmap-builder|none>
+next_command: </claude-execute-phase next-plan-path|/claude-plan-phase roadmap-path next-alias|/claude-phase-roadmap-builder|none - reason>
+next_phase: <next alias - status|none - reason>
+---
 <!--
   Consumer validation — before acting on this handoff:
   1. Verify `from:` matches the expected predecessor skill.
@@ -75,15 +90,6 @@ FILE 2 — REPO-SPECIFIC handoff → write to `<REPO_LOCAL_HANDOFF>` (per-repo s
      different repo, stop and surface it to the user — the handoff
      was written against a different workspace.
 -->
----
-from: claude-execute-phase
-timestamp: <ISO>
-artifact: <absolute path to the executed phase plan>
-artifact_state: <staged|tracked|modified|unstaged|blocked>
-next_skill: <claude-execute-phase|claude-plan-phase|claude-phase-roadmap-builder|none>
-next_command: </claude-execute-phase next-plan-path|/claude-plan-phase next-alias|/claude-phase-roadmap-builder|none - reason>
-next_phase: <next alias - status|none - reason>
----
 
 # Handoff for the next skill
 

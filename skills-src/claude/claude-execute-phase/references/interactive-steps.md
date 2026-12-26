@@ -70,19 +70,13 @@ On current models `TaskCreate`, `TaskUpdate` and `TaskList` may be absent; start
 Handoffs are keyed on the current repo so each workspace has its own slot. Resolve the predecessor path first:
 
 ```bash
-REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null)
-if [ -z "$REPO_ROOT" ]; then
-  REPO_KEY="_no-git-$(pwd | sha1sum | cut -c1-12)"
-else
-  REPO_KEY="$(basename "$REPO_ROOT")-$(printf '%s' "$REPO_ROOT" | sha1sum | cut -c1-12)"
-fi
 HANDOFF_ROOT=$(phase-loop skill-paths handoff-root --repo .) && [ -n "$HANDOFF_ROOT" ] || exit 1
 PREDECESSOR_HANDOFF="$HANDOFF_ROOT/claude-plan-phase/latest.md"
 ```
 
 If `$PREDECESSOR_HANDOFF` exists, `Read` it in full — `claude-plan-phase` just produced the lane plan and may have flagged gotchas the dispatch loop needs to know about.
 
-Defense-in-depth checks (the repo-key scheme prevents the common cross-project case, but these still catch symlink-shared workspaces, manual file copies, and stale handoffs):
+Defense-in-depth checks (repo-local storage prevents the common cross-project case, but these still catch symlink-shared workspaces, manual file copies, and stale handoffs):
 
 - `from:` must be `claude-plan-phase`.
 - Timestamp must be <7 days.

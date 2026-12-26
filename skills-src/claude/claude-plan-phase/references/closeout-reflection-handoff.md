@@ -64,6 +64,21 @@ Do NOT reference this project, codebase, filenames, or domain in FILE 1. Feedbac
 FILE 2 — REPO-SPECIFIC handoff → `<REPO_LOCAL_HANDOFF>` (per-repo slot; overwrites any prior handoff from this skill in the same repo):
 
 ```markdown
+---
+from: claude-plan-phase
+timestamp: <ISO>
+repo: <REPO_HASH>
+repo_root: <absolute repository root>
+branch: <branch>
+branch_slug: <BRANCH_SLUG>
+commit: <HEAD commit SHA>
+run_id: <RUN_ID>
+artifact: <absolute path to plan doc + reviews if any>
+artifact_state: <staged|tracked|modified|unstaged|blocked>
+next_skill: <claude-execute-phase|none>
+next_command: </claude-execute-phase <plan-doc-path>|none - reason>
+next_phase: <PHASE_ALIAS - execution ready|PHASE_ALIAS - blocked: reason>
+---
 <!--
   Consumer validation — before acting on this handoff:
   1. Verify `from:` matches the expected predecessor skill.
@@ -73,15 +88,6 @@ FILE 2 — REPO-SPECIFIC handoff → `<REPO_LOCAL_HANDOFF>` (per-repo slot; over
      different repo, stop and surface it to the user — the handoff
      was written against a different workspace.
 -->
----
-from: claude-plan-phase
-timestamp: <ISO>
-artifact: <absolute path to plan doc + reviews if any>
-artifact_state: <staged|tracked|modified|unstaged|blocked>
-next_skill: <claude-execute-phase|none>
-next_command: </claude-execute-phase <plan-doc-path>|none - reason>
-next_phase: <PHASE_ALIAS - execution ready|PHASE_ALIAS - blocked: reason>
----
 
 # Handoff for claude-execute-phase
 

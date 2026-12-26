@@ -51,7 +51,7 @@ Repeat until all lanes are `merged` or halt is triggered:
 
 1. **Find ready lanes** — `pending` lanes whose upstream lanes are all `merged` AND all consumed `IF-0-*` gates are `closed`. Synthesized artifact writer lanes are ready only after every producer lane named in `Interfaces consumed` is merged. Cap the dispatch batch at `EXECUTE_MAX_PARALLEL_LANES` (default 4; explicit parallel authorization required), or at one lane under `--serial`. Slice the eligible set to the first N (lower SL-ID first) and queue the rest.
 
-2. **Allocate worktree names**. For each ready lane, run `scripts/allocate_worktree_name.sh <sl-id>`. Substitute the emitted name (e.g., `lane-sl-1-20260418T144536-nxz5`) into both `Agent(name=…)` and the briefed `EnterWorktree(name=…)`. Bare `lane-<sl-id>` names collide under rapid dispatch.
+2. **Allocate worktree names**. For each ready lane, run `bash "$SKILL_DIR/scripts/allocate_worktree_name.sh" <sl-id>` (`SKILL_DIR` as set in [interactive-steps.md](interactive-steps.md)). Substitute the emitted name (e.g., `lane-sl-1-20260418T144536-nxz5`) into both `Agent(name=…)` and the briefed `EnterWorktree(name=…)`. Bare `lane-<sl-id>` names collide under rapid dispatch.
 
 3. **Dispatch in parallel** — single message with one `Agent(name: "<allocated-name>", subagent_type: "general-purpose", model: "<assigned alias>", effort: "<assigned level>")` call per ready lane. Sequential dispatch within a wave is a bug. Do not pass `team_name` (ignored since Claude Code 2.1.178) or `isolation: "worktree"` (an agent started that way cannot create a worktree with `EnterWorktree`): the lane agent calls `EnterWorktree` itself for filesystem isolation.
 
