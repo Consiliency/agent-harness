@@ -185,7 +185,7 @@ Prune SAFE worktrees with the helper named below, not by hand. It removes the wo
 
 **Permission-locked fallback (gotcha).** Worktrees whose `node_modules` (or other build output) was installed under a **different uid** — e.g. CI-offload / rootless-docker runs — are permission-locked. `git worktree remove --force` and a plain `rm -rf` will FAIL with `Permission denied`. When removal fails on permissions, the helper uses `sudo -n rm -rf` only for a path strictly under its approved worktree base (`PHASE_LOOP_WORKTREES_BASE`, by default the parent of the current worktree), then drops the dangling administrative entry. Do not run `sudo rm -rf` or `git branch -D` by hand. If the helper refuses, leave the tree and report it.
 
-An idempotent helper is available: `bash "$SKILL_DIR/scripts/prune_merged_worktrees.sh"` (pass `--dry-run` to preview). It applies the MERGED, CLEAN and INACTIVE checks above to every linked worktree except the primary and current ones (`--min-age-hours N` changes the 24 hours) and confines the permission-only `sudo -n` fallback to its approved worktree base; intentional locks and other errors are preserved.
+An idempotent helper is available: `bash "$SKILL_DIR/scripts/prune_merged_worktrees.sh" --min-age-hours 24` (pass `--dry-run` to preview; use a larger number if `PHASE_LOOP_WORKTREE_MIN_AGE_HOURS` sets one). It applies the MERGED, CLEAN and INACTIVE checks above to every linked worktree except the primary and current ones and confines the permission-only `sudo -n` fallback to its approved worktree base; intentional locks and other errors are preserved.
 
 
 ## Output contract

@@ -208,7 +208,7 @@ Keep the helper's contract:
 - Check that the artifact exists.
 - Require a full `RUN_ID` match of `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`. Reject `latest` and `archive` in any case.
 - Use only the paths above. Stop for an existing run file, a non-file latest pointer, a non-directory parent or any symlink below the bundle or repo root, including the target itself.
-- Start the handoff with its frontmatter at the first byte: `from`, `timestamp`, `repo` (the `REPO_HASH`), `repo_root`, `branch`, `branch_slug`, `commit`, `run_id` and `artifact`; then the body.
+- Start the handoff with its frontmatter at the first byte: `from`, `timestamp`, `repo` (the `REPO_HASH`), `repo_root`, `branch`, `branch_slug`, `commit`, `run_id` and `artifact`; then the body. Put every value except `from` in double quotes, and write any double quote inside a value as `\"` and any backslash as `\\`.
 - Stage all three files privately next to their targets, using identical handoff bytes for the run and `latest.md`. Reserve both run names exclusively (`O_CREAT | O_EXCL`, mode 0600). Use `os.replace` to publish each staged run file, then atomically replace `latest.md` last.
 - On failure keep the previous `latest.md`, remove only this attempt's temporary files, reserved or published run files and newly created empty directories, and report any cleanup failure. If these guarantees are unavailable, stop before writing.
 
