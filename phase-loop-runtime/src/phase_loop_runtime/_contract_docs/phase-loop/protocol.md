@@ -658,7 +658,8 @@ Execution policy precedence is frozen as:
 Policy layers merge field by field: a policy that sets only `executor` still
 takes its model and effort from the next layer that sets them. `unsupported=block`
 in a plan or roadmap does not displace a fallback from a lower layer: a `review`
-requesting an unsupported effort still falls back to `high`.
+requesting an unsupported effort, even through `--effort`, still falls back to
+`high`.
 
 The resolver must record policy source and override reason for model, effort,
 executor, and fallback decisions. Invalid model, effort, work-unit, fallback, or
@@ -1288,8 +1289,8 @@ Default harness policy is explicit. Simple bounded scheduler-assigned lane
 execution defaults to `executor=pi`; Claude or Anthropic model lanes default to
 Claude Code CLI unless a policy explicitly selects a Pi-wrapped Claude route
 and records the override reason. The runtime does not enforce the reason: a
-policy that sets only `executor=pi` also keeps the lane on Pi, while a bare
-`--executor pi` does not. Codex and Gemini fallback routes are
+policy that sets only `executor=pi` also keeps the lane on Pi, while
+`--executor pi` alone does not when `--model` names a Claude model. Codex and Gemini fallback routes are
 CLI-based, reason-coded, and must not silently switch to API-key command
 adapters. The Pi lane default applies to the record-only `serialized` scheduler and to direct lane
 launches with lane placement enabled; concurrent lanes in `phase-loop run` use
@@ -1302,7 +1303,8 @@ in `docs/phase-loop/harness-skill-matrix.md`. The active harness families are
 Codex, Claude Code, Gemini CLI, and OpenCode. Direct Codex, direct Gemini, and
 direct OpenCode launcher routes remain compatibility-supported during this
 roadmap. Claude Code execution defaults to the Channel route; `claude -p` is the
-opt-in `print` route.
+opt-in `print` route. When `CI` is set there is no default: set
+`PHASE_LOOP_CLAUDE_ROUTE`.
 
 Pi Agent role-style skills are explicit exceptions: `phase-loop-supervisor`,
 `phase-loop-repair`, and `phase-loop-closeout`. They are adapter roles, not a
@@ -2460,9 +2462,12 @@ The CLI default is `push` for `run`, `resume` and `dry-run`, and `manual` for
 other commands such as `execute`. `--no-push` selects `manual`, and an explicit
 `--closeout-mode` wins over both. `dry-run` only previews the closeout: it never
 commits or pushes, whatever the mode. A push goes to `PHASE_LOOP_TARGET_PUSH_REF`
-when that is set, otherwise to the branch's upstream. When it cannot push, for
-example because there is no target or the branch is behind its upstream, the
-closeout records `push_refused`.
+when that is set, otherwise to the branch's upstream. The closeout records
+`push_refused` when its own check refuses the push, for example because there is
+no target or the local remote-tracking ref shows the branch behind its upstream.
+It does not fetch first. If `git push`
+itself fails, the command exits with an error, the commit stays local, and no
+closeout event is written.
 
 `manual` preserves verified phase-owned dirty output without mutating git
 state. `commit` may preserve only trusted phase-owned dirty paths in a local
