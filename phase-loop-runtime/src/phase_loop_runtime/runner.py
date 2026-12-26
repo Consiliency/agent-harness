@@ -13,6 +13,7 @@ import re
 import secrets
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import asdict, replace
 from pathlib import Path, PurePosixPath
@@ -125,6 +126,7 @@ class _DispatchPrep(NamedTuple):
     # agent-harness#2051: the serialized scheduler's ready-wave decision, planned and
     # governed-checked before launch construction (``_plan_ready_lane_wave``).
     serialized_lane_wave: object = None
+    governed_plan_sha256: str | None = None
 
 from .agent_view_cleanup import stop_verified_session as stop_verified_agent_view_session
 from .broker import validate_delegation_request
@@ -281,7 +283,7 @@ from .governed_review import (
     author_vendors_for_dispatch_events,
     checked_run_mode,
     governed_executor_refusal,
-    governed_planning_gate,
+    governed_hold,
     require_executor_allowed,
     run_mode_scope,
 )
@@ -293,6 +295,15 @@ from .governed_premerge import (
     run_governed_premerge_loop,
 )
 from .governed_bundle import render_governed_bundle, staged_index_diff
+from .review_rounds import (
+    CloseoutReview,
+    PlanReview,
+    ReviewHold,
+    approved_plan_sha256,
+    plan_sha256,
+    review_round_scope,
+    run_review_round,
+)
 from .panel_invoker import available_panel_legs, invoke_board as _PRODUCTION_INVOKE_BOARD
 from .reconcile import (
     DIAGNOSTIC_EVENT_ACTIONS,
@@ -1462,6 +1473,17 @@ def _in_run_mode_scope(effective_mode: Callable[[Mapping[str, Any]], str | None]
     return decorate
 
 
+def _in_review_round_scope(fn):
+    """Count governed review rounds per run: each ``run_loop`` starts its own count."""
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with review_round_scope():
+            return fn(*args, **kwargs)
+
+    return wrapper
+
+
 def _admission_snapshot(repo: Path, roadmap: Path, *, read_only: bool = False) -> StateSnapshot:
     # Later reconciliations may follow real work. Never label those safe to retry.
     try:
@@ -1471,6 +1493,7 @@ def _admission_snapshot(repo: Path, roadmap: Path, *, read_only: bool = False) -
 
 
 @_in_run_mode_scope(lambda args: args["run_mode"] if args["run_mode"] in RUN_MODES else None)
+@_in_review_round_scope
 def run_loop(
     repo: Path,
     roadmap: Path,
@@ -2047,6 +2070,16 @@ def run_loop(
             resolved_operator_approval: dict[str, object] | None = None
             # The selection for the deferred governed planning gate (None: no gate).
             planning_gate_selection = None
+            # Digest of the plan a governed planning approval covers. Execution must launch
+            # exactly this plan (None: no approval applies to this launch).
+            governed_plan_sha256: str | None = None
+
+            def _arm_planning_gate() -> None:
+                # Decided once, after the action is known, for every branch that executes.
+                nonlocal planning_gate_selection, governed_plan_sha256
+                needed, governed_plan_sha256 = _planning_review_needed(repo, roadmap, alias, plan)
+                if needed:
+                    planning_gate_selection = selection
 
             def _governed_executor_refused(candidate: object) -> "tuple[_DispatchOutcome, None] | None":
                 # agent-harness#2051: the one choke point for a phase's executor. A governed
@@ -2062,11 +2095,11 @@ def run_loop(
                 return (_governed_refusal_outcome(refusal), None)
 
             def _deferred_planning_gate() -> "tuple[_DispatchOutcome, None] | None":
-                # model-routing-v2 P3: the governed plan-stage gate, first attempt only.
                 # agent-harness#2051: deferred until the executor checks (and, with a host
                 # integration, the host-prepared executor) are accepted.
                 _pgate = _governed_planning_gate(
-                    repo, roadmap, alias, plan, snapshot, planning_gate_selection, action
+                    repo, roadmap, alias, plan, snapshot, planning_gate_selection, action,
+                    governed_plan_sha256,
                 )
                 if _pgate is None:
                     return None
@@ -2537,6 +2570,18 @@ def run_loop(
                     )
                 if (refused := _governed_executor_refused(work_unit_selected_executor)) is not None:
                     return refused
+                if run_mode == "governed" and not dry_run:
+                    # A work unit launches execution here, before any action is selected.
+                    _arm_planning_gate()
+                    if planning_gate_selection is not None:
+                        if (gated := _deferred_planning_gate()) is not None:
+                            return gated
+                    if (changed := _governed_plan_changed(
+                        repo, roadmap, alias, plan, selection, action, governed_plan_sha256,
+                    )) is not None:
+                        classifications[alias], _changed_event = changed
+                        append_event(repo, _changed_event)
+                        return (_DispatchOutcome("break", None), None)
                 unit_artifacts = _work_unit_phase_artifacts(repo, roadmap, plan, alias)
                 work_unit_policy["phase_test_context"] = unit_artifacts.phase_test_context
                 launched = launch_work_unit_attempt(
@@ -2733,13 +2778,6 @@ def run_loop(
                     latest_phase_status = _latest_phase_event_status(repo, alias)
                     if latest_phase_status != "planned":
                         launch_action = "execute"
-                        # model-routing-v2 P3: governed plan-stage gate, first
-                        # attempt only. Outer run_mode guard keeps the autonomous
-                        # default byte-identical (no panel probe, zero cost).
-                        # agent-harness#2051: it runs after the governed executor and lane
-                        # checks below, so a refused executor never reaches the review.
-                        if run_mode == "governed" and not _phase_already_dispatched(repo, alias):
-                            planning_gate_selection = selection
                     elif not force_replan and is_plan_doc_current(repo, alias, plan, roadmap):
                         append_event(
                             repo,
@@ -2804,6 +2842,13 @@ def run_loop(
                         launch_action = "plan"
             if pi_plan is not None and launch_action != "plan":
                 raise ValueError("offline Pi planning requires a resolved plan action")
+            # Governed execution and repair share the approved plan digest. The outer
+            # guard keeps the autonomous default byte-identical (no panel probe, zero cost)
+            # and keeps a dry run free of reviews. agent-harness#2051: the review itself runs
+            # after the governed executor and lane checks below, so a refused executor never
+            # reaches it.
+            if run_mode == "governed" and not dry_run and launch_action in _DISPATCH_ACTIONS:
+                _arm_planning_gate()
             planner_source_bundle_context = None
             execution_source_bundle_context = None
             if launch_action == "plan":
@@ -3935,6 +3980,18 @@ def run_loop(
                 )
             except GovernedExecutorRefused as exc:
                 return _record_governed_refusal(exc.refusal)
+            if run_mode == "governed" and not dry_run and (
+                launch_action in _DISPATCH_ACTIONS or prepared_request.get("action") in _DISPATCH_ACTIONS
+            ):
+                substituted = _dispatch_substitution_hold(
+                    launch_action, _exec_repo, prepared_request.get("action"), prepared_request.get("repo"),
+                ) or _plan_substitution_hold(_exec_plan, prepared_request.get("plan"))
+                if substituted is not None:
+                    classifications[alias], _substituted_event = _planning_hold(
+                        repo, roadmap, alias, selection, action, substituted,
+                    )
+                    append_event(repo, _substituted_event)
+                    return (_DispatchOutcome("break", None), None)
             if planning_gate_selection is not None and jevdrill_adapter is not None and not host_reviewed:
                 if (gated := _deferred_planning_gate()) is not None:
                     return gated
@@ -4151,6 +4208,15 @@ def run_loop(
                     ),
                 )
                 return (_DispatchOutcome("break", None), None)
+            # The last check before the launch, on the copy the launch request names (a
+            # concurrent phase reads its own worktree's plan).
+            if (changed := _governed_plan_changed(
+                repo, roadmap, alias, request.plan, selection, action, governed_plan_sha256,
+            )) is not None:
+                classifications[alias], _changed_event = changed
+                cleanup_run_tmp(run_scratch, succeeded=False, keep_run_tmp=effective_keep_run_tmp)
+                append_event(repo, _changed_event)
+                return (_DispatchOutcome("break", None), None)
             pre_launch_dirty_paths = _dirty_paths(repo) if not dry_run else []
             failed_launch_closeout_override: dict[str, object] | None = None
             if coordinator_wave is not None:
@@ -4191,6 +4257,7 @@ def run_loop(
                 ),
                 run_scratch=run_scratch,
                 serialized_lane_wave=serialized_lane_wave,
+                governed_plan_sha256=governed_plan_sha256,
             ))
 
         def _report_acceptance(prep: "_DispatchPrep", result, verdict: str | None) -> None:
@@ -4921,6 +4988,8 @@ def run_loop(
                                     delegated_child_blocker_kept = True
                                 if delegated_outcome is not None:
                                     child_automation["delegated_child"] = delegated_outcome
+                                    if delegated_outcome.get("governed_planning"):
+                                        delegated_child_blocker_kept = True
                                     closeout = (
                                         delegated_outcome.get("launch_metadata", {})
                                         .get("parent_child", {})
@@ -5705,8 +5774,6 @@ def run_loop(
                         append_event(repo, decision["event"])
                         return _DispatchOutcome("break", None)
                     elif lane_scheduler_mode == "concurrent" and max_parallel_lanes > 1:
-                        import threading
-
                         wave_prompts: dict[str, object] = {}
                         wave_state_lock = threading.Lock()
 
@@ -5735,6 +5802,11 @@ def run_loop(
                             if thin_openshell_wave:
                                 lane_spec = replace(lane_spec, lane_parent_repo=repo)
                             _launcher_module.refuse_unwired_executor_spec(lane_spec, dry_run=dry_run)
+                            if (prep.governed_plan_sha256 is not None
+                                    and plan_sha256(request.plan) != prep.governed_plan_sha256):
+                                raise ReviewHold(governed_hold(
+                                    "governed_plan_changed", "the plan changed before the lane wave",
+                                ))
                             return lane_spec
 
                         from . import lane_launch as _lane_launch
@@ -6278,6 +6350,12 @@ def run_loop(
                         raise
                     scratch_finalized = True
                     return final_outcome
+            except ReviewHold as hold:
+                classifications[alias], event = _planning_hold(
+                    repo, roadmap, alias, prep.selection, action, hold.result,
+                )
+                append_event(repo, event)
+                return _DispatchOutcome("break", None)
             finally:
                 if prep_scratch is not None and not scratch_finalized:
                     cleanup_run_tmp(
@@ -6743,6 +6821,7 @@ def run_loop(
     return snapshot, results
 
 
+@_in_run_mode_scope(lambda args: checked_run_mode(args["run_mode"]))
 def launch_delegated_child(
     *,
     repo: Path,
@@ -6766,7 +6845,13 @@ def launch_delegated_child(
     quiet_blocker_seconds: int = 1800,
     jevdrill_adapter: object | None = None,
     keep_run_tmp: bool = False,
+    run_mode: str | None = None,
 ) -> dict[str, object]:
+    """``run_mode``: ``"autonomous"`` or ``"governed"``; any other value is a ``ValueError``.
+    ``None`` takes the enclosing run's mode, else ``PHASE_LOOP_RUN_MODE``, else autonomous.
+    A governed execute or repair child launches only the exact plan the phase's planning gate
+    approved. It runs no review of its own: without that approval it returns a blocked
+    outcome with ``governed_planning`` and launches nothing."""
     decision = validate_delegation_request(
         repo,
         roadmap,
@@ -6897,6 +6982,42 @@ def launch_delegated_child(
         selection = launch_request.model_selection
     spec = build_launch_spec(launch_request)
     _launcher_module.refuse_unwired_executor_spec(spec, dry_run=dry_run)
+
+    def _held_by_planning(artifacts: Mapping[str, Path]) -> dict[str, object] | None:
+        if active_run_mode() != "governed" or dry_run:
+            return None
+        held = _direct_request_hold(repo, roadmap, parent_phase, plan, request.product_action, launch_request)
+        if held is None:
+            return None
+        artifact_paths = {key: str(value) for key, value in artifacts.items()}
+        summary = _persist_terminal_summary(dict(artifacts), build_terminal_summary(
+            terminal_status="blocked",
+            terminal_blocker=_planning_hold_blocker(parent_phase.upper(), held),
+            verification_status="blocked",
+            next_action=_DIRECT_PLANNING_REMEDY,
+            artifact_paths=artifact_paths,
+        ))
+        lineage = {
+            "delegation_request": request.to_json(),
+            "delegation_decision": decision.to_json(),
+            "parent_child": replace(parent_child, child_closeout_result=_delegated_child_closeout_result(
+                decision=decision, terminal_summary=summary, dry_run=dry_run,
+            )).to_json(),
+            "terminal_summary": summary,
+            "governed_planning": _planning_hold_metadata(held),
+        }
+        return {
+            "decision": decision.to_json(),
+            "result": None,
+            "artifacts": artifact_paths,
+            "launch_metadata": merge_launch_metadata(artifacts.get("metadata"), lineage) or lineage,
+            "terminal_summary": summary,
+            "governed_planning": _planning_hold_metadata(held),
+        }
+
+    # Held before any launch record exists, and checked again after the auth preflight.
+    if (held_child := _held_by_planning({})) is not None:
+        return held_child
     artifacts = run_artifacts(repo, parent_phase.upper(), request.product_action, 1, spec)
     if request.product_action in {"execute", "repair"} and plan is not None and not dry_run:
         artifacts = _record_phase_test_launch(repo, roadmap, plan, artifacts, parent_phase.upper())
@@ -7081,6 +7202,8 @@ def launch_delegated_child(
                 "launch_metadata": launch_metadata,
                 "terminal_summary": terminal_summary,
             }
+        if (held_child := _held_by_planning(artifacts)) is not None:
+            return held_child
         with (
             run_tmp_context(delegation_scratch.tmp_dir)
             if delegation_scratch is not None
@@ -7890,8 +8013,12 @@ def launch_harness_lane_work_unit(
     is a ``ValueError``. ``None`` takes the enclosing run's mode when called inside one, else
     ``PHASE_LOOP_RUN_MODE``, else autonomous. A governed run refuses a routed lane executor,
     including one host preparation proposes, before any request, spec, launch.json,
-    work-unit state, journal or launch exists, and returns a typed placement refusal."""
-    import threading
+    work-unit state, journal or launch exists, and returns a typed placement refusal.
+
+    A governed lane that executes the plan launches only the exact plan the phase's planning
+    gate approved. Lanes share that one approval and run no review of their own: without it
+    the lane is a typed placement refusal with ``governed_planning``. A dry run is not
+    checked."""
     from . import lane_launch as _lane_launch
     from .sandbox_policy import PlacementConfigError as _PlacementConfigError
 
@@ -8107,6 +8234,40 @@ def launch_harness_lane_work_unit(
     is_non_pi_laneexec = placement_active and resolved_executor != "pi"
     if not is_non_pi_laneexec:
         _launcher_module.refuse_unwired_executor_spec(spec, dry_run=dry_run)
+
+    def _held_by_planning(artifacts: Mapping[str, Path]) -> dict[str, object] | None:
+        if effective_run_mode != "governed" or dry_run:
+            return None
+        held = _direct_request_hold(
+            repo, roadmap, assignment.phase, plan, action, request, unit_kind=assignment.work_unit_kind,
+        )
+        if held is None:
+            return None
+        hold_blocker = _planning_hold_blocker(assignment.phase, held)
+        artifact_paths = {key: str(value) for key, value in artifacts.items()}
+        return {
+            "request": {},
+            "spec": {},
+            "result": None,
+            "state": None,
+            "terminal_summary": _persist_terminal_summary(dict(artifacts), build_terminal_summary(
+                terminal_status="blocked",
+                terminal_blocker=hold_blocker,
+                verification_status="blocked",
+                next_action=_DIRECT_PLANNING_REMEDY,
+                artifact_paths=artifact_paths,
+            )),
+            "artifacts": artifact_paths,
+            "placement": _lane_launch.LaneLaunchOutcome(
+                status="refused", route="refused", code=held.reason,
+                reason=str(hold_blocker["blocker_summary"]), executor=resolved_executor,
+            ).to_json(),
+            "governed_planning": _planning_hold_metadata(held),
+        }
+
+    # Held before any launch record exists, and checked again before the attempt is recorded.
+    if (held_lane := _held_by_planning({})) is not None:
+        return held_lane
     artifacts = run_artifacts(repo, assignment.phase, action, 1, spec)
     if action in {"execute", "repair"} and plan is not None and not dry_run:
         artifacts = _record_phase_test_launch(repo, roadmap, plan, artifacts, assignment.phase)
@@ -8218,6 +8379,8 @@ def launch_harness_lane_work_unit(
             unit_policy["scheduler_context"] = scheduler_ctx
             unit_policy["scheduler_selected_neighbor_unit_ids"] = list(expected_neighbors)
 
+        if (held_lane := _held_by_planning(artifacts)) is not None:
+            return held_lane
         if placement_active:
             # The placed attempt keeps the identity its scheduler context was captured with.
             state = launch_work_unit_attempt(
@@ -8744,7 +8907,8 @@ def resume_work_units(
     is a ``ValueError``. ``None`` takes the enclosing run's mode when called inside one, else
     ``PHASE_LOOP_RUN_MODE``, else autonomous. A governed run refuses to relaunch an attempt
     whose recorded executor is routed (``GovernedExecutorRefused``, a ``ValueError``)
-    before anything is superseded or written."""
+    before anything is superseded or written. A governed execution retry without a
+    matching plan approval raises ``ReviewHold`` at the same boundary."""
     existing = trusted_work_unit_state_for_phase(repo, phase, roadmap=roadmap, plan=plan)
     active = [
         state
@@ -8769,6 +8933,10 @@ def resume_work_units(
             )
             if refusal is not None:
                 raise GovernedExecutorRefused(refusal)
+            if active_run_mode() == "governed" and state.identity.kind in _PLAN_EXECUTING_UNITS:
+                held = _direct_launch_plan_hold(repo, roadmap, state.identity.phase, selected=plan, effective=plan)
+                if held is not None:
+                    raise ReviewHold(held)
             next_identity = WorkUnitIdentity(
                 phase=state.identity.phase,
                 kind=state.identity.kind,
@@ -11354,6 +11522,8 @@ def _run_legible_panel(
         ),
         None,
     )
+    # A board with no eligible seat is blocked before the ladder runs, so no leg names it.
+    refusal = refusal or getattr(result, "president_block_reason", None)
     ruling = None
     if landing_policy is not None and landing_policy.requires_president:
         # The ladder walk is persisted BEFORE any landing decision so a refusal,
@@ -11400,6 +11570,7 @@ def _run_legible_panel(
         if ruling is None:
             raise legible_evidence.LegibleProcessBootstrapError(
                 "mandatory exact-head LEGIBLE implementation board returned no president ruling"
+                + (f" ({refusal})" if refusal else "")
             )
         if president_blocks_landing(ruling):
             raise legible_evidence.LegibleProcessBootstrapError(
@@ -15115,6 +15286,11 @@ def _perform_phase_closeout_impl(
                 # Capture the exact staged tree the panel is about to review so the
                 # commit can prove it is byte-identical (below).
                 reviewed_tree = _git_output(repo, "write-tree")
+                # The commit the reviewed tree is judged against. Read only for a governed
+                # review, so the autonomous path is unchanged.
+                reviewed_base = (
+                    _git_output(repo, "rev-parse", "HEAD") if run_mode == "governed" else None
+                )
                 # FAB (Consiliency/agent-harness#191) piece 2: scope this closeout
                 # to FAB only when the flag is on. Byte-neutral otherwise — no
                 # run_id, no capture, no producer, no import reached.
@@ -15126,7 +15302,7 @@ def _perform_phase_closeout_impl(
                 _governed = _governed_premerge_review(
                     repo, roadmap, phase, plan, terminal_status,
                     closeout_dirty_paths, snapshot.terminal_summary, run_mode,
-                    fab_run_id=fab_run_id,
+                    fab_run_id=fab_run_id, reviewed_base=reviewed_base, reviewed_tree=reviewed_tree,
                 )
                 if _governed is not None:
                     status = "blocked"
@@ -15151,6 +15327,15 @@ def _perform_phase_closeout_impl(
                         stage="index_drift_after_review",
                         returncode=1,
                         stderr="staged index changed between governed review and commit",
+                    )
+                    return status, _closeout_event()
+                if reviewed_base is not None and _git_output(repo, "rev-parse", "HEAD") != reviewed_base:
+                    # The same tree on another base is a different change.
+                    status, blocker = _commit_failure_closeout(
+                        metadata,
+                        stage="base_drift_after_review",
+                        returncode=1,
+                        stderr="HEAD moved between governed review and commit",
                     )
                     return status, _closeout_event()
                 # Re-verify Git identity immediately before commit-tree/commit so
@@ -15630,19 +15815,100 @@ class _null_context:
 # injected `apply_fix` and is exercised by the e2e/live tests with one.
 
 
-def _phase_already_dispatched(repo, alias) -> bool:
-    """True if this phase has a prior execute/repair dispatch event — i.e. this is
-    a repair re-plan, not a first-attempt plan. The governed planning gate (P3)
-    reviews first-attempt plans only, to avoid re-reviewing on repair cycles."""
-    target = str(alias).upper()
-    for event in reversed(read_events(repo)):
-        if not isinstance(event, dict):
-            continue
-        if str(event.get("phase", "")).upper() != target:
-            continue
-        if str(event.get("action", "")) in ("execute", "repair"):
-            return True
-    return False
+_DISPATCH_ACTIONS = frozenset({"execute", "repair"})
+# Work units that carry out the plan, whatever action their caller names.
+_PLAN_EXECUTING_UNITS = frozenset({"lane_execute", "phase_reducer", "repair"})
+
+
+def _planning_review_needed(repo, roadmap, alias, plan) -> tuple[bool, str | None]:
+    """Whether this execution needs the planning gate, and the plan digest it is about.
+
+    Only a recorded approval of the exact plan skips the review. Earlier dispatches do not
+    matter: they cannot establish which plan was approved.
+    """
+    digest = plan_sha256(plan)
+    try:
+        approved = _read_approved_plan(repo, roadmap, alias)
+    except ReviewHold:
+        return True, digest
+    return digest is None or digest != approved, digest
+
+
+_APPROVAL_READ_LOCK = threading.Lock()
+_APPROVAL_READ_RETRIES = 4
+_APPROVAL_READ_WAIT_S = 0.05
+
+
+def _read_approved_plan(repo, roadmap, phase) -> str | None:
+    """``approved_plan_sha256`` for callers that may overlap. A read takes the review record's
+    exclusive lock without waiting, so two lanes of one phase reading at once would hold each
+    other. Reads in this process take turns; another process gets a short, bounded wait. A
+    review in progress outlasts it, and its hold stands."""
+    with _APPROVAL_READ_LOCK:
+        for _retry in range(_APPROVAL_READ_RETRIES):
+            try:
+                return approved_plan_sha256(repo, roadmap, phase)
+            except ReviewHold:
+                time.sleep(_APPROVAL_READ_WAIT_S)
+        return approved_plan_sha256(repo, roadmap, phase)
+
+
+_DIRECT_PLANNING_REMEDY = (
+    "Run this phase with the governed run loop so its planning gate approves this exact plan, "
+    "then launch it again."
+)
+
+
+def _dispatch_substitution_hold(action, repo, prepared_action, prepared_repo):
+    if action == prepared_action and prepared_repo is not None and Path(repo) == Path(prepared_repo):
+        return None
+    return governed_hold(
+        "governed_plan_changed", "host preparation replaced the selected action or execution repository",
+    )
+
+
+def _direct_request_hold(repo, roadmap, phase, plan, action, request, *, unit_kind=None):
+    if not (action in _DISPATCH_ACTIONS or request.action in _DISPATCH_ACTIONS or unit_kind in _PLAN_EXECUTING_UNITS):
+        return None
+    return _dispatch_substitution_hold(action, repo, request.action, request.repo) or _direct_launch_plan_hold(
+        repo, roadmap, phase, selected=plan, effective=request.plan,
+    )
+
+
+def _plan_substitution_hold(selected, effective):
+    """Hold when host preparation names a plan other than the one the runner selected. The
+    path itself must match: a copy with equal bytes is not the file the later checks read."""
+    if (Path(selected) if selected else None) == (Path(effective) if effective else None):
+        return None
+    return governed_hold(
+        "governed_plan_changed", "host preparation replaced the plan the runner selected",
+    )
+
+
+def _direct_launch_plan_hold(repo, roadmap, phase, *, selected, effective):
+    """The planning check for a route that cannot run the planning gate: a direct lane or a
+    delegated child. ``None`` means the plan the launch request names is byte for byte the
+    phase's last approved plan. Otherwise a typed hold: a recorded dispatch or work unit is
+    no approval, and no review is started here."""
+    if (held := _plan_substitution_hold(selected, effective)) is not None:
+        return held
+    # The child runs in ``repo``, so a relative plan is read from there.
+    digest = plan_sha256(Path(repo) / effective) if effective else None
+    if digest is None:
+        return governed_hold("governed_plan_unusable", "the phase has no readable plan to launch")
+    try:
+        approved = _read_approved_plan(repo, roadmap, phase)
+    except ReviewHold as unreadable:
+        return unreadable.result
+    if approved is None:
+        return governed_hold(
+            "governed_review_record_unavailable", "no planning approval is recorded for this phase",
+        )
+    if approved != digest:
+        return governed_hold(
+            "governed_plan_changed", "the plan to launch is not the exact plan that was approved",
+        )
+    return None
 
 
 def _phase_author_vendors(repo, alias) -> AuthorVendors:
@@ -15653,7 +15919,7 @@ def _phase_author_vendors(repo, alias) -> AuthorVendors:
     post-rotation/fallback/pinning resolved executor), NOT a reverse-engineered
     guess off the configured model. The prior single-vendor version filtered on
     ``action in (execute/repair/plan)`` — but dispatch events log ``action='run'``
-    (the verb lives in ``metadata.dispatch_decision.launch_action``), so the
+    (the verb lives in ``metadata.dispatch_decision.action``), so the
     filter never matched and it fell through to the configured model, defeating
     reviewer≠author. We drop the filter and take the UNION across all the phase's
     dispatch events: under rotation/repair more than one vendor can author a phase
@@ -15675,32 +15941,59 @@ def _phase_author_vendors(repo, alias) -> AuthorVendors:
     )
 
 
-def _governed_planning_gate(repo, roadmap, alias, plan, snapshot, selection, action):
-    """Governed plan-stage gate (model-routing-v2 P3). Reviews the plan doc before
-    the first execute dispatch in governed mode. Returns ``None`` to proceed to
-    execute, or ``(status, LoopEvent)`` with a non-human ``review_gate_block``
-    when the plan is held (unresolved block). A `degraded` (advisory) result
-    promotes — autonomy-first, never a self-review pass that blocks."""
+def _governed_planning_gate(
+    repo, roadmap, alias, plan, snapshot, selection, action, expected_plan_sha256: str | None = None,
+):
+    """Governed plan-stage gate (model-routing-v2 P3). Reviews the plan doc before an
+    execute or repair dispatch that needs it, through the authorized board. Returns
+    ``None`` to proceed to execute, or ``(status, LoopEvent)`` with a non-human
+    ``review_gate_block`` when the plan is held. A plan that is missing, unreadable, empty or
+    different from ``expected_plan_sha256`` is held, never waved through."""
     try:
-        artifact = Path(plan).read_text(encoding="utf-8")
-    except OSError:
-        return None
-    result = governed_planning_gate(
+        artifact = Path(plan).read_bytes().decode("utf-8")
+    except (OSError, UnicodeError, TypeError):
+        artifact = ""  # the bound request names the exact defect
+    result = run_review_round(
+        PlanReview(
+            repo=Path(repo), roadmap=roadmap, phase=alias, plan=plan,
+            expected_sha256=expected_plan_sha256,
+        ),
         artifact=artifact,
         author_vendors=_phase_author_vendors(repo, alias),
         run_mode="governed",
-        available_legs=available_panel_legs(),
-        repo_dir=repo,
     )
     if result.promoted:
         return None
-    blocker = {
+    return _planning_hold(repo, roadmap, alias, selection, action, result)
+
+
+def _governed_plan_changed(repo, roadmap, alias, plan, selection, action, expected: str | None):
+    """Hold when the plan about to be executed is not the exact plan that was approved."""
+    if expected is None or plan_sha256(plan) == expected:
+        return None
+    return _planning_hold(repo, roadmap, alias, selection, action, governed_hold(
+        "governed_plan_changed",
+        "the plan the executor would read is not the exact plan that was approved",
+    ))
+
+
+def _planning_hold_blocker(alias, result) -> dict[str, object]:
+    return {
         "human_required": False,
         "blocker_class": "review_gate_block",
         "blocker_summary": f"Governed planning gate held {alias}: {result.reason or 'unresolved block'}",
         "required_human_inputs": (),
         "access_attempts": (),
     }
+
+
+def _planning_hold_metadata(result) -> dict[str, object]:
+    return {"reason": result.reason, "degraded": result.degraded,
+            "findings": [f.to_json() for f in result.findings]}
+
+
+def _planning_hold(repo, roadmap, alias, selection, action, result):
+    blocker = _planning_hold_blocker(alias, result)
     event = LoopEvent(
         timestamp=utc_now(),
         repo=str(repo),
@@ -15713,8 +16006,7 @@ def _governed_planning_gate(repo, roadmap, alias, plan, snapshot, selection, act
         source=selection.source,
         override_reason=selection.override_reason,
         blocker=blocker,
-        metadata={"governed_planning": {"reason": result.reason, "degraded": result.degraded,
-                                        "findings": [f.to_json() for f in result.findings]}},
+        metadata={"governed_planning": _planning_hold_metadata(result)},
         **event_provenance(roadmap, alias),
     )
     return ("blocked", event)
@@ -15979,6 +16271,7 @@ def _fab_object_gate_commit(
 def _governed_premerge_review(
     repo, roadmap, alias, plan, terminal_status, closeout_dirty_paths, terminal_summary, run_mode,
     *, fab_run_id: str | None = None, fab_epoch: int = 1,
+    reviewed_base: str | None = None, reviewed_tree: str | None = None,
 ):
     """Governed pre-merge review, run INSIDE ``_perform_phase_closeout`` — AFTER
     ``git add`` stages the owned paths and BEFORE the commit is finalized.
@@ -15991,6 +16284,9 @@ def _governed_premerge_review(
 
     Autonomous is a literal no-op (outer ``run_mode`` guard). Implementation
     closeouts only — a plan-doc closeout is the planning gate's job (P3).
+
+    ``reviewed_base``/``reviewed_tree`` pin the commit and staged tree under review; the
+    round holds unless the diff, the bundle and the seat tree are all exactly that pair.
 
     ``fab_run_id`` (FAB Consiliency/agent-harness#191 piece 2; default ``None`` —
     byte-neutral): when the caller has scoped this closeout to FAB (flag on), the
@@ -16035,6 +16331,11 @@ def _governed_premerge_review(
         apply_fix=None,  # review+block; the executor-driven re-dispatch is a documented thread
         available_legs=available_panel_legs(),
         repo_dir=repo,
+        review_round=CloseoutReview(
+            repo=Path(repo), roadmap=roadmap, phase=alias, plan=plan,
+            base=reviewed_base or "", tree=reviewed_tree or "",
+            paths=tuple(closeout_dirty_paths), diff_text=diff_text,
+        ),
         # fab_promotion_check intentionally omitted (stays None): this gates a
         # LOCAL commit, not a live PR — see governed_premerge_for_run's
         # docstring. The real per-PR FAB re-assertion lives at
@@ -16085,6 +16386,7 @@ def governed_premerge_for_run(
     max_concurrency: int | None = None,
     fab_promotion_check: FabPromotionCheck | None = None,
     fab_equivalent_fn=fab_equivalent,
+    review_round=None,
 ):
     """Runner-level entry to the governed pre-merge loop (model-routing-v1 P3).
 
@@ -16110,7 +16412,13 @@ def governed_premerge_for_run(
     that issues a real ``gh pr merge``). This parameter exists so the
     capability is wired end-to-end and testable in isolation, not because
     the production caller uses it today.
+
+    ``review_round`` is the bound request (``review_rounds``) a production caller reviews.
+    An explicit ``invoke`` replaces it. With neither, the authorized board gate holds before
+    any launch, because nothing names the candidate's repository.
     """
+    if invoke is None and review_round is not None:
+        invoke = functools.partial(run_review_round, review_round)
     kwargs = dict(
         artifact=artifact,
         author_executor=author_executor,

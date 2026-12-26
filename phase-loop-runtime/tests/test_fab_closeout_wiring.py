@@ -14,12 +14,14 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from phase_loop_runtime import fab_gate as fg
 from phase_loop_runtime import fab_provenance as fp
 from phase_loop_runtime import runner as R
 from phase_loop_runtime.governed_premerge import LoopResult
 from phase_loop_runtime.panel_invoker import PanelLegResult, PanelResult
+from governed_round_fixtures import ignore_runtime_state, synthetic_round_patches
 
 _GIT = shutil.which("git")
 
@@ -114,14 +116,12 @@ class CloseoutWiringTest(unittest.TestCase):
 
     def test_e2e_capture_through_real_governed_path_then_producer(self):
         """Flag-ON e2e: exercise the REAL `_governed_premerge_review` (no mocked
-        LoopResult — the panel is injected only at the `invoke_panel` seam) so
+        LoopResult — the board is injected only at the composer and invoker seams) so
         the panel actually plumbs through to `capture_review_at_invocation`, then
         commit + run the REAL `_fab_closeout_producer`. This is the integration
         the whole CR round-1 failure came from lacking: it would have caught the
         `finalize_and_gate(reviewed_bundle_text=...)` TypeError and the dead
         capture."""
-        from phase_loop_runtime import panel_invoker as pi
-
         # Standard FAB two-remote convention: `origin` is github-shaped (repo
         # IDENTITY for patch_digest), `fetchsrc` is a real local bare repo the
         # honesty gate fetches merge-base from. Set refs/remotes/origin/HEAD so
@@ -140,12 +140,16 @@ class CloseoutWiringTest(unittest.TestCase):
         ):
             subprocess.run(["git", "-C", str(self.repo), *args], check=True)
 
-        # Inject at the REAL spawn boundary (the only real-exec seam invoke_panel
-        # uses) so the entire governed stack runs unmocked but no CLI is spawned.
-        real_spawn = pi._default_spawn_via_provider
-        pi._default_spawn_via_provider = lambda leg, artifact, **kw: ("OK", "Reviewed.\n\nAGREE")
-        self.addCleanup(lambda: setattr(pi, "_default_spawn_via_provider", real_spawn))
-        # Disjoint reviewer pool: author=claude, available legs=codex/gemini.
+        # Inject at the composer and invoker seams so the governed stack, binding
+        # included, runs for real but no CLI is spawned.
+        ignore_runtime_state(self.repo)
+        for patch_args in synthetic_round_patches():
+            patcher = mock.patch.object(*patch_args)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        plan = Path(self._tmp) / "plan.md"
+        plan.write_text("# plan\n\n- change a.py\n")
+        # Author claude leaves the three other vendors' seats, the composition floor.
         self._orig_legs = R.available_panel_legs
         self._orig_authors = R._phase_author_vendors
         R.available_panel_legs = lambda *a, **k: ("codex", "gemini")
@@ -162,13 +166,14 @@ class CloseoutWiringTest(unittest.TestCase):
         run_id = f"fab-{reviewed_tree}"
 
         gov = R._governed_premerge_review(
-            self.repo, self.repo / "roadmap.md", "phase-1", None, "complete",
+            self.repo, self.repo / "roadmap.md", "phase-1", plan, "complete",
             ("a.py",), {}, "governed", fab_run_id=run_id,
+            reviewed_base=reviewed_base, reviewed_tree=reviewed_tree,
         )
         self.assertIsNone(gov, "governed review should pass (AGREE panel)")
         # capture fired via the REAL path (not a mocked LoopResult.panel).
         durable = fg.read_seat_outcomes(self.repo, run_id)
-        self.assertEqual(len(durable), 2)
+        self.assertEqual(len(durable), 3)
         self.assertEqual({d.verdict for d in durable}, {"AGREE"})
 
         subprocess.run(["git", "-C", str(self.repo), "commit", "-q", "-m", "c1"], check=True)

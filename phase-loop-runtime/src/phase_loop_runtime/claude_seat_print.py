@@ -466,6 +466,8 @@ def run_jailed(
 ) -> tuple[str, str]:
     """The ``print`` transport on a prepared, login-proven jailed seat. Returns
     ``(status, text)``; tears the seat down whatever happens."""
+    from .seat_provider_compatibility import CompatibilityTimedOut
+
     pi = _pi()
     jail = seat.jail  # type: ignore[attr-defined]
     requested = model or pi.HARDEN_SUPPORTED_SUBSCRIPTION_ROUTES["claude"]
@@ -534,6 +536,8 @@ def run_jailed(
                 **({"quiescence_latch": quiescence_latch} if quiescence_latch is not None else {}),
                 **({"review_monitor": review_monitor} if review_monitor is not None else {}),
             )
+        except CompatibilityTimedOut:
+            raise
         except subprocess.TimeoutExpired:
             timed_out = True
         stream.finish()
