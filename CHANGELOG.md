@@ -86,6 +86,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- `phase-loop install --apply` keeps each skill's top-level `reflections/` and rejects
+  source bundles containing runtime notes in that location. `sync-skills --apply` still
+  replaces the `<harness>-phase-loop` skill with its notes (Consiliency/agent-harness#2685).
+
 - A blocked phase keeps its own blocker when another phase records an event, or when the
   runner only notes an operator stop, a coordinator step, a `--max-phases` hint or a dry
   run. Before, the next run could start a repair on a phase that needs a person.
