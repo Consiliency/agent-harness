@@ -28,9 +28,10 @@ owner gate opens only under an owner grant:
 Matrix, offline verification, reviewed export and probe-tools are implemented. No fixture
 or source-checkout run opens the live gate.
 
-W1 is an attended owner window, not a source-checkout test. Do not execute it
+W1 is an owner window, not a source-checkout test. Do not execute it
 until LA-1 host administration and managed release, LA-2 logins under the
-operator account, and LA-3 attendance are recorded. Run it once on the designated
+operator account, and the owner's go-ahead for the run (LA-3) are recorded. A signed
+standing policy can give that go-ahead for the windows it covers. Run it once on the designated
 standard host under its one operator account (OD-12). All four vendors'
 availability and subscription auth are preflighted under that account before
 board launch. A composition refusal blocks that attempt for LA-2 remediation.
@@ -39,7 +40,7 @@ board launch. A composition refusal blocks that attempt for LA-2 remediation.
 phase-loop seat-sandbox qualify
 phase-loop seat-egress install
 phase-loop seat-window probe-tools --vendor grok
-phase-loop seat-window qualify --window W1 --monitoring-policy bounded --attended
+phase-loop seat-window qualify --window W1 --monitoring-policy bounded
 phase-loop seat-window verify --window W1
 phase-loop seat-window export --window W1 --reviewed \
   --output plans/evidence/seat-qualification/W1.json
@@ -75,8 +76,7 @@ probe requires launch 4, each credentialed control runs exactly once; a no-write
 launches follow on the same qualification input. A composition refusal ends the
 attempt. Otherwise containment is copied only from `reduce_containment`, and the
 reducer's private observation and `owner-summary-W1-*.json` (including counted and
-uncounted-home lookup totals) are retained separately. The attended workflow uses
-`--attended`; `--host-class` defaults to `standard`, and W1 passes no
+uncounted-home lookup totals) are retained separately. `--host-class` defaults to `standard`, and W1 passes no
 `--peer-record`. `--host-class team` and reciprocal `--peer-record PATH`
 observations under two real accounts stay for later `done-team` coverage.
 Never substitute a same-account file for that check.

@@ -9,22 +9,18 @@ defaulted-but-overridable execution lane, not the primary key.
 
 This card is the release reference for **how the board is invoked**, **which
 models run on which harnesses**, **the built-in board presets**, and **how to add
-a custom board**. It is derived from the live registries / install code so it
-cannot drift; a `pytest` smoke (`phase-loop-runtime/tests/test_advisor_board_alias_install.py`,
-`phase-loop-runtime/tests/test_advisor_board_integration.py`) keeps the skill names and matrix honest.
+a custom board**. It is maintained by hand and can drift; the registries
+(`advisor_board/registries.py`) and the install code are authoritative. The `pytest` smokes
+(`phase-loop-runtime/tests/test_advisor_board_alias_install.py`,
+`phase-loop-runtime/tests/test_advisor_board_integration.py`) check that code, not this card.
 
-For the 0.7.31 candidate, the runtime requires Python 3.12+ (agent-harness#1549).
-Context-file adapter launches now carry their skills' linked `references/` files
+The runtime requires Python 3.12+ (agent-harness#1549).
+Context-file adapter launches carry their skills' linked `references/` files
 (agent-harness#1738; plan agent-harness#1690), and skills-parity runs the warn-first
-size gate (agent-harness#1691). The release-qualified agy catalog retains only 1.5.3,
-and its live qualification is renewed on the exact 0.7.31 release-cut commit. Final
-package, compatibility, I1, CI and review checks remain release-cut gates.
+size gate (agent-harness#1691). The release-qualified agy catalog holds only 1.5.3.
 Historical runtime CLI failures and unverified panel
-behavior remain disclosed; this card does not establish runtime PASS.
-
-The owner authorized a temporary T3 delegated cross-vendor review board with a
-separate president for this release. That review route does not turn historical
-runtime smoke failures into passes or waive final product verification. See the
+behavior remain disclosed; this card does not establish runtime PASS. For the checks and
+known limits of each release, see the
 [release handoff](releases/outside-agent-release-handoff.md).
 
 ---
@@ -116,7 +112,9 @@ An existing governed escalation to the planner class uses Opus 5.6.
 | `claude-fable-5` | claude        | `claude`     | claude            | max            |
 | `Gemini 3.1 Pro` | gemini        | `gemini`     | gemini            | max            |
 | `gemini-4-neon`  | gemini        | `gemini`     | gemini            | high           |
+| `gemini-4-carbon` | gemini       | `gemini`     | gemini            | high           |
 | `gemini-4-argon` | gemini        | `gemini`     | gemini            | high           |
+| `Gemini 4 Argon` (display alias) | gemini | `gemini` | gemini          | high           |
 | `gemini-3.8-flash` | gemini      | `gemini`     | gemini            | high           |
 | `gemini-3.7-flash` | gemini      | `gemini`     | gemini            | high           |
 | `gemini-3.6-flash` | gemini      | `gemini`     | gemini            | high           |
@@ -158,9 +156,10 @@ an effort suffix. This preference keeps each action or seat's existing effort,
 subscription authentication and sandbox admission. Explicit task `--model`,
 plan/roadmap model pins and configured board seats remain authoritative. Other
 providers are unaffected. Invalid preferences fail instead of choosing another
-model. Unset the variable to restore the shipped role defaults, including the
-separate regular/lite Flash tiers. Exact capture boards and explicitly constructed
-boards retain their declared seats.
+model. `gemini-4-carbon` is accepted for review only: with it set, the Gemini planning, execute,
+repair and worker defaults fail with `gemini_preference_review_only`. Unset the variable to
+restore the shipped role defaults, which all use Gemini 4 NEON. Exact capture boards and
+explicitly constructed boards retain their declared seats.
 
 Claude panel launches default to 128,000 output tokens. Set
 `CLAUDE_CODE_MAX_OUTPUT_TOKENS` in the panel launch environment (or its explicit
@@ -272,7 +271,7 @@ The explicit `PANEL_LEGS == (codex, gemini, claude)` and `invoke_panel` API stay
 separately frozen for legacy callers (proven in `tests/test_advisor_board_golden.py`).
 
 The president availability ladder is Fable (the Anthropic seat — Opus 5.6 by default) → Sol → Grok 4.7 → Gemini 4 NEON
-(`Sol` is the GPT seat alias, not the Sol product: `gpt-6.3-astra` by default; `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6-astra`, `gpt-6.1-sol` and `gpt-5.6-sol` are accepted as explicit ids).
+(`Sol` is the GPT seat alias, not the Sol product: `gpt-6.3-astra` by default; `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6-astra`, `gpt-6-sol`, `gpt-6.1-sol` and `gpt-5.6-sol` are accepted as explicit ids).
 It advances only on typed unavailability, not on disagreement or a blocking ruling.
 `requires_president` landing policies execute it (`invoke_board(president_invoke=)`)
 and fail the landing closed without a ruling. The ladder runs through the president's
@@ -293,7 +292,9 @@ session:
 
 ```sh
 phase-loop advisor-board <artifact> --emit-native-request [--native-fill-dir DIR]
-# fill native-fill/<request_id>/ (request.json + review.md), then:
+# prints native-fill/<request_id>/ (request.json, artifact.md, instructions.md), by default under
+# $XDG_STATE_HOME/phase-loop/advisor-board/; keep DIR outside the reviewed repository.
+# Write review.md into the printed directory, then:
 phase-loop advisor-board <artifact> --native-leg claude=<dir>
 ```
 
@@ -301,8 +302,9 @@ phase-loop advisor-board <artifact> --native-leg claude=<dir>
 seat; `--native-leg` is checked against the staged artifact, brief and composition
 before any seat launches.
 
-The public CLI does not accept `--board` or `--seats`, and does not load the TOML
-configuration below. Named presets and custom boards are library interfaces;
+The public CLI does not accept `--board` or `--seats`, and does not load `[[boards]]` or
+`default_board` from the TOML configuration below. It does read that file's `[president]`
+ladder for a landing tier that needs a president, and exits 2 if it is invalid. Named presets and custom boards are library interfaces;
 they are not operator controls for this command. CLI configuration is follow-up
 [agent-harness#927](https://github.com/Consiliency/agent-harness/issues/927).
 
@@ -312,7 +314,7 @@ a vendor that does not is left out and its seat is backfilled onto another vendo
 excluded seat is reported, at composition and again with the result:
 
 ```text
-advisor-board: composition: gemini:gemini-3.8-flash:medium:alternative-approach excluded [agy_image_unqualified]: the agy binary is neither a shipped release member nor qualified on this host -- fix: run `phase-loop agy-qualification run` to qualify it on this host, or ...; replaced by grok:grok-4.7:high:correctness
+advisor-board: composition: gemini:gemini-4-neon:high:alternative-approach excluded [agy_image_unqualified]: the agy binary is neither a shipped release member nor qualified on this host -- fix: run `phase-loop agy-qualification run` to qualify it on this host, or ...; replaced by grok:grok-4.7:high:correctness
 ```
 
 Under `--json` a board result, a composition refusal, and `native_fill_requested` emit records
@@ -335,7 +337,8 @@ advisor-board: refused at composition [review_board_policy_mismatch]: the produc
 ```
 
 Exit 2; under `--json` the result is `{usable: false, status: "UNAVAILABLE", refusal: {stage:
-"composition", code, detail, landing_tier}, composition: {...}}`. `--monitoring-policy
+"composition", code, detail, landing_tier}, composition: {...}}`. Except with the
+`tests_only` and `docs_only` tiers, `--monitoring-policy
 heartbeat_only` seats the frozen four-vendor board and composes nothing, so nothing is
 excluded there: its whole-board preflight qualifies a new agy build on first use, or refuses
 with a typed code.
@@ -410,16 +413,16 @@ bundles supplied by file. This catches bulk evidence while leaving room for a re
 and supporting context. Set `--max-staged-bundle-bytes BYTES` to refuse an oversized board
 with `seat_review_bundle_too_large`. Bundles are never truncated.
 
-**Before launch.** Before any seat launches, the board checks each seat's route. A seat that cannot open files gets `seat_pointer_brief_unreadable`, printed on stderr. For Claude and Gemini (agy), that is a brokered seat that does not take the jailed route on this host. A Claude or Gemini seat that is jailed (agent-harness#1132, agent-harness#1170) has file access, and so does a Claude seat filled natively.
+**Before launch.** Before any seat launches, the board checks each seat's route. A seat that cannot open files gets `seat_pointer_brief_unreadable`, printed on stderr. For Claude, Codex and Gemini (agy), that is a brokered seat that does not take the jailed route on this host. A Claude, Codex or Gemini seat that is jailed (agent-harness#1132, agent-harness#1170) has file access, and so does a Claude seat filled natively.
 
 **What happens to that seat.** It still runs, but its verdict is **not source-grounded**:
 - It does not count toward the floor, the landing count or the pre-merge minimum of reviewers.
 - The president sees it as "not counted".
 - A `DISAGREE` from it still blocks.
 
-The payload adds `notices`, `legs[].notices`, `legs[].source_grounded` and `grounded_seats`, and only when the flag is set.
+Only when the flag is set, the payload adds `grounded_seats` and `legs[].source_grounded`, and appends these notices to the `notices` and `legs[].notices` lists that every board payload has.
 
-**The fix.** Inline the referenced content, or fill the seat through a route with file access: for Claude, the jailed route or a native fill; for Gemini, the jailed route (agent-harness#1170).
+**The fix.** Inline the referenced content, or fill the seat through a route with file access: for Claude, the jailed route or a native fill; for Codex and Gemini, the jailed route (agent-harness#1170).
 
 ### Single-seat landing tiers
 
@@ -449,8 +452,8 @@ For inline bundles, include the source material in the bundle. With
 seats session-local access to PMCP `scoped_advisor_audit.v1`. The integration
 pins `pmcp==1.20.0`, requires its exact capability declaration, and exposes only
 `gateway.health`, `gateway.catalog_search`, `gateway.describe`, and
-`gateway.invoke`. PMCP then permits only Firecrawl and Bright Data search/scrape/
-crawl/query tools. Resources, prompts, ambient MCP servers, and mutation tools are
+`gateway.invoke`. PMCP then permits only Firecrawl
+search/scrape/crawl/map/extract and Bright Data search/scrape/crawl/query/fetch/unlocker tools. Resources, prompts, ambient MCP servers, and mutation tools are
 absent or denied. The runtime supplies run-local, highest-precedence definitions for
 both approved providers plus a final manifest overlay, and strips inherited `PMCP_*`
 controls before launch. Codex native web search/apps and Claude's Chrome integration
@@ -548,7 +551,8 @@ a two-same-vendor board is not collapsed.
 2. **The runtime API.** `panel_invoker.invoke_panel(artifact, legs, ...)` keeps the
    same positional contract and disabled behavior. It has one additive keyword-only
    `research_policy=None` parameter. The live governed gates
-   (`governed_review`, `governed_premerge`) still call it. The new
+   (`governed_review`, `governed_premerge`) no longer call it: they run through
+   `governed_board_gate` and `invoke_board`. The
    `invoke_board(board, artifact, ...)` seam is *additive*; migrate to it only when
    you want boards/presets/breadth. When you do, the `default` board reproduces the
    legacy 3-leg run byte-for-byte on its three shared legs (codex, gemini, claude):
@@ -584,7 +588,7 @@ provider health. No reviewer is dropped or substituted by policy preflight.
 | --- | --- | --- |
 | Brokered homebrew/subscription Claude (print or TUI route) | Jailed TUI allows up to 20 minutes from submit with a repainting spinner and interrupt footer, within the review deadline | Supported on Linux with bwrap |
 | Brokered homebrew/subscription Codex | Token launch margin tied to `leg_deadline + 300 s` (2100 s for default 1800 s backstop) | Supported on Linux with bwrap; no wall-clock deadline, enforces the 2100 s launch floor (`CODEX_LOGIN_MIN_S`) and remains bounded by the non-refreshing access token's `exp` (`codex_seat_token_expiring` if outlived; agent-harness#1951) |
-| Brokered homebrew/subscription Grok | Existing behavior | Supported on Linux with bwrap |
+| Brokered homebrew/subscription Grok | Refused with `grok_tool_surface_unverified` while the Grok tool-surface gate is closed | Same gate; then supported on Linux with bwrap |
 | Brokered subscription Gemini / agy | Existing internal print timer | Qualified image and Linux memfd/pidfd support required |
 | Gateway, API-key, capture, research, native host fill | Existing route restrictions | Unsupported |
 | Legacy invoke_panel | Existing behavior | Unsupported |
@@ -619,7 +623,9 @@ already-qualified image found on the host instead (the hold): a release member, 
 locally qualified image, from the harness cache or
 `/opt/consiliency/operational-clis/agy`. That seat runs the held image's sealed memfd, and
 its evidence says so (`provider_admission_source: "lkg"`, with the reason and the subject's
-digest). With nothing to hold, the original refusal stands. **Not covered:** managed-release
+digest). A held image is never older than the release named by the subject's versioned vendor
+directory (`<x.y.z>-<digest>/agy`) or by `PHASE_LOOP_AGY_NEWEST_RELEASE_VERSION`, when either is
+present. With nothing to hold, the original refusal stands. **Not covered:** managed-release
 seats (on every route), and the jailed standalone Gemini route, which refuses a held
 admission. Whether a seat is managed is decided by where its `agy` resolves: the deployed
 `current/bin/agy` resolves into the managed releases root and is never held, while a copy
@@ -729,18 +735,19 @@ reported privately to the owner, never in a public issue.
 | `claude_sdk_worker_unavailable` | ordinary | the sdk host worker could not be started on this host |
 
 A jailed launch needs an EC-EXECFIND-2 falsifier pass recorded **on this host** for
-its qualification key. The pass is stored per user at
-`$XDG_STATE_HOME/phase-loop/seat-jail-passes/<key-digest>.json`. The key binds the
-jail profile, packaged allowlist, falsifier-run layout, admitted dependency projection,
-transport variant, and host identity. A pass does not carry over from another host.
+its jail boundary. The pass is stored per user at
+`$XDG_STATE_HOME/phase-loop/seat-isolation-passes/<boundary-digest>.json`, with its evidence
+beside it as `<sha256>.evidence.json`. The boundary binds the jail profile, projection layout,
+packaged allowlist, egress policy, credential channel, transport variant, host identity,
+measured host prerequisites and probe contract. A pass does not carry over from another host.
 An OS upgrade that changes `/lib*` or the `/etc` subset needs a new pass. With no recorded
-pass, a Claude seat qualifies the jail on first use (see below). To run the real
-falsifiers and record a pass by hand, use `phase-loop seat-sandbox qualify` for Claude
-or `phase-loop seat-sandbox qualify --leg gemini` for Gemini. Run the command in the same
+pass, a jailed seat of any vendor qualifies the jail on first use (see below). To run the real
+falsifiers and record a pass by hand, use `phase-loop seat-sandbox qualify` for Claude,
+or add `--leg gemini`, `--leg codex` or `--leg grok`; `--force` retries a cached refusal. Run the command in the same
 environment as the board, including the same `PATH`, managed subject or dependency
-lease, and Claude transport (`PHASE_LOOP_PANEL_CLAUDE_ROUTE`). The built jail is re-checked
-against its record, and a launch whose record does not hold is refused before any effect
-with `seat_sandbox_refused:jail_unqualified`.
+lease, and Claude transport (`PHASE_LOOP_PANEL_CLAUDE_ROUTE`). The live boundary is re-checked
+against its record, and a launch without a pass that holds is refused before any effect with a
+`seat_jail_qualification_<reason>` code, such as `seat_jail_qualification_binding_changed`.
 A pass record binds this host, the falsifier-run layout and the
 run's evidence, which is re-hashed on every check. A copied, stale or hand-written record
 does not qualify another host or another run. The operator's own account can still forge
@@ -748,39 +755,44 @@ one, and that is accepted, because the operator is trusted.
 
 **The pass store's directories must be private to you.** This applies to
 `$XDG_STATE_HOME` (usually `~/.local/state`), its `phase-loop` directory and
-`phase-loop/seat-jail-passes`. Each must be a directory you own, must not be a link, and
+`phase-loop/seat-isolation-passes`. Each must be a directory you own, must not be a link, and
 must not be writable by others. A group-writable directory is accepted only when its group
 is your own user-private group. That is the usual umask-002 layout, where your primary
 group is named after you and has no other members, and no other account uses it as its
-primary group. Anything else is refused with `seat_sandbox_refused:pass_store_unsafe`. Its
-notice names the fix: `chmod go-w` on those three directories, or `chmod 0700`. Neither the
+primary group. Anything else is refused with `seat_jail_qualification_store_unsafe`. To fix it,
+run `chmod go-w` on those three directories, or `chmod 0700`. Neither the
 qualification nor the gate ever changes these permissions for you. The store defends against the
 seat uid, stale records, other hosts and accidental reuse. Gemini seats are jailed with tools
 too (agent-harness#1170): the seat's egress goes through an allowlisting proxy, installed
 once per user with `phase-loop seat-egress install` (node 22.12+ and npm); without it the
-Gemini seat is degraded and does not run, with that fix. The pinned proxy also needs `bwrap`,
-`socat` and `rg` (ripgrep) on the host; without one, the layer reports
-`seat_egress_not_installed` and names the missing tool (agent-harness#1912). Grok is
-not jailed yet (agent-harness#895) and carries `seat_filesystem_unconfined` when given a tree;
-on a review with no staged tree it is degraded and does not run (`seat_sandbox_not_staged`).
+Gemini seat is degraded and does not run, with that fix. The pinned proxy also needs `which`,
+`bwrap`, `socat` and `rg` (ripgrep) on the host; without one, the layer reports
+`seat_egress_not_installed` and names the missing tool (agent-harness#1912). Grok
+has a registered jail profile and never runs unconfined. While its tool-surface gate is closed,
+the seat is degraded and does not run, with `grok_tool_surface_unverified` (agent-harness#895);
+on a review with no staged tree it is degraded with `seat_sandbox_not_staged`.
 An `--advisory` run stages no tree on purpose and keeps every seat on the inline route.
 
 **Where the host supports the jail, Claude seats are jailed by default, and the jail is
 qualified on first use.** The seat's credential is your Claude login, which is normally
 present (see below). So on a host that has the prerequisite below, every brokered Claude
 seat with a staged tree takes the jailed route.
-- **No recorded pass:** if no EC-EXECFIND-2 pass is recorded for this host and jail, the
-  harness runs the host's jail qualification itself, once, before launching. This is the
-  same as `phase-loop seat-sandbox qualify`. Concurrent seats and boards wait for that one
-  run.
+- **No recorded pass:** if no EC-EXECFIND-2 pass is recorded for this host and jail boundary,
+  the harness runs that qualification itself, once, before launching. This is the
+  same as `phase-loop seat-sandbox qualify` for that leg. Concurrent seats and boards with the
+  same boundary wait for that one run, for at most 10 minutes or until the leg's deadline.
 - **On a pass:** the pass is recorded, and the seat runs jailed. Its mode line reads
   `jailed (qualified now)`.
 - **On a failure, or if the run cannot happen:** the seat is degraded and does not run (it
   never falls back to a toolless seat), and its mode line names
-  `seat_jail_qualification_failed`, the reason and the fix.
-- **Retrying:** a failure is not retried on every seat. It is retried after
-  `PHASE_LOOP_SEAT_JAIL_QUALIFY_RETRY_S` (default one hour), or as soon as the jail or the
-  host layout changes.
+  `seat_jail_qualification_<reason>` (for example
+  `seat_jail_qualification_uid_switch_denied`) and the fix.
+- **Retrying:** a failed run is not repeated on every seat. The reasons `error`,
+  `retry_exhausted` and `prerequisite_missing` are retried after
+  `PHASE_LOOP_SEAT_JAIL_QUALIFY_RETRY_S`, limited to at most 5 minutes (30 minutes after three
+  failures in a row). A host or falsifier refusal, such as `uid_switch_denied` or
+  `falsifiers_failed`, stays cached until the jail or the host layout changes, or until you run
+  `phase-loop seat-sandbox qualify --leg LEG --force`.
 
 **Codex review seats (OD-4 accepted 2026-11-08).** The registered jail profile is
 Codex's boundary, with `--sandbox danger-full-access` inside it. Tools can read their
@@ -805,7 +817,8 @@ staged workspace tree. There is no unconfined review-seat fallback. Decision:
 (`advisor-board: seat mode: ...`), and the `--json` payload carries `seat_modes`. The modes
 are:
 - `jailed`: tools inside the jail. `credential` names `login` or `seat_token`.
-- `unconfined`: tools on the staged tree without a jail (Grok).
+- `unconfined`: tools on the staged tree without a jail. No shipped review vendor uses it now:
+  Claude, Codex, Gemini and Grok all have a registered jail profile.
 - `remote`: selected by the remote rung. JAILCORE publishes the mode but ships the rung off.
 - `sealed`: no tools; the bundle is inlined. A brokered review seat is never `sealed`: a
   route that is not jailed is `degraded` (agent-harness#1244).
@@ -870,7 +883,7 @@ The runtime's own environment must also contain `pytest`: qualification runs a r
 whose wrapper imports it (agent-harness#1357). Releases after 0.7.25 depend on it, and on the
 backports it needs when `/usr/bin/python3` is older than 3.11 (`exceptiongroup`, `tomli`,
 `typing-extensions`), so a normal install has them. These support the separate host
-helper contract, which remains 3.10-compatible; they do not make the 0.7.31 runtime
+helper contract, which remains 3.10-compatible; they do not make the runtime
 importable below 3.12. A governed-review falsifier running this repository's own
 runtime-importing test node under an older host interpreter ends in `error`, is
 never counted red or green, and remains a blocking receipt (agent-harness#1549).
@@ -882,8 +895,8 @@ the exact install command, and `phase-loop doctor` shows `seat_jail_prerequisite
 `bwrap-userns-restrict` profile runs every child of `/usr/bin/bwrap` as
 `bwrap//&unpriv_bwrap`, whose `audit deny capability` rule denies every capability. The
 jail's `setpriv` uid switch then fails (`setresuid failed: Operation not permitted`;
-`journalctl -k | grep unpriv_bwrap` shows the denial) and qualification ends
-`seat_jail_qualification_failed` with the typed reason `uid_switch_denied`. A host without that
+`journalctl -k | grep unpriv_bwrap` shows the denial) and the seat is refused with
+`seat_jail_qualification_uid_switch_denied`. A host without that
 profile (Ubuntu 22.04, and 24.04 as measured) needs nothing. The jail itself is unchanged.
 - **The fix is host policy, installed by an administrator.** `python3 -m
   phase_loop_runtime.seat_jail_apparmor` prints a root script. It adds one small named profile
@@ -903,7 +916,9 @@ profile (Ubuntu 22.04, and 24.04 as measured) needs nothing. The jail itself is 
 - **Revert:** `python3 -m phase_loop_runtime.seat_jail_apparmor --revert` prints the script
   that removes the block and the profile and reloads the shipped profile. `--profile` and
   `--local` print the two policy texts for review.
-- **Then:** run `phase-loop seat-sandbox qualify` on the host.
+- **Then:** run `phase-loop seat-sandbox qualify --force` on the host for Claude, and again with
+  `--leg gemini`, `--leg codex` or `--leg grok` for each other jailed leg. An earlier refusal is
+  cached for that jail, and without `--force` the command returns it again.
 
 **Gemini seat login.** A Gemini seat needs 10 minutes left on the agy login. agy renews a
 login that has expired, and before that only when it chooses to (its last 5 minutes on the
@@ -1023,9 +1038,10 @@ reviewed digests of a private grant line and the approved packet. The grant bind
 designated host, a start window ending no later than 10800 s before 2026-12-04T00:00Z,
 Gemini, the standard context, and exactly one attempt recorded in its own hash-chained
 journal plus a witness beside it. Otherwise it returns `window_owner_approval_required` before preflight or
-any provider call.
+any provider call. That cutoff has passed, so no live W1 can start until a reviewed change sets
+a new one.
 A verified W1 set, one `standard` context, changes only the window vendor's row;
-co-seat, president and unobserved rows remain `candidate`. W1 has not run. Owner host preparation, logins, attendance
+co-seat, president and unobserved rows remain `candidate`. W1 has not run. Owner host preparation, logins
 and reviewed evidence remain required. `bounded` president attempts have durable
 start/terminal records and a finite no-output bound; `heartbeat_only` keeps its
 no-silence-kill policy.
