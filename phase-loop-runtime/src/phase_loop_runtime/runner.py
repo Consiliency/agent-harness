@@ -262,7 +262,7 @@ from .phase_worktree_executor import (
     teardown_phase_worktree,
     transfer_phase_worktree_dirty,
 )
-from .plan_ir import iter_waves
+from .plan_ir import _roadmap_phase_dependencies, iter_waves
 from .pipeline_adapter.sibling_matcher import validate_phase_owned_evidence
 from .profiles import (
     apply_model_class_escalation,
@@ -1961,6 +1961,9 @@ def run_loop(
     phase_cycles_completed = 0
     coordinator_waves = tuple(iter_waves(roadmap)) if parallel_dispatch and phase is None else ()
     coordinator_started_waves: set[int] = set()
+    # Blocked phases the concurrent scheduler already gave a serial turn ahead of
+    # independent work in this run (agent-harness#2737).
+    serial_turn_taken: set[str] = set()
     # Set per-phase by the concurrent scheduler so _prepare_phase_launch targets
     # the phase's isolated worktree; None for the serial/coordinator paths.
     concurrent_exec_repo: Path | None = None
@@ -6479,8 +6482,9 @@ def run_loop(
             isolated git worktrees, concurrently (IF-0-SCHED-1).
 
             Returns one of: ``"empty"`` (no ready phases — stop the loop),
-            ``"serial"`` (0/1 ready or overlapping ownership — caller should fall
-            back to the single-phase serial path this iteration), or
+            ``"serial"`` (one ready phase, every ready phase waits on a blocked one,
+            or overlapping ownership, and the serial path's own choice may run — caller
+            should fall back to it this iteration), ``"halt"`` (stop the loop), or
             ``"dispatched"`` (a wave was launched; caller should re-evaluate next
             iteration). Phases launch through ``run_phase_worker_pool`` and merge
             back conflict-free thanks to the ownership-disjointness gate; the
@@ -6494,10 +6498,39 @@ def run_loop(
             # Reality-reconcile (no-op until RECONCILE/#129 lands) before readiness.
             reconciled = reconcile_against_git_reality(repo, roadmap, dict(classifications))
             waves = tuple(iter_waves(roadmap))
-            wave = select_ready_phase_wave(waves, reconciled, "concurrent")
-            if not wave:
+            ready = select_ready_phase_wave(waves, reconciled, "concurrent")
+            if not ready:
                 return "empty"
-            if len(wave) == 1:
+            # agent-harness#2737: the selector walks past a blocked phase, so what it
+            # returns may still depend on one. Start only phases whose dependencies are
+            # complete, from the first wave that has any.
+            startable = _dependency_complete_waves(roadmap, waves, reconciled)
+            wave = select_ready_phase_wave(startable, reconciled, "concurrent")
+            # The serial path takes the first blocked phase without checking its
+            # dependencies, and stops the run if it needs a person. Fall back to it only
+            # when that choice may run. The snapshot holds that phase's own blocker.
+            choice = _select_ready_phase(repo, roadmap, classifications)
+            choice_blocked = classifications.get(choice) == "blocked"
+            serial_allowed = True
+            if choice_blocked:
+                needs_person = snapshot.human_required or snapshot.blocker_class in STICKY_BLOCKER_CLASSES
+                # Same condition as the break-glass closeout in _prepare_phase_launch.
+                break_glass = (
+                    snapshot.human_required
+                    and snapshot.blocker_class == "closeout_scope_violation"
+                    and bool((allow_unowned_reason or "").strip())
+                    and closeout_mode != "manual"
+                )
+                serial_allowed = any(choice in item for item in startable) and (break_glass or not needs_person)
+            if not wave:
+                # Every ready phase waits on a blocked one.
+                return "serial" if serial_allowed else "halt"
+            # With independent work ready, a blocked phase gets one serial turn first;
+            # if that does not clear it, the independent work runs.
+            serial_first = serial_allowed and choice not in serial_turn_taken
+            if len(wave) == 1 and wave == ready and serial_first:
+                if choice_blocked:
+                    serial_turn_taken.add(choice)
                 return "serial"
             diagnostics = validate_concurrent_phase_ownership(repo, roadmap, wave)
             if diagnostics:
@@ -6515,7 +6548,11 @@ def run_loop(
                         "diagnostics": [diagnostic.to_json() for diagnostic in diagnostics],
                     },
                 )
-                return "serial"
+                if serial_first:
+                    if choice_blocked:
+                        serial_turn_taken.add(choice)
+                    return "serial"
+                wave = wave[:1]
             base_sha = resolve_base_sha(repo)
             target_branch = current_branch(repo)
             _append_coordinator_event(
@@ -9244,6 +9281,25 @@ def _select_ready_phase(repo: Path, roadmap: Path, classifications: dict[str, st
     if awaiting_closeout:
         return awaiting_closeout
     return next((p for p in phases if classifications.get(p) != "complete"), None)
+
+
+def _dependency_complete_waves(
+    roadmap: Path,
+    waves: tuple[tuple[str, ...], ...],
+    classifications: dict[str, str],
+) -> tuple[tuple[str, ...], ...]:
+    """Drop from each of ``iter_waves``'s waves the phases that have a direct or
+    indirect dependency which is not ``complete``. Any other status, or none, holds
+    the dependent back. With no blocked phase, the first unfinished wave is unchanged."""
+    aliases = tuple(alias for wave in waves for alias in wave)
+    dependencies = _roadmap_phase_dependencies(roadmap.read_text(encoding="utf-8"), aliases)
+    complete: set[str] = set()
+    filtered: list[tuple[str, ...]] = []
+    for wave in waves:
+        kept = tuple(alias for alias in wave if dependencies[alias] <= complete)
+        complete.update(alias for alias in kept if classifications.get(alias) == "complete")
+        filtered.append(kept)
+    return tuple(filtered)
 
 
 def _relocate_under(worktree: Path, repo: Path, path: Path) -> Path:
@@ -12842,6 +12898,15 @@ def _build_repair_context(
     return (context if not missing else None), missing
 
 
+STICKY_BLOCKER_CLASSES = frozenset({
+    "missing_secret",
+    "account_or_billing_setup",
+    "admin_approval",
+    "product_decision_missing",
+    "destructive_operation",
+})
+
+
 def repair_precondition_for_snapshot(
     repo: Path,
     roadmap: Path,
@@ -12850,14 +12915,7 @@ def repair_precondition_for_snapshot(
     snapshot: StateSnapshot,
 ) -> dict[str, object]:
     blocker_class = snapshot.blocker_class
-    sticky_blockers = {
-        "missing_secret",
-        "account_or_billing_setup",
-        "admin_approval",
-        "product_decision_missing",
-        "destructive_operation",
-    }
-    if snapshot.human_required or blocker_class in sticky_blockers:
+    if snapshot.human_required or blocker_class in STICKY_BLOCKER_CLASSES:
         return {
             "status": "sticky",
             "reason": "sticky_blocker",
