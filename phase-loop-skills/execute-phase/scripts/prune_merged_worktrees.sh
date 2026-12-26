@@ -215,15 +215,29 @@ branch_not_in_use_anywhere() {
 
 # nested_worktree <path> — prints a registered worktree that lives inside <path>, if any.
 # Removing <path> would delete it too, and `git status` does not show it when its folder
-# is ignored (for example `.claude/worktrees/`).
+# is ignored (for example `.claude/worktrees/`). Git's own paths are compared first, because
+# macOS has no `realpath -m`; one `realpath` call then resolves symlinks in all of them.
 nested_worktree() {
-  local path="$1" other
+  local path="$1" path_real other
+  local -a all=()
   while IFS= read -r other; do
-    if path_under_base "$other" "$path"; then
+    if [[ "$other" == "$path"/* ]]; then
       printf '%s' "$other"
       return 0
     fi
+    all+=("$other")
   done < <(list_worktrees)
+  if [[ "${#all[@]}" -eq 0 ]]; then
+    printf 'unknown (could not list worktrees)'
+    return 0
+  fi
+  path_real=$(realpath -m -- "$path" 2>/dev/null) || return 1
+  while IFS= read -r other; do
+    if [[ "$other" == "$path_real"/* ]]; then
+      printf '%s' "$other"
+      return 0
+    fi
+  done < <(realpath -m -- "${all[@]}" 2>/dev/null)
   return 1
 }
 
@@ -556,11 +570,6 @@ while IFS= read -r wt; do
     KEPT=$((KEPT + 1))
     continue
   fi
-  if wt_nested=$(nested_worktree "$wt"); then
-    echo "KEEP:  $wt (branch $wt_branch) — contains another worktree: $wt_nested" >&2
-    KEPT=$((KEPT + 1))
-    continue
-  fi
 
   local_tip=$(git rev-parse --verify "refs/heads/$wt_branch" 2>/dev/null || true)
   wt_head=$(git -C "$wt" rev-parse HEAD 2>/dev/null || true)
@@ -572,6 +581,11 @@ while IFS= read -r wt; do
 
   if ! check_merged_proof "$wt_branch" "$local_tip"; then
     echo "KEEP:  $wt (branch $wt_branch) — $UNMERGED_REASON" >&2
+    KEPT=$((KEPT + 1))
+    continue
+  fi
+  if wt_nested=$(nested_worktree "$wt"); then
+    echo "KEEP:  $wt (branch $wt_branch) — contains another worktree: $wt_nested" >&2
     KEPT=$((KEPT + 1))
     continue
   fi

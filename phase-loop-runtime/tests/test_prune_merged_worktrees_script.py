@@ -512,9 +512,10 @@ def test_prune_never_trusts_a_local_origin_main(worktree_layout, tmp_path: Path,
     assert _git(primary, "rev-parse", "refs/heads/feat/merged").strip() == tip
 
 
-def test_prune_keeps_a_worktree_that_contains_another(worktree_layout, tmp_path: Path):
+@pytest.mark.parametrize("case", ["plain", "no_realpath_m", "registered_through_symlink"])
+def test_prune_keeps_a_worktree_that_contains_another(worktree_layout, tmp_path: Path, case: str):
     """Removing the outer worktree would delete the inner one, which git status hides when
-    its folder is ignored."""
+    its folder is ignored. macOS has no `realpath -m`."""
     primary, linked = worktree_layout["primary"], worktree_layout["linked"]
     (primary / ".git" / "info").mkdir(exist_ok=True)
     (primary / ".git" / "info" / "exclude").write_text(".claude/\n")
@@ -523,10 +524,21 @@ def test_prune_keeps_a_worktree_that_contains_another(worktree_layout, tmp_path:
     (inner / "notes.txt").write_text("uncommitted\n")
     _age_wt(linked)
     assert not _git(linked, "status", "--porcelain").strip()
+    env = _sweep_env(worktree_layout, tmp_path)
+    if case == "registered_through_symlink":
+        alias = tmp_path / "alias"
+        alias.symlink_to(linked, target_is_directory=True)
+        admin = Path(_git(inner, "rev-parse", "--absolute-git-dir").strip())
+        (admin / "gitdir").write_text(f"{alias}/.claude/worktrees/inner/.git\n")
+        listed = _git(primary, "worktree", "list", "--porcelain")
+        assert f"worktree {alias}/" in listed and f"worktree {inner}\n" not in listed
+    elif case == "no_realpath_m":
+        stub = tmp_path / "fake-bin" / "realpath"
+        stub.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+        stub.chmod(0o755)
 
     res = subprocess.run(
-        ["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True,
-        env=_sweep_env(worktree_layout, tmp_path),
+        ["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True, env=env,
     )
     assert res.returncode == 0, res.stderr
     assert "contains another worktree" in res.stderr
