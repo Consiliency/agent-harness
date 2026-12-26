@@ -52,6 +52,10 @@
 
 set -euo pipefail
 
+# Read real history only: a local `git replace` or grafts file could otherwise make an
+# unmerged commit look like an ancestor of main (Consiliency/agent-harness#2827).
+export GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null
+
 # --- pure predicates (extracted so the self-test can exercise them directly) ---
 
 # path_under_base <path> <base> — true iff <path> is strictly under <base>, using a
@@ -211,8 +215,10 @@ branch_not_in_use_anywhere() {
 # remote_main_oid — prints the commit origin's refs/heads/main points to right now, if
 # that commit is available locally. Fails otherwise, so a failed fetch, a fetch that did
 # not move the tracking ref, or a local ref named `origin/main` can never prove a merge.
+# Without a configured remote, Git would read `origin` as a local directory name.
 remote_main_oid() {
   local oid
+  git remote get-url origin >/dev/null 2>&1 || return 1
   oid=$(git ls-remote origin refs/heads/main 2>/dev/null) || return 1
   oid=$(awk '$2 == "refs/heads/main" {print $1; exit}' <<<"$oid")
   [[ "$oid" =~ ^[0-9a-fA-F]{40}$ ]] || return 1

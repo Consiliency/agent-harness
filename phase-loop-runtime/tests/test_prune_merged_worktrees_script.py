@@ -458,10 +458,14 @@ def _sweep_env(layout: dict[str, Path], tmp_path: Path) -> dict[str, str]:
     return env
 
 
-@pytest.mark.parametrize("case", ["fetch_fails", "narrow_refspec", "shallow_remote", "shadowing_branch"])
+@pytest.mark.parametrize("case", [
+    "fetch_fails", "narrow_refspec", "shallow_remote", "shadowing_branch",
+    "directory_named_origin", "replaced_history", "grafts_file",
+])
 def test_prune_never_trusts_a_local_origin_main(worktree_layout, tmp_path: Path, case: str):
     """Consiliency/agent-harness#2827: a local origin/main that holds an unmerged commit
-    must not prove a merge, whatever the fetch did or did not update."""
+    must not prove a merge, whatever the fetch did or did not update. Neither may other
+    local state: a directory that Git reads as the remote, or rewritten local history."""
     primary, linked = worktree_layout["primary"], worktree_layout["linked"]
     origin = tmp_path / "origin.git"
     _git(linked, "commit", "-q", "--allow-empty", "-m", "unmerged")
@@ -480,6 +484,19 @@ def test_prune_never_trusts_a_local_origin_main(worktree_layout, tmp_path: Path,
         _git(tmp_path / "peer", "push", "-q", "origin", "main")
         _git(tmp_path, "clone", "-q", "--bare", "--depth=1", origin.as_uri(), "shallow.git")
         _git(primary, "remote", "set-url", "origin", (tmp_path / "shallow.git").as_uri())
+    elif case == "directory_named_origin":
+        _git(primary, "remote", "remove", "origin")
+        _git(primary, "clone", "-q", "--bare", ".", "origin")
+        _git(primary / "origin", "update-ref", "refs/heads/main", tip)
+    elif case in ("replaced_history", "grafts_file"):
+        _git(primary, "commit", "-q", "--allow-empty", "-m", "real main")
+        _git(primary, "push", "-q", "origin", "main")
+        real_main = _git(primary, "rev-parse", "main").strip()
+        if case == "replaced_history":
+            _git(primary, "replace", "--graft", "main", tip)
+        else:
+            (primary / ".git" / "info").mkdir(exist_ok=True)
+            (primary / ".git" / "info" / "grafts").write_text(f"{real_main} {tip}\n")
     else:
         _git(primary, "branch", "origin/main", tip)
     _age_wt(linked)
