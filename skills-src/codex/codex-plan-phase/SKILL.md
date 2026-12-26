@@ -132,9 +132,9 @@ stale protected source hash, stop without writing a partial plan and report a
 repairable non-human blocker with `human_required=false` and
 `blocker_class=contract_bug`.
 
-Pipeline-aware plans may name protected-source categories from the protocol:
+Pipeline-aware plans may name these protected-source categories:
 `specs`, `diagrams`, `adapter_config`, `definition_files`,
-`portal_contracts`, and `phase_artifacts`. Treat those protected source files
+`portal_contracts`, `phase_artifacts`, and `governance_contracts`. Treat those protected source files
 as read-only planning inputs unless the bundle and phase plan explicitly grant a
 write path. Protected-source entries and delegated write policy do not imply
 permission to read ignored/private/raw inputs or write adjacent outputs; the
@@ -242,7 +242,7 @@ out of contract:
 - `## Execution Policy` selectors: `work-unit defaults`, `roadmap`, `plan`, `execute`, `repair`, `review`, `maintain-skills`, and lane selectors such as `SL-2`
 - `terminal_status`: `unplanned`, `planned`, `executing`, `executed`, `awaiting_phase_closeout`, `complete`, `blocked`, `unknown`
 - `verification_status`: `not_run`, `passed`, `failed`, `blocked`
-- `blocker_class`: `missing_secret`, `account_or_billing_setup`, `admin_approval`, `destructive_operation`, `ambiguous_roadmap_selection`, `product_decision_missing`, `dirty_worktree_conflict`, `branch_sync_conflict`, `stalled_child_observation`, `repeated_verification_failure`, `sandbox_command_restriction`, `upstream_phase_unmet`, `contract_bug`, `gold_record_amendment`, `closeout_evidence_drift`, `closeout_scope_violation`, `unretryable_external_outage`, `stuck_loop`, `merge_conflict`, `operator_override_missing_reason`, `concurrent_dispatch`, `verification_evidence_missing`, `review_gate_block`, `docs_freshness_stale`, `consiliency_gate_blocked`
+- `blocker_class`: `missing_secret`, `account_or_billing_setup`, `admin_approval`, `destructive_operation`, `ambiguous_roadmap_selection`, `product_decision_missing`, `dirty_worktree_conflict`, `branch_sync_conflict`, `stalled_child_observation`, `repeated_verification_failure`, `sandbox_command_restriction`, `upstream_phase_unmet`, `contract_bug`, `gold_record_amendment`, `closeout_evidence_drift`, `closeout_scope_violation`, `unretryable_external_outage`, `stuck_loop`, `merge_conflict`, `operator_override_missing_reason`, `concurrent_dispatch`, `verification_evidence_missing`, `review_gate_block`, `docs_freshness_stale`, `consiliency_gate_blocked`, `none`
 
 Keep lane `**Owned files**` entries machine-parseable for the phase loop: use
 repo-relative literals or globs inside backticks. For true read-only or reducer lanes only, write a bare none

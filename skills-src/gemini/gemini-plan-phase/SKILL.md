@@ -90,9 +90,15 @@ roadmap_sha256: <sha256 of roadmap file bytes at planning time>
 ```
 
 Add an optional field from the protocol only when it applies:
-`phase_loop_mutation: release_dispatch` (and `release_base_ref`) for a phase that
-dispatches an external release workflow, the Pipeline source-bundle fields, or an
-`automation:` mapping. A `release_dispatch` plan also needs a final lane that
+`phase_loop_mutation: release_dispatch` (and `release_base_ref`, default
+`origin/main`) for a phase that dispatches an external release workflow;
+`source_bundle`, `source_bundle_sha256`, `pipeline_phase_id` and `pipeline_mode`,
+copied exactly from a supplied Pipeline source bundle and never guessed; or an
+`automation:` mapping.
+
+A `release_dispatch` plan must not also edit release files: the runner refuses to
+dispatch unless those files are clean and `HEAD` matches the base ref, so put the
+edits in an earlier prepare phase. The plan also needs a final lane that
 back-fills the post-dispatch evidence (commit SHA and workflow result);
 `validate_plan_doc.py` errors without it.
 
@@ -202,7 +208,7 @@ out of contract:
 - `## Execution Policy` selectors: `work-unit defaults`, `roadmap`, `plan`, `execute`, `repair`, `review`, `maintain-skills`, and lane selectors such as `SL-2`
 - `terminal_status`: `unplanned`, `planned`, `executing`, `executed`, `awaiting_phase_closeout`, `complete`, `blocked`, `unknown`
 - `verification_status`: `not_run`, `passed`, `failed`, `blocked`
-- `blocker_class`: `missing_secret`, `account_or_billing_setup`, `admin_approval`, `destructive_operation`, `ambiguous_roadmap_selection`, `product_decision_missing`, `dirty_worktree_conflict`, `branch_sync_conflict`, `stalled_child_observation`, `repeated_verification_failure`, `sandbox_command_restriction`, `upstream_phase_unmet`, `contract_bug`, `gold_record_amendment`, `closeout_evidence_drift`, `closeout_scope_violation`, `unretryable_external_outage`, `stuck_loop`, `merge_conflict`, `operator_override_missing_reason`, `concurrent_dispatch`, `verification_evidence_missing`, `review_gate_block`, `docs_freshness_stale`, `consiliency_gate_blocked`
+- `blocker_class`: `missing_secret`, `account_or_billing_setup`, `admin_approval`, `destructive_operation`, `ambiguous_roadmap_selection`, `product_decision_missing`, `dirty_worktree_conflict`, `branch_sync_conflict`, `stalled_child_observation`, `repeated_verification_failure`, `sandbox_command_restriction`, `upstream_phase_unmet`, `contract_bug`, `gold_record_amendment`, `closeout_evidence_drift`, `closeout_scope_violation`, `unretryable_external_outage`, `stuck_loop`, `merge_conflict`, `operator_override_missing_reason`, `concurrent_dispatch`, `verification_evidence_missing`, `review_gate_block`, `docs_freshness_stale`, `consiliency_gate_blocked`, `none`
 
 
 

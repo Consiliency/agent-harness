@@ -57,7 +57,7 @@ FILE 1 — REPO-AGNOSTIC reflection → `<REFLECTION_PATH>`:
 - <specific, actionable change to the instructions>
 ```
 
-Do NOT reference this project, codebase, filenames, or domain in FILE 1. Feedback is about how the skill's instructions performed, for a future meta-skill that digests reflections across runs.
+Apart from the fields under `## Run context`, do NOT reference this project, codebase, filenames, or domain in FILE 1. Feedback is about how the skill's instructions performed, for a future meta-skill that digests reflections across runs.
 
 ## FILE 2 — repo-local handoff template
 

@@ -6,7 +6,7 @@ Assess, concretely:
 
 2. **DAG parallelizability** — could any lane be moved to an earlier phase or to an earlier position in this phase's DAG, given a narrower interface freeze? Flag lanes whose `Depends on:` could be reduced. Flag sibling phases that could have been a single phase with more lanes.
 
-3. **Exit-criteria testability** — every `- [ ]` item under `## Acceptance Criteria` must be checkable by a shell command, test run, or grep. Flag items that are prose ("users can log in") rather than runnable assertions ("`POST /api/auth` returns 200 with a valid session cookie").
+3. **Exit-criteria testability** — every `- [ ]` item under `## Acceptance Criteria` must be checkable by a shell command or test run, and must say what result would prove it wrong (`falsified by …`). Flag items with no falsifier, items that rely on grep alone, and items that are prose ("users can log in") rather than runnable assertions ("`POST /api/auth` returns 200 with a valid session cookie").
 
 4. **Scope-note lane partition clarity** — does each lane's `**Owned files**` state the file partition (which files the lane owns exclusively) and identify any single-writer files (files multiple lanes might want to touch, with one owner named)? Flag lanes where the partition is unclear or where file globs overlap another lane.
 

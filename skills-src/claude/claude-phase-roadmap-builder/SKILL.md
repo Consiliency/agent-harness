@@ -291,7 +291,7 @@ Before final response and handoff, choose the next phase to plan from the roadma
 Stage the roadmap/plan artifacts before writing either close-out file so the deliverable is preserved in the index unless the user explicitly forbade staging. Then write BOTH files directly via the Write tool (the primary path):
 
 - FILE 1, a repo-agnostic reflection to `$(phase-loop skill-paths reflection-root --harness=claude --skill claude-phase-roadmap-builder)/<repo_hash>/<branch_slug>/<run_id>.md`, with `## Run context`, `## What worked`, `## What didn't` and `## Improvements to SKILL.md`. Outside `## Run context`, it must not name this project, codebase, filenames or domain.
-- FILE 2, the repo-specific handoff in the per-repo `latest.md` slot for this skill (`phase-loop skill-paths handoff-root --repo .`, backed by `phase_loop_runtime.skill_paths`). It opens with the consumer-validation comment and carries `from`, `timestamp`, `artifact`, `artifact_state`, `next_skill`, `next_command` and `next_phase`.
+- FILE 2, the repo-specific handoff in the per-repo `latest.md` slot for this skill (`phase-loop skill-paths handoff-root --repo .`, backed by `phase_loop_runtime.skill_paths`). It opens with frontmatter that carries `from`, `timestamp`, the repo, branch, commit and run fields, `artifact`, `artifact_state`, `next_skill`, `next_command` and `next_phase`; the consumer-validation comment follows it.
 
 Path resolution, both templates, the optional fresh-context close-out agent and the final message to the user are in [references/handoff-review-closeout.md](references/handoff-review-closeout.md).
 

@@ -121,4 +121,4 @@ parser matches `SL-\d+`; a descriptive alias in `### SL-docs` is not parsed.
 | `test` | Write failing tests that pin down the lane's contracts. | Must precede any `impl` task in the same lane. |
 | `impl` | Write the code that makes the preceding tests pass. | Must depend on exactly one `test` task in the same lane. |
 | `verify` | Run the full lane test suite + any integration checks. | Last task in the lane. Depends on the last `impl` task. |
-| `docs` | Update cross-cutting documentation and the docs catalog. | Lives in the terminal documentation lane (any free `SL-N`). Depends on every other lane's final `verify` task. |
+| `docs` | Update cross-cutting documentation, and a docs catalog if the repo has one. | Lives in the terminal documentation lane (any free `SL-N`). The lane's `Depends on:` lists every other lane. |

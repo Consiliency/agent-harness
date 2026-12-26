@@ -113,7 +113,7 @@ out of contract:
 - `## Execution Policy` selectors: `work-unit defaults`, `roadmap`, `plan`, `execute`, `repair`, `review`, `maintain-skills`, and lane selectors such as `SL-2`
 - `terminal_status`: `unplanned`, `planned`, `executing`, `executed`, `awaiting_phase_closeout`, `complete`, `blocked`, `unknown`
 - `verification_status`: `not_run`, `passed`, `failed`, `blocked`
-- `blocker_class`: `missing_secret`, `account_or_billing_setup`, `admin_approval`, `destructive_operation`, `ambiguous_roadmap_selection`, `product_decision_missing`, `dirty_worktree_conflict`, `branch_sync_conflict`, `stalled_child_observation`, `repeated_verification_failure`, `sandbox_command_restriction`, `upstream_phase_unmet`, `contract_bug`, `gold_record_amendment`, `closeout_evidence_drift`, `closeout_scope_violation`, `unretryable_external_outage`, `stuck_loop`, `merge_conflict`, `operator_override_missing_reason`, `concurrent_dispatch`, `verification_evidence_missing`, `review_gate_block`, `docs_freshness_stale`, `consiliency_gate_blocked`
+- `blocker_class`: `missing_secret`, `account_or_billing_setup`, `admin_approval`, `destructive_operation`, `ambiguous_roadmap_selection`, `product_decision_missing`, `dirty_worktree_conflict`, `branch_sync_conflict`, `stalled_child_observation`, `repeated_verification_failure`, `sandbox_command_restriction`, `upstream_phase_unmet`, `contract_bug`, `gold_record_amendment`, `closeout_evidence_drift`, `closeout_scope_violation`, `unretryable_external_outage`, `stuck_loop`, `merge_conflict`, `operator_override_missing_reason`, `concurrent_dispatch`, `verification_evidence_missing`, `review_gate_block`, `docs_freshness_stale`, `consiliency_gate_blocked`, `none`
 
 Architecture-first planner for a single phase of a multi-phase specification. Produces a plan document containing interface freezes, swim lanes with disjoint file ownership, a lane DAG, per-lane task lists (test → impl → verify), and testable acceptance criteria. Designed to be run in **plan mode** and handed off to `<harness>-execute-phase` for parallel execution.
 
@@ -308,7 +308,9 @@ This is non-gating pre-implementation advice. Do not combine it with
 Call `ExitPlanMode`. The plan doc is the approval surface. After approval, execute the deferred actions in this order: Close-out "Stage artifact" (writes the project-path `plans/phase-plan-<VERSION>-<PHASE_ALIAS>.md` and stages it unless forbidden), then Step 6 `TaskCreate` invocations, then Close-out "Reflection + Handoff".
 
 ## Plan document template
-Copy the template in [references/plan-document-template.md](references/plan-document-template.md): its frontmatter, headings, lane task tables, ID conventions and task-type rules. The phase-loop runner trusts the frontmatter before the body. These four fields are required. Add an optional field only when it applies: `phase_loop_mutation: release_dispatch` (and `release_base_ref`) for a phase that dispatches an external release workflow, the Pipeline source-bundle fields, or an `automation:` mapping. A `release_dispatch` plan also needs a final lane that back-fills the post-dispatch evidence (commit SHA and workflow result); `validate_plan_doc.py` errors without it.
+Copy the template in [references/plan-document-template.md](references/plan-document-template.md): its frontmatter, headings, lane task tables, ID conventions and task-type rules. The phase-loop runner trusts the frontmatter before the body. The four fields below are required. Add an optional field only when it applies: `phase_loop_mutation: release_dispatch` (and `release_base_ref`, default `origin/main`) for a phase that dispatches an external release workflow; `source_bundle`, `source_bundle_sha256`, `pipeline_phase_id` and `pipeline_mode`, copied exactly from a supplied Pipeline source bundle and never guessed; or an `automation:` mapping.
+
+A `release_dispatch` plan must not also edit release files: the runner refuses to dispatch unless those files are clean and `HEAD` matches the base ref, so put the edits in an earlier prepare phase. The plan also needs a final lane that back-fills the post-dispatch evidence (commit SHA and workflow result); `validate_plan_doc.py` errors without it.
 
 ```markdown
 ---
@@ -379,8 +381,8 @@ When the generated plan is ready to execute, set `Next phase: <PHASE_ALIAS> - ex
 
 After artifacts are staged or confirmed tracked (staging comes first unless the user explicitly forbade it), the orchestrator writes two files with the Write tool:
 
-- FILE 1, a repo-agnostic reflection to `$(phase-loop skill-paths reflection-root --harness=<harness> --skill <harness>-plan-phase)/<repo_hash>/<branch_slug>/<run_id>.md`. It is about how the skill's instructions performed, and must not name this project, codebase, filenames or domain.
-- FILE 2, the repo-specific handoff at the per-repo `latest.md` slot for `<harness>-plan-phase`, which overwrites any prior handoff from this skill in the same repo. Its frontmatter carries `from`, `timestamp`, `artifact`, `artifact_state`, `next_skill`, `next_command` and `next_phase`.
+- FILE 1, a repo-agnostic reflection to `$(phase-loop skill-paths reflection-root --harness=<harness> --skill <harness>-plan-phase)/<repo_hash>/<branch_slug>/<run_id>.md`. It is about how the skill's instructions performed. Apart from the fields under `## Run context`, it must not name this project, codebase, filenames or domain.
+- FILE 2, the repo-specific handoff at the per-repo `latest.md` slot for `<harness>-plan-phase`, which overwrites any prior handoff from this skill in the same repo. Its frontmatter carries `from`, `timestamp`, the repo, branch, commit and run fields, `artifact`, `artifact_state`, `next_skill`, `next_command` and `next_phase`.
 
 Path resolution, both templates, the optional fresh-context close-out agent and the final message to the user are in [references/closeout-reflection-handoff.md](references/closeout-reflection-handoff.md).
 
