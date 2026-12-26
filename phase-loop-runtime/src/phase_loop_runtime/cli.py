@@ -170,7 +170,7 @@ from .git_topology import collect_git_topology
 from .handoff import handoff_metadata, write_tui_handoff
 from .injection import SkillBundleResolutionError
 from .install_status import build_install_status
-from .models import CLAUDE_EXECUTION_MODES, CLOSEOUT_MODES, EXECUTORS, LANE_IR_DIAGNOSTIC_KINDS, LANE_SCHEDULER_MODES, LoopEvent, PHASE_SCHEDULER_MODES, PipelinePlanMetadata, StateSnapshot, VISUAL_EVIDENCE_OPT_OUT_REASONS, avatar_visual_evidence_advisory_applies, derive_visual_observation_or_error, resolve_visual_evidence_artifact, utc_now
+from .models import CLAUDE_EXECUTION_MODES, CLOSEOUT_MODES, EXECUTORS, LANE_IR_DIAGNOSTIC_KINDS, LANE_SCHEDULER_MODES, LoopEvent, PHASE_SCHEDULER_MODES, PipelinePlanMetadata, STICKY_BLOCKER_CLASSES, StateSnapshot, VISUAL_EVIDENCE_OPT_OUT_REASONS, avatar_visual_evidence_advisory_applies, derive_visual_observation_or_error, resolve_visual_evidence_artifact, utc_now
 from .events_migration import MigrationError, migrate_ledger
 from .migrate_handoffs import migrate_handoffs, records_to_json
 from .observability import append_work_unit_metric, build_notification_payload, build_terminal_summary, build_work_unit_metric, hotfix_run_artifacts, run_notification_command
@@ -5961,14 +5961,7 @@ def _dirty_blocker_recovery_allowed(snapshot: StateSnapshot) -> tuple[bool, str]
     blocker_class = snapshot.blocker_class or "unknown"
     if snapshot.human_required:
         return False, blocker_class
-    sticky_blockers = {
-        "missing_secret",
-        "account_or_billing_setup",
-        "admin_approval",
-        "product_decision_missing",
-        "destructive_operation",
-    }
-    if blocker_class in sticky_blockers:
+    if blocker_class in STICKY_BLOCKER_CLASSES:
         return False, blocker_class
     explicit_dirty_evidence = bool(
         snapshot.phase_owned_dirty_paths

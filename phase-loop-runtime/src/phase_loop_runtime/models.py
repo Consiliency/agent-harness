@@ -160,6 +160,15 @@ BLOCKER_CLASSES = (
     "consiliency_gate_blocked",
 )
 
+# Only a person can clear these, whatever the blocker's ``human_required`` flag says.
+STICKY_BLOCKER_CLASSES = frozenset({
+    "missing_secret",
+    "account_or_billing_setup",
+    "admin_approval",
+    "product_decision_missing",
+    "destructive_operation",
+})
+
 LANE_IR_DIAGNOSTIC_KINDS = (
     "cycle",
     "overlapping_write_ownership",

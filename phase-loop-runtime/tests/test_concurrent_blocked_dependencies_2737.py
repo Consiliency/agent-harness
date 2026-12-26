@@ -3,6 +3,7 @@ dependency is not complete. Every launch here is stubbed."""
 from __future__ import annotations
 
 import itertools
+import json
 import subprocess
 from unittest.mock import patch
 
@@ -56,13 +57,15 @@ def _record(repo, roadmap, phase, kind, dirty=()):
     ))
 
 
-def _make(tmp_path, dependencies, recorded, shared_file=()):
-    """A repository with one committed plan per phase and the ``recorded`` history."""
+def _make(tmp_path, dependencies, recorded, shared_file=(), lane_errors=()):
+    """A repository with one committed plan per phase and the ``recorded`` history. The plans of
+    ``lane_errors`` name no owned files, which the plan check refuses."""
     repo = make_repo(tmp_path)
     roadmap = _write_roadmap(repo, dependencies)
     plans = {
         phase: write_phase_plan(
-            repo, phase, roadmap, owned_files=("src/shared.py" if phase in shared_file else f"src/{phase.lower()}.py",)
+            repo, phase, roadmap, owned_files=() if phase in lane_errors else (
+                "src/shared.py" if phase in shared_file else f"src/{phase.lower()}.py",)
         )
         for phase in dependencies
     }
@@ -78,8 +81,20 @@ def _run(tmp_path, dependencies, recorded, *, failing=(), full_phase=False, shar
     return _loop(tmp_path, *made, failing=failing, full_phase=full_phase)
 
 
-def _loop(tmp_path, repo, roadmap, plans, *, failing=(), full_phase=False):
+def _loop(
+    tmp_path, repo, roadmap, plans, *, failing=(), full_phase=False, max_phases=None, scheduler="concurrent", replies=None
+):
+    """``replies``: what a phase's launches report, in order, before ``failing`` decides.
+    ``max_phases``: an explicit limit instead of the number of phases."""
     launched, probed = [], []
+    replies = {phase: list(items) for phase, items in (replies or {}).items()}
+    reports = {
+        "blocked": {"status": "blocked", "verification_status": "blocked",
+                    "blocker_class": "stalled_child_observation"},
+        "dirty": {"status": "blocked", "verification_status": "blocked", "blocker_class": "dirty_worktree_conflict"},
+        "planned": {"status": "planned", "verification_status": "not_run"},
+        "complete": {"status": "complete", "verification_status": "passed"},
+    }
     real_create = runner.create_phase_worktree
 
     def create(*args, **kwargs):
@@ -89,13 +104,16 @@ def _loop(tmp_path, repo, roadmap, plans, *, failing=(), full_phase=False):
         prompt = spec.prompt_bundle.render_prompt()
         phase = next(item for item in plans if f"phase-plan-v1-{item}.md" in prompt)
         launched.append(phase)
-        status = {"status": "blocked", "verification_status": "blocked",
-                  "blocker_class": "stalled_child_observation", "blocker_summary": f"{phase} stopped"} if (
-            phase in failing) else {"status": "complete", "verification_status": "passed"}
-        return LaunchResult(
-            command=spec.command, returncode=0, executor=spec.executor,
-            output=build_fake_automation_output(**status, artifact=str(plans[phase]), artifact_state="tracked"),
-        )
+        reply = replies[phase].pop(0) if replies.get(phase) else "blocked" if phase in failing else "complete"
+        status = dict(reports[reply], **({"blocker_summary": f"{phase} stopped"} if reply in {"blocked", "dirty"} else {}))
+        output = build_fake_automation_output(**status, artifact=str(plans[phase]), artifact_state="tracked")
+        if reply == "planned":  # only the JSON closeout reports a clean tree, which this reply needs
+            output = json.dumps({
+                "terminal_status": "planned", "verification_status": "not_run", "dirty_paths": [],
+                "produced_if_gates": [], "next_action": None, "blocker_class": None, "blocker_summary": None,
+                "human_required": False, "required_human_inputs": [],
+            })
+        return LaunchResult(command=spec.command, returncode=0, executor=spec.executor, output=output)
 
     def probe(command):
         probed.append(command)
@@ -110,7 +128,8 @@ def _loop(tmp_path, repo, roadmap, plans, *, failing=(), full_phase=False):
         patch("phase_loop_runtime.injection._resolve_pack_skill_dirs", return_value={}),
     ):
         snapshot, _results = runner.run_loop(
-            repo, roadmap, phase_scheduler_mode="concurrent", max_phases=1, full_phase=full_phase,
+            repo, roadmap, phase_scheduler_mode=scheduler, max_phases=max_phases or 1,
+            max_phases_explicit=max_phases is not None, full_phase=full_phase,
             # One fixed executor and no fallback: the runner would otherwise probe the
             # host's provider tools to choose one.
             executor="codex", disabled_executors=tuple(item for item in EXECUTORS if item != "codex"),
