@@ -12,12 +12,11 @@ The normalized effort ladder, cheapest first, is:
 
 Not every executor accepts every level: `claude` accepts `low`, `medium`,
 `high` and `max`; `gemini` accepts `medium` and `high`; `pi` accepts `low`,
-`medium` and `high`; the others accept all. A rule can say what replaces
-an unsupported level: `unsupported=fallback` with `fallback=<supported level>`,
-or `unsupported=inherit_default` with `inherit-default=true` for the executor's
-default effort. Do not use `inherit_default` for `gemini`: it also replaces the
-model with a name `agy` rejects. Without either, the level stops the launch for
-`execute` and `repair`, and becomes `high` for `roadmap`, `plan` and `review`.
+`medium` and `high`; the others accept all. To replace an unsupported
+level, add `unsupported=fallback, fallback=<supported level>` to the rule. Do not
+rely on `unsupported=inherit_default`: what it gives depends on the executor and
+action. With neither, the level stops the launch for `execute` and `repair`, and
+becomes `high` for `roadmap`, `plan` and `review`.
 
 Registry action defaults today are blunt — for this executor `plan`/`roadmap`/`review`
 resolve to `max` and `execute`/`repair` to `medium` (`EXECUTOR_EFFORT_OVERRIDES` in
