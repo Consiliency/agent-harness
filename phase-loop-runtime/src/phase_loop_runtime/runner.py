@@ -13078,8 +13078,9 @@ def _latest_verified_dirty_child_automation(repo: Path, roadmap: Path, phase: st
     """The phase's newest report, if it says "verified, files left to commit".
 
     An older report says nothing about the files that are there now (agent-harness#2789). So the
-    search ends at the newest launch, also when it left no report, at a completed closeout and at
-    a ``reopen``. Refused starts, hints and dry runs launch nothing and do not end it."""
+    search ends at the newest recorded launch, also when it left no report, at a completed closeout
+    and at a ``reopen``. Refused starts, hints and dry runs launch nothing and do not end it. A
+    repair that is killed together with the runner leaves no record, so it does not end it either."""
     for event in reversed(read_events(repo)):
         if (
             str(event.get("phase", "")).upper() != phase.upper()
