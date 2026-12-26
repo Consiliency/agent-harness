@@ -1044,8 +1044,8 @@ def staged_path_sha256(artifact: str) -> str:
 
 def cli_version_beside(image: Path) -> str:
     """The Claude CLI version of the native image, from its own package manifest: the one
-    beside it, or, for an image in the package's ``bin`` directory, the package root's when
-    that manifest names Claude Code and ships this image."""
+    beside it or, for an image in the package's ``bin`` directory, the package root's. Either
+    counts only when it names a Claude Code package and ships this image."""
     from . import seat_subject
 
     image = Path(image)
@@ -1057,9 +1057,8 @@ def cli_version_beside(image: Path) -> str:
             manifest = _loads_strict_json(candidate.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, ValueError):
             continue
-        if not isinstance(manifest, dict) or (
-                candidate.parent != image.parent
-                and not seat_subject._package_owns_executable(manifest, candidate.parent, image)):
+        if not isinstance(manifest, dict) or not seat_subject._package_owns_executable(
+                manifest, candidate.parent, image):
             continue
         version = manifest.get("version")
         if isinstance(version, str) and _CLI_VERSION.fullmatch(version):

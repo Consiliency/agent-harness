@@ -2558,12 +2558,24 @@ def test_a_run_past_its_timeout_records_timed_out(repo, tmp_path):
 
 
 def test_the_cli_version_is_read_beside_the_native_image(tmp_path):
+    """The platform package ships its image beside the manifest."""
     image = tmp_path / "claude"
     image.write_bytes(b"\x7fELF")
+
+    def manifest(**changes):
+        (tmp_path / "package.json").write_text(json.dumps({
+            "name": "@anthropic-ai/claude-code-linux-x64", "version": "2.1.318",
+            "files": ["claude"], **changes}))
+
     assert bk.cli_version_beside(image) == "unknown"
-    (tmp_path / "package.json").write_text(json.dumps({"version": "2.1.318"}))
+    manifest()
     assert bk.cli_version_beside(image) == "2.1.318"
-    (tmp_path / "package.json").write_text(json.dumps({"version": "2.1.318 (beta)"}))
+    manifest(version="2.1.318 (beta)")
+    assert bk.cli_version_beside(image) == "unknown"
+    # Another package's manifest, or one that ships another image, vouches for nothing.
+    manifest(name="another-package")
+    assert bk.cli_version_beside(image) == "unknown"
+    manifest(files=["other"])
     assert bk.cli_version_beside(image) == "unknown"
 
 

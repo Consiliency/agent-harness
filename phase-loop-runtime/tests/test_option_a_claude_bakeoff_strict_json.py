@@ -52,16 +52,17 @@ def test_cli_version_beside_rejects_strict_json_violations(tmp_path: Path) -> No
     image.write_text("", encoding="utf-8")
     pkg = tmp_path / "package.json"
 
-    pkg.write_text('{"version": "1.0.0", "version": "2.0.0"}', encoding="utf-8")
+    owned = '{"name": "@anthropic-ai/claude-code", "bin": {"claude": "claude"}, '
+    pkg.write_text(owned + '"version": "1.0.0", "version": "2.0.0"}', encoding="utf-8")
     assert cb.cli_version_beside(image) == "unknown"
 
-    pkg.write_text('{"version": "1.0.0", "x": NaN}', encoding="utf-8")
+    pkg.write_text(owned + '"version": "1.0.0", "x": NaN}', encoding="utf-8")
     assert cb.cli_version_beside(image) == "unknown"
 
     pkg.write_text('["not-a-dict"]', encoding="utf-8")
     assert cb.cli_version_beside(image) == "unknown"
 
-    pkg.write_text('{"version": "2.1.3"}', encoding="utf-8")
+    pkg.write_text(owned + '"version": "2.1.3"}', encoding="utf-8")
     assert cb.cli_version_beside(image) == "2.1.3"
 
 
