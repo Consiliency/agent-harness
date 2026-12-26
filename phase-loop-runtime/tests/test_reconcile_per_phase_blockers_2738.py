@@ -71,7 +71,7 @@ def _event(repo: Path, roadmap: Path, phase: str, status: str, blocker: dict | N
     append_event(
         repo,
         LoopEvent(
-            timestamp=utc_now(),
+            timestamp=fields.pop("timestamp", None) or utc_now(),
             repo=str(repo),
             roadmap=str(roadmap),
             phase=phase,
@@ -273,6 +273,95 @@ def test_a_clean_plan_superseding_one_blocker_uncovers_the_next(fixture):
     assert _reported(snapshot) == PERSON
 
 
+RECOVERED = {
+    "completion_dirty_worktree": {"reason": "verified_dirty_closeout_recovery", "dirty_paths": []},
+    "closeout": {"closeout_commit": "abc123", "closeout_action": "commit", "verification_status": "passed"},
+    "terminal_summary": {"terminal_status": "complete", "verification_status": "passed", "dirty_paths": []},
+}
+
+
+def _supersede_one(repo: Path, roadmap: Path, how: str) -> str:
+    """Record a blocker on ONE that ``reconcile`` clears itself. Returns the warning it gives."""
+    if how == "clean_plan":
+        plan = write_phase_plan(
+            repo, "ONE", roadmap,
+            body=(
+                "### SL-0 - ONE\n- **Owned files**: `src/one.py`\n\n"
+                "```yaml\nautomation:\n  status: planned\n  human_required: false\n```\n"
+            ),
+        )
+        commit_fixture_paths(repo, "add a clean plan", plan)
+        _event(repo, roadmap, "ONE", "blocked", NO_PERSON, timestamp="2026-01-01T00:00:01Z")
+        _event(
+            repo, roadmap, "ONE", "planned", action="manual_repair", phase_sha256="stale",
+            timestamp="2026-01-01T00:00:02Z",
+        )
+        return "clean_plan_superseded_nonhuman_blocker"
+    if how == "verified_closeout":
+        _event(repo, roadmap, "ONE", "blocked", NO_PERSON, metadata=RECOVERED, timestamp="2026-01-01T00:00:01Z")
+        return "clean_verified_dirty_closeout_recovery_superseded_nonhuman_blocker"
+    if how == "manual_repair":
+        repair = {"clears_blocker": True, "closeout_commit": "abc123", "verification_status": "passed"}
+        _event(
+            repo, roadmap, "ONE", "complete", action="manual_repair", metadata={"manual_repair": repair},
+            timestamp="2026-01-01T00:00:01Z",
+        )
+        late = {**NO_PERSON, "blocker_summary": "The run did not emit a valid shared automation closeout."}
+        _event(repo, roadmap, "ONE", "blocked", late, timestamp="2026-01-01T00:00:02Z")
+        return "clean_manual_repair_superseded_nonhuman_blocker"
+    _event(
+        repo, roadmap, "ONE", "blocked", {**NO_PERSON, "blocker_class": "merge_conflict"},
+        timestamp="2026-01-01T00:00:01Z",
+    )
+    return "blocker_precondition_self_cleared"
+
+
+@pytest.mark.parametrize("how", ["clean_plan", "verified_closeout", "manual_repair", "self_cleared"])
+def test_the_next_current_phase_brings_its_own_paths_and_summaries(fixture, how):
+    repo, roadmap = fixture
+    reason = _supersede_one(repo, roadmap, how)
+    summary = {
+        "terminal_status": "complete", "verification_status": "passed", "next_action": "close out FOUR",
+        "dirty_paths": ["src/four.py"], "phase_owned_dirty_paths": ["src/four.py"], "phase_owned_dirty": True,
+    }
+    refused = {"closeout_action": "commit_refused", "closeout_refusal_reason": "fixture"}
+    _event(
+        repo, roadmap, "FOUR", "awaiting_phase_closeout",
+        metadata={"terminal_summary": summary, "closeout": refused}, timestamp="2026-01-01T00:00:03Z",
+    )
+
+    snapshot = reconcile(repo, roadmap)
+
+    assert reason in [warning["reason"] for warning in snapshot.ledger_warnings]
+    assert (snapshot.current_phase, _reported(snapshot)) == ("FOUR", NONE)
+    assert (snapshot.dirty_paths, snapshot.phase_owned_dirty_paths) == (("src/four.py",), ("src/four.py",))
+    assert (snapshot.phase_owned_dirty, snapshot.closeout_terminal_status) == (True, "complete")
+    assert (snapshot.terminal_summary["phase"], snapshot.terminal_summary["next_action"]) == ("FOUR", "close out FOUR")
+    assert snapshot.closeout_summary == refused
+
+
+@pytest.mark.parametrize("how", ["clean_plan", "self_cleared"])
+def test_a_cleared_phase_that_stays_current_reports_no_old_paths(fixture, how):
+    repo, roadmap = fixture
+    _supersede_one(repo, roadmap, how)
+    _event(
+        repo, roadmap, "ONE", "blocked", NO_PERSON if how == "clean_plan" else {**NO_PERSON, "blocker_class": "merge_conflict"},
+        metadata={"terminal_summary": {"terminal_status": "blocked", "dirty_paths": ["src/one.py"]}},
+        timestamp="2026-01-01T00:00:01Z",
+        action="execute",
+    )
+    if how == "clean_plan":
+        _event(
+            repo, roadmap, "ONE", "planned", action="manual_repair", phase_sha256="stale",
+            timestamp="2026-01-01T00:00:04Z",
+        )
+
+    snapshot = reconcile(repo, roadmap)
+
+    assert snapshot.phases["ONE"] == ("planned" if how == "clean_plan" else "unplanned")
+    assert (_reported(snapshot), snapshot.dirty_paths, snapshot.terminal_summary) == (NONE, (), None)
+
+
 def test_an_operator_stop_keeps_the_blocker(fixture, no_repair):
     repo, roadmap = fixture
     _event(repo, roadmap, "ONE", "blocked", PERSON)
@@ -348,6 +437,39 @@ def test_a_named_phases_stop_is_reported_but_not_saved(fixture, no_repair, capsy
         assert "Human required for FOUR: admin_approval" in out
     saved = load_state(repo)
     assert (saved.current_phase, _reported(saved)) == ("ONE", NONE)
+
+
+@pytest.mark.parametrize("command", ["run", "dry-run"])
+@pytest.mark.parametrize("named", ["FOUR", "ONE", None])
+def test_the_exit_code_judges_the_named_phase(two_phases, capsys, command, named):
+    """ONE is blocked and FOUR is fine: only a run that names FOUR succeeds."""
+    _event(two_phases.repo, two_phases.roadmap, "ONE", "blocked", PERSON, timestamp="2026-01-01T00:00:01Z")
+    argv = [command, "--repo", str(two_phases.repo), "--roadmap", str(two_phases.roadmap), "--executor", "codex"]
+    argv += ["--closeout-mode", "commit", "--json"] + (["--phase", named] if named else [])
+    capsys.readouterr()
+
+    code = main(argv)
+
+    payload = json.loads(capsys.readouterr().out)
+    assert (payload["current_phase"], payload["phases"]["ONE"]) == ("ONE", "blocked")
+    assert payload["phases"]["FOUR"] == ("complete" if (command, named) == ("run", "FOUR") else "planned")
+    assert code == (0 if named == "FOUR" else 5)
+
+
+@pytest.mark.parametrize("blocker", [NO_PERSON, None], ids=["no_person", "no_blocker"])
+def test_a_named_blocked_phase_that_needs_no_person_still_exits_5(fixture, capsys, monkeypatch, blocker):
+    repo, roadmap = fixture
+    _event(repo, roadmap, "ONE", "blocked", PERSON, timestamp="2026-01-01T00:00:01Z")
+    _event(repo, roadmap, "FOUR", "blocked", blocker, timestamp="2026-01-01T00:00:02Z")
+    monkeypatch.setattr(runner, "launch_with_spec", lambda *_a, **_k: pytest.fail("launched"))
+    capsys.readouterr()
+
+    code = main(["run", "--repo", str(repo), "--roadmap", str(roadmap), "--phase", "FOUR", "--executor", "codex", "--json"])
+
+    payload = json.loads(capsys.readouterr().out)
+    assert (payload["current_phase"], payload["phases"]["FOUR"]) == ("ONE", "blocked")
+    assert "requested_phase_blocker" not in payload
+    assert code == 5
 
 
 def test_a_named_phase_is_read_with_its_own_paths_and_summary(fixture):
@@ -500,6 +622,22 @@ def test_a_named_repair_commits_nothing_beside_another_phases_dirty_file(two_pha
     assert (phases, committed) == ({"ONE": "blocked", "FOUR": "blocked"}, [])
     assert dirty == ["src/four.py", "src/one.py"]
     assert (two_phases.repo / "src/one.py").read_text(encoding="utf-8") == "ONE unfinished\n"
+
+
+@pytest.mark.parametrize("how", ["clean_plan", "verified_closeout"])
+def test_a_phase_that_becomes_current_is_closed_out_with_its_own_file(two_phases, how):
+    """FOUR's verified file is already committed, so its closeout has nothing left to commit."""
+    repo, roadmap = two_phases.repo, two_phases.roadmap
+    _supersede_one(repo, roadmap, how)
+    two_phases.record("FOUR", "awaiting_phase_closeout", dirty=True)
+    commit_fixture_paths(repo, "commit FOUR's work", repo / "src/four.py")
+
+    launched, phases, _committed, _dirty = two_phases.run()
+
+    closeouts = [event["metadata"]["closeout"] for event in read_events(repo)
+                 if event["phase"] == "FOUR" and "closeout" in (event.get("metadata") or {})]
+    assert (launched, phases["FOUR"]) == ([], "complete")
+    assert [closeout["closeout_action"] for closeout in closeouts] == ["noop_already_committed"]
 
 
 def test_a_named_phases_lanes_are_closed_out_with_its_own_file(two_phases, monkeypatch):

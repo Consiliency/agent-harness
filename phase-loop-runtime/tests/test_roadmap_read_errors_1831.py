@@ -510,6 +510,31 @@ def test_registry_path_coverage_drift_has_fix_line(tmp_path: Path) -> None:
     assert roadmap_lint.ROADMAP_STATUS_REGISTRY_REL in _fix_line(exc.value, tmp_path)
 
 
+def test_an_extra_record_is_told_what_clears_it(tmp_path: Path) -> None:
+    """A tracked specs/ file that is not named phase-plans-*.md: only removing its record helps."""
+    extra = "specs/north-star.md"
+    repo = _status_repo(tmp_path, {_V1: "active", extra: "delivered"}, {_V1: "active"})
+    registry = repo / roadmap_lint.ROADMAP_STATUS_REGISTRY_REL
+    data = json.loads(registry.read_text(encoding="utf-8"))
+    good = registry.read_bytes()
+    data["roadmaps"].insert(0, {"path": extra, "status": "delivered"})
+    registry.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(roadmap_lint.StatusCoherenceError, match="path coverage drift") as exc:
+        roadmap_lint.validate_roadmap_status_coherence(repo)
+    assert "for each extra path, remove its record or, if it is named specs/phase-plans-*.md, track" in _fix_line(
+        exc.value, tmp_path
+    )
+    registry.write_bytes(good)
+    assert roadmap_lint.validate_roadmap_status_coherence(repo)["selected_roadmap"] == _V1
+
+
+def test_an_unregistered_selected_roadmap_has_fix_line(tmp_path: Path) -> None:
+    repo = _status_repo(tmp_path, {_V1: "active", _V2: "delivered"}, {_V2: "delivered"})
+    with pytest.raises(roadmap_lint.MalformedRegistryError, match=r"is not one of roadmaps\[\]") as exc:
+        roadmap_lint.validate_roadmap_status_coherence(repo)
+    assert "set selected_roadmap" in _fix_line(exc.value, tmp_path)
+
+
 def test_registry_and_banner_disagreement_has_fix_line(tmp_path: Path) -> None:
     repo = _status_repo(
         tmp_path, {_V1: "active", _V2: "delivered"}, {_V1: "active", _V2: "superseded"}

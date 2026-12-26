@@ -11,6 +11,7 @@ import os
 import uuid
 import re
 import secrets
+import shlex
 import signal
 import subprocess
 import sys
@@ -2293,7 +2294,7 @@ def run_loop(
                 # agent-harness#2738: this phase is not the current one, so read its own blocker
                 # and paths for the closeout or repair below. Read them before the bypass event,
                 # which records the phase as planned and drops its paths.
-                snapshot = reconcile(repo, roadmap, blocker_for=alias)
+                snapshot = reconcile(repo, roadmap, read_only=dry_run, blocker_for=alias)
             start_gate = _cross_phase_dirty_start_gate(repo, alias, classifications)
             if start_gate is not None and allow_cross_phase_dirty_reason is None:
                 if classifications.get(alias) == "blocked" and snapshot.human_required:
@@ -2826,6 +2827,7 @@ def run_loop(
                                         "Repair launch skipped because trusted repair context is incomplete. "
                                         "Inspect `.phase-loop/tui-handoff.md`, run `phase-loop handoff`, "
                                         "then verify `phase-loop status --json` before retrying repair."
+                                        + ("" if plan is not None else f" {_reopen_without_a_plan(repo, roadmap, alias)}")
                                     ),
                                     "required_human_inputs": (),
                                     "access_attempts": (),
@@ -4493,7 +4495,11 @@ def run_loop(
             )
             if result.failed:
                 launch_blocker = launch_contract_blocker or _executor_launch_failure_blocker(
-                    spec.executor, alias, result.output, returncode=result.returncode
+                    spec.executor, alias, result.output, returncode=result.returncode,
+                    next_step=(
+                        "" if find_plan_artifact(repo, alias, roadmap=roadmap) is not None
+                        else _reopen_without_a_plan(repo, roadmap, alias)
+                    ),
                 )
                 if pi_plan is not None and launch_blocker is None:
                     launch_blocker = {
@@ -14246,8 +14252,22 @@ def _signal_name(signum: int) -> str:
         return f"signal {signum}"
 
 
+def _reopen_without_a_plan(repo: Path, roadmap: Path, phase: str) -> str:
+    """How to clear a blocked phase that has no plan: a repair needs one, so no run can.
+
+    The command names the roadmap: without it, `reopen` acts on the roadmap of the last run,
+    which may have a phase of the same name.
+    """
+    roadmap_arg = shlex.quote(roadmap_repo_relative_path(repo, roadmap))
+    return (
+        f"{phase} has no plan, so another run cannot repair it. To plan it again, run "
+        f"`phase-loop reopen --roadmap {roadmap_arg} --phase {phase} --reason \"<why>\"`, then run the "
+        "phase. If the working tree is dirty, commit or stash those files first, or add `--allow-dirty`."
+    )
+
+
 def _executor_launch_failure_blocker(
-    executor: str, phase: str, output: str, *, returncode: int | None = None
+    executor: str, phase: str, output: str, *, returncode: int | None = None, next_step: str = ""
 ) -> dict[str, object] | None:
     if executor not in {"codex", "claude", "gemini", "grok", "opencode"}:
         return None
@@ -14260,6 +14280,7 @@ def _executor_launch_failure_blocker(
             "blocker_summary": (
                 f"{_executor_display_name(executor)} live launch for {phase} was terminated by "
                 f"{_signal_name(-returncode)} (return code {returncode}) before it finished."
+                + (f" {next_step}" if next_step else "")
             ),
             "required_human_inputs": (),
             "access_attempts": (),
