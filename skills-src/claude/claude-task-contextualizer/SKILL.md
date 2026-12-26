@@ -9,7 +9,7 @@ description: "Claude Code subagent briefing guide. Use before creating any Agent
 
 Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for harness skill roots, helper roots, repo-local handoff roots, and harness-specific reflection roots.
 
-For reflections, handoffs, and latest handoff pointers, follow `phase_loop_runtime.models` and `phase_loop_runtime.skill_paths`. This repo/branch/run-isolated contract supersedes any older flat closeout examples retained for historical context in this skill.
+This skill normally writes no reflection or handoff. If a workflow adds one, follow `phase_loop_runtime.skill_paths` for the roots and `phase_loop_runtime.skill_closeout` for the file layout: reflections go to `<reflection-root>/<repo_hash>/<branch_slug>/<run_id>.md`, and handoffs to `<handoff-root>/claude-task-contextualizer/<run_id>.md` with a `latest.md` copy.
 
 Subagents need a self-contained brief; do not assume the parent conversation supplies their context. Brief every Agent call with specific file paths, architecture, and scope so the subagent can start work immediately instead of rediscovering the project.
 
@@ -45,6 +45,9 @@ Architecture: chatService extends BaseApiService and handles WebSocket
 messages. ChatEvent is the raw event type; ChatMessage is the processed type.
 
 Scope: Only modify chatService.ts and chat.ts. Do not change apiClient.ts.
+
+Expected output: The edited files, plus a short report of the cause, the change
+and the result of running chatService.test.ts.
 ```
 
 ## Templates by Task Type

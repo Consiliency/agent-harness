@@ -27,10 +27,10 @@ Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for ha
 
 ## Inputs
 
-- Plan path: explicit path, or latest `$(phase-loop skill-paths bundle-root --harness=<harness>)/<harness>-skill-improvement-planner/plans/plan-v*.md`.
+- Plan path: explicit path, or latest `$(phase-loop skill-paths bundle-root --harness=<harness>)/<harness>-skill-improvement-planner/plans/plan-v*.md` (the highest number after `v`, compared as a number: `v10` is later than `v9`).
 - `--dry-run`: parse and report intended edits without changing files.
 
-If no plan path is explicit, first check the current repo and branch handoff from `<harness>-skill-improvement-planner` using the repo/branch/run-isolated layout from `phase_loop_runtime.skill_paths`: read the repo-local handoff resolver target `$(phase-loop skill-paths handoff-root --repo .)/<harness>-skill-improvement-planner/latest.md`, validate `from`, `repo`, `repo_root`, `branch`, `branch_slug`, `commit`, and `artifact`, then use the artifact only if it exists under the current repo root. Ignore missing or mismatched handoffs unless the user explicitly asks to reuse cross-branch state.
+If no plan path is explicit, first check the current repo and branch handoff from `<harness>-skill-improvement-planner` using the repo/branch/run-isolated layout from `phase_loop_runtime.skill_paths`: read the repo-local handoff resolver target `$(phase-loop skill-paths handoff-root --repo .)/<harness>-skill-improvement-planner/latest.md`, validate `from`, `repo`, `repo_root`, `branch`, `branch_slug`, `commit`, and `artifact`, then use the artifact only if it exists under the current repo root or under `$(phase-loop skill-paths bundle-root --harness=<harness>)/<harness>-skill-improvement-planner/plans/`, where the planner writes by default. Ignore missing or mismatched handoffs unless the user explicitly asks to reuse cross-branch state.
 
 ## Workflow
 
@@ -49,7 +49,6 @@ If no plan path is explicit, first check the current repo and branch handoff fro
    - a change that begins `tune description: <skill>` replaces only the frontmatter `description:` value with the text it gives; leave the body untouched and mark it failed when no replacement text is given;
    - keep `SKILL.md` concise;
    - move lengthy examples into `references/`;
-   - update `agents/openai.yaml` when display metadata becomes stale.
 7. Validate:
    - YAML frontmatter parses;
    - `name` matches the skill directory intent;
@@ -57,10 +56,10 @@ If no plan path is explicit, first check the current repo and branch handoff fro
    - referenced files exist;
    - `phase-loop-runtime/tests/test_skills_canon_parity.py` and `test_skills_bundle_drift.py` pass after regeneration.
 8. Archive reflections:
-   - run `python3 -m phase_loop_runtime.reflection_corpus archive --manifest <corpus_manifest>`, adding `--exclude <path>` for every consumed reflection supporting a failed recommendation or whose only themes in the plan were deferred to `## Speculative / low-confidence notes` (whether by rule 1, `convergence`, or `existing-skill-first`); `archive` also keeps any consumed `duplicate_of` copies of an excluded reflection in place and moves each remaining consumed file to `archive/` under the same repo and branch subtree;
+   - from the agent-harness checkout root, run `PYTHONPATH=phase-loop-runtime/src python3 -m phase_loop_runtime.reflection_corpus archive --manifest <corpus_manifest>`, adding `--exclude <path>` for every consumed reflection supporting a failed recommendation or whose only themes in the plan were deferred to `## Speculative / low-confidence notes` (whether by rule 1, `convergence`, or `existing-skill-first`); the plan cites manifest ids (`R0012`), so look up each id's `path` in the manifest's `reflections` list; `archive` also keeps any consumed `duplicate_of` copies of an excluded reflection in place and moves each remaining consumed file to `archive/` under the same repo and branch subtree;
    - if `archive` refuses, it has moved nothing: drop any `--exclude` for a path the manifest did not consume (that reflection already stays in place), fix any other cause it names, and rerun;
    - the manifest decides what is consumed: the admitted reflections of ready skills, reflections excluded with no friction and no proposal (`no_friction_or_proposal`), and duplicates (`duplicate_of`) whose kept twin is also consumed;
-   - repo-specific proposal lines are dropped without discarding generic sibling proposals or usable friction; all other reflections stay in place, including capped or oversized ones and those of skills still below the threshold, so their friction can count in a later pass.
+   - repo-specific proposal lines are dropped without discarding generic sibling proposals or usable friction; all other reflections stay in place, including capped or oversized ones and those of skills still below the threshold, so their friction can count in a later pass. Reinstalling the skills (`phase-loop install --apply` or `install-agent-harness.sh`) deletes each skill's `reflections/` and `plans/`; back them up first and restore them afterwards.
    - a reflection with only a rejected repo-specific (`improvements_repo_specific`) or ledger-only (`improvements_ledger_only`) proposal stays in place; it is not consumed as empty.
 
 ## Failure Policy

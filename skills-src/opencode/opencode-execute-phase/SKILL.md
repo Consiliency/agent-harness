@@ -16,6 +16,7 @@ Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for ha
 - Use the active session's file-editing tool for manual edits.
 - When implementation depends on current external documentation, use PMCP first. Context7 is the preferred path for library docs; Bright Data or other search/scrape tools may be used only when `gateway_catalog_search` shows they are available.
 - Keep lane ownership boundaries. If implementation requires touching another lane's files, stop and revise the plan or ask the user.
+- Treat ignored, private, raw-data, credential, and evidence-source files as read-protected unless the phase plan or source bundle explicitly allowlists the exact path or glob for read access. Do not infer permission from nearby owned output paths, old memory, or prior phases.
 - Do not run destructive git commands such as `git reset --hard` or `git checkout -- <path>` unless the user explicitly requested that operation.
 - Do not commit, push, or merge unless the user asked for those git actions. PR text follows [PR descriptions on the interactive path](#pr-descriptions-on-the-interactive-path).
 - Interactive runs read [references/interactive-publication.md](references/interactive-publication.md) before the first commit or push.
@@ -42,12 +43,14 @@ non-human blocker instead of silently downgrading.
 - `--dry-run`: parse and print the lane schedule without editing.
 - `--parallel`: accepted for compatibility; it has no effect (see Lane Concurrency).
 
-If no plan path is explicit, first check the current repo and branch handoff from `opencode-plan-phase` using `phase_loop_runtime.models` and `phase_loop_runtime.skill_paths`: read the repo-local handoff resolver target `$(phase-loop skill-paths handoff-root --repo .)/opencode-plan-phase/latest.md`, validate `from`, `repo`, `repo_root`, `branch`, `branch_slug`, `commit`, and `artifact`, then use the artifact only if it exists under the current repo root. Ignore missing or mismatched handoffs unless the user explicitly asks to reuse cross-branch state.
+If no plan path is explicit, first check the current repo and branch handoff from `opencode-plan-phase` using `phase_loop_runtime.skill_paths`: read the repo-local handoff resolver target `$(phase-loop skill-paths handoff-root --repo .)/opencode-plan-phase/latest.md`, validate `from`, `repo`, `repo_root`, `branch`, `branch_slug`, `commit`, and `artifact`, then use the artifact only if it exists under the current repo root. Ignore missing or mismatched handoffs unless the user explicitly asks to reuse cross-branch state.
 
 ## Preflight
 
 1. Resolve repo root and plan path.
-2. Run `git status --short`.
+2. Run `git status --short` and `git branch --show-current`. Merge-target safety gate: in a
+   direct session on `main` or a protected branch, STOP before any lane work; switch to a
+   feature branch or take explicit instruction.
 3. Run `git status --short -- <plan_path>` and warn if the plan is untracked.
 4. If the tree has unrelated dirty files, leave them alone and scope edits around them.
 5. Parse:

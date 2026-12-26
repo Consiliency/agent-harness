@@ -15,7 +15,7 @@ Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for ha
 
 - Use the repo-local phase-loop CLI or wrapper documented by the repo; do not invent a second runner.
 - Preserve manual OpenCode use of `<harness>-phase-roadmap-builder`, `<harness>-plan-phase`, and `<harness>-execute-phase`.
-- Inspect `phase-loop-runtime/protocol/protocol.md` (installed copy: `phase_loop_runtime/_contract_docs/phase-loop/protocol.md`) and `phase_loop_runtime.models` and `phase_loop_runtime.skill_paths` before describing artifact or blocker semantics.
+- Inspect `phase-loop-runtime/src/phase_loop_runtime/_contract_docs/phase-loop/protocol.md` (installed copy: `phase_loop_runtime/_contract_docs/phase-loop/protocol.md`) and `phase_loop_runtime.models` and `phase_loop_runtime.skill_paths` before describing artifact or blocker semantics.
 - Before reporting a human-required access blocker, inspect repo-local docs/config and safe metadata from available CLIs. Never print secret values.
 
 ## Inputs
@@ -29,7 +29,8 @@ Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for ha
 - `sync-skills`
 
 Keep `run` bounded. Prefer `--max-phases 1` unless the user names another
-bound.
+bound. The bound counts dispatched actions (planning and executing a phase are
+two); add `--full-phase` to count complete phases.
 
 ## Shared State Surface
 
@@ -45,7 +46,7 @@ machine state is needed.
 ## What This Bridge Must Cover
 
 - bounded `run`, `dry-run`, `resume`, `status`, and `monitor` flows
-- manual event import expectations from `phase-loop-runtime/protocol/protocol.md` (installed copy: `phase_loop_runtime/_contract_docs/phase-loop/protocol.md`)
+- manual event import expectations from `phase-loop-runtime/src/phase_loop_runtime/_contract_docs/phase-loop/protocol.md` (installed copy: `phase_loop_runtime/_contract_docs/phase-loop/protocol.md`)
 - injected-skill metadata and installed-skill drift guidance from the shared loop state
 - downstream roadmap amendments that invalidate older downstream phase plans or handoffs
 
@@ -56,8 +57,11 @@ phase-loop child launches. Installed workflow skills under
 `$(phase-loop skill-paths bundle-root --harness=<harness>)/` are the recommended manual reentry surface, but
 they are not required for the runner to launch or continue work. If the
 advisory bridge record reports `missing_root`, `missing_skill`, or `drifted`,
-repair the local bridge with `codex-phase-loop sync-skills --apply` before
-trusting manual OpenCode reentry.
+repair the local bridge with `codex-phase-loop sync-skills --apply --harness=<harness>`
+before trusting manual OpenCode reentry. If the installed
+`SKILL.md` differs from the source, `--apply` deletes that bridge-skill directory,
+including any `reflections/` in it, and links to the source instead. Without
+`--harness` it does this for all four harnesses.
 
 Use the shared loop state to reason about:
 
@@ -78,7 +82,7 @@ planner and treat older downstream plans as stale.
 
 ## Branch-governance preflight
 
-Issue agent-harness#83: in pipeline-mode with branchgov on (the default), a dispatch switches
+In pipeline-mode with branchgov on (the default), a dispatch switches
 to `consiliency/pipeline/<v>` cut from the resolved base ref (typically `origin/main`). If the
 roadmap is committed only on the operator's own branch (unpushed / ahead of that base ref), the
 runtime guard refuses cleanly with a `branch_sync_conflict` blocker rather than
@@ -104,8 +108,9 @@ Phase-loop handoffs and terminal closeouts must preserve one `spec_delta_closeou
 - `<harness>-phase-loop state`: use `phase-loop state --json` when exact machine state is needed.
 - `<harness>-phase-loop monitor`: use `phase-loop monitor --once --json`.
 - `<harness>-phase-loop run`: use `phase-loop run --max-phases <N> --closeout-mode manual` unless the operator explicitly chooses another closeout mode.
+- `<harness>-phase-loop resume`: use `phase-loop resume --max-phases <N> --closeout-mode manual` unless the operator explicitly chooses another closeout mode. It launches the next phase action, like `run`; use `phase-loop status` to refresh state without launching.
 - `<harness>-phase-loop dry-run`: use `phase-loop dry-run --max-phases <N>`.
-- `<harness>-phase-loop sync-skills`: use `phase-loop sync-skills --check`, and use `--apply` only when the operator explicitly wants bridge repair.
+- `<harness>-phase-loop sync-skills`: use `phase-loop sync-skills --check --harness=<harness>`, and replace `--check` with `--apply` only when the operator explicitly wants bridge repair. Without `--harness` the command covers all four harnesses.
 
 OpenCode is live-supported through the shared runner contract. Keep explicit
 permission posture, selected agent, provider-qualified model, and optional

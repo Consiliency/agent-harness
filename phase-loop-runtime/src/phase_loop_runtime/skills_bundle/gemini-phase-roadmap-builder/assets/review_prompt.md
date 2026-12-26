@@ -1,4 +1,4 @@
-Review the following multi-phase roadmap document produced by `/claude-phase-roadmap-builder`. The roadmap describes a sequence of phases that `/claude-plan-phase` will decompose into swim lanes; the goal of the roadmap format is to minimize end-to-end execution time through safe parallel work.
+Review the following multi-phase roadmap document produced by the phase-roadmap-builder skill. The roadmap describes a sequence of phases that the plan-phase skill will decompose into swim lanes; the goal of the roadmap format is to minimize end-to-end execution time through safe parallel work.
 
 Assess, concretely:
 

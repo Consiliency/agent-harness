@@ -15,7 +15,7 @@ Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for ha
 
 - Use the repo-local phase-loop CLI or wrapper documented by the repo; do not invent a second runner.
 - Preserve manual Claude use of `claude-phase-roadmap-builder`, `claude-plan-phase`, and `claude-execute-phase`.
-- Inspect `phase-loop-runtime/protocol/protocol.md` (installed copy: `phase_loop_runtime/_contract_docs/phase-loop/protocol.md`) and `phase_loop_runtime.models` and `phase_loop_runtime.skill_paths` before describing artifact or blocker semantics.
+- Inspect `phase-loop-runtime/src/phase_loop_runtime/_contract_docs/phase-loop/protocol.md` (installed copy: `phase_loop_runtime/_contract_docs/phase-loop/protocol.md`) and `phase_loop_runtime.models` and `phase_loop_runtime.skill_paths` before describing artifact or blocker semantics.
 - Before reporting a human-required access blocker, inspect repo-local docs/config and safe metadata from available CLIs. Never print secret values.
 
 ## Inputs
@@ -23,8 +23,8 @@ Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for ha
 - `handoff`: print the canonical TUI recovery handoff.
 - `status`: report reconciled or current loop state.
 - `monitor`: observe state/heartbeat/terminal summaries without launching phases.
-- `resume`: reconcile durable state and write the current snapshot.
-- `run`: execute a bounded loop run. Prefer `--max-phases 1` unless the user names another bound.
+- `resume`: continue the loop. It launches the next phase action exactly as `run` does and also pushes by default, so bound it and set the closeout mode the same way. To refresh the snapshot without launching anything, use `status`.
+- `run`: execute a bounded loop run. Prefer `--max-phases 1` unless the user names another bound. The bound counts dispatched actions (planning and executing a phase are two); add `--full-phase` to count complete phases.
 - `dry-run`: show the commands the runner would launch without executing them.
 - `sync-skills`: audit or repair the installed `claude-phase-loop` bridge skill used for local manual reentry.
 
@@ -45,7 +45,7 @@ machine state is needed.
 ## What This Bridge Must Cover
 
 - bounded `run`, `dry-run`, `resume`, `status`, and `monitor` flows
-- manual event import expectations from `phase-loop-runtime/protocol/protocol.md` (installed copy: `phase_loop_runtime/_contract_docs/phase-loop/protocol.md`)
+- manual event import expectations from `phase-loop-runtime/src/phase_loop_runtime/_contract_docs/phase-loop/protocol.md` (installed copy: `phase_loop_runtime/_contract_docs/phase-loop/protocol.md`)
 - injected-skill metadata and installed-skill drift guidance from the shared loop state
 - downstream roadmap amendments that invalidate older downstream phase plans or handoffs
 
@@ -56,7 +56,10 @@ phase-loop child launches. Installed workflow skills under `$(phase-loop skill-p
 are the recommended manual reentry surface, but they are not required for the
 runner to launch or continue work. If the advisory bridge record reports
 `missing_root`, `missing_skill`, or `drifted`, repair the local bridge with
-`codex-phase-loop sync-skills --apply` before trusting manual Claude reentry.
+`codex-phase-loop sync-skills --apply --harness claude` before trusting manual Claude reentry. If the installed
+`SKILL.md` differs from the source, `--apply` deletes that bridge-skill directory,
+including any `reflections/` in it, and links to the source instead. Without
+`--harness` it does this for all four harnesses.
 The injected Claude bundle carries the full workflow pack
 (`claude-phase-roadmap-builder`, `claude-plan-phase`,
 `claude-execute-phase`, and `claude-phase-loop`) from the repo-owned source
@@ -78,7 +81,7 @@ planner and treat older downstream plans as stale.
 
 ## Branch-governance preflight
 
-Issue agent-harness#83: in pipeline-mode with branchgov on (the default), a dispatch switches
+In pipeline-mode with branchgov on (the default), a dispatch switches
 to `consiliency/pipeline/<v>` cut from the resolved base ref (typically `origin/main`). If the
 roadmap is committed only on the operator's own branch (unpushed / ahead of that base ref), the
 runtime guard refuses cleanly with a `branch_sync_conflict` blocker rather than
@@ -104,12 +107,16 @@ Phase-loop handoffs and terminal closeouts must preserve one `spec_delta_closeou
 - `claude-phase-loop state`: use `phase-loop state --json` when exact machine state is needed.
 - `claude-phase-loop monitor`: use `phase-loop monitor --once --json`.
 - `claude-phase-loop run`: use `phase-loop run --max-phases <N> --closeout-mode manual` unless the operator explicitly chooses another closeout mode.
+- `claude-phase-loop resume`: use `phase-loop resume --max-phases <N> --closeout-mode manual` unless the operator explicitly chooses another closeout mode. It launches the next phase action, like `run`; use `phase-loop status` to refresh state without launching.
 - `claude-phase-loop dry-run`: use `phase-loop dry-run --max-phases <N>`.
-- `claude-phase-loop sync-skills`: use `phase-loop sync-skills --check`, and use `--apply` only when the operator explicitly wants bridge repair.
+- `claude-phase-loop sync-skills`: use `phase-loop sync-skills --check --harness claude`, and replace `--check` with `--apply` only when the operator explicitly wants bridge repair. Without `--harness` the command covers all four harnesses.
 
 Claude Code uses the shared runner contract, but autonomous live dispatch stays
 proof-blocked until a disposable roadmap proof completes on the Agent View route
-(`PHASE_LOOP_CLAUDE_ROUTE=agent_view`). That route binds the session it launches
+(`PHASE_LOOP_CLAUDE_ROUTE=agent_view`). Set that variable explicitly: when it is
+unset the runner selects the Channel route, which is refused without
+`PHASE_LOOP_CHANNEL_SESSION_ID` or `PHASE_LOOP_CLAUDE_CHANNEL_SESSION_ID`, and in CI
+an unset route is always refused. The Agent View route binds the session it launches
 (proven by a per-launch nonce in the session's own first turn), waits for it to
 finish with no deadline, and reduces its final message
 (agent-harness#409). A session that stops for input is reported blocked and left

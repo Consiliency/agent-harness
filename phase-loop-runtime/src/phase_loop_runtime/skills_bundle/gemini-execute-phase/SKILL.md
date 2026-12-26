@@ -53,7 +53,9 @@ Interactive only: before execution read [references/interactive-path.md](referen
 ## Preflight
 
 1. Resolve repo root and plan path.
-2. Run `git status --short`.
+2. Run `git status --short` and `git branch --show-current`. Merge-target safety gate: in a
+   direct session on `main` or a protected branch, STOP before any lane work; switch to a
+   feature branch or take explicit instruction.
 3. Run `git status --short -- <plan_path>` and warn if the plan is untracked.
 4. If the tree has unrelated dirty files, leave them alone and scope edits around them.
 5. Parse:

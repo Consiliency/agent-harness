@@ -14,7 +14,7 @@ not write `~/.claude/**` reflection or handoff files.
 
 ## Resolve paths
 
-After artifacts are staged or confirmed tracked, resolve paths. Treat `_shared/next_reflection_path.py` as optional-if-present: check existence, use it when available, otherwise fall back to an inline date-based filename.
+After artifacts are staged or confirmed tracked, resolve paths. The block below sets the reflection path from `RUN_ID`; do not use the legacy `_shared/next_reflection_path.py` helper or a date-based filename.
 
 Resolve `REPO_HASH` and `BRANCH_SLUG` from `phase_loop_runtime.discovery.repo_identity(repo_root)` (`repo_hash` and `branch_slug`). Use the active runner's `RUN_ID`, or allocate one unique ID for this manual run; `repo_identity` does not generate run IDs.
 

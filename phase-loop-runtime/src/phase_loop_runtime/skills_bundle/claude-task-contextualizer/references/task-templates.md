@@ -26,7 +26,7 @@ Related files:
 Architecture: BRIEF_DESCRIPTION of how this module fits into the system.
 
 Scope: Only modify ALLOWED_FILES. Do not change EXCLUDED_FILES.
-Expected output: Modified files that resolve the type error.
+Expected output: Modified files that resolve the error above, and the result of running TEST_FILE_PATH.
 ```
 
 ## New Feature Template
@@ -68,6 +68,9 @@ Specific questions to answer:
 2. QUESTION_2
 3. QUESTION_3
 
+Architecture: BRIEF_DESCRIPTION of how these files fit into the system.
+
+Scope: Read-only. Do not edit files. Do not investigate EXCLUDED_AREAS.
 Expected output: A summary answering each question with file paths and line references.
 ```
 
@@ -89,6 +92,9 @@ Constraints:
 Type definitions: TYPE_DEFS_PATH
 Test file: TEST_FILE_PATH (run after refactor to verify)
 
+Architecture: BRIEF_DESCRIPTION of how these files fit into the system.
+
+Scope: Only modify the files listed above. Do not change EXCLUDED_FILES.
 Expected output: Modified files following the target pattern. All existing tests must still pass.
 ```
 
@@ -107,5 +113,8 @@ Type definitions: TYPE_DEFS_PATH
 Config: CONFIG_PATH
 
 Verification: After all edits, run VERIFICATION_COMMAND to confirm no errors.
+Test file: TEST_FILE_PATH
+Architecture: BRIEF_DESCRIPTION of how these files fit into the system.
 Scope: Only modify the listed files.
+Expected output: The edited files, plus the result of VERIFICATION_COMMAND.
 ```

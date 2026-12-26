@@ -1,4 +1,4 @@
-Review the following phase-plan document produced by `/claude-plan-phase`. The plan describes one phase of a multi-phase software roadmap, decomposed into parallel swim lanes with disjoint file ownership. Downstream, `/claude-execute-phase` executes lanes under runner-owned assignment and ownership checks; fanout and merging need the active workflow authorization.
+Review the following phase-plan document produced by a plan-phase skill. The plan describes one phase of a multi-phase software roadmap, decomposed into parallel swim lanes with disjoint file ownership. Downstream, the matching execute-phase skill executes lanes under runner-owned assignment and ownership checks; fanout and merging need the active workflow authorization.
 
 Assess, concretely:
 

@@ -14,7 +14,7 @@ Determine the next step before final response and handoff:
 
 - If the current phase is incomplete or verification failed, set `Next phase: <current alias> - blocked: <blocker>` and `Next command: none - <blocker>`.
 - If another generated phase plan is ready, set `Next phase: <next alias> - execution ready` and `Next command: /claude-execute-phase <next-plan-path>`.
-- If the roadmap has an unplanned ready phase, set `Next phase: <next alias> - planning ready` and `Next command: /claude-plan-phase <next-alias>`.
+- If the roadmap has an unplanned ready phase, set `Next phase: <next alias> - planning ready` and `Next command: /claude-plan-phase <roadmap-path> <next-alias>`.
 - If the roadmap needs extension, set `Next phase: none - roadmap extension needed` and `Next command: /claude-phase-roadmap-builder`.
 - If all phases are complete, set `Next phase: none - roadmap complete` and `Next command: none - roadmap complete`.
 

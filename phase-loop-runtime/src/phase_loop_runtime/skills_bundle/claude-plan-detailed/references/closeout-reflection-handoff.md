@@ -30,7 +30,7 @@ Write both bodies yourself in this session, from the templates below. Do not lau
 
    Never write these files by hand after a refusal or a failure.
 
-Repeat `--artifact` for the `_reviews.md` sibling when `--review-external` produced one. The plan goes first: it becomes `artifact:`, and the rest become `additional_artifacts:`.
+Repeat `--artifact` for the `_reviews.json` sibling when `--review-external` produced one. The plan goes first: it becomes `artifact:`, and the rest become `additional_artifacts:`.
 
 ## Reflection template
 

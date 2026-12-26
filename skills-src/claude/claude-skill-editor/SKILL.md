@@ -76,11 +76,11 @@ Build a per-skill work list in ID order. Each entry: `(id, skill_name, change_te
 - Every target skill named in recommendations has a canonical SKILL.md at `skills-src/claude/claude-<skill>/SKILL.md` under the agent-harness checkout. If missing → fail that recommendation and note it in the outcome report; never edit an installed or generated copy instead.
 - Detect double-application: if the plan's timestamp is already recorded in `$(phase-loop skill-paths bundle-root --harness=claude)/claude-skill-editor/applied-plans.log`, ask via `AskUserQuestion` with `[apply again, abort]` — applying twice is usually wrong.
 
-On `--dry-run`, skip to Step 7 (print the worklist and exit).
+On `--dry-run`, print the worklist and exit. Skip Steps 3 to 7; a dry run writes no close-out files.
 
 ### Step 3 — Apply recommendations (one implementer pass per skill)
 
-The plan already made the decisions, so its edits run on the implementer tier. Resolve `CLAUDE_REGULAR_MODEL` from `phase_loop_runtime.capability_registry`; do not copy a model ID from this file. A model or effort the user names wins.
+The plan already made the decisions, so its edits run on the implementer tier. Resolve `CLAUDE_REGULAR_MODEL` from `phase_loop_runtime.capability_registry`; do not copy a model ID from this file. If the Agent tool's `model` field accepts only family aliases (`opus`, `sonnet`, `haiku`, `fable`), pass the alias of that model's family. The same applies to the escalation launch below. A model or effort the user names wins.
 
 Launch one Agent per target skill, with that skill's whole ordered list:
 
@@ -103,7 +103,7 @@ Passes for different skills may run in parallel. Never run two passes on the sam
 
 Each pass returns a JSON array with one outcome per ID: `{id, applied, needs_decision, files_modified, diff_summary, error}`. Check that every ID you sent came back exactly once. Compare a missing, repeated or malformed outcome with the file's diff, and mark it failed unless the change is plainly there. Don't stop on individual failures; collect them all for the final report.
 
-**Escalate at most once per skill per run**, to one Agent on the `frontier` tier (use the active runtime executor/model policy; verify any copied tier table against `phase_loop_runtime.capability_registry` and `profiles`). Use it when an outcome has `needs_decision: true`, or when a gate still fails in Step 4 after one local fix. Reuse the launch above with only the unresolved IDs and their errors. Add the outcomes already applied, which it must not redo or revert, and this permission: it may choose between readings that all carry out the recommendation, and names its choice in `diff_summary`.
+**Escalate at most once per skill per run**, to one Agent on the frontier model, `CLAUDE_HEAVY_MODEL` in `phase_loop_runtime.capability_registry` (the `heavy` tier). Use it when an outcome has `needs_decision: true`, or when a gate still fails in Step 4 after one local fix. Reuse the launch above with only the unresolved IDs and their errors. Add the outcomes already applied, which it must not redo or revert, and this permission: it may choose between readings that all carry out the recommendation, and names its choice in `diff_summary`.
 
 - A frontier pass may settle how to apply a change. It may not make a policy choice the user has not made. When a recommendation conflicts with an existing instruction and the plan does not acknowledge it, ask via `AskUserQuestion` first. Without an answer, mark the recommendation failed.
 - Do not escalate a missing skill, a missing anchor, a vague change, repo-specific text or a target outside `skills-src/`. Those are recorded failures.
@@ -133,10 +133,10 @@ If either gate still fails at the end, treat every recommendation applied this r
 
 Per the plan's archival directive:
 
-1. Collect the reflections cited (via `**Supporting reflections**`) by any recommendation that failed, plus any consumed reflection whose only themes in the plan were deferred under `## Speculative / low-confidence notes` (whether deferred by rule 1, `convergence`, or `existing-skill-first` — i.e., cited under `## Speculative / low-confidence notes` and not cited by any applied recommendation, mechanism candidate, or rejected theme).
-2. Archive everything else the manifest consumed:
+1. Collect the reflections cited (via `**Supporting reflections**`) by any recommendation that failed, plus any consumed reflection whose only themes in the plan were deferred under `## Speculative / low-confidence notes` (whether deferred by rule 1, `convergence`, or `existing-skill-first` — i.e., cited under `## Speculative / low-confidence notes` and not cited by any applied recommendation, mechanism candidate, or rejected theme). The plan cites manifest ids (`R0012`) and `--exclude` takes paths, so look up each id's `path` in the manifest's `reflections` list.
+2. From the agent-harness checkout root, archive everything else the manifest consumed:
    ```bash
-   python3 -m phase_loop_runtime.reflection_corpus archive --manifest <corpus_manifest> \
+   PYTHONPATH=phase-loop-runtime/src python3 -m phase_loop_runtime.reflection_corpus archive --manifest <corpus_manifest> \
      --exclude <path-cited-by-a-failed-or-deferred-only-reflection> ...
    ```
    Run it with `--dry-run` first and check the count. If it refuses, it has moved nothing: drop any `--exclude` for a path the manifest did not consume (that reflection already stays in place), fix any other cause it names, and rerun.
@@ -165,7 +165,7 @@ Use the actual contributing model in attribution; for example, `Claude Opus 4.8`
 
 `git push` the feature branch unless `--no-push`. Opening and merging the PR follow the repo's own review rules.
 
-Append the plan's timestamp + path to `$(phase-loop skill-paths bundle-root --harness=claude)/claude-skill-editor/applied-plans.log` so Step 2's double-apply check has state to read.
+Append the plan's timestamp + path to `$(phase-loop skill-paths bundle-root --harness=claude)/claude-skill-editor/applied-plans.log` so Step 2's double-apply check has state to read. Reinstalling the skills (`phase-loop install --apply` or `install-agent-harness.sh`) deletes this log and each skill's `reflections/` and `plans/`; back them up first and restore them afterwards.
 
 ### Step 7 — Close-out (standard pattern)
 
@@ -224,8 +224,8 @@ Handoff body, repo-specific. The helper adds the frontmatter above it (`from: cl
 
 ## Next skill
 - Usually no immediate next skill — the pipeline has closed the loop.
-  A new `/claude-phase-roadmap-builder` run will pick up the improved
-  instructions naturally.
+  A new `/claude-phase-roadmap-builder` run uses the improved instructions
+  only after the skills are reinstalled from a checkout or release that has them.
 ```
 
 Use the fallback only when the runtime predates the helper: `phase-loop skill-closeout --help` fails while `phase-loop skill-paths handoff-root --repo .` succeeds. If both fail, restore the runtime and stop.
@@ -258,7 +258,7 @@ Exit message to user:
 > Handoff written to `<REPO_LOCAL_HANDOFF>`.
 > Bundle regenerated; parity and drift gates `<pass|fail>`.
 >
-> Recommended next step: run `/clear`. The improved skill instructions take effect on the next pipeline invocation.
+> Recommended next step: review and merge the branch. The improved skill instructions take effect only after the skills are reinstalled; back up their `reflections/`, `plans/` and `applied-plans.log` first.
 
 ## Failure policy
 

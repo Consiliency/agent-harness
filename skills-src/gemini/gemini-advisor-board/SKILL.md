@@ -13,7 +13,7 @@ The advisor-board (formerly advisor-panel) implementation is owned by `agent-har
 
 - Runtime primitive: `phase_loop_runtime.panel_invoker`
 - Board model: `phase_loop_runtime.advisor_board` (seats, boards, resolver, validation)
-- Entry points (runnable default): `advisor_board.composition.compose_review_board` + `panel_invoker.invoke_board`, exposed as the `phase-loop advisor-board <artifact>` CLI. The legacy `available_panel_legs`/`invoke_panel`/`invoke_panel_request` stay in place for the governed review/pre-merge gates (unchanged, byte-identical golden).
+- Entry points (runnable default): `advisor_board.composition.compose_review_board` + `panel_invoker.invoke_board`, exposed as the `phase-loop advisor-board <artifact>` CLI. The governed plan, pre-merge and train gates dispatch through `invoke_board` too (`governed_review.governed_board_gate`), and use `available_panel_legs` only to see which CLIs are present. The legacy `invoke_panel`/`invoke_panel_request` stay for explicit three-leg callers (unchanged, byte-identical golden).
 - Governed workflow integration: phase-loop governed review/pre-merge paths
 
 Do not call dotfiles advisor-panel scripts, copy provider-specific shell scripts, or introduce a separate implementation in the skill body. The skill is a thin operator guide over the runtime primitive.
@@ -24,11 +24,11 @@ Named boards live in `phase_loop_runtime.advisor_board.presets`; the default rev
 
 Opus 5.6 can invent details or recommend work beyond the brief. When delegating or supervising, verify critical claims against the source, a reproducible test, or primary evidence. Tie each requested change to an agreed requirement or a demonstrated defect. Keep optional improvements separate from blockers.
 
-`PHASE_LOOP_GEMINI_MODEL=gemini-4-argon` selects a registered canonical base model for unpinned local agy executor/class defaults and the agy seat of composed boards. Do not append an effort suffix: existing action and seat effort remains in force. Explicit task model pins and configured board seats win; other providers, subscription auth and sandbox admission are unchanged. Invalid preferences fail without model fallback. Unset the variable to restore shipped role defaults; exact capture and explicit boards retain their declared seats.
+`PHASE_LOOP_GEMINI_MODEL=gemini-4-argon` selects a registered canonical base model for unpinned local agy executor/class defaults and the agy seat of composed boards. Do not append an effort suffix: existing action and seat effort remains in force. Explicit task model pins and configured board seats win; other providers, subscription auth and sandbox admission are unchanged. Invalid preferences fail without model fallback; `gemini-4-carbon` is review-only, so executor and class defaults refuse it (`gemini_preference_review_only`). Unset the variable to restore shipped role defaults; exact capture and boards from your own board file retain their declared seats, while built-in presets loaded through `load_boards` take the preference.
 
-Composition is AVAILABILITY-AWARE (`composition.compose_review_board`): it targets 4 independent reviewers (hard floor 3) and NEVER collapses to 1–2 when vendors are down. Each vendor that is both present on PATH AND authenticated gets one lens-distinct seat first; the remaining seats are BACKFILLED onto the available (up + authed) vendors with DIFFERENT lenses. So 2 vendors up still yields a full 4-seat board, and 1 vendor up yields 4 distinct-lens seats on that vendor. The `default`/premerge board uses the same four model defaults; only the explicit legacy `invoke_panel` API retains its three-leg shape.
+Composition is AVAILABILITY-AWARE (`composition.compose_review_board`): it targets 4 independent reviewers (hard floor 3) and NEVER collapses to 1–2 when vendors are down. Each vendor that is both present on PATH AND authenticated gets one lens-distinct seat first; the remaining seats are BACKFILLED onto the available (up + authed) vendors with DIFFERENT lenses. So, without a landing tier, 2 vendors up still yields a full 4-seat board, and 1 vendor up yields 4 distinct-lens seats on that vendor. Landing tiers differ: `plan` and `production_code` refuse a backfilled board before launch (`review_board_policy_mismatch`), and `tests_only` and `docs_only` seat exactly one reviewer, the first eligible of Claude, Codex, Grok and Gemini. The `default`/premerge board uses the same four model defaults; only the explicit legacy `invoke_panel` API retains its three-leg shape.
 
-When a president is required, the availability ladder is Fable (the Anthropic seat alias — `claude-opus-5-6` by default; `claude-opus-5-5` and `claude-fable-5-1` remain available explicitly), then Sol (the GPT seat alias, not the Sol product — `gpt-6.3-astra` by default; `gpt-6.2-astra` and `gpt-6-astra` stay accepted as explicit ids, and `gpt-5.6-sol` as an explicit legacy id), then Grok 4.7, then Gemini 4 NEON. Advance only on a typed `president_unavailable` result; disagreement or a blocking ruling never triggers fallback.
+When a president is required, the availability ladder is Fable (the Anthropic seat alias — `claude-opus-5-6` by default; `claude-opus-5-5` and `claude-fable-5-1` remain available explicitly), then Sol (the GPT seat alias, not the Sol product — `gpt-6.3-astra` by default; `gpt-6.2-astra` and `gpt-6-astra` stay accepted as explicit ids, and `gpt-5.6-sol` as an explicit legacy id), then Grok 4.7, then Gemini 4 NEON. This is the built-in order; `[president] ladder` in the user board file, or in `.agent-harness/advisor-boards.toml` on the repository's main branch, replaces it. Advance only on a typed `president_unavailable` result; disagreement or a blocking ruling never triggers fallback.
 
 ## Three Ways To Feed Material
 
@@ -37,11 +37,12 @@ There are THREE DISTINCT ways to give the panel material. The agent-harness#114 
 - **Inline** (`artifact="..."`) — small material passed as a string, written verbatim into `review-bundle.md`. A large inline artifact logs a steering warning.
 - **Read-file-and-stage** (`artifact_ref="path/to/bundle.md"`, or a list) — the runtime READS the local file(s) off disk and stages their bytes into `review-bundle.md` (a single path verbatim; multiple paths under per-file headers). This keeps YOUR context lean, but the file CONTENTS still land in the staged bundle every leg reads. Use it when you WANT the legs to read the material verbatim. `artifact_ref` wins over `artifact` if both are given.
 - `brief_ref="path/to/brief.md"` — a Read-file-and-stage path for a large review brief; staged as `review-instructions.md`. Omit it to use the built-in review/advisory brief.
-- **TRUE by-reference** (`context_refs=["path/to/large.pdf", ...]`, agent-harness#114) — the runtime stages ONLY a path + metadata manifest (path, size, sha256, MIME/extension, and PDF page count when cheap) plus an instruction telling each leg to OPEN the files with its own local tools. Raw file contents are not read into the bundle or prompt by this runtime path. Use it for LARGE or PRIVATE local material when the selected provider/backing can access the same local file path. A missing/unreadable path fails CLOSED naming the path, unless you pass `context_refs_soft_warn=True` (logs a warning and emits an `UNREADABLE` manifest entry). Pathnames and hashes can disclose sensitive metadata, and a leg may disclose file contents after it intentionally inspects a referenced file unless an output policy forbids disclosure.
+- **TRUE by-reference** (`context_refs=["path/to/large.pdf", ...]`, agent-harness#114) — the runtime stages ONLY a path + metadata manifest (path, size, sha256, MIME/extension, and PDF page count when cheap) plus an instruction telling each leg to OPEN the files with its own local tools. Raw file contents are not read into the bundle or prompt by this runtime path. Use it for LARGE or PRIVATE local material when the selected provider/backing can access the same local file path. A missing/unreadable path fails CLOSED naming the path, unless you pass `context_refs_soft_warn=True` (logs a warning and emits a `MISSING` or `UNREADABLE` manifest entry). Pathnames and hashes can disclose sensitive metadata, and a leg may disclose file contents after it intentionally inspects a referenced file unless an output policy forbids disclosure.
 
 ## Review-seat isolation
 
-Brokered Codex reviews use the registered jail profile (OD-4,
+Every brokered review seat (`claude`, `codex`, `gemini`, `grok`) runs in a registered seat jail, or
+does not run. Brokered Codex reviews use the registered jail profile (OD-4,
 agent-harness#1916), with `--sandbox danger-full-access` inside that boundary.
 The parent validates CLI shape and subscription credentials before delivery,
 and requires evidence of a completed turn and a successful command before
@@ -53,7 +54,8 @@ a CLI yourself. See `seat_profile_codex.py`, `seat_codex_evidence.py`, and
 ## Bounding A Slow Leg
 
 **Explicit no-deadline instructions MUST select and preflight
-`monitoring_policy="heartbeat_only"` on `invoke_board`.** Omitting
+`monitoring_policy="heartbeat_only"` on `invoke_board`, or
+`--monitoring-policy heartbeat_only` on the CLI.** Omitting
 `timeouts_by_leg` still imposes a hard backstop. Do not substitute giant
 timeouts, bypass the broker, or silently replace reviewers.
 
@@ -73,8 +75,9 @@ cleanup. Admission remains finite and single-use.
 
 **The following timeout/retry instructions describe bounded mode only.**
 The retry algebra below describes the legacy non-jailed print/TUI paths.
-The current jailed `codex` path launches once through `_exec_jailed_codex_leg`;
-it does not perform that soft-empty retry. Do not use the legacy retry budget
+Every current jailed seat launches once (`_exec_jailed_codex_leg`, `_exec_jailed_claude_leg`,
+`_exec_jailed_gemini_leg`, `_exec_jailed_grok_leg`); none performs that soft-empty retry, and
+the jailed `agy` launch passes `--print-timeout 0`, so the third clock below does not apply to it. Do not use the legacy retry budget
 to predict a jailed leg's attempt count. Timeout and liveness results are still
 failures, never successful review evidence.
 
@@ -89,7 +92,9 @@ are watched); advancing
 process-group CPU is a secondary signal that can only EXTEND a leg's life, never kill it. The
 TUI route heartbeats on genuine reviewer progress — novel transcript/output growth — and
 reports a TUI stall marker carrying the age of the last progress, so cosmetic animation and
-idle CPU do not keep a wedged leg alive.
+idle CPU do not keep a wedged leg alive. The jailed `claude` seat differs in bounded mode: its
+silence limit is 180s plus 1s per 512 bytes of prompt and bundle (at least 15s below the
+deadline), and a repainting spinner holds that limit off for up to 20 minutes after submit.
 
 The wall-clock deadline is a rarely-hit BACKSTOP. Reliable stall detection is exactly what
 makes that generous backstop safe.
@@ -134,15 +139,19 @@ leg went silent; a hard-deadline expiry means a wall-clock ceiling fired — you
 set one, otherwise the ~1800s backstop — so an expiry alone does not prove an override was
 passed. They are not the same failure and are not retried on the same basis.
 
-A transient CLI stall (an empty turn or a "timeout waiting for response" marker) is retried
-once, but only when it fails FAST, so a retry can never double a slow leg's wall-clock.
+On the legacy non-jailed paths, a transient CLI stall (an empty turn or a "timeout waiting for
+response" marker) is retried once, but only when it fails FAST, so a retry can never double a slow
+leg's wall-clock. A jailed review seat is never retried automatically.
 
 ## Use
 
 ### Optional governed research
 
-For current external evidence, opt in with `ResearchPolicy(enabled=True)` on the
-board. The runtime requires the exact published `pmcp==1.20.0`
+`ResearchPolicy(enabled=True)` on a board does not run today: `invoke_board` refuses the
+whole board before launch (`harden_review_research_route_refused`, or
+`harden_advisory_execution_refused` for an advisory-mode board). Put current external
+evidence in the review bundle instead. The rest of this section is the contract of that
+unavailable route. The runtime requires the exact published `pmcp==1.20.0`
 `scoped_advisor_audit.v1` capability, creates unique per-seat locks/audits, and
 exposes only PMCP health/catalog/describe/invoke backed by Firecrawl and Bright
 Data research tools. It disables Codex native web search/apps, derives success
@@ -167,7 +176,7 @@ only once its verdict is bound (EC-REVIEWTRUTH-14).
 | host ↓ / seat vendor → | Anthropic (`claude-opus-5-6` / Fable) | OpenAI (`gpt-6.3-astra`) | Google (`gemini-4-neon`) | xAI (`grok-4.7`) |
 |---|---|---|---|---|
 | Claude Code | native sub-agent (emit → fill → invoke) | `codex` CLI | `agy` CLI | `grok` CLI |
-| `codex` | CLI adapter (print; self-PTY TUI fallback) | native `codex` subagent | `agy` CLI | `grok` CLI |
+| `codex` | CLI adapter (jailed self-PTY TUI by default; print opt-in) | native `codex` subagent | `agy` CLI | `grok` CLI |
 | `agy` (Antigravity) | CLI adapter | `codex` CLI | native, where the CLI offers subagents | `grok` CLI |
 | `opencode` | CLI adapter | `codex` CLI | `agy` CLI | `grok` CLI |
 | standalone runner | CLI adapter | `codex` CLI | `agy` CLI | `grok` CLI |
@@ -177,7 +186,7 @@ detects no other host, so under `codex`, `agy` or `opencode` the host's own vend
 launched as a CLI subprocess; the remaining cells are tracked on agent-harness#924. On this host: the Anthropic seat is the CLI adapter's, never this host's Task/subagent primitive. The Google seat is this host's own vendor and belongs to a native subagent once the runtime emits a request for it; until then it runs as the `agy` CLI subprocess and must not be hand-filled.
 
 1. Prefer the repo's governed phase-loop path when reviewing phase execution or pre-merge work.
-2. For a standalone smoke or diagnostic, run `phase-loop advisor-board <artifact>` (or, in-process, compose with `compose_review_board` and pass the material's path via `artifact_ref` to `phase_loop_runtime.panel_invoker.invoke_board`).
+2. For a standalone smoke or diagnostic, run `phase-loop advisor-board <artifact> --landing-tier <tier>` on a Linux host, from inside the git repository under review (or, in-process, compose with `compose_review_board` and pass the material's path via `artifact_ref` and the tier via `landing_tier` to `phase_loop_runtime.panel_invoker.invoke_board`). Without a tier the board is refused as `review_landing_tier_required` when the repository's main branch records the v10-GOVLEAN authority switch (agent-harness does) or cannot be read. `plan` and `production_code` need all four default vendors and a president ruling (in-process, pass `president_invoke`); `tests_only` and `docs_only` run one reviewer and no president. For a standalone document, use `--advisory` instead of a tier, from a directory outside any git repository; that run is non-gating.
 3. Require every leg to end with `AGREE`, `PARTIALLY AGREE`, or `DISAGREE`.
 4. Treat `EMPTY`, `TIMEOUT`, `ERROR`, `DEGRADED`, and `UNAVAILABLE` as structured evidence, not successful reviews.
 5. Keep provider API keys and custom authorization headers out of the environment; the runtime strips known API-key variables and request-header overrides and uses local subscription CLIs.
@@ -186,7 +195,7 @@ launched as a CLI subprocess; the remaining cells are tracked on agent-harness#9
    - **No cancel-on-first-blocker.** Let every seat finish the round (a leg that reaches its bound has finished, with that status); collect all findings, then fix once.
    - **Blocking findings cite what they break.** Give every seat the outcome line. A finding blocks only when it names the `EC-<ALIAS>-<N>` it claims is violated; for a change with no roadmap goal, the acceptance criteria or contract the change itself declares; or an existing invariant, published guarantee, or test the change regresses. A finding that names none of these is a suggestion and cannot become the round's new goal — and a defect is never dismissed because the goal it breaks was not written as a roadmap ID.
    - **Round cap → descope.** Write the cap into the PR body before round one (three is usual). When it trips: fix input-binding defects, carry findings that pin the change's own outputs to a follow-up, and descope the class the loop kept re-litigating — remove the scope that carries it from the change, leave its goal unclaimed and carried, and record the removal as an exception. Descope never means merging with a blocking finding waived; a blocker that survives the cap and cannot be removed with its scope halts the change for the operator. When each fix adds a new falsifiable number, cut the number and keep the rule.
-7. Every Fable or Opus seat requires the homebrew Claude Code subscription-proven CLI adapter (Amended 2026-10-08 by the agent-harness#1391 `claude -p` ruling: the adapter's default route is `claude -p --output-format stream-json` on in-band-proven subscription OAuth — `system/init.apiKeySource == "none"`, never `--bare` — and the self-PTY TUI is the `PHASE_LOOP_PANEL_CLAUDE_ROUTE=tui` fallback; print-route failures are `claude_print_subscription_unproven`, `claude_print_auth_drift` and `claude_print_stalled`.) after a metadata-only probe proves first-party `claude.ai` subscription auth. Never substitute a gateway, API, SDK, direct HTTP call, or this host's Task/subagent primitive; `tui_backing_required`, `subscription_auth_unproven`, and `tui_adapter_required` fail closed.
+7. Every Fable or Opus seat requires the homebrew Claude Code subscription-proven CLI adapter (Amended 2026-10-08 by the agent-harness#1391 `claude -p` ruling: a review seat runs in its jail on the self-PTY TUI by default, and `PHASE_LOOP_PANEL_CLAUDE_ROUTE=print` selects the experimental jailed print transport; the non-jailed routes (`--advisory` runs and the president) default to `claude -p --output-format stream-json` on in-band-proven subscription OAuth — `system/init.apiKeySource == "none"`, never `--bare` — with `PHASE_LOOP_PANEL_CLAUDE_ROUTE=tui` as the fallback; non-jailed print failures are `claude_print_subscription_unproven`, `claude_print_auth_drift` and `claude_print_stalled`.) after a metadata-only probe proves first-party `claude.ai` subscription auth. Never substitute a gateway, API, SDK, direct HTTP call, or this host's Task/subagent primitive; `tui_backing_required`, `subscription_auth_unproven`, and `tui_adapter_required` fail closed.
 
 ## Standalone Smoke Shape
 
@@ -194,10 +203,11 @@ launched as a CLI subprocess; the remaining cells are tracked on agent-harness#9
 from phase_loop_runtime.advisor_board.composition import compose_review_board
 from phase_loop_runtime.panel_invoker import invoke_board
 
-# Availability-aware by default: compose_review_board seats only vendors that are
-# BOTH on PATH and authenticated (unauthed vendors are dropped and backfilled).
-board = compose_review_board()
-result = invoke_board(board, "", artifact_ref="path/to/bundle.md")
+# compose_review_board seats only vendors that are BOTH on PATH and authenticated.
+# docs_only/tests_only seat one reviewer and need no president. plan/production_code need
+# the full four-vendor board (compose without a tier) and a president_invoke.
+board = compose_review_board(landing_tier="docs_only")
+result = invoke_board(board, "", artifact_ref="path/to/bundle.md", landing_tier="docs_only")
 for leg in result.legs:
     print(leg.seat_key, leg.status)
 ```

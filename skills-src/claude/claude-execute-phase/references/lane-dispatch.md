@@ -5,7 +5,7 @@ Reference for `claude-execute-phase` (linked from its `SKILL.md`). Read it befor
 ## Contents
 
 - Step 3 — Assign model + thinking per lane
-- Step 4 — TeamCreate
+- Step 4 — Lane agents
 - Step 5 — Dispatch loop
 - Lane state machine
 - Parallelism contract
@@ -26,7 +26,7 @@ Apply in order, first match wins:
 6. Lane implements small components against already-frozen types → `fast` / low.
 7. Default fallback → `strong` / medium.
 
-Resolve tier → model from the Model tiers table in `SKILL.md` and pass the concrete model ID to `Agent(model: …)`.
+Resolve tier → model from the Model tiers table in `SKILL.md` and pass its alias to `Agent(model: …)`: `frontier` → `opus`, `strong` → `sonnet`, `fast` → `haiku`. `Agent` rejects full model IDs.
 
 **Retry escalation** (after a lane's first failure):
 
@@ -35,18 +35,13 @@ Resolve tier → model from the Model tiers table in `SKILL.md` and pass the con
 - `frontier` → stay at `frontier`
 - Thinking level bumps up one tier (`low → medium → high`).
 
-`Agent` does not expose a direct thinking-level parameter — convey it in the brief's framing (e.g., "Think carefully before editing shared type definitions" vs "These are mechanical edits; move quickly").
+Pass the thinking level as `Agent(effort: "low"|"medium"|"high")`. If the installed Claude Code has no `effort` parameter, convey it in the brief's framing (e.g., "Think carefully before editing shared type definitions" vs "These are mechanical edits; move quickly").
 
-## Step 4 — TeamCreate
+## Step 4 — Lane agents
 
-**Preflight (before any `Agent` or `TeamCreate` call).** Flush inherited team context from a predecessor skill run via `TeamList` (or a defensive `TeamDelete`). On the error signature `"already leading team X"`, `TeamDelete` the stale team and retry with a repo-scoped suffix — e.g., the short hash of `$(git rev-parse --show-toplevel)` — to prevent cross-project team-name collisions. Same-aliased phases from different repos collide on the global team namespace without a suffix. Error signature `"Team X does not exist"` on `TeamDelete` is a no-op; proceed.
+Claude Code 2.1.178 removed `TeamCreate` and `TeamDelete`, so there is no team to create, name or flush. Launch one named agent per lane, `subagent_type: "general-purpose"`, with a name from the allocator (Step 5). With `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1` in an interactive session it runs as a teammate; otherwise it runs as a named subagent.
 
-Create one team for the phase:
-
-- **Team name**: `phase-<PHASE_ALIAS>` (e.g., `phase-p1`), with repo-scoped suffix appended when collision is detected.
-- **Teammates**: one per lane, `subagent_type: "general-purpose"`. Teammate names use the allocator — see Step 5.
-
-TeamCreate registration enables `SendMessage` retry rounds without fresh Agent spawns.
+Either way, `SendMessage` to that name enables retry rounds without fresh `Agent` spawns.
 
 ## Step 5 — Dispatch loop
 
@@ -58,7 +53,7 @@ Repeat until all lanes are `merged` or halt is triggered:
 
 2. **Allocate worktree names**. For each ready lane, run `scripts/allocate_worktree_name.sh <sl-id>`. Substitute the emitted name (e.g., `lane-sl-1-20260418T144536-nxz5`) into both `Agent(name=…)` and the briefed `EnterWorktree(name=…)`. Bare `lane-<sl-id>` names collide under rapid dispatch.
 
-3. **Dispatch in parallel** — single message with one `Agent(team_name: "phase-<alias>", name: "<allocated-name>", subagent_type: "general-purpose", model: "<assigned>")` call per ready lane. Sequential dispatch within a wave is a bug. Do NOT pass `isolation: "worktree"` when `team_name` is set — the harness drops `isolation` in that combination. Use `team_name` for coordination + teammate-called `EnterWorktree` for filesystem isolation.
+3. **Dispatch in parallel** — single message with one `Agent(name: "<allocated-name>", subagent_type: "general-purpose", model: "<assigned alias>", effort: "<assigned level>")` call per ready lane. Sequential dispatch within a wave is a bug. Do not pass `team_name` (ignored since Claude Code 2.1.178) or `isolation: "worktree"` (an agent started that way cannot create a worktree with `EnterWorktree`): the lane agent calls `EnterWorktree` itself for filesystem isolation.
 
 4. **Teammate brief** contains:
    - **Worktree isolation (mandatory, first tool call)**: Load `EnterWorktree` via `ToolSearch(query="select:EnterWorktree,ExitWorktree")` if not already in the tool registry. Call `ExitWorktree(action="keep")` FIRST (no-op if no session active; clears any stale session-state flag inherited from a prior teammate). Then call `EnterWorktree(name: "<allocated-name>")` as the very next tool call, BEFORE any file operation. Every subsequent edit/commit goes into that worktree. At the end, call `ExitWorktree(action: "keep")` so the worktree and branch remain available for the orchestrator to merge.
@@ -134,8 +129,8 @@ no `human_required`; every governed escalation terminal is a non-human
 `review_gate_block` surfaced in the run-end summary, never a synchronous human
 wait.
 
-Governed mode is **live on the serial path** (`--governed` / `PHASE_LOOP_RUN_MODE=governed`,
-model-routing-v2): the composed review board, without the phase's author vendors,
+Governed mode is **live for serial and concurrent dispatch** (`--governed`; the CLI ignores
+`PHASE_LOOP_RUN_MODE`; model-routing-v2): the composed review board, without the phase's author vendors,
 reviews the plan before execution and the implementation diff *before* the closeout
 commit. The runtime records each seat's verdict. After a hold, the next governed run
 asks only the seats that dissented or gave no usable verdict, each dissenting seat over
@@ -153,5 +148,4 @@ what it breaks under that skill's blocking-findings rule (the citation classes a
 there, not here). At the cap, descope by removing the scope that carries the
 blocker and leaving its goal unclaimed; a blocker that cannot be removed with
 its scope halts the phase for the operator — never merge with a blocker
-waived. Autonomous runs spawn no panel. Concurrent-wave dispatch is not
-governed yet.
+waived. Autonomous runs spawn no panel.

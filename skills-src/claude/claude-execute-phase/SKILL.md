@@ -1,13 +1,13 @@
 ---
 name: claude-execute-phase
-description: "Claude Code executor for a claude-plan-phase lane plan. Uses TeamCreate, worktree-isolated teammates, lane DAG ordering, verification gates, and retry-once failure handling."
+description: "Claude Code executor for a claude-plan-phase lane plan. Uses named, worktree-isolated lane agents, lane DAG ordering, verification gates, and retry-once failure handling."
 ---
 
 # claude-execute-phase
 
 ## Runtime State
 
-For reflections, handoffs, and latest handoff pointers, follow `phase_loop_runtime.models` and `phase_loop_runtime.skill_paths`. This repo/branch/run-isolated contract supersedes any older flat closeout examples retained for historical context in this skill.
+For reflections, handoffs, and latest handoff pointers, follow `phase_loop_runtime.skill_paths` for the roots and `phase_loop_runtime.skill_closeout` for the file layout. This repo/branch/run-isolated contract supersedes any older flat closeout examples retained for historical context in this skill.
 
 `phase-loop-runtime/protocol/protocol.md` (installed copy: `phase_loop_runtime/_contract_docs/phase-loop/protocol.md`) is the canonical shared contract for the
 `automation:` object, `verification_status`, frozen blocker taxonomy,
@@ -76,7 +76,7 @@ adapter mode overrides the orchestrator-only interactive workflow below.
   explicitly allowlists the exact path or glob for read access. Do not infer
   permission from nearby owned output paths, old memory, or prior phases.
 - Do not read or write `~/.claude/**` reflection or handoff files, and do not
-  edit `.codex/phase-loop/` runner artifacts. Adapter-mode closeout happens
+  edit `.phase-loop/` or legacy `.codex/phase-loop/` runner artifacts. Adapter-mode closeout happens
   only through stdout plus repo-local artifacts.
 - If a missing script or unavailable helper is nonessential, replace it with a
   direct repo-local check and record the substitution in the closeout. If the
@@ -132,7 +132,7 @@ Follow-on executor for `/claude-plan-phase`. Consumes the plan doc + TaskCreate'
 
 ## Model tiers (edit on Anthropic releases)
 
-Resolve `CLAUDE_REGULAR_MODEL` from `phase_loop_runtime.capability_registry` before launching; this avoids copying a stale regular-tier ID. For explicit selections, the registry still accepts `claude-sonnet-5` and the dated fast model `claude-haiku-4-5-20251001`. All model-routing logic below references the tier name.
+Resolve `CLAUDE_REGULAR_MODEL` from `phase_loop_runtime.capability_registry` before launching; this avoids copying a stale regular-tier ID. For explicit advisor-board seats, `phase_loop_runtime.advisor_board.registries` still accepts `claude-sonnet-5` and the dated fast model `claude-haiku-4-5-20251001`. All model-routing logic below references the tier name.
 
 | Tier      | Model              | Use for                                                       |
 |-----------|--------------------|---------------------------------------------------------------|
@@ -143,7 +143,7 @@ Resolve `CLAUDE_REGULAR_MODEL` from `phase_loop_runtime.capability_registry` bef
 When supervising Opus 5.6, verify critical claims against source or tests. Check proposed work against the agreed scope before treating it as required.
 
 This skill's retry-tier ladder is `fast → strong → frontier`. The default `run_mode` is `autonomous`: no panel and
-no `human_required`. Tier-to-model-class mapping and the governed (`--governed` / `PHASE_LOOP_RUN_MODE=governed`) pre-merge
+no `human_required`. Tier-to-model-class mapping and the governed (`--governed`; the CLI ignores `PHASE_LOOP_RUN_MODE`) pre-merge
 panel loop: [references/lane-dispatch.md](references/lane-dispatch.md#model-classes-and-governed-mode);
 governed runs read it before each panel round. Never merge with a blocker waived.
 
@@ -160,14 +160,14 @@ Both modes: if a test needs a browser (Playwright, `claude-in-chrome`), read [br
 
 ## Workflow (orchestrator-only main thread)
 
-The main thread reads exactly two things: the plan doc and the TaskList. It does not Grep/Read repo source — lane teammates own their files. If the main thread is reaching for Grep or Read on source files, the teammate brief was incomplete; re-brief via `SendMessage`.
+The main thread reads exactly two things: the plan doc and lane status (the TaskList, or `.claude/claude-execute-phase-state.json` when the Task tools are absent). It does not Grep/Read repo source — lane teammates own their files. If the main thread is reaching for Grep or Read on source files, the teammate brief was incomplete; re-brief via `SendMessage`.
 
 ### Interactive steps
 
 Read each step's reference at that step; none is preloaded.
 
 - Setup (environment variables, expected helpers, deferred tool preloading), teamwork posture (hard rules), Step 0 predecessor handoff, Step 1 resolve and parse the plan, Step 2 preflight (`scripts/verify_harness.sh`), Step 2.5 baseline capture, Step 2a worktree hygiene: [references/interactive-steps.md](references/interactive-steps.md).
-- Step 3 model and thinking per lane, Step 4 TeamCreate, Step 5 dispatch loop and teammate brief, plus the lane state machine, parallelism contract, model selection quick-reference: [references/lane-dispatch.md](references/lane-dispatch.md).
+- Step 3 model and thinking per lane, Step 4 lane agents, Step 5 dispatch loop and teammate brief, plus the lane state machine, parallelism contract, model selection quick-reference: [references/lane-dispatch.md](references/lane-dispatch.md).
 - Steps 6–9 (gates, leakage check, auto-merge, retry-once, final verification), pruning, output contract, layout: [merge-and-verify](references/merge-and-verify.md).
 - Interactive only, before the first commit: early draft PR and the publication-mode check before each push or PR command, [references/interactive-path.md](references/interactive-path.md); PR text, [PR descriptions on the interactive path](#pr-descriptions-on-the-interactive-path).
 - Step 9.5 close-out (artifact staging, next-step routing, path resolution, reflection and handoff templates): [references/closeout-reflection-handoff.md](references/closeout-reflection-handoff.md).

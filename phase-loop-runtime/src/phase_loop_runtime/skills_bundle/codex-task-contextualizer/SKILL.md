@@ -55,10 +55,12 @@ Return concise findings with file:line references, reusable patterns, files like
 ## Worker Brief
 
 Use `agent_type="worker"` for implementation only when write ownership is disjoint.
-For phase-loop lane work, worker fanout is valid only after the runner or phase
-plan proves machine-verified disjoint lanes and scheduler-owned worktree
-assignments. Do not turn a prompt-only `Parallel-safe: yes` note into
-write-capable parallel execution.
+For phase-loop lane work, worker fanout is valid only with explicit user
+authorization, machine-verified disjoint lanes and scheduler-owned worktree
+assignments. Only the runner creates those assignments; a phase plan or a direct
+session does not. Without them, execute lanes serially or hand the phase to the
+runner. Do not turn a prompt-only `Parallel-safe: yes` note into write-capable
+parallel execution.
 
 ```text
 Goal: Implement <bounded task>.
@@ -86,11 +88,11 @@ List changed paths, tests run, failures, blockers, and any assumptions.
 
 ## Reference
 
-For copy-ready variants, read `references/task-templates.md`.
+For task-specific starting points, read `references/task-templates.md`. Those templates are shared across harnesses and do not contain every item listed under Mandatory Brief Contents. Add what is missing, always including ownership (or "read-only") and the coordination rule.
 
 ## Runtime State
 
-This skill normally writes no reflection or handoff. If a future workflow adds self-improvement state, follow `phase_loop_runtime.models` and `phase_loop_runtime.skill_paths` and use Harness paths only:
+This skill normally writes no reflection or handoff. If a future workflow adds self-improvement state, follow `phase_loop_runtime.skill_paths` and `phase_loop_runtime.skill_closeout` and use Harness paths only:
 
 - Reflection: `$(phase-loop skill-paths reflection-root --harness=<harness> --skill <harness>-task-contextualizer)/<repo_hash>/<branch_slug>/<run_id>.md`
 - Handoff: `$(phase-loop skill-paths handoff-root --repo .)/<harness>-task-contextualizer/<run_id>.md`

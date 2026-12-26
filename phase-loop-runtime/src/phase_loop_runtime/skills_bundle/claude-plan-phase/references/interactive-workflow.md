@@ -9,7 +9,11 @@ Resolve the shipped validator before running its examples:
 ```bash
 SKILL_ROOT=$(phase-loop skill-paths bundle-root --harness=claude) && [ -n "$SKILL_ROOT" ] || exit 1
 PLAN_VALIDATOR="$SKILL_ROOT/claude-plan-phase/scripts/validate_plan_doc.py"
+PLAN_PYTHON=$(sed -n '1s/^#!//p' "$(command -v phase-loop)")
+[ -x "$PLAN_PYTHON" ] || PLAN_PYTHON=python3
 ```
+
+`PLAN_PYTHON` must be able to import `phase_loop_runtime`; the system `python3` usually cannot.
 
 ## Contents
 
@@ -22,15 +26,9 @@ PLAN_VALIDATOR="$SKILL_ROOT/claude-plan-phase/scripts/validate_plan_doc.py"
 
 ## Step 0 — Predecessor handoff paths and checks
 
-Handoffs are keyed on the current repo so each workspace has its own slot. Resolve both candidate paths first:
+Handoffs live in the repo's own `.dev-skills/handoffs`, so each workspace has its own slot. From the repo root, resolve both candidate paths first:
 
 ```bash
-REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null)
-if [ -z "$REPO_ROOT" ]; then
-  REPO_KEY="_no-git-$(pwd | sha1sum | cut -c1-12)"
-else
-  REPO_KEY="$(basename "$REPO_ROOT")-$(printf '%s' "$REPO_ROOT" | sha1sum | cut -c1-12)"
-fi
 HANDOFF_ROOT=$(phase-loop skill-paths handoff-root --repo .) && [ -n "$HANDOFF_ROOT" ] || exit 1
 ROADMAP_HANDOFF="$HANDOFF_ROOT/claude-phase-roadmap-builder/latest.md"
 EXECUTE_HANDOFF="$HANDOFF_ROOT/claude-execute-phase/latest.md"
@@ -43,7 +41,7 @@ The predecessor skill may be either:
 
 Check both paths. If both exist, pick the one with the newer `timestamp:` in its metadata header. If only one exists, use it. If neither, proceed standalone.
 
-Defense-in-depth checks (the repo-key scheme prevents the common cross-project case, but these still catch symlink-shared workspaces, manual file copies, and stale handoffs):
+Defense-in-depth checks (keeping handoffs inside the repo prevents the common cross-project case, but these still catch symlink-shared workspaces, manual file copies, and stale handoffs):
 
 - `from:` must match the expected predecessor.
 - Timestamp must be recent (<7 days).
@@ -107,7 +105,7 @@ verbatim under `## Panel charter` and the roadmap or plan under
 `## Planning artifact` in the same `REVIEW_BUNDLE`, then run:
 
 ```bash
-phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json > "${ARTIFACT_PATH}_reviews.md"
+phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json > "${ARTIFACT_PATH}_reviews.json"
 ```
 
 Keep `--advisory` on native-fill emit and invoke calls as that procedure
@@ -116,7 +114,7 @@ it does not replace the gating plan-landing review.
 
 ## Manual hand-off (when `claude-execute-phase` is unavailable)
 
-Run `python3 "$PLAN_VALIDATOR" <plan-doc-path>` first. Then execute each lane in one of two ways:
+Run `"$PLAN_PYTHON" "$PLAN_VALIDATOR" <plan-doc-path>` first. Then execute each lane in one of two ways:
 
 - (a) **Standalone** — `Agent(isolation: "worktree", name: "<SL-ID>", subagent_type: "general-purpose")` without `team_name`. The `isolation` kwarg is honored in this form; loses team coordination.
 - (b) **Teamed** — `TeamCreate` + `Agent(team_name=…, name="<SL-ID>", subagent_type="general-purpose")`, and the teammate's first tool call is `EnterWorktree` (load via `ToolSearch(query="select:EnterWorktree")`). Worktree via tool, team coordination preserved.

@@ -83,7 +83,9 @@ the stale full-body replacement. Re-fetching reduces lost updates but is not an
 atomic compare-and-swap with GitHub. Use the actual merged body file for the edit,
 and save the successful authored title/block and PR URL in the handoff.
 
-Refresh before initial readiness. A failed update leaves an initial draft in draft.
+On the interactive execute-phase path, run `phase-loop publication-mode --repo .`
+immediately before each `gh pr edit` or `gh pr ready` and do what its
+`PUBLICATION_ACTION:` line says. Refresh before initial readiness. A failed update leaves an initial draft in draft.
 For an already-ready PR, report `description refresh failed`, identify the PR, and
 do not report its description as current or proceed to merge. Do not imply a failed
 edit changed its draft status. Reassessment does not automatically invoke advisors
