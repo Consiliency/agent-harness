@@ -231,6 +231,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   210, because recent full runs came within minutes of the old limit
   (Consiliency/agent-harness#2671).
 
+- The public installer now uses the CLI in uv's tool directory for skill
+  updates and warns if your shell would select a different copy
+  (Consiliency/agent-harness#2696).
+
 - Default Gemini worker execution to Neon High (`gemini-4-neon-high`).
   Explicit model selections retain their existing precedence
   (Consiliency/agent-harness#2630).

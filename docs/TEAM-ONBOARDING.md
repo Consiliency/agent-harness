@@ -358,9 +358,12 @@ how a committed `.phase-loop-publication.toml` stops it on the interactive path
 
 ## Troubleshooting
 
-- **`phase-loop: command not found`** — make sure `~/.local/bin` is on your `PATH`
-  (the installer puts the CLI there); open a new shell or `hash -r`.
-- **Already have a `phase-loop` on PATH?** Check which one wins with
-  `command -v phase-loop` and `phase-loop --version`.
+- **Missing command or PATH warning** — The installer uses the executable in
+  the directory printed by `uv tool dir --bin`. If that lookup fails, check your
+  uv configuration or upgrade uv and rerun the installer.
+- **Another copy runs in your shell** — Put the directory shown by the installer
+  first on `PATH`. Open a new shell or run `hash -r`, then compare
+  `command -v phase-loop` with the reported runtime path before refreshing skills.
+  Different installations can report the same version.
 
 Repo + issues: <https://github.com/Consiliency/agent-harness> · Apache-2.0.
