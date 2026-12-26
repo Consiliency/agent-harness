@@ -36,13 +36,17 @@ the proxy-only namespace and the matching prompt. Four things still stop a Claud
 | two callers pass no proxy: the broker leg and `_window_prepare_leg` | pass the proxy each already holds | SL-2 |
 
 A Claude launch that reaches `_prepare_jailed_claude` without a proxy is refused before a
-credential is delivered. There is no open-egress fallback.
+credential is delivered. There is no open-egress fallback. That check comes after the existing
+dependency-subject check, so a launch with neither still ends on
+`seat_dependency_authority_missing`, as two TEAMHOST test files expect.
 
 **SDK proof audit.** `_prepare_jailed_claude` is a bound region of the SDK worker proof.
 Each new module-level name it uses must be bound or listed in `SDK_PROOF_UNBOUND`
 (`claude_seat_transport.py`), or the audit fails closed. The names above are launch egress
-machinery outside the worker boundary, so SL-2 lists them. The region's digest moves; the
-plan's SDK receipt rule already covers that.
+machinery outside the worker boundary, so SL-2 lists them. `claude_seat_sdk.py` also imports
+`seat_claude_containment.py` for the refresh check, so SL-2 adds that module to
+`SDK_DEPENDENCY_INVENTORY` in the same file. The region's digest moves; the plan's SDK receipt
+rule already covers that.
 
 **Proxy URL and digest inputs.** The jail digest calls the Claude environment function. If that
 function imports `SEAT_PROXY_URL` from `seat_egress_proxy.py`, as Codex and Grok do, five more
@@ -75,6 +79,9 @@ per host and account, with no provider call. SL-1 and SL-2 therefore ship in one
 - The seat owns its home directory (mode 0700, a subordinate uid), so a host-side directory
   descriptor cannot read it. `refreshed_in_jail(holder_pid, seat_home)` uses
   `seat_uid.read_in_h`, as Codex does. `SeatObjectMissing` is the only clean answer.
+- A check that cannot run counts as a refresh. So a seat whose namespace holder has died gives
+  this security code for an ordinary failure. The code's fix text tells the operator to check
+  for that first, in the private report.
 - The new code also needs its row in `leg_detail_vocabulary.py` and in
   `_CLAUDE_CONTAINMENT_CODES`. The first keeps it from being folded into an unknown failure,
   the second keeps a late cancellation from replacing it.
@@ -98,25 +105,38 @@ per host and account, with no provider call. SL-1 and SL-2 therefore ship in one
 
 ## 5. W0 records after a jail change
 
-V7 derives a W0 head's jail digest only while that head's jail sources are byte-identical to
+V7 derived a W0 head's jail digest only while that head's jail sources were byte-identical to
 the validating tree. SL-2 changes three of those files, and any other jail change does the
-same, so the records' shipped check would fail from then on.
+same, so the records' shipped check would fail from then on. The digest also covers the system
+paths of the host that builds the jail (`/lib32`, `/etc/alternatives` and so on), so V7 could
+fail on another host from the first day.
 
-SL-1.5 lets V7 read `claude-w0-tui-digests.json` beside the records directory. It maps each
-W0 head to its digest per architecture. The rules:
+SL-1.5 lets V7 read `claude-w0-tui-digests.json` beside the records directory. It maps each W0
+head to the W0 host's architecture, its digest and its system paths. V7 takes nothing from the
+host it runs on. The rules:
 
-- V7 uses an entry only when the head's jail sources are readable, plain files and differ from
-  its own. A source it cannot judge still fails.
-- While the sources are the same, the entry must equal the digest V7 derives.
+- **Every records PR adds an entry for its W0 head.** A head without one fails on every host.
+- While V7 has the head's own jail sources, it derives the digest from the entry's architecture
+  and paths, and the entry must equal it. The paths must come from the jail's own closed lists.
+  So a passing entry is the digest of that head's real jail on a possible host.
+- When the sources differ, V7 uses the entry as it stands. A source that the head did not have
+  counts as different.
+- A head whose jail source is unreadable, linked or shadowed fails even with an entry, and so
+  does a head with no jail source at all.
 - An entry for a head that no native record names is refused, and so is a malformed table.
-- A head with neither a derivable digest nor an entry still fails.
 
-The records PR creates the file with `claude_bakeoff tui-digests HEAD`, run from a checkout at
-the W0 head. V7 proves the entry only if that PR lands before the next jail change. If it lands
-later, the review reproduces the entry from such a checkout.
+The records PR creates the entry on the W0 host with `claude_bakeoff tui-digests HEAD
+--directory RECORDS`, run from a checkout at the W0 head. The command adds it to the table it
+finds beside `RECORDS`. V7 proves the entry only if that PR lands before the next jail change.
+If it lands later, the reviewer runs `claude_bakeoff validate` on it from a checkout at the W0
+head, on any host.
+
+The listing of a head's files uses `git ls-tree --full-tree`, so `--repo` may name a
+subdirectory. That is one line in `claude_seat_transport._tree_entries`, which the transport
+audit shares.
 
 SL-1.5 lands with this amendment and before the first W0 session. The kit belongs to
-CLAUDE SL-4, whose lane has landed; this phase owns only this additive change.
+CLAUDE SL-4, whose lane has landed; this phase owns only this change.
 
 ## 6. Planted-config falsifier
 
@@ -165,10 +185,23 @@ except one that the URL constant in §2 keeps green. SL-2 also owns three files 
 could not run offline: `test_seat_jail_live_d8.py`, `test_seats_claude_print.py` and
 `test_seats_claude_sdk.py`.
 
+That version had no refresh detection. The tests that §3 affects were found in two ways:
+
+- A search of the whole test tree for every use of `read_in_h` and `SeatObjectMissing`, and for
+  every user of the three leg runners (`_exec_jailed_claude_leg` and both `run_jailed`).
+- A second throwaway version, with the refresh check alone, run against the 19 files found.
+
+SL-2 owns every file with a failure that the listing in §2 does not remove. That adds
+`test_jailed_claude_broker_disposition.py` and `test_broker_socket_path_2131.py`. SL-2 also owns
+`test_seats_teamhost_integration.py` and `test_seats_teamhost_switchon.py`, which prepare a
+Claude seat without a proxy; the order in §2 keeps them green.
+
 Outside the SL-2 task table, these files change only to follow the new launch shape:
 
 - Fixtures that call `_prepare_jailed_claude`, build a Claude jail or launch a Claude leg pass a
   proxy and stub the installed egress layer.
+- Fakes of `seat_uid.read_in_h` answer the credential-file read with `SeatObjectMissing`. Tests
+  that run a leg with a made-up namespace holder and no such fake add one.
 - Tests that use the shipped Claude row as their example of an expiring open-egress exception
   build that row in the test instead. The expiry rule itself stays covered.
 - Pinned Claude digests, code lists and notice counts follow the profile change.
