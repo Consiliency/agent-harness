@@ -12,7 +12,6 @@ transcript alone never reaches the removal path, so it cannot prove confinement)
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -513,66 +512,56 @@ def test_prune_never_trusts_a_local_origin_main(worktree_layout, tmp_path: Path,
     assert _git(primary, "rev-parse", "refs/heads/feat/merged").strip() == tip
 
 
-@pytest.mark.parametrize("realpath_m", [True, False], ids=["realpath_m", "no_realpath_m"])
-@pytest.mark.parametrize("case", ["plain", "registered_through_symlink"])
-def test_prune_keeps_a_worktree_that_contains_another(
-    worktree_layout, tmp_path: Path, case: str, realpath_m: bool,
+@pytest.mark.parametrize("case", [
+    "worktree", "registered_through_symlink", "newline_in_path", "locked_alias_folder",
+    "outer_moved", "clone", "unreadable_folder",
+])
+def test_prune_keeps_a_worktree_that_contains_another_checkout(
+    worktree_layout, tmp_path: Path, case: str,
 ):
-    """Removing the outer worktree would delete the inner one, which git status hides when
-    its folder is ignored. macOS has no `realpath -m`."""
+    """Removing the outer worktree would delete the inner checkout, which git status hides
+    when its folder is ignored. The paths Git has recorded cannot always reveal it."""
     primary, linked = worktree_layout["primary"], worktree_layout["linked"]
     (primary / ".git" / "info").mkdir(exist_ok=True)
     (primary / ".git" / "info" / "exclude").write_text(".claude/\n")
     inner = linked / ".claude" / "worktrees" / "inner"
-    _git(primary, "worktree", "add", "-q", "-b", "feat/inner", str(inner), "main")
-    (inner / "notes.txt").write_text("uncommitted\n")
-    _age_wt(linked)
-    assert not _git(linked, "status", "--porcelain").strip()
-    env = _sweep_env(worktree_layout, tmp_path)
-    if case == "registered_through_symlink":
-        alias = tmp_path / "alias"
-        alias.symlink_to(linked, target_is_directory=True)
-        admin = Path(_git(inner, "rev-parse", "--absolute-git-dir").strip())
-        (admin / "gitdir").write_text(f"{alias}/.claude/worktrees/inner/.git\n")
-        listed = _git(primary, "worktree", "list", "--porcelain")
-        assert f"worktree {alias}/" in listed and f"worktree {inner}\n" not in listed
-    if not realpath_m:
-        stub = tmp_path / "fake-bin" / "realpath"
-        stub.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
-        stub.chmod(0o755)
-
-    res = subprocess.run(
-        ["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True, env=env,
-    )
-    assert res.returncode == 0, res.stderr
-    assert "contains another worktree" in res.stderr
-    assert (inner / "notes.txt").read_text() == "uncommitted\n"
-
-
-@pytest.mark.skipif(os.geteuid() == 0, reason="root can enter any folder")
-@pytest.mark.parametrize("state", ["unreadable", "deleted"])
-def test_prune_when_another_worktree_cannot_be_resolved(worktree_layout, tmp_path: Path, state: str):
-    """A worktree that exists but cannot be entered might be inside the candidate, so the
-    candidate is kept. The record of a deleted worktree must not block pruning."""
-    primary, linked = worktree_layout["primary"], worktree_layout["linked"]
-    other = tmp_path / "other"
-    _git(primary, "worktree", "add", "-q", "-b", "feat/other", str(other), "main")
-    _age_wt(linked)
-    if state == "deleted":
-        shutil.rmtree(other)
+    aliases = tmp_path / "aliases"
+    locked = None
+    if case == "clone":
+        _git(primary, "clone", "-q", str(tmp_path / "origin.git"), str(inner))
+    elif case in ("registered_through_symlink", "newline_in_path", "locked_alias_folder"):
+        alias = aliases / ("in\nner" if case == "newline_in_path" else "inner")
+        _git(primary, "worktree", "add", "-q", "-b", "feat/inner", str(alias), "main")
+        inner.parent.mkdir(parents=True)
+        alias.rename(inner)
+        alias.symlink_to(inner, target_is_directory=True)
+        listed = _git(primary, "worktree", "list", "--porcelain", "-z")
+        assert f"worktree {alias}\0" in listed and str(inner) not in listed
+        locked = aliases if case == "locked_alias_folder" else None
     else:
-        other.chmod(0)
+        _git(primary, "worktree", "add", "-q", "-b", "feat/inner", str(inner), "main")
+    (inner / "notes.txt").write_text("uncommitted\n")
+    if case == "outer_moved":
+        moved = linked.with_name("moved")
+        _git(primary, "worktree", "move", str(linked), str(moved))
+        inner, linked = moved / inner.relative_to(linked), moved
+    elif case == "unreadable_folder":
+        locked = inner.parent
+    assert not _git(linked, "status", "--porcelain").strip()
+    _age_wt(linked)
+    if locked:
+        locked.chmod(0)
     try:
         res = subprocess.run(
             ["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True,
             env=_sweep_env(worktree_layout, tmp_path),
         )
     finally:
-        if other.exists():
-            other.chmod(0o755)
+        if locked:
+            locked.chmod(0o755)
     assert res.returncode == 0, res.stderr
-    assert linked.exists() is (state == "unreadable"), res.stdout + res.stderr
-    assert ("could not resolve" in res.stderr) is (state == "unreadable")
+    assert "contains another Git checkout" in res.stderr
+    assert (inner / "notes.txt").read_text() == "uncommitted\n"
 
 
 def test_prune_sees_a_merge_that_only_the_remote_has(worktree_layout, tmp_path: Path):

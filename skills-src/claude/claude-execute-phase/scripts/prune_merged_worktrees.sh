@@ -23,7 +23,7 @@
 #              cwd inside the worktree, and activity mtime (HEAD, index, root dir) is
 #              at least `--min-age-hours` old (default 24; 0 disables the age check).
 # KEEP       = unmerged, reused branch tip, dirty, locked/pinned, live cwd, or recent, or
-#              another worktree lives inside it.
+#              another Git checkout (worktree, clone or submodule) is inside it.
 #
 # SAFETY (three independent guards — a linked-worktree invocation must NEVER remove
 # the PRIMARY checkout, which would destroy the shared object store):
@@ -213,38 +213,20 @@ branch_not_in_use_anywhere() {
   return "$rc"
 }
 
-# nested_worktree <path> — prints a registered worktree that lives inside <path>, if any.
-# Removing <path> would delete it too, and `git status` does not show it when its folder
-# is ignored (for example `.claude/worktrees/`). Symlinks are resolved with `cd` and
-# `pwd -P`, because macOS has no `realpath -m`. If a path that exists cannot be resolved,
-# it is printed as unknown, so <path> is kept. A worktree whose folder is gone has nothing
-# to lose.
-nested_worktree() {
-  local path="$1" path_real other
-  if ! path_real=$(cd -- "$path" 2>/dev/null && pwd -P); then
-    printf 'unknown (could not resolve %s)' "$path"
+# nested_checkout <path> — prints any other Git checkout inside <path> (a worktree, clone
+# or submodule) and returns 0, or returns 1 if there is none. Removing <path> would delete
+# it, and `git status` does not show one in an ignored folder. This searches the folder
+# instead of comparing the paths that `git worktree list` reports, because those can be
+# stale or go through symlinks. If any folder cannot be searched, the answer is unknown and
+# <path> is kept.
+nested_checkout() {
+  local path="$1" found
+  if ! found=$(cd -- "$path" && find . -name .git -prune ! -path ./.git -print 2>/dev/null); then
+    printf 'unknown (could not search every folder)'
     return 0
   fi
-  while IFS= read -r other; do
-    if [[ "$other" == "$path"/* || "$other" == "$path_real"/* || "$other" == unknown* ]]; then
-      printf '%s' "$other"
-      return 0
-    fi
-  done < <(
-    if ! all=$(list_worktrees) || [[ -z "$all" ]]; then
-      echo "unknown (could not list worktrees)"
-      exit
-    fi
-    while IFS= read -r other; do
-      printf '%s\n' "$other"
-      if cd -- "$other" 2>/dev/null; then
-        pwd -P
-      elif [[ -e "$other" || -L "$other" ]]; then
-        printf 'unknown (could not resolve %s)\n' "$other"
-      fi
-    done <<<"$all"
-  )
-  return 1
+  [[ -n "$found" ]] || return 1
+  printf '%s' "${found%%$'\n'*}"
 }
 
 # remote_main_oid — prints the commit origin's refs/heads/main points to right now, if
@@ -590,11 +572,6 @@ while IFS= read -r wt; do
     KEPT=$((KEPT + 1))
     continue
   fi
-  if wt_nested=$(nested_worktree "$wt"); then
-    echo "KEEP:  $wt (branch $wt_branch) — contains another worktree: $wt_nested" >&2
-    KEPT=$((KEPT + 1))
-    continue
-  fi
 
   # Liveness & recency gate (Consiliency/agent-harness#1354).
   if ! wt_git_dir=$(resolve_worktree_git_dir "$wt"); then
@@ -634,6 +611,12 @@ while IFS= read -r wt; do
       KEPT=$((KEPT + 1))
       continue
     fi
+  fi
+
+  if wt_nested=$(nested_checkout "$wt"); then
+    echo "KEEP:  $wt (branch $wt_branch) — contains another Git checkout: $wt_nested" >&2
+    KEPT=$((KEPT + 1))
+    continue
   fi
 
   echo "PRUNE: $wt (branch $wt_branch) — MERGED and CLEAN"
