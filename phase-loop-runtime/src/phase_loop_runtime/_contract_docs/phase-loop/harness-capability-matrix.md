@@ -19,6 +19,8 @@ do not imply broader autonomous support than the disposable live proof actually
 established. Authenticated disposable live proof remains opt-in. Here, set
 `PHASE_LOOP_ENABLE_<EXECUTOR>_LIVE_TEST=1` (Codex, Claude, Gemini, OpenCode or Pi) and run
 the `test_live_*` cases in `phase-loop-runtime/tests/test_phase_loop_smoke_reentry.py`;
+a case is skipped when its command is not on `PATH`. The Gemini case still looks for the
+retired `gemini` command, so with only `agy` installed it is skipped and proves nothing;
 the wrapper `scripts/smoke-phase-loop-live-adapters` is in the dotfiles repository.
 Meanwhile, cheap checks and offline smoke
 stay the default verification path. The v6 proof ledger lives at

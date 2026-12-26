@@ -15,7 +15,8 @@ Path note: paths in this document that start with `vendor/`, `shared/`,
 the `docs/dotfiles-*.md` files, belong to the original dotfiles checkout and do
 not exist in `agent-harness`. In `agent-harness` the runtime is
 `phase-loop-runtime/`, the skill bundle is `phase-loop-skills/`, and the
-`harness-*.md` files cited under `docs/phase-loop/` sit next to this file.
+`harness-*.md` files cited under `docs/phase-loop/` are in
+`phase-loop-runtime/src/phase_loop_runtime/_contract_docs/phase-loop/`.
 
 IF-0-SUBSTRATE-1 limits downstream substrate citations to runtime code, CLI
 wrappers, bridge skills, shared runner skills, protocol docs, fixtures, tests,
@@ -649,12 +650,15 @@ Execution policy precedence is frozen as:
 1. CLI/operator override
 2. phase-plan policy
 3. roadmap policy
-4. shipped `model_policy` (model class and effort only)
+4. shipped `model_policy` (model class, effort, and the effort fallback for
+   `roadmap`, `plan` and `review`)
 5. `Dispatch Hints` (executor only)
 6. registry defaults
 
 Policy layers merge field by field: a policy that sets only `executor` still
-takes its model and effort from the next layer that sets them.
+takes its model and effort from the next layer that sets them. `unsupported=block`
+in a plan or roadmap does not displace a fallback from a lower layer: a `review`
+requesting an unsupported effort still falls back to `high`.
 
 The resolver must record policy source and override reason for model, effort,
 executor, and fallback decisions. Invalid model, effort, work-unit, fallback, or
@@ -1284,9 +1288,12 @@ Default harness policy is explicit. Simple bounded scheduler-assigned lane
 execution defaults to `executor=pi`; Claude or Anthropic model lanes default to
 Claude Code CLI unless a policy explicitly selects a Pi-wrapped Claude route
 and records the override reason. The runtime does not enforce the reason: a
-policy that sets only `executor=pi` also keeps the lane on Pi. Codex and Gemini fallback routes are
-CLI-based, reason-coded, and must not silently switch to API-key command
-adapters.
+policy that sets only `executor=pi` also keeps the lane on Pi, while a bare
+`--executor pi` does not. Codex and Gemini fallback routes are CLI-based,
+reason-coded, and must not silently switch to API-key command adapters. The Pi
+lane default applies to the record-only `serialized` scheduler and to direct lane
+launches with lane placement enabled; concurrent lanes in `phase-loop run` use
+the executor resolved for the phase.
 
 ## Skill Namespace Contract
 
@@ -1294,7 +1301,8 @@ Harness-local workflow skills follow the `<harness>-<workflow>` pattern frozen
 in `docs/phase-loop/harness-skill-matrix.md`. The active harness families are
 Codex, Claude Code, Gemini CLI, and OpenCode. Direct Codex, direct Gemini, and
 direct OpenCode launcher routes remain compatibility-supported during this
-roadmap, while Claude Code continues to use the `claude -p` path.
+roadmap. Claude Code execution defaults to the Channel route; `claude -p` is the
+opt-in `print` route.
 
 Pi Agent role-style skills are explicit exceptions: `phase-loop-supervisor`,
 `phase-loop-repair`, and `phase-loop-closeout`. They are adapter roles, not a
@@ -2450,8 +2458,11 @@ Closeout policy is frozen to:
 
 The CLI default is `push` for `run`, `resume` and `dry-run`, and `manual` for
 other commands such as `execute`. `--no-push` selects `manual`, and an explicit
-`--closeout-mode` wins over both. With no usable push target the closeout records
-`push_refused`.
+`--closeout-mode` wins over both. `dry-run` only previews the closeout: it never
+commits or pushes, whatever the mode. A push goes to `PHASE_LOOP_TARGET_PUSH_REF`
+when that is set, otherwise to the branch's upstream. When it cannot push, for
+example because there is no target or the branch is behind its upstream, the
+closeout records `push_refused`.
 
 `manual` preserves verified phase-owned dirty output without mutating git
 state. `commit` may preserve only trusted phase-owned dirty paths in a local
@@ -2994,9 +3005,10 @@ Before merging each downstream node, the coordinator:
    re-resolve the downstream workspace's channel to the upstream **MERGED SHA**
    (not the draft SHA used during P3).
 2. Calls `reverify_fn(workspace, roadmap_path, run_mode)`. The live default,
-   `_live_reverify`, runs the verification commands and suite command from the
-   downstream's current plan in that workspace. A plan that declares neither
-   passes by default; set `PHASE_LOOP_VERIFY_ENFORCE=hard` to make it fail.
+   `_live_reverify`, runs the verification commands from the downstream's current
+   plan in that workspace, and the suite command from that plan or, if the plan
+   has none, from the roadmap. When there is neither, it passes by default; set
+   `PHASE_LOOP_VERIFY_ENFORCE=hard` to make it fail.
 3. **Only** if reverify passes does
    `merge_pr_fn(workspace, branch, base=..., head_sha=...)` execute for the
    downstream. `head_sha` is the admitted head; a node without one is refused
@@ -3040,12 +3052,12 @@ the coordinator returns `status="drafts_open"` without calling `merge_pr_fn` or
 the review panel.
 
 **INV-6 — `_live_reverify` runs the downstream plan's verification itself.** The
-live-default `_live_reverify` runs the plan's verification commands and suite
-command in the downstream workspace and returns True only when the resulting
+live-default `_live_reverify` runs the plan's verification commands and the suite
+command (the plan's, else the roadmap's) in the downstream workspace and returns True only when the resulting
 `verification.json` validates. It returns False when no current phase or plan is
-found, when the suite command is malformed, or on any exception. A plan with no
-verification commands and no suite command passes unless
-`PHASE_LOOP_VERIFY_ENFORCE=hard`.
+found, when the suite command is malformed, or on any exception. With no
+verification commands in the plan and no suite command in the plan or the
+roadmap, it passes unless `PHASE_LOOP_VERIFY_ENFORCE=hard`.
 
 **INV-7 — `run_loop` failure-signal contract.** `run_loop` **always** surfaces a
 real verification failure through at least one of `blocker_class`,

@@ -83,7 +83,8 @@ pi-agent-watch --repo /path/to/repo --roadmap specs/phase-plans-v1.md --phase-ex
 ```
 
 `phase-loop run` and `phase-loop resume` push by default: without a closeout flag,
-verified phase-owned work is committed and pushed to the current branch's upstream.
+verified phase-owned work is committed and pushed to the current branch's upstream,
+or to `PHASE_LOOP_TARGET_PUSH_REF` when that is set. `phase-loop dry-run` only previews the closeout.
 Pass `--closeout-mode manual` (or `--no-push`) for inspection, and
 `--closeout-mode commit` when verified phase-owned output should be preserved
 locally only.

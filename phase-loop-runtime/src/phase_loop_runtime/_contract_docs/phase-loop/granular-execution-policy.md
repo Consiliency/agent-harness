@@ -16,7 +16,7 @@ PROFILEDOC froze the v8 policy posture: high -> medium -> high. The shipped mode
 
 `maintain-skills` always runs on Codex. Planning uses the `skill-maintenance` profile (heavy model, high effort). `--apply-skill-edits` uses `skill-edit` (implementer model, medium effort), because the approved plan has already decided the edits. It also requires `--improvement-plan <path>` and at least one `--allow-skill codex-<skill>`; other skill names are refused. An explicit `--model-profile`, `--model` or `--effort` wins in both modes. Rerun edits that still need judgment with `--model-profile skill-maintenance`.
 
-Closeout stays runner-owned. `phase-loop run` and `resume` default to `--closeout-mode push`: verified phase-owned work is committed and pushed to the branch's upstream, or to the ref in `PHASE_LOOP_TARGET_PUSH_REF` when that is set. When neither gives a push target, the runner records `push_refused` instead of failing. `dry-run` has the same default but only previews the closeout; it commits and pushes nothing. Pass `--no-push` for a manual closeout, or `--closeout-mode manual|commit|push` to choose explicitly; the explicit mode wins over `--no-push`. Other commands that reach the run loop, such as `execute` and `maintain-skills`, keep the `manual` default.
+Closeout stays runner-owned. `phase-loop run` and `resume` default to `--closeout-mode push`: verified phase-owned work is committed and pushed to the branch's upstream, or to the ref in `PHASE_LOOP_TARGET_PUSH_REF` when that is set. When it cannot push, for example because there is no target or the branch is behind its upstream, the runner records `push_refused` instead of failing. `dry-run` has the same default but only previews the closeout; it commits and pushes nothing. Pass `--no-push` for a manual closeout, or `--closeout-mode manual|commit|push` to choose explicitly; the explicit mode wins over `--no-push`. Other commands that reach the run loop, such as `execute` and `maintain-skills`, keep the `manual` default.
 
 ## Policy precedence
 
@@ -28,7 +28,7 @@ Execution policy resolution is deliberately boring and fail-closed:
 4. the shipped model policy (`SHIPPED_MODEL_POLICY`).
 5. registry defaults.
 
-The layers merge field by field: a plan policy that sets only `executor` or `effort` still inherits the model class from the layer below. `Dispatch Hints` choose the executor only, never the model or effort, and a policy line that names an executor outranks them.
+The layers merge field by field: a plan policy that sets only `executor` or `effort` still inherits the model class from the layer below. The shipped policy also carries a fallback to `high` for `roadmap`, `plan` and `review`, and `unsupported=block` in a plan does not displace it. `Dispatch Hints` choose the executor only, never the model or effort, and a policy line that names an executor outranks them.
 
 An unsupported model, effort, executor, or capability blocks unless the active policy names an explicit fallback or says to inherit the provider default. Silent provider fallback is not allowed.
 
@@ -36,7 +36,7 @@ An unsupported model, effort, executor, or capability blocks unless the active p
 
 When no operator, plan or roadmap setting names an executor, the runner picks one: the harness it is running from, then the only available executor, then Codex. Set `EXECDISPATCH_DISABLE_AUTOSEL=1` to always fall back to Codex. `maintain-skills` always uses Codex. Codex accepts normalized model and effort metadata directly through the phase-loop launcher.
 
-In `phase-loop run`, concurrent lanes use the executor resolved for the phase. Pi Agent is the lane default only for the record-only `serialized` scheduler and for direct lane launches with lane placement enabled. Governed runs refuse Pi. A Pi dispatch that names a Claude or Anthropic model moves to Claude Code CLI unless a phase plan, roadmap, or operator policy explicitly selects a Pi-wrapped Claude route. Record the override reason with it; the runtime does not enforce that, and a policy that sets only `executor=pi` also stays on Pi.
+In `phase-loop run`, concurrent lanes use the executor resolved for the phase. Pi Agent is the lane default only for the record-only `serialized` scheduler and for direct lane launches with lane placement enabled. Governed runs refuse Pi. A Pi dispatch started with `--model` set to a Claude or Anthropic model moves to Claude Code CLI unless a phase-plan or roadmap policy explicitly selects a Pi-wrapped Claude route; `--executor pi` alone does not. Record the override reason with it; the runtime does not enforce that, and a policy that sets only `executor=pi` also stays on Pi.
 
 Claude Code is proof-blocked for autonomous live closeout. Operators may use Claude Code bridge skills for manual reentry, and runner-brokered Claude child work must stay typed, bounded, and limited to approved `execute`, `repair`, or `review` work.
 

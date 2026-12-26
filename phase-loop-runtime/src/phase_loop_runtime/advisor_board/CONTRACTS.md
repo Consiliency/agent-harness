@@ -2475,7 +2475,7 @@ board's exclusions.
   (`grok_tool_surface_unverified`), or `seat_jail_qualification_failed` for a vendor whose
   jail has a cached qualification failure (a composition code, separate from the
   `seat_jail_qualification_<reason>` launch refusals). That composition takes the first eligible vendor
-  in president-ladder order and stops, so later vendors are neither probed nor listed.
+  in the built-in president-ladder order and stops, so later vendors are neither probed nor listed.
 
 The probe gate records the verdict and refusal atomically in a single lock-guarded cache entry
 (`executor_availability.auth_verdict_for`, with read-only `auth_refusal_for` and boolean
