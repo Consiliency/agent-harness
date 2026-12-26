@@ -642,9 +642,12 @@ Portal, Greenfield, or any acknowledged Pipeline contract.
 Before `run`, `resume`, or `dry-run` dispatches planning, execution, lane
 scheduling, work-unit mode, repair, closeout, or `launch_with_spec`, the runner
 performs a cross-phase dirty start gate. The gate scans at most the last 50
-ledger events, ignores malformed events and same-phase evidence, keeps the
-latest dirty evidence per prior phase, and intersects `phase_owned_dirty_paths`
-plus `previous_phase_owned_paths` with current git dirty paths.
+ledger events, not counting notes that only repeat a status or refusals from
+before a launch (it still reads the refusals it meets), ignores malformed
+events and same-phase evidence, keeps the latest dirty evidence per prior phase,
+and intersects `phase_owned_dirty_paths` plus `previous_phase_owned_paths` with
+current git dirty paths. The paths in a `start_gate_refused` event count for the
+phase that last recorded them as its own.
 
 When an overlap remains dirty, the runner refuses dispatch and appends
 `start_gate_refused` with `blocker_class=dirty_worktree_conflict` and
@@ -653,7 +656,10 @@ offending phase, `last_event_timestamp`, `overlapping_dirty_paths`,
 `scanned_events`, and operator `next_actions`: commit or stash the paths, or run
 `phase-loop reconcile --phase <ALIAS> --to-status planned --reason <text>` to
 record `manual_recovery` for stale dirty-state blockers. The terminal summary
-is blocked and the refusal does not launch a child process.
+is blocked and the refusal does not launch a child process. A blocked phase that
+needs a person keeps its blocker: the run stops and reports it, and no refusal is
+appended. Replay also ignores a recorded refusal (start gate, dispatch lock,
+maintenance loop, invalid rotation options or lane recovery) over such a blocker.
 
 Operators may pass `--allow-cross-phase-dirty <reason>` to `phase-loop run`,
 `phase-loop resume`, or `phase-loop dry-run`. The reason is required and the
@@ -851,13 +857,27 @@ certain-suspect findings bypass Tier 3. For runner closeouts, a `fake`
 verdict or a non-uncertain judgment below the effective confidence threshold
 produces a non-human `contract_bug` blocker with `metadata.tier3_judgment`.
 `real` at or above threshold proceeds. `uncertain`, timeout, parse failure,
-or wrapper error emits warning metadata but does not automatically block.
+or wrapper error after the request was sent emits warning metadata but does
+not automatically block.
+
+A judgment that was never requested is not a judgment. When the request
+cannot be built, the sample cannot be read, the judge worker fails, or the
+configured judge endpoint is invalid or a placeholder, Tier 3 records
+`tier3_status: not_evaluated` with `tier3_status_reason`. The runner then
+blocks the closeout with a non-human `unretryable_external_outage` blocker.
+Only sent requests count toward `tier3_calls_made`. A connection failure
+counts as a sent request. If the worker fails
+while parsing a received response, the call still has an audit event with
+the response digest, status `not_evaluated`, and null judgment, verdict and
+confidence. Earlier judgments are kept. Tier 3 stays opt-in. Omit
+`--enable-tier-3`, set `tier3_enabled: false`, or list the phase in
+`phase_aliases_exclude_tier3` to close out without it.
 
 The Tier 3 input contract is bounded: the wrapper sends a Tier 2 signal
 summary, the sample artifact content truncated to 8192 bytes by default,
 and expected artifact characteristics. The structured output is
 `EvidenceJudgment` with `verdict`, `confidence`, `reasoning`, and
-`specific_concerns`. On timeout or parse failure, the wrapper returns an
+`specific_concerns`. On timeout or parse failure of a sent request, the wrapper returns an
 uncertain judgment with `confidence: 0.0` and redacted `tier3_call_error`
 reasoning.
 

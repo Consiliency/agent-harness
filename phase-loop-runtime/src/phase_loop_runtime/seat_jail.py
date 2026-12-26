@@ -1693,6 +1693,8 @@ class SeatJail:
     qualification_key: object | None = field(default=None, repr=False, compare=False)
     #: Content-free Claude Code package version resolved from package.json (agent-harness#2170).
     claude_code_version: str = field(default="", compare=False)
+    #: What to run once the seat has ended (removing the copy its provider ran from).
+    at_end: list = field(default_factory=list, repr=False, compare=False)
 
     def redacted_owner(self) -> list[str]:
         """The owner argv with every descriptor number replaced by a placeholder, for
@@ -2491,13 +2493,16 @@ def host_identity(path: Path = _MACHINE_ID) -> str | None:
 
 def _account_db():
     """``(operator passwd entry, grp.getgrgid, pwd.getpwall)``, or None without an account
-    database (then no group-writable directory is ever accepted)."""
+    database or an entry for the operator (then no group-writable directory is ever accepted)."""
     try:
         import grp
         import pwd
     except ImportError:
         return None
-    return pwd.getpwuid(os.geteuid()), grp.getgrgid, pwd.getpwall
+    try:
+        return pwd.getpwuid(os.geteuid()), grp.getgrgid, pwd.getpwall
+    except KeyError:
+        return None
 
 
 def _operator_private_group(gid: int) -> bool:

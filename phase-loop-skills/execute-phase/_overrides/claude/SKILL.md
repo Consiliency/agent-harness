@@ -132,13 +132,13 @@ Follow-on executor for `/<harness>-plan-phase`. Consumes the plan doc + TaskCrea
 
 ## Model tiers (edit on Anthropic releases)
 
-Resolve `CLAUDE_REGULAR_MODEL` from `phase_loop_runtime.capability_registry` before launching; this avoids copying a stale regular-tier ID. The legacy `claude-sonnet-5` remains an explicit accepted model, not the current regular default. All model-routing logic below references the tier name.
+Resolve `CLAUDE_REGULAR_MODEL` from `phase_loop_runtime.capability_registry` before launching; this avoids copying a stale regular-tier ID. For explicit selections, the registry still accepts `claude-sonnet-5` and the dated fast model `claude-haiku-4-5-20251001`. All model-routing logic below references the tier name.
 
 | Tier      | Model              | Use for                                                       |
 |-----------|--------------------|---------------------------------------------------------------|
 | frontier  | claude-opus-5-6    | retry escalation ceiling, highest-stakes lanes                |
 | strong    | `CLAUDE_REGULAR_MODEL` | contract-authoring (IF-freeze), schema/migration, algorithmic |
-| fast      | claude-haiku-4-5-20251001 | mechanical wiring, small components against frozen types |
+| fast      | claude-haiku-5-5   | mechanical wiring, small components against frozen types |
 
 When supervising Opus 5.6, verify critical claims against source or tests. Check proposed work against the agreed scope before treating it as required.
 

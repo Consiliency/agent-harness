@@ -16,7 +16,10 @@ def render_status(
     ledger_debug: bool = False,
     *,
     no_optional_locks: bool = False,
+    requested_blocker: dict | None = None,
 ) -> str:
+    # requested_blocker: what stopped the phase a run named, when the snapshot
+    # describes another phase.
     if no_optional_locks:
         try:
             snapshot = attach_git_topology(
@@ -30,6 +33,8 @@ def render_status(
         snapshot = attach_git_topology(Path(snapshot.repo), snapshot)
     if as_json:
         payload = snapshot.to_json()
+        if requested_blocker:
+            payload["requested_phase_blocker"] = requested_blocker
         policy_block = _resolve_execution_policy_block(snapshot)
         if policy_block:
             payload["execution_policy"] = policy_block
@@ -68,6 +73,10 @@ def render_status(
             lines.append(f"Blocker: {snapshot.blocker_summary}")
     elif snapshot.current_phase and snapshot.phases.get(snapshot.current_phase) == "awaiting_phase_closeout":
         lines.append("Closeout required: verified dirty phase output is awaiting preservation")
+    if requested_blocker:
+        lines.append(f"Human required for {requested_blocker['phase']}: {requested_blocker['blocker_class'] or 'unknown'}")
+        if requested_blocker["blocker_summary"]:
+            lines.append(f"Blocker: {requested_blocker['blocker_summary']}")
     lines.extend(_live_git_topology_lines(snapshot.git_topology))
     if snapshot.dirty_paths:
         lines.append(f"Dirty paths: {', '.join(snapshot.dirty_paths)}")

@@ -30,12 +30,15 @@ def _write_roadmap(repo, dependencies):
 
 
 def _record(repo, roadmap, phase, kind):
-    """``kind``: complete, blocked, blocked-human, blocked-bare (no blocker field) or reopened."""
+    """``kind``: complete, blocked, blocked-human, blocked-sign-in (a class only a person can
+    clear, recorded without the flag), blocked-bare (no blocker field) or reopened."""
     status = {"complete": "complete", "reopened": "planned"}.get(kind, "blocked")
     human = kind == "blocked-human"
     blocker = {
         "human_required": human,
-        "blocker_class": "admin_approval" if human else "stalled_child_observation",
+        "blocker_class": {
+            "blocked-human": "admin_approval", "blocked-sign-in": "account_or_billing_setup",
+        }.get(kind, "stalled_child_observation"),
         "blocker_summary": f"{phase} stopped",
         "required_human_inputs": ("approve",) if human else (),
         "access_attempts": (),
@@ -45,7 +48,7 @@ def _record(repo, roadmap, phase, kind):
         timestamp=utc_now(), repo=str(repo), roadmap=str(roadmap), phase=phase,
         action="phase_reopen" if kind == "reopened" else "run",
         status=status, model="stub", reasoning_effort="medium", source="test",
-        blocker=blocker if kind in {"blocked", "blocked-human"} else None,
+        blocker=blocker if kind in {"blocked", "blocked-human", "blocked-sign-in"} else None,
         metadata={"phase_reopen": {"reason": "approved"}} if kind == "reopened" else {"terminal_summary": terminal},
         **event_provenance(roadmap, phase),
     ))
@@ -142,8 +145,8 @@ def test_loop_ends_when_the_blocked_phase_stays_blocked(tmp_path, full_phase):
 
 
 def test_independent_phase_runs_while_another_branch_needs_a_person(tmp_path):
-    # FIVE's own events clear the snapshot's human_required, so this also proves that
-    # the loop then stops instead of relaunching ONE.
+    # ONE keeps its blocker while FIVE records events, so the loop then stops instead of
+    # relaunching ONE, and the final state still asks for a person.
     dependencies = {"ONE": (), "FOUR": (), "TWO": ("ONE",), "FIVE": ("FOUR",)}
     launched, snapshot = _run(tmp_path, dependencies, [("FOUR", "complete"), ("ONE", "blocked-human")])
     assert launched == ["FIVE"]
@@ -164,7 +167,7 @@ def test_independent_phases_in_a_later_wave_run_past_held_dependents(tmp_path):
 
 
 @pytest.mark.parametrize("recorded", [
-    [("ONE", "blocked-human"), ("FOUR", "complete")],  # FOUR's event cleared the flag
+    [("ONE", "blocked-human"), ("FOUR", "complete")],  # FOUR's event comes after ONE's stop
     [("FOUR", "complete"), ("ONE", "blocked-human")],
 ])
 def test_only_ready_phase_runs_instead_of_one_that_needs_a_person(tmp_path, recorded):
@@ -172,6 +175,13 @@ def test_only_ready_phase_runs_instead_of_one_that_needs_a_person(tmp_path, reco
     assert launched == ["FIVE"]
     assert (snapshot.phases["ONE"], snapshot.human_required) == ("blocked", True)
     assert "non-human repair" not in _handoff(tmp_path)
+
+
+def test_only_ready_phase_runs_instead_of_one_that_waits_for_a_sign_in(tmp_path):
+    recorded = [("FOUR", "complete"), ("ONE", "blocked-sign-in")]
+    launched, snapshot = _run(tmp_path, {"ONE": (), "FOUR": (), "FIVE": ("FOUR",)}, recorded)
+    assert launched == ["FIVE"]
+    assert (snapshot.phases["ONE"], snapshot.blocker_class) == ("blocked", "account_or_billing_setup")
 
 
 def test_only_ready_phase_runs_before_its_blocked_dependent(tmp_path):

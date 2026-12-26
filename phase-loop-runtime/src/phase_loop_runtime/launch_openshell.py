@@ -310,7 +310,7 @@ def verify_namespace_init(init_pid: int, expected_ns_id: int) -> NamespaceInitHa
     ``/proc/<init_pid>/ns/pid`` before trusting it as namespace init."""
     if type(init_pid) is not int or init_pid <= 0:
         raise RuntimeError("namespace_init_unverified")
-    pidfd = os.pidfd_open(init_pid, os.PIDFD_NONBLOCK)
+    pidfd = os.pidfd_open(init_pid, getattr(os, "PIDFD_NONBLOCK", os.O_NONBLOCK))
     try:
         fdinfo = Path(f"/proc/self/fdinfo/{pidfd}").read_text(encoding="utf-8")
         pid_ok = False

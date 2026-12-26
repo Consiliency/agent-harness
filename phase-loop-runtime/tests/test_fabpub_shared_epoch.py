@@ -309,7 +309,8 @@ def _init_repo(path: Path) -> Path:
 
 
 def _make_cli_publishable(repo: Path, branch: str) -> None:
-    """Give a real CLI probe a reachable origin and an unprotected branch."""
+    """Give a real CLI probe a reachable origin, an unprotected branch and a publishable identity."""
+    _git(repo, "config", "user.email", "fabpub@phase-loop-fixture.dev")
     origin = repo.parent / f"{repo.name}-origin.git"
     subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True, timeout=60)
     _git(repo, "remote", "add", "origin", str(origin))
@@ -3862,12 +3863,15 @@ def test_fabpub_intent_identity_retry_is_deterministic_and_commit_bound_separate
     def _identity_alternate(label: str, current_repo: Path, txn, current_parent: str) -> str:
         message = txn.final_commit_message_bytes.decode("utf-8")
         commit_tree = ("commit-tree", txn.tree_oid, "-p", current_parent, "-m", message)
+        # The published identity, so that each alternate differs in its one named field.
+        name = _git(current_repo, "config", "user.name")
+        email = _git(current_repo, "config", "user.email")
         identity_env = {
-            "GIT_AUTHOR_NAME": "Phase Loop",
-            "GIT_AUTHOR_EMAIL": "phase-loop@example.invalid",
+            "GIT_AUTHOR_NAME": name,
+            "GIT_AUTHOR_EMAIL": email,
             "GIT_AUTHOR_DATE": "@1750000000 +0000",
-            "GIT_COMMITTER_NAME": "Phase Loop",
-            "GIT_COMMITTER_EMAIL": "phase-loop@example.invalid",
+            "GIT_COMMITTER_NAME": name,
+            "GIT_COMMITTER_EMAIL": email,
             "GIT_COMMITTER_DATE": "@1750000000 +0000",
         }
         if label == "author_identity":
@@ -3909,8 +3913,8 @@ def test_fabpub_intent_identity_retry_is_deterministic_and_commit_bound_separate
         }[label]
         raw = (
             f"tree {txn.tree_oid}\nparent {current_parent}\n"
-            "author Phase Loop <phase-loop@example.invalid> 1750000000 +0000\n"
-            "committer Phase Loop <phase-loop@example.invalid> 1750000000 +0000\n"
+            f"author {name} <{email}> 1750000000 +0000\n"
+            f"committer {name} <{email}> 1750000000 +0000\n"
             f"{header}\n{message}"
         ).encode("utf-8")
         return subprocess.run(

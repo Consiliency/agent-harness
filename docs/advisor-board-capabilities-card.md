@@ -108,6 +108,7 @@ An existing governed escalation to the planner class uses Opus 5.6.
 | `claude-sonnet-5-5`| claude      | `claude`     | claude            | max            |
 | `claude-opus-4-8`| claude        | `claude`     | claude            | max            |
 | `claude-opus-5`  | claude        | `claude`     | claude            | max            |
+| `claude-haiku-5-5` | claude      | `claude`     | claude            | max            |
 | `claude-haiku-4-5-20251001`| claude | `claude`     | claude            | max            |
 | `claude-opus-5-6`  | claude      | `claude`     | claude            | max            |
 | `claude-opus-5-5`  | claude      | `claude`     | claude            | max            |
@@ -132,6 +133,8 @@ An existing governed escalation to the planner class uses Opus 5.6.
 `gpt-6.1-sol` is likewise an explicit seat, not a default: it answers to the `sol` alias, so a governed policy requiring `sol` accepts a board that seats it. It is launch-tested on `codex` only; the `opencode` pair is registered by vendor family and is not launch-verified. No board default or preset names it; it was the codex regular tier (the codex implementer model) from the 0.7.27 implementer roster until `gpt-6.2-sol` replaced it. The production review entry points (`phase-loop advisor-board`, the governed review gate, run-train) compose `code-review` with `compose_review_board()` and do not read the user board file, so today a user `[[boards]]` entry cannot move their codex seat; the shipped default moves through the model roster (agent-harness#1171).
 
 `claude-sonnet-5-6` is the Claude implementer model. The previous `claude-sonnet-5-5` remains available explicitly and still answers to the `fable` review alias. Changing the implementer does not change which models satisfy that review policy.
+
+`claude-haiku-5-5` is the Claude lite-tier (worker) model. Its undated id is a fixed snapshot. The prior pin, `claude-haiku-4-5-20251001`, stays registered as an explicit seat; the floating `claude-haiku-4-5` alias is not registered. No board default names either, and neither has launch qualification evidence here.
 
 **Effort is model-first `{model, effort}`**, split out of the model name and mapped
 per harness by `render_seat_invocation`: `claude` → `--effort <level>`, `codex` →

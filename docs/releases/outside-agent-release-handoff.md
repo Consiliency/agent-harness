@@ -18,6 +18,61 @@ publication. The qualification host installs the released
 `phase-loop-runtime[agy-watch]`, since the job signs its App token with the extra's
 `cryptography`.
 
+## 0.7.63 release preparation
+
+Expected unpublished artifacts are `phase_loop_runtime-0.7.63-py3-none-any.whl`
+and `phase_loop_runtime-0.7.63.tar.gz`. The runtime requires Python 3.12 or newer.
+The lockfile changes only the package version. It retains `baml-bridge` 0.23.0
+and `protobuf` 7.36.2.
+
+Changes since `v0.7.62`:
+
+- Consiliency/agent-harness#2723 defaults Claude roadmap, planning, review and president seats to Opus 5.6, with Sonnet 5.6 at medium effort for routine implementation and repair.
+- Consiliency/agent-harness#2659 defaults OpenAI heavy, planner, reviewer and board seats to `gpt-6.3-astra`.
+- Consiliency/agent-harness#2653 defaults Gemini worker execution to Neon High.
+- Consiliency/agent-harness#2644 qualifies a newly installed agy image on the first use by an owned Gemini heartbeat, review profile or concrete jail launch.
+- Consiliency/agent-harness#2648 shares typed preflight outcomes across owned seat launches.
+- Consiliency/agent-harness#2657 checks the options, listed values and Codex features the runtime writes in a review command against the installed CLI's own help before the review starts. For Codex this covers `codex exec`. A Claude, Codex or jailed Gemini seat that uses the CLI from its installed path makes one private copy, up to about 380 MB for each such seat, and the review runs it. The Claude and Codex checks run that copy too; the Gemini check runs the admitted image, which the copy must match. Claude seats have no minimum version. Skill evaluation requires its Codex copy to have the pinned digest.
+- Consiliency/agent-harness#2649 names missing delegated cgroup controllers in the resource caps notice.
+- Consiliency/agent-harness#2668 reports thin Pi OAuth usage limits as typed quota refusals.
+- Consiliency/agent-harness#2701, Consiliency/agent-harness#2703 and Consiliency/agent-harness#2706 refuse with inspection guidance while offline Pi plan publication is pending.
+- Consiliency/agent-harness#2663 lets plan manifest updates keep seals marked historical, and adds a repository test of active seals. Consiliency/agent-harness#2655 updates the TEAMHOST contract seal.
+- Consiliency/agent-harness#2678, Consiliency/agent-harness#2679, Consiliency/agent-harness#2690, Consiliency/agent-harness#2695 and Consiliency/agent-harness#2699 add scripted, offline T3 advisory and Pi planning adapters and their closeout rules. No command or production binding starts them.
+- Consiliency/agent-harness#2650 adds the plan for an owned-seat smoke command. The command is not in this release.
+- Consiliency/agent-harness#2677 and Consiliency/agent-harness#2684 widen the local checker's test selection. Consiliency/agent-harness#2673 and Consiliency/agent-harness#2707 change CI only.
+- Consiliency/agent-harness#2651, Consiliency/agent-harness#2660, Consiliency/agent-harness#2665, Consiliency/agent-harness#2670, Consiliency/agent-harness#2682, Consiliency/agent-harness#2688 and Consiliency/agent-harness#2709 change tests only.
+
+Known limits of the provider check: a Gemini review without stream input is not
+checked, options the runtime does not write and other Codex commands go to the
+CLI unchecked, a jailed Codex seat does not read the top-level Codex help, and a
+help text does not state every value a CLI may reject. Claude, Codex and Gemini seats
+add no check to a qualification window's approved launches.
+
+Compared with `v0.7.62`, five of 11 `JAIL_PROFILE_SOURCES` are identical.
+`executable_dependency.py`, `seat_admission.py`, `seat_codex_cli_shape.py`,
+`seat_jail.py`, `seat_resource_caps.py` and `seat_profile_codex.py` changed.
+All eight jail profile digests match across the four seats on x86_64 and
+aarch64, both with the same host mounts and with the fixed test mounts.
+
+Claude's `sdk_proof_bindings` grew from 109 to 132 inputs. Of the original
+109, 99 match. The changes cover `claude_seat_print.py`, `claude_seat_transport.py`,
+`provider_tree_proof.py`, `seat_resource_caps.py`,
+`tests/test_seats_claude_transport.py`, `uv.lock` and four regions of
+`panel_invoker.py` (`_run_leg_with_liveness`, `launch_provider`,
+`_complete_bwrap_witness` and `_cleanup_jailed_seat`). The 23 additions cover
+provider discovery, the CLI option parser, preflight, ending a check's processes
+and reporting one that could not be confirmed stopped, the private program
+copy's folder, the qualification window ledger and the jail token pipe. Claude SDK admission
+requires a fresh boundary proof.
+
+The only changed binding in the 150-entry `agy_validator_v1` source closure
+is `advisor_board.registries:_MODEL_DEFS`. The validator corpus verdict
+vector, agy profile and seat QCI are unchanged. The release workflow still
+verifies catalog provenance and strict conformance.
+
+The seat-window runtime digest, release identity and
+`seat_launch_references.json` also changed.
+
 ## 0.7.62 release preparation
 
 Expected unpublished artifacts are `phase_loop_runtime-0.7.62-py3-none-any.whl`

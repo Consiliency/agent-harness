@@ -61,6 +61,7 @@ class PhaseLoopPolicyTest(unittest.TestCase):
         self.assertEqual(DEFAULT_PROFILES["repair"], ("gpt-6.3-astra", "medium"))
         self.assertEqual(DEFAULT_PROFILES["review"], ("gpt-6.3-astra", "high"))
         self.assertEqual(DEFAULT_PROFILES["skill-maintenance"], ("gpt-6.3-astra", "high"))
+        self.assertEqual(DEFAULT_PROFILES["skill-edit"], ("gpt-6.2-sol", "medium"))
         self.assertEqual(ACTION_WORK_UNITS["execute"], "lane_execute")
         self.assertEqual(ACTION_WORK_UNITS["review"], "lane_review")
         self.assertEqual(ACTION_WORK_UNITS["maintain-skills"], "phase_verify")

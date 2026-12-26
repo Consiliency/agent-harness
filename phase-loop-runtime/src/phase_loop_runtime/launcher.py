@@ -3292,7 +3292,7 @@ def launch(
         post_cancel = effective_cancel if effective_cancel is not None else panel_invoker._BOARD_CANCEL.get()
         if post_cancel is not None and post_cancel.is_set():
             raise panel_invoker._ReviewOperationCancelled("review_operation_cancelled")
-        with contextlib.ExitStack() as stack:
+        with panel_invoker.teardown_failure_first(), contextlib.ExitStack() as stack:
             prefix = stack.enter_context(sandbox_egress.isolated_network(required=True, timeout_s=None))
             token = panel_invoker._EGRESS_LAUNCH_PREFIX.set(prefix)
             stack.callback(panel_invoker._EGRESS_LAUNCH_PREFIX.reset, token)
