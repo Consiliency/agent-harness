@@ -18,12 +18,13 @@ This document is the consolidated evidence behind both issues so they share one 
 > goal-ID coverage mechanism filed as agent-harness#211 and shipped:
 > `goal_coverage.check_goal_coverage` loads the anchored roadmap and plan, and
 > `runner._execute_goal_coverage_preflight` / `runner._goal_coverage_closeout_outcome`
-> enforce and re-check `EC-<ALIAS>-<N>` coverage at preflight AND closeout.
+> check `EC-<ALIAS>-<N>` coverage at preflight AND closeout. A coverage gap only warns by default;
+> it blocks the run only with `PHASE_LOOP_ACCEPTANCE_ENFORCE=block`.
 >
 > Read §3's "there is no comparison" as **the 2026-07-13 state that motivated agent-harness#211**, not as
 > current behavior. Residual scope after agent-harness#211: coverage is checked for declared EC-IDs;
 > criteria ADEQUACY (does the EC-ID actually capture the goal?) is still not machine-checked
-> — see agent-harness#246 for the fail-closed enforce-mode work.
+> — and fail-closed coverage is opt-in, not the default (see agent-harness#246).
 
 ---
 

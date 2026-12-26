@@ -13,6 +13,6 @@ checks on the release commit, in addition to the release handoff:
    agent-harness#1546). Pull requests run only the fixed regression subset
    (`test_i1_boundary_subset`); the full sweep (every instruction boundary,
    ~40 min) runs weekly, on dispatch and here.
-3. **Pin-bump checklist**, for any `baml-bridge` change: re-run the `baml describe`
+3. **Pin-bump checklist**, for any `baml-bridge` change: re-run the `baml-cli describe`
    builtin `spawn` audit, the release-notes review and Step 0-style parity against
    `phase-loop-runtime/tests/data/baml_v0_baseline/`.

@@ -1,15 +1,17 @@
 # Review seat readiness
 
 IF-0-FIRSTSEAT-1 uses one row per vendor, remote route and runtime president
-rung. Every row includes `id`, `vendor`, `route`, `claude_transport`,
+rung. Every row includes `id`, `kind`, `vendor`, `route`, `claude_transport`,
 `profile_digest`, `allowlist_id`, `allowlist_digest`, `tool_surface`,
 `credential_lane`, `projection`, `host_classes`, `qualification_record`,
 `live_evidence_digest`, `status`, `exception`, `expiry`, `renewal_record`,
 `end_condition` and `interim_route`. President rows also include `rung`,
 `tool_mode` and `bound_s`. The documentation reducer changes a row to
-`done-local` only when that row is the window vendor's own row (Gemini for W1) and is
-observed in the `standard` context of a passing W1 set: one run on the designated
-seat host, a standard host, under its one operator account (OD-12). A co-seat's exec
+`done-local` only when that row is the window vendor's own row and is observed in the
+`standard` context of a passing W1 set (Gemini) or a passing row window for that vendor
+(`--window row`): one run on the designated seat host, a standard host, under its one
+operator account (OD-12). A live row window needs a reviewed pin in
+`seat_window_grants.ROW_GRANTS`, which is empty today. A co-seat's exec
 record on the board never qualifies its row. Every other vendor, remote and president
 row retains its prior status. `done-local` verification, reduction and export ignore team
 contexts. `done-team` is a later status for a row also qualified on a shared team
@@ -28,7 +30,8 @@ before the grant or the cutoff ends. The attempt appends a hash-chained line to 
 file under a lock and writes a witness beside it before preflight; a preflight refusal still
 uses it. Missing or disagreeing attempt evidence refuses further attempts. Without
 a usable grant, `qualify` returns `window_owner_approval_required` before preflight or a
-provider call, and today no grant digest is set. No W1 evidence has been collected. LA-1,
+provider call. Both digests are now set, but the 2026-12-04T00:00Z cutoff has passed, so no
+W1 attempt can start. No W1 evidence has been collected. LA-1,
 LA-2 and LA-3 remain owner gates.
 Runtime and profile digests must come from the installed runtime on the
 designated seat host; source-checkout tests do not establish host readiness.
@@ -38,7 +41,7 @@ designated seat host; source-checkout tests do not establish host readiness.
 | Claude | jailed | candidate | open egress | 2027-02-02T00:00Z or CLAUDENET exit, whichever is first |
 | Gemini | jailed | candidate | none | First post-TEAMHOST row window (agent-harness#1903) |
 | Codex | jailed | candidate | none | Row window or owning phase exit |
-| Grok | local | candidate | unconfined | 2026-12-04 UTC or GROK exit, whichever is first |
+| Grok | jailed | candidate | none | Row window or owning phase exit |
 | Pi | local | candidate | none | PI window required |
 | Claude remote | remote | remote-pending | none | REMOTE activation |
 | Gemini remote | remote | remote-pending | none | REMOTE activation |
@@ -66,7 +69,9 @@ the reviewed tree, vendor-only `grok-review` egress and
 the launch-owner review composition. The board review leg (the `sealed`, `staged` and
 `review` forms) is wired to that context. The `staged` form is ineligible at use under that
 context (its tools can write the home), so a `staged` leg on a frozen-basis receipt is
-refused before it launches; it can still be measured. A grok leg on a frozen-basis receipt runs in the
+refused before it launches; it can still be measured. The jailed board seat does not use that
+context: it launches only the `staged` form, in the separate `grok_jail_context.v1` context,
+on a jailed host-local measurement. A grok leg on a frozen-basis receipt runs in the
 `grok-review` proxy-only namespace its leg holds, and is checked after composition against
 that namespace and proxy. There is no fallback to a broader namespace. Until the
 owner-gated measurement has run, every grok route stays `grok_tool_surface_unverified`.
@@ -74,9 +79,11 @@ Each new grok binary digest fails closed until it is measured, and each measurem
 an owner grant
 (`plans/artifacts/grok-tool-surface-contract-v1.md` §6). The measurement is
 `phase-loop seat-window measure-tools --vendor grok`, run on the measuring host by the
-contract's §5.10 procedure: a binding `--rehearse` stage first runs the pilot's launch
-under a zero-budget proxy, a durable grant ledger caps the counted requests (one per
-launch, at most 7 per grant), and only `--aggregate` writes the host-local record.
+[jailed measurement procedure](ops/grok-jail-measurement.md); new unjailed grants are refused
+(`unjailed_grant_refused`). A binding `--rehearse` stage first runs the pilot's launch under a
+zero-budget proxy, a durable grant ledger caps the counted requests (one per launch, at most
+5 per grant), the owner's live standing grant allows at most 4 per image, and only
+`--aggregate` writes the host-local record.
 
 President inventory is supplied by `PresidentInvoke`. These are the current
 runtime-named entries; sealed provider routes remain in the inventory.

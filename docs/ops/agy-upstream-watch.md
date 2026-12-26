@@ -12,7 +12,11 @@ Qualification needs a real Gemini subscription, so the job runs on a host, never
 runner. Hosts still self-qualify a genuine release on first use; the job is how a release
 becomes a shipped member.
 
-**Status.** This phase ships the code inert. No signing key is enrolled, the attestation
+**Status.** This phase ships the code inert. Since agent-harness#2415 the newest-version guard
+(Owner Decision 4(b), `docs/review-rubric-newest-vendor-harness.md`) also freezes the shipped
+catalog at its one member, 1.5.3. A pull request that adds a version, automatic or manual, fails
+the required `suite gate`, so the owner setup below cannot complete ACTIVATE while that guard
+stands. No signing key is enrolled, the attestation
 file is unattested, and auto-merge and lag enforcement are both off. The owner setup at the
 end of this page is a prerequisite **of live operation, not of this phase's merge**, and this
 phase performs none of it.
@@ -45,14 +49,20 @@ request from the job. There is no fork and no `pull_request_target`.
    admits no image, or the login is still not fresh after renewal, the tick ends with
    `gemini_login_expired` before any listing or download. Renew the login on the host.
 4. **Newest release.** The first stable entry of the release listing, one request.
-   `already_pinned` when it is already a member on `origin/main`. `up_to_date` when a
-   submission for it, at the prepared tree's QCI, is pending (see Submission). A signed
-   record kept from a failed submission is submitted again without re-qualifying.
+   First, signed records kept from a failed submission, of any version, are submitted again
+   without re-qualifying, and the tick ends there. Otherwise `already_pinned` when the
+   release is already a member on `origin/main`, or `up_to_date` when a submission for it,
+   at the prepared tree's QCI, is pending (see Submission).
 5. **Work set.** The newest non-member release, plus every member whose catalog `qci` is
    not the prepared tree's seat QCI. Members whose `qci` matches are not fetched or run.
 6. **One member at a time.** The archive member streams into a sealed image (no member is
    held in memory, and only one image is open at a time). Help is measured with the
    prepared tree's profile, and the series runs: the three operations, then `--validate`.
+   - Before the series, the tick reads the release's GitHub attestation status and, for the
+     new member, compares the asset with Google's installer manifest (the second channel). A
+     difference ends the tick with `agy_provenance_second_channel_mismatch`; a check that
+     cannot be completed ends it with `gemini_heartbeat_provenance_unavailable`. Both exit 2
+     and submit nothing.
    - A failed operation is classified by the prepared tree's own classifier. `failed` is a
      violation and ends the tick with `series_violation`. `transient` retries the whole
      series in a fresh directory, three attempts in all, then ends it with
@@ -63,11 +73,20 @@ request from the job. There is no fork and no `pull_request_target`.
    and is never pushed. Aging is not done here: the workflow on `main` builds the catalog.
 8. **Submission.** Each signed record becomes one issue.
 
+Do not set `AGY_WATCH_OPTION_A_OUTBOX_DIR` for this job. It switches the tick to a separate
+receipt mode that submits no issue. That mode cannot qualify a new release from the command
+line: it ends with exit 2, for example `option_a_portable_bundle_missing`.
+
 Every return path prints `{"agy_watch": <status>, ...}` and writes the same status and exit
 code to `~/.local/state/phase-loop/agy-watch/last-tick.json` (or under `$XDG_STATE_HOME`), a
-0600 file in a 0700 directory. `--dry-run` qualifies and verifies, writes an unsigned record
+0600 file in a 0700 directory. A tick that dies on an uncaught error (for example a failed
+`git fetch` or `--contract`) prints no status and leaves the previous file, so `--check` still
+shows the earlier tick's result; if that tick passed, it turns `stale` after three hours. Look at
+`systemctl --user status agy-upstream-watch.service` for such an error. `--dry-run` qualifies and verifies, writes an unsigned record
 into its prepared tree, keeps that tree, submits nothing and writes no status.
-`--version <tag>` re-runs any listed stable release and ignores the wait after a refusal.
+`--version <tag>` runs any listed stable release that is not already a member, and ignores the
+wait after a refusal. A release that is a member ends the tick with `already_pinned`, so members
+with a stale QCI are requalified only on a tick that also has a new release to qualify.
 
 Budget about a minute of real inference per member qualified.
 
@@ -99,7 +118,7 @@ lists the open issues this App created and adopts one with the same header line.
 
 `phase-loop agy-qualification watch --install-units --repo ~/code/agent-harness` copies
 `docs/ops/agy-upstream-watch/agy-upstream-watch.{service,timer}` to `~/.config/systemd/user/`
-(0644), reloads the user manager and enables the timer. It is idempotent. With `--dry-run` it
+(or `$XDG_CONFIG_HOME/systemd/user/` when that is set; 0644), reloads the user manager and enables the timer. It is idempotent. With `--dry-run` it
 prints its actions and changes nothing. It never creates a key, a login or a credential.
 
 The timer fires hourly (`OnCalendar=hourly`, `RandomizedDelaySec=10m`, `Persistent=true`).
@@ -160,8 +179,9 @@ Issue fields and the dispatch input reach steps only as environment variables.
 the issue's `json` block into `plans/evidence/agy-<version>-linux-x64-qualification.json`
 (the shape the job writes: sorted keys, two-space indent), edit
 `phase-loop-runtime/src/phase_loop_runtime/data/agy_catalog.json` by hand, and open a pull
-request. It needs the passing `agy catalog provenance` check and a writer's merge, nothing
-more; no signature is asked for.
+request. It needs the passing `agy catalog provenance` check and a writer's merge; no signature
+is asked for. **While the newest-version guard freezes the catalog (see Status), a pull request
+that adds a version also fails the required `suite gate`.**
 
 **Reconcile** acts on the oldest item that needs work, one per run, in this order:
 
@@ -281,7 +301,8 @@ PROMOTION key.
 
 ## Owner setup: prerequisites of live operation, not performed by this phase
 
-These are owner actions (ROLLJOB-detail §7 has the full text). They need organization or
+These are owner actions (`plans/artifacts/agyroll-ROLLJOB-detail.md` §7, "ROLLJOB-detail" below,
+has the full text). They need organization or
 repository administration, or access to the qualification host. None is a prerequisite of
 this phase's merge, which happens under the existing branch protection and is inert.
 
@@ -316,7 +337,8 @@ this phase's merge, which happens under the existing branch protection and is in
    reconcile supersede that pull request. Set `AGY_LAG_ENFORCE=true` only after a fresh
    promotion has merged with the PROMOTION App as the merging identity.
 
-If auto-merge stays off, a writer merges verified pull requests by hand. That is a supported
+If auto-merge stays off, a writer merges verified pull requests by hand, once the newest-version
+guard permits the new member (see Status). That is a supported
 fallback; it does not complete ACTIVATE.
 
 **GitHub behaviours not yet observed here** (each fails closed; ROLLJOB-detail §8 lists them
@@ -330,11 +352,14 @@ workflow. Auto-merge and lag enforcement stay off until ACTIVATE confirms them.
 ## Related commands
 
 - `phase-loop agy-qualification status` prints this host's store state, its entry types,
-  whether self-qualification is enabled, and the runtime identity.
+  whether self-qualification is enabled, the qualification key (`key`) and runtime version
+  (`written_under`), the admission `verdict` for the installed agy, the `hold` status, and
+  the counted transient attempts.
 - `phase-loop agy-qualification run` warms admission for the resolved image and
   invoking account. Canary uses the invoking OS account's credentials and benefits
   when its fixed-location image has the same digest. Dotfiles bootstrap installs
   verified images and leaves qualification to runtime admission. A failed
   qualification refuses launch while leaving the verified image installed.
-- `phase-loop agy-qualification clear [--all]` removes failed entries, or every entry;
-  `--all` also removes intake receipts.
+- `phase-loop agy-qualification clear` removes failed and transient entries. `clear --all`
+  removes every entry, intake receipts included, and the cache of held (last-known-good)
+  images; it exits 1 when that cache could not be removed completely.

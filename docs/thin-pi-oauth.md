@@ -29,6 +29,19 @@ beside the configuration file.
 }
 ```
 
+Each profile must also be configured as an `openshell://` sandbox root. Without one the
+route has no capacity, and the lane wave is blocked with `OpenShell OAuth route unavailable`.
+Name the root after the profile in `$XDG_CONFIG_HOME/agent-harness/advisor-boards.toml`
+(default `~/.config/agent-harness/advisor-boards.toml`):
+
+```toml
+[sandbox]
+roots.lane-gateway = "openshell://<gateway-host>"
+```
+
+Review-seat placement reads the same table. If `PHASE_LOOP_SANDBOX_ROOT` is set, it replaces
+the table and is the only root; `openshell://<profile>` then selects the profile by its host part.
+
 The optional `guest_workdir` defaults to `/work`. Set it to `/sandbox` for
 OpenShell v0.1.12 VM gateways with a non-root driver. The driver extracts
 the image layers as its host user, which can leave `/work` unwritable by the
@@ -56,7 +69,8 @@ OAuth bearer to OpenAI.
 Remote waves are capped at the total configured sandbox capacity. A full
 gateway queues a lane until a slot opens or the lane deadline expires. An
 unavailable gateway fails the lane. Failures distinguish rejected OAuth,
-inference routes, relay link loss, process exit, and relay setup. A toolkit
+inference routes, relay link loss, process exit, relay setup, and a provider usage limit
+(`quota`), which includes the retry delay when the provider gives one. A toolkit
 hash mismatch is reported before guest upload. Configurations using the old
 gateway `provider` field must be migrated.
 

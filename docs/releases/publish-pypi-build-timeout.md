@@ -24,15 +24,15 @@ verdict can change*, and agent-harness#753 *pull requests defer the chronology n
 60-minute runs were branches that had not picked them up yet — the same branch
 went from 62 minutes to 7 with no change to its own content.
 
-At 100 minutes a recurrence would burn 90 minutes before failing. At 25 it fails
-in under half that.
+At 100 minutes a recurrence would burn 90 minutes before failing. At 25 it failed
+in under half that; at today's 55 it fails in a little over half the time.
 
 ## What was deliberately left alone
 
 - `test.yml`'s `offload` job (the CI offload job) keeps **120**. It genuinely runs long when
   the chronology node is retained, and its own comment records **7:45** when the
   node is deselected. 120 is the right headroom for the retained case.
-- `test.yml` `pytest` and `clean-room` were left at **100**: at the time both were
+- `test.yml` `pytest` and `clean-room` were left at **100** (now **150** and **300**): at the time both were
   skipped on pull requests, so the sampled runs carried no timing for them, and any
   tighter number would have been a guess. Since then `pytest` runs on pull requests
   (currently its py3.12 lane), because the offload path is disabled in `test.yml`
@@ -49,8 +49,8 @@ in under half that.
 
 ## The tag and dispatch path runs the full suite, and it is measured too
 
-Gate A deselects the chronology node **only** on `pull_request` runs
-(`GATE_A_DESELECT_CHRONOLOGY`). A tag push or a `workflow_dispatch` runs the
+On `pull_request` runs Gate A skips the whole standalone suite
+(`PHASE_LOOP_SKIP_GATE_A_SUITE`, agent-harness#1029) and only installs and probes the built wheel. A tag push or a `workflow_dispatch` runs the
 full standalone suite from the exact wheel, which is the point of the release
 gate. The 2026-09-04 sample contained no tag run, so the 25-minute bound was set
 against pull-request timings only, and the first tag after it hit the cap:
@@ -93,9 +93,9 @@ cause of the slower runs is not known.
 **A tag cut before this change cannot be rescued by it.** A tag run executes the
 workflow file at the tagged commit, and a `workflow_dispatch` from a branch makes
 the publish job's `startsWith(github.ref, 'refs/tags/v')` condition false. The
-existing tag-triggered workflow path to PyPI for such a version is to re-point the tag at a head that carries
-this file (maintainer-gated); the version number is unchanged when nothing was
-published, and the release record is completed against the run that publishes.
+existing tag-triggered workflow path therefore cannot publish such a version. Do not move the tag. Follow
+[Release failures and retries](github-release-publication.md#release-failures-and-retries),
+or release the next version from `main`.
 
 Raise a timeout only against a measurement, and record the measurement here.
 
@@ -149,5 +149,5 @@ the PyPI upload. The GitHub Release recorder has a ten-minute job cap, covering
 one minute of setup, provisioning, one minute each for fetching and verification,
 and four minutes for registry readback and recording. The jobs-API lookup for
 the producer fits at most three ten-second requests and two five-second waits
-inside the one-minute subject preparation step. The first routine tag carrying
-these jobs will supply live timings.
+inside the one-minute subject preparation step. On the `v0.7.61`, `v0.7.62`
+and `v0.7.63` tag runs the attestor took 17-21 seconds, the publish job 31-36 and the recorder 29-42.

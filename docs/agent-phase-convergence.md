@@ -56,7 +56,7 @@ Two phases in this repository, `Consiliency/agent-harness`:
 | | CONFORM (before) | GOVLEAN (after) |
 |---|---|---|
 | Plan | **20,839 words, 55 pinned commit SHAs** | **2,173 words, 0** |
-| Merged PRs | 48 | 5 |
+| Merged PRs | 48 | 6 |
 | Implementation PRs | 5 | 1 |
 | PRs modifying the plan | 14 | 3 (one of which *created* it) |
 | Span | 2026-07-02 → 08-13, finished by hand | 2026-08-14 22:48Z → 08-15 16:26Z |
@@ -73,7 +73,7 @@ hours" as a clean result should not:
 - **The window was not exclusive.** During CONFORM's six weeks the repository merged **41
   pull requests belonging to other phases** (19 LEGIBLE, 15 FAB, 4 PROOFGATE, 3 REVIEWTRUTH).
   The six weeks were not six weeks of undivided attention.
-- **The phases differ in size.** 48 PRs versus 5 is not a difference in style. If GOVLEAN was
+- **The phases differ in size.** 48 PRs versus 6 is not a difference in style. If GOVLEAN was
   simply a smaller job, pinning cannot account for the gap.
 - **Several treatments landed together.** GOVLEAN ran under a new plan *and* a pin ban *and*
   goal-ID references *and* tests-first *and* pre-registered metrics — and it *built* some of
@@ -157,7 +157,7 @@ is enough — the property that matters is a single mutable definition with immu
 
 Record the digest of the roadmap in the plan's frontmatter and make dispatch **fail closed**
 on a mismatch. In our runtime this was a small change; note that "small" is measured against
-already having a dispatcher. Our plan validator is about 1,800 lines — the cheap part is the check,
+already having a dispatcher. Our plan validator is about 1,900 lines — the cheap part is the check,
 not the surrounding machinery.
 
 **Portable analog:** a CI job on every pull request that recomputes the digest of the
@@ -316,8 +316,9 @@ morning, and agents batch speculative changes to amortize the wait.
 
 Our heaviest test — a boundary walk taking roughly 40 minutes — ran in all three Python matrix
 lanes. It only needs to run where its result is meaningful. Excluding it from the other lanes
-took **those lanes from ~85 minutes to 6–7**, with no loss of coverage: the node still runs in
-one matrix lane and in the clean-room gate.
+took **those lanes from ~85 minutes to 6–7**, with no loss of coverage: the node kept running in
+one matrix lane and in the clean-room gate. (The suite now has a single Python 3.12 lane,
+and pull requests defer the node, as the next section describes.)
 
 The example below uses pytest's `--deselect`; the principle — *run an expensive proof in the
 minimum set of environments where its result differs* — applies to any test runner. Two
@@ -347,12 +348,13 @@ and on a nightly schedule; on a pull request the proof is deferred to the landin
 branch at the latest, never silently. Three
 properties make this safe, and each needs a guard of its own:
 
-- **The retained set is checked against the proof's own definition**, not maintained by
-  hand: a test enumerates every path the proof's frozen definitions reference and asserts the
-  scope rule classifies each one as retained. A new input that the rule would let a pull
-  request skip fails that test.
-- **The decision fails closed.** Any event the rule cannot classify, any pull request it
-  cannot diff, and any lane the decision fails to reach all retain the proof. The retention
+- **The pull-request decision does not depend on a list of inputs.** Every pull request
+  defers the proof, whatever it touches. The rule's path table names only the CI plumbing
+  that selects, runs or witnesses the proof, and changes only the reason the rule prints;
+  tests pin that table.
+- **The decision fails closed.** Any event the rule cannot classify, and any lane the
+  decision fails to reach, retain the proof. A pull request always defers, even when it
+  cannot be diffed; the landing merge covers it. The retention
   guard from the previous section additionally asserts the rule answers "retain" for the
   default branch and the schedule.
 - **The evidence witnesses the decision.** The lane that ran writes a junit report either

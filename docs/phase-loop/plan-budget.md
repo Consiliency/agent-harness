@@ -1,7 +1,7 @@
 # Plan word budget
 
-`validate_plan_doc.py` check (S) warns when a phase plan's body is longer than its word
-budget. The budget applies to the execution plan only. Frozen artifacts the plan references
+Check (S) in the plan-phase skill's `validate_plan_doc.py` warns when a phase plan's body is
+longer than its word budget. The execute-phase script of the same name does not have it. The budget applies to the execution plan only. Frozen artifacts the plan references
 (contracts, schemas, freeze-gate payloads) have no cap, so the fix for an over-budget plan is
 to move detail into one of those and point at it, not to delete it. Rationale:
 `docs/agent-phase-convergence.md` §1.
@@ -70,4 +70,5 @@ need review:
   including `off`, and stays a warning under `mode = "error"`: a phase renamed in its
   roadmap would otherwise fail every plan in the repository, and a mistyped exception
   already fails its intended plan through the budget itself. If `phase_loop_runtime` is not importable, the validator prints an `(S) INFO` line
-  saying the aliases were not checked.
+  saying the aliases were not checked. If a roadmap cannot be read, it warns and skips the
+  check. If no roadmap declares a phase, it skips the check without a message.
