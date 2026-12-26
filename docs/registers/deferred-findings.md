@@ -2,7 +2,10 @@
 
 ## Purpose and status
 
-This is a record, not a work queue. Nothing in the runtime, CI or phase discovery reads this file. In the
+This is a record, not a work queue. Nothing in the runtime, CI or phase discovery schedules work
+from this file. CI does scan its text: for example, the `entry-doc-check` workflow and
+`phase-loop-runtime/tests/test_cli_global_option_ordering_1415.py` check `phase-loop` commands in every
+`docs/**/*.md` file, fenced blocks included, against the current CLI. In the
 words of the register it absorbs (Consiliency/agent-harness#361): "Do not schedule from this register directly."
 
 The `current-main check` fields below are historical observations at their named
@@ -14,13 +17,15 @@ Current shared-host checks run serially, under `timeout`, in the locked environm
 
 1. **Filing is unchanged.** Filing is governed by the maintainer-ratified design on
    Consiliency/agent-harness#442 — "every `DEFERRED` finding must have a filed issue carrying its verbatim text before dispatch" — and by v10 Execution Notes gate 2
-   (`specs/phase-plans-v10.md`) — "a downstream finding is mapped to its existing criterion, or filed as a repository-qualified issue when unscheduled". This register neither adds nor removes a filing obligation.
+   (`specs/phase-plans-v10.md`, superseded by `specs/phase-plans-v11.md` on 2026-10-08) — "a downstream finding is mapped to its existing criterion, or filed as a repository-qualified issue when unscheduled". This register neither adds nor removes a filing obligation.
 2. **Disposition.** Each issue filed under those sources receives a disposition comment naming its
    category (below) before the board's PR merges.
    - PARKED or OBSOLETE: its row lands in a register PR, which may batch rows. The issue is closed as not
      planned only once its row is on main, with a permalink to the row. Until then it stays open with its
      disposition recorded.
    - SCHEDULED, STILL-LIVE or DECISION-REQUIRED: the issue stays open.
+   - ALREADY-FIXED: the issue is closed as completed, citing the fix. It gets no row.
+   - EXCLUDED: no action here; the in-flight work owns the issue. It gets no new row.
 3. **Scope.** This is a documented convention only; nothing enforces it at runtime.
 
 ## Categories and precedence
@@ -62,7 +67,9 @@ row's source issue satisfies that text, because the source issue is that residua
 
 ## Row format
 
-Each row's `finding` holds the issue's body and comments, byte-for-byte, in fenced blocks. Field lines and
+Each row's `finding` holds, verbatim in fenced blocks, the issue's body and the comments captured when the
+row was written; read the issue for later comments. Rows R-001..R-005 hold only their table line from
+Consiliency/agent-harness#361. Field lines and
 row markers count only outside fences. A row does not record the issue's GitHub state; GitHub does.
 Ruling quotes are verbatim, with line wrapping collapsed.
 
@@ -1370,7 +1377,7 @@ Comment by ViperJuice at 2026-10-14T08:19:13Z:
 - **bound criteria:** none
 - **current-main check:** 8db24571: ask 1 — runbook §8a documents the agent-harness#1550 residual (docs/fabpub-partition-rotation-runbook.md:531-535); ask 3 — the handoff test still raises a faked `RecoveryRecordConflict` (phase-loop-runtime/tests/test_fabpub_recovery_record_compat_1576.py:359); ask 4 — the record path still reaches only the in-process human handoff; ask 5 resolved by agent-harness#1627 (runbook:539); ask 2 is STILL-LIVE and is not part of this row
 - **safety floor:** not floor-class — ask 1 is a typed refusal before any owner or provider call on a runtime that was never released; asks 3 and 4 are test coverage and error-surface visibility
-- **disposition:** PARKED — Asks 1, 3 and 4 only; ask 2 is STILL-LIVE outside this row, so agent-harness#1629 stays open until it is fixed, and ask 5 was resolved by agent-harness#1627.
+- **disposition:** PARKED — Asks 1, 3 and 4 only; ask 2 was later fixed by agent-harness#1684 (`5d967502`, runbook §8a), and ask 5 was resolved by agent-harness#1627.
 - **promotion:** none
 - **finding:**
 
@@ -1614,7 +1621,7 @@ Keep this issue open until a register row lands on main; only then may it be clo
 ### R-035 — Supervised worker: garbage-collect orphaned content-addressed echoes (parked)
 - **source:** Consiliency/agent-harness#2100
 - **origin:** v13 LANEEXEC (`plans/phase-plan-v13-LANEEXEC.md`, Deferred Items, coordinator ruling 4, 2026-11-09)
-- **original ruling:** "Garbage collection of orphaned content-addressed echoes (capped and secret-free)" — `plans/phase-plan-v13-LANEEXEC.md:392`, Deferred Items ("Recorded, not built in this phase (coordinator ruling 4, 2026-11-09)")
+- **original ruling:** "Garbage collection of orphaned content-addressed echoes (capped and secret-free)" — `plans/phase-plan-v13-LANEEXEC.md:392` at `eec44d2fa`, Deferred Items ("Recorded, not built in this phase (coordinator ruling 4, 2026-11-09)")
 - **bound criteria:** none
 - **current-main check:** eec44d2fa: `phase-loop-runtime/src/phase_loop_runtime/supervised_echo.py` defines per-echo `ECHO_CAP = 1048576` (:10), `write_echo` (:67), and `read_echo` (:108) with no orphan garbage-collection function (orphaned echoes can still accumulate in aggregate, while referenced echoes are verified by the v2 reader at `phase-loop-runtime/src/phase_loop_runtime/run_status_projection.py:547`); deferral remains recorded at `plans/phase-plan-v13-LANEEXEC.md:392`
 - **safety floor:** not floor-class — scoped to the absence of orphan collection only (each echo is capped at `ECHO_CAP` and secret-free; referenced echoes remain verified by the v2 reader at `run_status_projection.py:547`, so retaining unreferenced orphans affects disk growth only, not authority, credentials, path containment, or verification)
@@ -1636,7 +1643,7 @@ Owner: v12 supervised-worker follow-up. Disposition: PARKED. Promote only on new
 ### R-036 — Placement protocol: fold LANEEXEC/PLACECLI reinterpreted sentences into the next protocol versions (parked)
 - **source:** Consiliency/agent-harness#2105
 - **origin:** v13 LANEEXEC (`plans/phase-plan-v13-LANEEXEC.md`, Deferred Items, coordinator ruling 4, 2026-11-09)
-- **original ruling:** "Folding the reinterpreted sentences into the next protocol versions: the PLACECLI `launch_binding` sentence, the LANEEXEC narrowings and the wheel-shipped `x-*` prose" — `plans/phase-plan-v13-LANEEXEC.md:393`, Deferred Items ("Recorded, not built in this phase (coordinator ruling 4, 2026-11-09)")
+- **original ruling:** "Folding the reinterpreted sentences into the next protocol versions: the PLACECLI `launch_binding` sentence, the LANEEXEC narrowings and the wheel-shipped `x-*` prose" — `plans/phase-plan-v13-LANEEXEC.md:393` at `eec44d2fa`, Deferred Items ("Recorded, not built in this phase (coordinator ruling 4, 2026-11-09)")
 - **bound criteria:** none
 - **current-main check:** eec44d2fa: the reinterpreted PLACECLI/LANEEXEC bindings remain recorded in `plans/artifacts/v13-LANEEXEC-landed-binding.md` (governing current execution) and deferred for a future protocol revision at `plans/phase-plan-v13-LANEEXEC.md:393`
 - **safety floor:** not floor-class — deferred to a future protocol revision (a wire change, per Consiliency/agent-harness#2105) that folds in the existing bindings; `plans/artifacts/v13-LANEEXEC-landed-binding.md` governs current execution with no open authority, credential, or verification defect

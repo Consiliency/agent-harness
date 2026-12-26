@@ -6,12 +6,12 @@
 
 Codex app-server 0.144.1 identifies a caller-supplied `clientUserMessageId` as the persisted `userMessage.clientId`; the stored `userMessage.id` is separately assigned by app-server. Adjacent text inputs in one `turn/start` request are normalized into one persisted text item, so they cannot carry this contract.
 
-Create two separate user messages in the same task, in this order:
+Create two separate user messages in the same task, each in its own turn, in this order (broker mode rejects a pair that shares a turn with `attestation_invalid`):
 
 1. one text input containing the exact human/source approval message, with `clientUserMessageId=<source-message-id>`;
 2. one text input containing only the exact JSON approval record, with `clientUserMessageId=<source-message-id>-approval`.
 
-The JSON record must be an authorized `embedding_provenance_deploy_approval.v2` or `embedding_provenance_bootstrap_approval.v3` approval containing `contract_version`, `source_thread_id`, `source_message_id`, and `source_message_sha256`. The thread claim and source `clientId` claim must match the requested app-server identities, and `source_message_sha256` must be the SHA-256 of the first message's exact UTF-8 bytes. The resolver requires unique source and approval client identities, unique app-server-assigned item IDs, source-before-approval ordering, one text item in each message, and fresh timestamps for both turns. This fixed pair separates the source bytes from the canonical approval body without a self-referential hash or concatenated parsing.
+The JSON record must have `authorized` set to `true`, a `contract_version`, and one of two shapes. `embedding_provenance_deploy_approval.v2` and `embedding_provenance_bootstrap_approval.v3` carry `source_thread_id`, `source_message_id`, and `source_message_sha256` at the top level and must have no `source` member. `gpu0_unit_install_approval.v1`, `gpu0_prov_fence_approval.v1`, and `gpu0_fence_fm_ack.v1` carry a `source` object with exactly those three fields plus `approval_message_id` (`<source-message-id>-approval`), and must not repeat any of the four at the top level. The thread claim and source `clientId` claim must match the requested app-server identities, and `source_message_sha256` must be the SHA-256 of the first message's exact UTF-8 bytes. The resolver requires unique source and approval client identities, unique app-server-assigned item IDs, source-before-approval ordering, one text item in each message, and fresh timestamps for both turns. This fixed pair separates the source bytes from the canonical approval body without a self-referential hash or concatenated parsing.
 
 The resolver returns the raw byte fields as base64 only after every identity, freshness, and digest check passes. It also returns SHA-256 of the source bytes, SHA-256 of the raw approval-body bytes, and SHA-256 of the RFC 8785-canonical approval object. The successful resolve payload is sensitive approval data and must be consumed directly, not copied into logs or ledger events.
 
@@ -173,6 +173,14 @@ The system-service environment file is `/etc/phase-loop/task-message-broker.env`
 and contains `TASK_MESSAGE_AUTHORITY=codex-app-server://<source-host-tailnet-name>`,
 `TASK_MESSAGE_TOKEN_SHA256=<64-hex>`, and `AGENT_HARNESS_SHA=<merged-40-hex>`.
 Install it root-owned at mode `0600`.
+
+With the unit, the venv and the environment file in place, load and start the
+service:
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now phase-loop-task-message-broker.service
+```
 
 Probe from the authenticated caller:
 

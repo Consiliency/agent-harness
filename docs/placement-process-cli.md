@@ -118,8 +118,8 @@ The operator configuration lives under the account's home directory:
 - `~/.config/agent-harness/placement/<client>.json`: one client's configuration.
 - `~/.config/agent-harness/placement/host.json`: optional host-wide headroom overrides.
 
-Each file must be a regular file owned by the user and not writable by group or others. A
-missing client file means no providers and no targets, so every reservation refuses.
+Each file must be a regular file (not a symlink) of at most 65536 bytes, owned by the user
+and not writable by group or others. A missing client file means no providers and no targets, so every reservation refuses.
 
 ```json
 {
@@ -164,7 +164,8 @@ missing client file means no providers and no targets, so every reservation refu
   bytes and is not interpreted by `agent-harness-placement`. LANEEXEC owns and strictly
   decodes it (`launch_settings.decode_launch_settings`; see
   [docs/placement-launch-service.md](placement-launch-service.md#the-launch-settings-object-binding-7-e3-2)),
-  and it must carry the sha256 of every artifact it names. When present it must be an object;
+  and it carries templates and toolkit pins inline as text; there is no separate sha256 member
+  for them, and an unknown member is refused. When present it must be an object;
   `"launch": null` refuses at load.
 - **Unknown members.** Any other unknown member refuses at load.
 
@@ -174,6 +175,7 @@ effective configuration. That configuration includes:
 - the effective headroom thresholds;
 - the resolved policy-vector digests;
 - the provider mapping, including each provider's shape;
+- the targets and `seat_route`;
 - `launch`;
 - `seat_caps_sha256`.
 
@@ -327,13 +329,22 @@ to become ready, the reservation lock, bridge teardown, and the kill and owner l
   - A confirmed release returns `released`.
   - An unconfirmed one returns `cleanup_pending` (exit 20). Only that reservation's barrier is
     armed.
+  - If the reservation was launched, release first fences the attempt and cancels it through its
+    verified owner. It answers `cleanup_pending` until the attempt has ended and its resources
+    are collected; it then also removes the run's prepared directories.
   - A repeated release returns `released` while the tombstone lasts (one day). After that it
     returns `unknown_reservation`.
 - **Reap.** `reap` examines only the caller's inventory. It visits eligible entries in order
   of `created_at`, then id, bounded by `max_items` and the deadline. Eligible entries are:
   - cleanup entries;
   - `cleanup_pending` reservations;
-  - expired reservations.
+  - expired reservations, except while their launch's own lease is still live;
+  - launched reservations whose owner process is gone, whose launch is already fenced or past
+    its lease, or that still owe cleanup from an earlier launch;
+  - reservations whose launch records cannot be read, which only count as pending.
+
+  Reap does not tear down a launch that has no terminal record while its owner is live or
+  cannot be verified. It may fence and cancel that attempt, and the item stays pending.
 
   An effect listed both as a reservation and as a cleanup entry is visited and counted once,
   and `max_items` bounds distinct effects. An uncertain item stays pending, without a
@@ -382,8 +393,8 @@ The placement service and the sandbox hold no model-provider key, token or refre
 A `pi-runner` or `leg` reservation on OpenShell gets one bridge:
 
 - one directory, mode 0700, holding one Unix socket, mode 0600;
-- the directory lives under the client's state directory, or under `/run/user/<uid>` when
-  that path would be too long;
+- the directory is `~/.local/state/agent-harness/placement/b/<client>/<name>`, or
+  `/run/user/<uid>/agent-harness-placement/<client>/<name>` when that path would be too long;
 - it is scoped to that reservation and removed on release.
 
 The socket is a raw byte pipe of the admitted ForwardTcp stream. The requester's credential
@@ -408,8 +419,9 @@ the launch service's order, binding before activation:
 
 1. The reservation's `config_sha256` must equal the loaded configuration's, or the launch
    refuses `sandbox_launch_input_mismatch`.
-2. For every OpenShell workload, the route must be enabled (`openshell_route_state()`), or
-   the launch refuses `sandbox_launch_route_disabled`.
+2. For every OpenShell workload, the route must be enabled (`openshell_route_state()`), or an
+   explicit run-scoped `qualification_context` must authorize this exact launch. Otherwise the
+   launch refuses `sandbox_launch_route_disabled`. The shipped entry points pass no context.
 3. A `pi-runner` launch also refuses `sandbox_launch_route_disabled` unless every
    `pi-runner` provider in the configuration is reached only through the link, the remote
    vector's baseline is empty and every declared provider is such a provider.

@@ -32,11 +32,20 @@ worktrees/specs, and capacity below two produce reason-coded serial fallback
 before launch. After any child starts, failures preserve recovery evidence and
 block instead of launching a second coarse writer.
 
+That fallback is for the default local route. With `lane_placement: "enabled"` in the
+operator's `agent-harness.json`, ambiguous ownership, a conflicting executor pin,
+unavailable worktrees or specs, and capacity below one block the phase instead. With lane
+placement disabled and `PHASE_LOOP_THIN_OPENSHELL_CONFIG` set, autonomous Pi waves take
+their capacity from the configured gateways' `max_sandboxes`, not from host memory, and
+block when it is zero.
+
 ## Capacity policy boundary
 
 The isolated memory helper reads host MemAvailable and every finite ancestor
-cgroup limit. With an explicit `PHASE_LOOP_LANE_MEMORY_BUDGET_BYTES` it clamps
-the ceiling by the smallest remaining-byte reading divided by that budget.
+cgroup limit. It always clamps the ceiling by the smallest remaining-byte
+reading divided by the per-lane budget: `PHASE_LOOP_LANE_MEMORY_BUDGET_BYTES` when set,
+otherwise the 2 GiB default. On the default local route, less than 4 GiB remaining with the
+default budget therefore means serial execution.
 Readings, budget, effective count and reason are recorded. Unreadable capacity
 retains the configured ceiling with `capacity_unknown`; this does not authorize
 heavy work with unknown headroom.

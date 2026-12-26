@@ -18,13 +18,14 @@ resolve it. An unsealed owner with no terminal is an **unknown provider effect**
 the runtime cannot prove the adapter was never entered, so it durably promotes
 the effect key to `outcome_ambiguous_blocked`.
 
-That record blocks the whole repository partition:
+That record blocks the whole repository partition, unless an exact-PR settlement
+(runbook §8c) covers every blocking key:
 `BrokerEvidenceStore.epoch_blocked` (`convergence/broker/evidence.py`)
 scans one store root, and `_fresh_publish` refuses on it with
 `PermissionError("epoch permanently blocked")`. The scope is
-one repository, by construction — "each repo gets its OWN admission + evidence
-store … the stores are NOT shared" (the `_RoutingBrokerService` class docstring in
-`convergence/broker/live.py`).
+one repository, by construction — "ONE store per canonical repository", derived from the
+Git common directory, so every worktree of that repository shares the block (the
+`_RepositoryRoutingBrokerService` class docstring in `convergence/broker/live.py`).
 
 The block is permanent at the storage layer, not just by convention: no append
 may transition out of an `outcome_ambiguous_blocked` record, whatever the caller
@@ -48,8 +49,10 @@ as `no_effect_terminal_proven`. The maintainer rejected that (plan
 
 Under C-keep the agent-harness#789 ambiguity record is left in place. Neither this note nor
 any code in this repository rewrites transaction
-`b72b68ff03f2058ff0ea29641e5f003e89fa3ca1e298079eba7b6f1ff09655f8` or unblocks
-repository partition `1da3e3433e00173dec7aaa5ca564038a1df5ccd64498be0506aab80b579e7681`.
+`b72b68ff03f2058ff0ea29641e5f003e89fa3ca1e298079eba7b6f1ff09655f8`. Generation 0 of
+repository partition `1da3e3433e00173dec7aaa5ca564038a1df5ccd64498be0506aab80b579e7681`
+stays blocked; publication was restored on 2026-09-10 by rotating to generation 1 (see
+"Partition rotation").
 
 ## What was done about the cause
 
@@ -75,7 +78,10 @@ agent-harness#1633) landed on `main` after `v0.7.26` and shipped in `v0.7.27`. A
 
 Two narrowings of what becomes `outcome_ambiguous_blocked`. Neither relaxes C-keep:
 an unsealed owner whose writer is gone, and that has no known terminal, is still
-promoted exactly as before.
+promoted. Two later exceptions: an owner retired by an exact-PR settlement (runbook
+§8c), and, since `v0.7.49`, an owner met while `post-ambiguity-observations.jsonl` is
+unreadable, where the publish refuses with `PostAmbiguityObservationUnreadable` and
+writes nothing (agent-harness#1701).
 
 - **A refused section leaves no owner (agent-harness#1314).** Inside the one
   `admissions.lock` acquisition, `_owner_and_admission_under_one_lock` reads the raw
@@ -234,8 +240,10 @@ type of the broker refusal, never by its message. Every type below is a
 `PermissionError` subclass, so existing `except PermissionError` callers are
 unaffected, and its message is unchanged. Each refusal except the last row is raised
 before provider entry, and the result carries `provider_call_made: false`; the last
-row's result carries `provider_call_made: true`. Any other `PermissionError` keeps
-`repair_fabpub_authority`.
+row's result carries `provider_call_made: true`. On a scope-correction call the rotation
+and retry-once steps become `review_scope_correction_outcome`, and
+`ScopeCorrectionPredecessorUnavailable` answers `inspect_scope_correction_predecessor`
+(runbook §8b). Any other `PermissionError` keeps `repair_fabpub_authority`.
 
 | Refusal | Type | `next_step` |
 |---|---|---|
@@ -243,7 +251,8 @@ row's result carries `provider_call_made: true`. Any other `PermissionError` kee
 | The owner's writer is still running, or the section was contended twice | `AdapterStartOwnerLive`, `AdapterStartOwnerContended` | `retry_after_inflight_publication`: retry shortly; no rotation |
 | An unsealed owner was promoted, or the epoch is blocked by a key in this generation | `UnsealedOwnerBlocksPartition`, `PartitionEpochBlocked` | `adjudicate_publication_by_partition_rotation`, with `blocking_effect_keys` (and `blocking_transaction_id` for an owner); the attestation disposes the blocking key, which may not be this publication's |
 | After the admission is durable and before provider entry: a `WriterGenerationBlocked` from `record_intent`, `_authorize` or the service-generation lease, or the guard's own "no evidence row" refusal | `ProviderEntryGenerationRefused` (a `ProviderEntryRefused` and a `WriterGenerationBlocked`; the original is `__cause__`), or `ProviderEntryRefused` from the guard; both carry `effect_key`, `transaction_id` | `retry_once_before_partition_rotation`: retry once, then follow the handoff the retry returns |
-| After provider entry: the adapter raised, or it returned and the fence refused its terminal record, then the generation fence (a `DRAINING` latch, a revoked shared lease) refused the `outcome_ambiguous_blocked` record (agent-harness#1628, agent-harness#1684) | `ProviderEffectGenerationRefused` (a `WriterGenerationBlocked`, never a `ProviderEntryRefused`; the write refusal is `__cause__` and the adapter error or the terminal record's refusal its `__context__`); carries `effect_key`, `transaction_id`, `execute_returned`, and the returned `pr_url`, `head_sha`, `branch` | `retry_once_before_partition_rotation` with `provider_call_made: true`: retry once after any ceremony in progress has finished or rolled back; the disposition is the operator's judgement |
+| An unsealed owner was met while `post-ambiguity-observations.jsonl` is unreadable (agent-harness#1701, `v0.7.49` and later); nothing was written | `PostAmbiguityObservationUnreadable`; carries `effect_key`, `transaction_id` | `retry_once_before_partition_rotation`: retry once after a transient read error clears; if the file stays unreadable, follow runbook §8a |
+| After provider entry: the adapter raised, or it returned and the fence refused its terminal record, then the generation fence (a `DRAINING` latch, a revoked shared lease) refused the `outcome_ambiguous_blocked` record (agent-harness#1628, agent-harness#1684) | `ProviderEffectGenerationRefused` (a `WriterGenerationBlocked`, never a `ProviderEntryRefused`; the write refusal is `__cause__` and the adapter error or the terminal record's refusal its `__context__`); carries `effect_key`, `transaction_id`, `execute_returned`, the returned `pr_url`, `head_sha`, `branch`, `terminal_state` and `evidence_reference`, and `terminal_write_fenced` (`false` when the terminal record failed for a reason other than the fence) | `retry_once_before_partition_rotation` with `provider_call_made: true`: retry once after any ceremony in progress has finished or rolled back; the disposition is the operator's judgement |
 
 Any other `PermissionError` in that window propagates unchanged (same type, `errno`
 and `filename`) and keeps `repair_fabpub_authority`, as on main. That includes an
@@ -273,17 +282,23 @@ unsealed, the same shape as above, so the handoff is the same "retry once". The
 difference is that the provider was entered: the result says
 `provider_call_made: true`, and the handoff does not offer `attested_not_landed` as
 true by construction. `execute_returned` tells the two paths apart. When the adapter
-returned, the handoff says the provider returned (PR `<url>`) but its terminal record
-was refused, and the result and handoff carry `pr_url`; the disposition is then
-`observed_landed` with that URL. Otherwise it is `observed_landed` if the head is on
+returned a pull request, the handoff says the provider returned (PR `<url>`) but its
+terminal record was refused, and the result and handoff carry `pr_url`; the disposition is
+then `observed_landed` with that URL. Otherwise (the adapter raised, or returned no effect
+or no URL) it is `observed_landed` if the head is on
 the remote branch or a pull request exists, and `attested_not_landed` on the
 operator's judgement (remote absence is not proof). The adapter's own pre-push check reaches this path today, and the planned
 agent-harness#820 effect fence inherits it. Any other error from that write propagates
 unchanged. When the write succeeds, the result is `outcome_ambiguous` and the rotation
-handoff, as before.
+handoff, as before, unless the adapter had returned a definite outcome. Since `v0.7.49`
+(agent-harness#1701) the broker then first tries to save that outcome as a
+`PostAmbiguityObservation.v1` row, and the result is `effect_observed_after_ambiguity` or
+`no_effect_observed_after_ambiguity`.
 
 Every rotation handoff cites runbook §§1, 3, 4, 6, 7 and 8a. It also says the
-rotation must use the route's `FABPUB_AUTHORITY_ROOT` (or `--authority-root`), and
+rotation must use the route's authority root: the environment variable
+`PHASE_LOOP_FABPUB_AUTHORITY_ROOT` (the handoff text shortens it to
+`FABPUB_AUTHORITY_ROOT`, which nothing reads), or `--authority-root`; and
 it repeats the warning against a second `attested_not_landed` without new evidence
 (agent-harness#1574 ask 2).
 
@@ -310,8 +325,10 @@ Not touched: the `outcome_ambiguous_blocked` record for transaction
 `b72b68ff…`, the authority inventory and journal, the locked bootstrap
 worktrees, the checkpoint root. No retry, no root rotation, no evidence rewrite.
 
-So the intended branch **is** published, and it is published out of band. It is
-still unpublished *by the governed path*, and the partition is still blocked.
+At that point the intended branch was published, but only out of band, and the
+partition was still blocked. The partition rotation of 2026-09-10 (below) lifted the
+block, and a new governed transaction then published Consiliency/omniagent-plus#28
+through generation 1.
 
 **What C-keep sanctions** is exactly that shape: a documented, recorded,
 **one-time** operator override outside the governed path — publish the intended
@@ -449,7 +466,10 @@ carry neither — the ceremony refuses an entry that disagrees with the owner
 record in either direction.
 Extra fields (an `attested_at`, an `override_record` URL) are tolerated — the
 attestation digest binds the whole document — so record provenance there rather
-than in `attested_by`. The dispositions:
+than in `attested_by`. Two names are checked, not free: when the predecessor holds an
+exact-PR settlement (runbook §8c), the settled key's entry must carry its
+`settlement_digest` and the document must carry `exact_pr_settlement_snapshot_sha256`;
+without a settlement, either field refuses. The dispositions:
 
 - `observed_landed` — the effect did land out of band; `observed_head` names the
   landed head. The ceremony seals the key into the successor's completed
@@ -555,16 +575,13 @@ is not carried either (the successor publishes it afresh).
   `LegacyRepositoryPartitionReceipt.v3` — a pre-v3 runtime cannot read the
   successor and is refused, never silently unblocked.
 
-Carried items, stated so they are not mistaken for done: the omniagent-plus
-partition blocked in the incident has **not** been rotated — that is Lane D5 of
-the plan, an operational step under its own maintainer authorisation after the
-runtime re-pin above. The step-by-step operator procedure, the read-only
+Status: the omniagent-plus partition blocked in the incident was rotated on 2026-09-10
+(Lane D5 of the plan; generation 0 to 1, cutover id
+`fabpub-rotation-omniagent-plus-gen1-20260909`) and has since served governed publishes.
+The step-by-step operator procedure, the read-only
 preflight, and the rehearsal technique are in
-`docs/fabpub-partition-rotation-runbook.md`. Until it runs, agent-harness#789 acceptance item (5)'s first half —
-"a completed recovery can publish the exact intended branch once" — is a
-capability (`test_fabpub_partition_rotation_789d.py` A2) rather than an
-observed outcome for that repository, and Consiliency/agent-harness#789 stays
-open.
+`docs/fabpub-partition-rotation-runbook.md`. Consiliency/agent-harness#789 holds the record and stays open for the disposition of
+its remaining acceptance items.
 
 ## Controls
 

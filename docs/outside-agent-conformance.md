@@ -45,9 +45,11 @@ repo-relative refs, typed failure information, contract pin metadata, and
 metadata-only vector result evidence.
 
 `outside_agent_vectors.run_outside_agent_vectors()` runs metadata-only vector
-manifests through the same core and compares expected outcomes against the
-digest-enumerated packaged mirror of the canonical Consiliency/spec vectors,
-never against submitter or provider payloads. This runner is CI
+manifests and compares each result with the outcome the manifest expects. By
+default it uses the digest-enumerated packaged mirror of the canonical
+Consiliency/spec vectors; a caller can pass another manifest. Submission vectors go
+through the same core. Route-verdict vectors are checked against the pinned
+route-verdict schema. This runner is CI
 and release evidence for the pinned contract and vector manifest; it is not run
 for every live governed-pipeline submission.
 
@@ -104,7 +106,8 @@ The real-validator JSON contains `gate_id="real_conformance_gate.v0.1"`,
 `command="outside-agent-validate"`, `validator_version`,
 `authority="governed_pipeline_validator"`, `verdict_schema_version`,
 `contract_pin`, top-level `vector_manifest_hash`, `input_digest`,
-`submitted_refs`, typed `status`, typed `blockers`, repo-relative
+`submitted_refs`, `submission_kind` (null when not recognised), typed `status`,
+typed `blockers`, repo-relative
 `evidence_refs`, `redaction_posture="metadata_only"`, `vectors_executed=false`,
 and the numeric `exit_code`. It must not contain advisory-only labels,
 `accepted_for_merge`, `merge_verdict`, Portal projection fields, provider
@@ -126,4 +129,4 @@ governed-pipeline remains the acceptance and merge authority.
 
 Consiliency/spec remains the canonical source of truth for all outside-agent contract schemas, test vectors, and route verdicts. Agent-harness maintains a digest-enumerated packaged contract mirror whose `VENDOR.json` inventories exactly 15 source/mirror files: 2 schemas, 1 manifest, 11 vectors, and the test-only oracle `consiliency_spec/outside_agent_router.py`.
 
-The packaged mirror contains raw-byte copies from Consiliency/spec@v0.2.1 verified by SHA-256 digests. There are no copied canonical schema definitions or raw vector bodies outside this digest-enumerated mirror. The mirror's test-only oracle is used exclusively for CI and vector conformance checks; it is not a production parser.
+The packaged mirror contains raw-byte copies from Consiliency/spec@v0.2.1 verified by SHA-256 digests. There are no copied canonical schema definitions or raw vector bodies outside this digest-enumerated mirror, except the identical, digest-checked test fixture in `phase-loop-runtime/tests/fixtures/outside_agent_contract_v0_2_1/`, which is not packaged. The mirror's test-only oracle is used exclusively for CI and vector conformance checks; it is not a production parser.

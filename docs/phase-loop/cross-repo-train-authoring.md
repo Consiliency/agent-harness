@@ -11,7 +11,10 @@ A train roadmap declares a set of per-repo phase-loop plans and their
 dependency edges. The coordinator (`train_runner.run_train`) reads this file,
 derives a topological execution order, and drives:
 
-1. **Preflight** — every repo's plan is validated before any PR opens.
+1. **Preflight** — before any PR opens, the train file is validated and every workspace is
+   checked: `gh` login, no uncommitted changes, `origin` reachable, `origin/main` present, and
+   prebuilt branches ahead of it. Plan files are not checked here: a missing or invalid one
+   blocks its node, after earlier nodes' PRs may already be open.
 2. **Drafts-open (P3)** — per-repo `run_loop` calls open draft PRs in topo order.
 3. **Governed merge (P4, `--governed` only)** — a train-level review panel
    reviews the entire multi-repo diff, then merges sequentially. Each downstream
@@ -39,11 +42,15 @@ derives a topological execution order, and drives:
 One `### Node:` block per repo/plan pair. Node identifiers
 (`<repo> / <plan-path>`) must be unique within the train.
 
+A node can declare only one upstream. A comma-separated `**Depends on:**` list is rejected. If
+a field line is repeated, only the last one counts and there is no warning. To place a node
+after several others, chain them.
+
 ### Optional node attributes
 
 | Attribute | Values | Default | Meaning |
 |-----------|--------|---------|---------|
-| `**Mode:**` | `execute` \| `prebuilt` | `execute` | `execute` runs the per-repo `run_loop` to build the node's phase, then publishes what it produced. `prebuilt` lands an **already-committed, independently-verified branch** WITHOUT re-executing the phase (no executor dispatch) — see below. |
+| `**Mode:**` | `execute` \| `prebuilt` | `execute` | `execute` runs the per-repo `run_loop` to build the node's phase, then publishes what it produced. `<plan-path>` is that repo's phase roadmap, and the node gets one `run_loop` action: the roadmap must have only one unfinished phase, and that phase must already have a current plan, or the node is blocked. `prebuilt` lands an **already-committed, independently-verified branch** WITHOUT re-executing the phase (no executor dispatch) — see below. |
 | `**Workspace:**` | absolute path | `<workspace-root>/<repo>` | Per-node checkout location, for nodes that live on arbitrary paths/volumes. Overridden by the `--workspace <repo>=<path>` CLI flag. |
 
 An unknown `**Mode:**` value is rejected at parse time with a coded, node-named
@@ -60,7 +67,7 @@ committed work. The coordinator:
 2. **Skips `run_loop`** entirely — no executor dispatch, no upstream injection
    (injection would dirty the clean tree and force a re-commit).
 3. Derives the PR's owned paths from the **complete committed diff** vs base
-   (`git diff --name-only origin/main...HEAD`) — owned scope covers the full
+   (`git diff --name-only -z --no-renames origin/main...HEAD`, so a rename counts as both paths) — owned scope covers the full
    branch diff against the declared base, not only the newest edit.
 4. **Publishes via the credential broker** — the same broker-mediated,
    exact-head-verified path used by execute nodes. Prebuilt preparation accepts
@@ -123,11 +130,14 @@ frozen four-vendor default board with no model deadline, and a vendor that is do
 fails its own seat rather than being replaced. There is no native host seat, so it
 cannot combine with `--emit-native-request` or `--native-leg`. Unsupported routes and
 an unqualified Gemini/agy route are refused before any ledger or broker effect, and
-are checked again before any seat launches. With `--preview-review`, the receipt reports
-`review_monitoring_policy` and the `review_board` seats. The default, `bounded`,
+are checked again before any seat launches. With `--preview-review --json`, the printed result reports
+`review_monitoring_policy` and the `review_board` seats; `receipt.json` does not contain them. The default, `bounded`,
 composes the board at review time. Per-node governed reviews are not affected.
 
-Use `--ledger-dir DIR` consistently for a nondefault coordinator ledger. Preview
+The ledger defaults to `.train-ledger/` beside the train file. Keep the train file and the
+ledger directory outside every node checkout, or their untracked files fail the next run's
+clean-workspace preflight. Use `--ledger-dir DIR` consistently for a nondefault coordinator
+ledger. Preview
 reads existing admission state and GitHub metadata before any broker, lease,
 recovery, admission, or model call. It writes `packet.md`, `packet.json`, optional
 operator-only `removals.json`, and `receipt.json` into a fresh/empty directory
@@ -135,7 +145,8 @@ outside node checkouts, the ledger, and `.phase-loop`. Output components may not
 be symlinks. `ready=true` means material preparation, not source approval.
 
 The version-1 JSON manifest has exactly `schema_version: 1` and `nodes`, an
-object keyed by every exact train node ID. Each node requires:
+object keyed by every exact train node ID: `<repo>/<plan-path>` with no spaces around the
+first slash, for example `platform-lib/specs/feature-x.md`. Each node requires:
 
 - `head_sha`: full admitted Git OID.
 - `acceptance`: nonempty records `{id, text, provenance: {path, sha256}}`.
@@ -322,10 +333,14 @@ submodule pointer is updated to the merged `platform-lib` SHA.
 # P3 only: open draft PRs (no merge)
 phase-loop run-train --train train.md
 
-# P3+P4: open drafts, review panel, sequential merge
+# P3+P4 on a new train: open the drafts, write material.json with their admitted heads
+# (see "Review material and zero-model preview"), review, then merge:
+phase-loop run-train --train train.md
+phase-loop run-train --train train.md --governed --review-only --review-material material.json
 phase-loop run-train --train train.md --governed
 
-# Resume after a blocked node (re-run the same command):
+# Resume after a blocked node: re-run the same command. Until an approval is recorded,
+# --governed without --review-material stops with review_material_required.
 phase-loop run-train --train train.md --governed
 
 # Point a node at an arbitrary checkout path (repeatable; overrides
@@ -334,41 +349,46 @@ phase-loop run-train --train train.md \
     --workspace app-service=/mnt/workspace/checkouts/app-service
 ```
 
-The coordinator is crash-resumable: nodes already merged are skipped; blocked
-nodes are retried. Use the same `--train` file on every run.
+The coordinator is crash-resumable: nodes that are merged, or whose PR is still open and
+current, are skipped; blocked nodes are retried. Use the same `--train` file on every run.
+Preflight runs again on every workspace, so first clear uncommitted changes that an earlier run
+left behind. This includes the merged-SHA pin, which stays in a downstream workspace even after
+that node merges. For `upstream_changed_downstream_pr_open`, close the stale downstream PR
+before re-running.
 
 ## Topo order
 
 Dependencies are declared; order is computed. The coordinator calls
 `roadmap.topo_order()` — you do not need to list nodes in dependency order.
-Cycles are rejected at parse time.
+Cycles are rejected by train validation (`(T-D)`), before any PR opens.
 
 ## Safety invariants (structural)
 
 - **Zero PRs on preflight failure** — all repos must pass preflight before any PR opens.
 - **No merge before train approval** — `--governed` gates the full diff through a review panel; rejection is non-human terminal.
-- **False-green killer** — `set_upstream_ref` is called with the MERGED SHA and re-verify runs *after* before each downstream merge.
+- **False-green killer** — before each downstream merge, `set_upstream_ref` is called with the MERGED SHA (except on `order-only` edges), and re-verify then runs the downstream plan's verification commands. A plan that declares none passes by default; set `PHASE_LOOP_VERIFY_ENFORCE=hard` to halt the train instead.
 - **Train state off `.phase-loop/`** — the ledger is never written inside any repo's `.phase-loop/` directory.
 - **Autonomous boundary** — without `--governed`, the coordinator stops at `drafts_open`; cross-repo merges are never auto-merged.
 
 ## Converged coordinator behavior
 
-When `run_train` receives a `CoordinatorRuntime`, it recovers the coordinator
-event log before every
-dispatch, resume, publish, review, merge, release, or package action and
-compares it with exact Git, GitHub, provider, and registry authority. A
-missing probe, unsupported/mixed version, stale attempt or fence, invalid
-verification artifact digest, stale approval, or ambiguous provider result is
-a fail-closed typed blocker.
+`run_train` uses a supplied `CoordinatorRuntime` for its train identity, roadmap digest,
+coordinator root and broker client; a runtime without a broker client is refused. A resumed
+run works from the train ledger, live PR reads and any unfinished publish transaction. It
+does not yet recover the coordinator event log or reconcile it with Git, GitHub, provider and
+registry state before each action: `reconcile_before_action` in `phase_loop_runtime.convergence`
+is not called by `run-train`. `train-status --event-log` only reads such a log.
 
-Each admitted mutation is bound to an immutable attempt, epoch, fence token,
+Each broker-admitted publication is bound to an immutable attempt, epoch, fence token,
 approval digest, expected-version predicate, authority scope, and idempotency
-key. Provider credentials stay within the broker boundary. Parallel execution
-requires different repositories, complete disjoint owned paths, frozen shared
-interfaces, and a recorded isolation decision; merges and release publication
-remain serial. Following a merge, refresh each affected downstream to the
-exact merge SHA, rerun its bound verification, then request a fresh broker
-admission for republish/review.
+key. The governed merge does not go through the broker: the coordinator itself runs
+`gh pr ready` and `gh pr merge` with the operator's `gh` login, pinned to the admitted head.
+
+`run-train` executes and merges nodes one at a time. After an upstream merges, it writes the
+merged SHA into the downstream workspace and re-verifies there. It does not republish the
+downstream PR, which keeps its draft-time pin. `dispatch_ready_nodes` (parallel dispatch) and
+`refresh_downstream_after_merge` (republish) exist as library functions that `run-train` does
+not call.
 
 For the full protocol spec see
 `phase-loop-runtime/src/phase_loop_runtime/_contract_docs/phase-loop/protocol.md`.

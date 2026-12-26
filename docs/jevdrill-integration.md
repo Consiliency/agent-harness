@@ -31,8 +31,10 @@ can time out and needs caller retry. This does not promise cancellation of work.
 Discover/route/report and attached notices have separate spawn-inclusive five
 second logical operation budgets and 1,000,000-byte bounds. Canceled children are
 killed and reaped. Recursion bypass returns before lifecycle locks/provider traffic.
-One bounded queue serves all reports, sanitizes before SQLite/journal writes and
-removes only matching durable accepted/duplicate event acknowledgments.
+One bounded queue (10,000 records, 16 MiB) serves all reports and sanitizes before
+SQLite/journal writes. Delivery removes a report only on a matching durable
+accepted/duplicate acknowledgment. Any report still in the queue is also dropped
+after seven days, or when its task is deleted.
 
 Schema/fixture digests bind the upstream HOST handoff. Native Windows argv uses
 the installed JEV interpreter with -m jevdrill.cli; no unsigned launcher policy
@@ -94,8 +96,9 @@ Tests that need an installed JEV Drill carry the per-test marker
 ### Companion workflow and Python pairing
 
 `.github/workflows/jevdrill-companion.yml` is a non-required workflow. On every
-push to `main` and every matching pull request it runs two Linux legs over the
-twelve JEV Drill test files:
+push to `main` and every matching pull request it runs a separate
+`host gaps (linux, py3.12)` job over `tests/test_jevdrill_host_gaps.py`, and two
+Linux legs over the twelve JEV Drill test files:
 
 - `receipt (linux, py3.12)`: neither variable set. `scripts/jevdrill_receipt.py`
   reads the junit and fails on any failure, error, skip outside its four-reason
@@ -129,6 +132,11 @@ records from the accepted commit.
   bounded retry context, and launch admission counts attempts atomically. A
   supplied context without a ledger entry can reach routing, but prepare refuses
   it before publishing a launchable binding. The ledgers reset on adapter restart.
+  At most 256 tasks can be open. An entry closes only when
+  `record_acceptance_outcome` records a pass or `delete_task` removes the task;
+  beyond the limit, new tasks are refused with `Retry ledger is full`. The runner
+  records verdicts only on its main phase path, so a host that routes delegated or
+  lane launches must record theirs.
 - Each routed prepare stamps an explicit, in-memory routing ID on
   `PromptBundle.routing_provenance`. It stays with the bundle through copies and
   field reconstruction and is excluded from rendered prompts and serialized data.
@@ -155,7 +163,9 @@ queue and sanitizer as the adapter's lifecycle reports.
   (`deleted`, `duplicate`, `conflict`, `overflow`) record an enqueue-time
   loss. A `duplicate` means the queue already has an identical report with
   the same event ID. The hook normally assigns a fresh ID. The hook raises
-  `KeyError` for an unknown run and `ValueError` for an invalid payload.
+  `KeyError` for an unknown run, `ValueError` for a lifecycle payload or one that
+  fails the adapter's own checks, and `jsonschema.ValidationError` (not a
+  `ValueError`) for one that does not match the report schema.
   The hook propagates storage errors to the caller. After a storage error,
   an unconfirmed enqueue may already be stored and may still be delivered.
   Resubmitting it can duplicate its content.

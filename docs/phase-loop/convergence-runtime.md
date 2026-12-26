@@ -3,8 +3,10 @@
 The convergence runtime is a coordinator-owned, metadata-only substrate: a
 durable event log, reconciliation against exact live state, bounded provider
 adapters, and a ledger-only recovery projection. RUNTIME provides this
-substrate; INTEG owns DAG wiring and the broker alone owns mutation
-credentials.
+substrate; INTEG owns DAG wiring, which is not finished (see the status note
+under [INTEG coordinator contract](#integ-coordinator-contract)). By contract the broker
+alone owns mutation credentials, but a governed `run-train` still merges pull requests
+itself with `gh pr merge`.
 
 ## Event log durability
 
@@ -96,8 +98,8 @@ the human render labels them as replay-derived in words.
 carries the authority binding, the metadata-only observations, the
 non-secret blocker reason, `checked_at`, and the invalidation triggers.
 
-Every reconciliation decision re-probes all four domains — Git, GitHub,
-provider, and registry — from scratch. A cached observation is never authority.
+Every reconciliation decision probes the four domains afresh, in the order Git, GitHub,
+provider, registry, and stops at the first that is missing, failed, malformed or stale. A cached observation is never authority.
 Authority is selected across the frozen split:
 
 | Authority | Selected when |
@@ -141,7 +143,9 @@ Python interpreters (agent-harness#862).
 - **Environment.** The child inherits only what survives the two pure scrubbers,
   the subscription scrubber and the mutation-credential stripper, so no
   mutation credential, vendor API key, or endpoint escape reaches it.
-- **Time and process group.** The child runs in its own session. Every exit,
+- **Time and process group.** `execute` and `repair` actions stop at the request's
+  `timeout_seconds` (at most 3600). A `review` action has no wall-clock deadline: its
+  value is validated but not enforced. The child runs in its own session. Every exit,
   including an interruption, attempts to kill its owned group before reaping
   the leader. Cleanup closes the selector and pipes without draining and limits the leader wait
   to one second. A completed leader's already readable output is consumed
@@ -167,8 +171,9 @@ Python interpreters (agent-harness#862).
 
 ## Metadata-only redaction
 
-Nothing in this substrate carries provider text, reviewer prose, credentials,
-or environment values.
+This substrate is built to carry no provider text, reviewer prose, credentials,
+or environment values. Reconciliation enforces this by field name and length, not by
+content, so a probe must supply only metadata in the allowed fields.
 
 - Adapter envelopes carry a **fixed** metadata-only diagnostic phrase, so a
   secret the provider printed cannot be laundered into a result.
@@ -191,7 +196,8 @@ Ambiguity is retained and reported rather than treated as success, and an
 **absent log fails closed** — unknown state is not an empty successful train.
 
 The legacy `phase-loop train-status --train FILE` ledger view is unchanged in
-both bytes and semantics.
+both bytes and semantics. Use it for a train run by `phase-loop run-train`: that
+command writes the train ledger and no convergence event log.
 
 ## Ownership
 
@@ -204,6 +210,16 @@ event log is written only by the coordinator, and only below a coordinator
 root.
 
 ## INTEG coordinator contract
+
+**Status: this section is the contract, and it is not wired up yet** (EC-INTEG-6 and
+EC-INTEG-7 in `specs/phase-plans-v10.md`, carried by v11). Do not rely on its gates.
+Today `run_train` does not write the convergence event log and does not call
+`reconcile_before_action`, `dispatch_ready_nodes` or `refresh_downstream_after_merge`.
+Its durable state is the train ledger, and it runs nodes one at a time in topological
+order. After an upstream merge, a governed run sets each downstream channel (except
+`order-only` edges) to the merged SHA, re-runs that node's verification and merges the
+head admitted at publish time. It does not repeat the train review or ask the broker for
+a new admission.
 
 `run_train` may receive a credential-free `CoordinatorRuntime` containing the
 train identity, coordinator root, canonical roadmap digest, workspace identity,
@@ -251,9 +267,11 @@ selection is recorded in the leg's evidence as `sandbox_root_*`.
   roots.e2b = "e2b://template"
   ```
 
-  `PHASE_LOOP_SANDBOX_ROOT`, when set, is the only candidate. This release has no driver that
-  executes on a non-local backend, so a registered one is also a recorded local fallback
-  (`sandbox_placement_driver_unavailable`), and no stage is sent to it.
+  `PHASE_LOOP_SANDBOX_ROOT`, when set, is the only candidate. For review seats, this release has no driver
+  that executes on a non-local backend, so a registered one is also a recorded local fallback
+  (`sandbox_placement_driver_unavailable`), and no stage is sent to it. Autonomous Pi
+  execution lanes are separate: with `PHASE_LOOP_THIN_OPENSHELL_CONFIG` set they can run on
+  configured `openshell://` roots (see [`docs/thin-pi-oauth.md`](../thin-pi-oauth.md)).
 - `PHASE_LOOP_SANDBOX_REMOTE_REQUIRED` covers seat legs only: every review-mode leg the
   panel launches for a board seat. Advisory-mode boards are not governed by it. `1`, `true`, `yes` and `on` turn it on; unset, empty,
   `0`, `false`, `no` and `off` leave it off; any other value is read as on, with a warning.
@@ -263,9 +281,13 @@ selection is recorded in the leg's evidence as `sandbox_root_*`.
 
 The runtime now contains the driver that walks the configured remote roots and runs a seat
 on one of them (`sandbox_placement.place` and `run_placed`), together with its lease journal
-(`placement_lease`). **Nothing calls it yet.** The launch site is unchanged and the driver's
-flag is off, so everything in this subsection has no effect until a placement backend
-exists and a later release turns remote execution on. It is documented now because the
+(`placement_lease`). **No review seat uses it yet.** The seat launch site is unchanged, the
+driver's flag is off and `run_placed` has no caller, so for review seats everything in this
+subsection has no effect until a placement backend exists and a later release turns remote
+execution on. The placement service (see
+[`docs/placement-process-cli.md`](../placement-process-cli.md)) does call `place`, only to
+reserve. It keeps its own journal per client and uses the packaged driver settings, not the
+lease directory or the variables below. It is documented now because the
 directory, the command and the settings ship in this release.
 
 - **The lease directory.** `$XDG_STATE_HOME/phase-loop/placement-leases/` (default
@@ -285,6 +307,9 @@ directory, the command and the settings ship in this release.
   `placement reap: <n> cleared, <m> kept` and exits 1 while something is kept. A
   malformed `[sandbox]` `roots` setting in `advisor-boards.toml` is refused
   (`placement reap: refused: …`, exit 2), and an I/O failure exits 1.
+  `--client agent-harness|agent-toolkit` instead reaps that client's placement-service
+  inventory, prints `placement reap: <n> destroyed, <m> pending (<k> examined, client
+  <client>)` and exits 1 unless the reap is complete.
 - **The settings.**
 
   | Variable | Default | Meaning |
@@ -296,7 +321,8 @@ directory, the command and the settings ship in this release.
   Driver defaults live only in packaged `advisor_board/fixtures/placement-driver.defaults.toml`.
   The user `advisor-boards.toml`, then an explicitly supplied repository's
   `.agent-harness/advisor-boards.toml`, may override `[sandbox.driver]` keys
-  `admit_wait_s`, `transfer_allowance_s`, and `max_live_workers`. The two duration aliases
+  `admit_wait_s`, `transfer_allowance_s`, `max_live_workers`, `local_min_memory_bytes`,
+  `local_max_load_per_cpu_percent`, `local_max_live_sandboxes` and `capacity_max_age_s`. The two duration aliases
   above take final precedence. Blank overrides inherit; malformed values now refuse with
   `sandbox_config_invalid` instead of silently defaulting. Negative durations clamp to zero;
   positive magnitudes saturate at half the platform thread timeout maximum. No worker
