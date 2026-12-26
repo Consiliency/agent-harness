@@ -1286,15 +1286,15 @@ resolved dispatch decision stamp top-level `selected_executor`; old events
 without that field reduce identically.
 
 Default harness policy is explicit. Simple bounded scheduler-assigned lane
-execution defaults to `executor=pi`; Claude or Anthropic model lanes default to
-Claude Code CLI unless a policy explicitly selects a Pi-wrapped Claude route
-and records the override reason. The runtime does not enforce the reason: a
-policy that sets only `executor=pi` also keeps the lane on Pi, while
-`--executor pi` alone does not when `--model` names a Claude model. Codex and Gemini fallback routes are
+execution defaults to `executor=pi`. A Pi dispatch whose `--model` starts with
+`claude` or `anthropic/claude` runs on Claude Code CLI instead, unless a phase
+plan or roadmap policy names an executor. A Claude model set only in a policy
+does not move the dispatch off Pi. Record a reason when a policy keeps a Claude
+model on Pi; the runtime does not enforce it. Codex and Gemini fallback routes are
 CLI-based, reason-coded, and must not silently switch to API-key command
-adapters. The Pi lane default applies to the record-only `serialized` scheduler and to direct lane
-launches with lane placement enabled; concurrent lanes in `phase-loop run` use
-the executor resolved for the phase.
+adapters. The Pi lane default applies to the record-only `serialized` scheduler
+and to direct lane launches with lane placement enabled; concurrent lanes in
+`phase-loop run` use the executor resolved for the phase.
 
 ## Skill Namespace Contract
 
@@ -1303,8 +1303,8 @@ in `docs/phase-loop/harness-skill-matrix.md`. The active harness families are
 Codex, Claude Code, Gemini CLI, and OpenCode. Direct Codex, direct Gemini, and
 direct OpenCode launcher routes remain compatibility-supported during this
 roadmap. Claude Code execution defaults to the Channel route; `claude -p` is the
-opt-in `print` route. When `CI` is set there is no default: set
-`PHASE_LOOP_CLAUDE_ROUTE`.
+opt-in `print` route. In CI there is no default: set
+`PHASE_LOOP_CLAUDE_ROUTE`. `CI` counts as set unless it is empty, `0`, `false` or `no`.
 
 Pi Agent role-style skills are explicit exceptions: `phase-loop-supervisor`,
 `phase-loop-repair`, and `phase-loop-closeout`. They are adapter roles, not a

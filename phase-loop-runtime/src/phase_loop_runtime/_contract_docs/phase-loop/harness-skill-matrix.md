@@ -78,7 +78,7 @@ retired `gemini` CLI.
 Claude Code execution defaults to the Channel route. `PHASE_LOOP_CLAUDE_ROUTE`
 selects `channel`, `agent_view` or `print`; `print` is the first-party
 non-interactive `claude -p` path, is billing-sensitive, and is never an automatic
-fallback. Claude Code bridge and workflow skills do not imply Anthropic API-key
+fallback. In CI there is no default, so set the variable. Claude Code bridge and workflow skills do not imply Anthropic API-key
 execution or Pi provider fallback.
 
 ## Vestigial Workflow Candidates
