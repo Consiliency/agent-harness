@@ -524,9 +524,10 @@ When staged BAML files are present it runs the status command, runs refresh only
 for stale bundles, and stages `docs/adoption/dotfiles-adoption-bundle.json`
 after a successful refresh. The hook is never installed by default; operators
 opt in with `phase-loop init --install-hooks`. The command replaces an existing
-`.git/hooks/pre-commit` without a backup, so save your own hook first. It exits
-`2` when the repository has no `.githooks/pre-commit-adoption-bundle`, which is
-the case in `agent-harness`.
+`.git/hooks/pre-commit` without a backup, so save your own hook first. When the
+repository has no `.githooks/pre-commit-adoption-bundle`, which is the case in
+`agent-harness`, it installs nothing: it exits `2`, or stops with an uncaught
+`FileNotFoundError` if a `.git/hooks/pre-commit` already exists.
 
 In standalone mode, root `specs/**` is the default human-visible future-spec
 discovery root when no phase plan, source bundle, or repo-local config
@@ -1282,7 +1283,8 @@ without that field reduce identically.
 Default harness policy is explicit. Simple bounded scheduler-assigned lane
 execution defaults to `executor=pi`; Claude or Anthropic model lanes default to
 Claude Code CLI unless a policy explicitly selects a Pi-wrapped Claude route
-and records the override reason. Codex and Gemini fallback routes are
+and records the override reason. The runtime does not enforce the reason: a
+policy that sets only `executor=pi` also keeps the lane on Pi. Codex and Gemini fallback routes are
 CLI-based, reason-coded, and must not silently switch to API-key command
 adapters.
 
@@ -2706,7 +2708,8 @@ Unsupported direct invocation must fail closed with a typed diagnostic. The foll
 
 - Invalid `<phase>`.
 - Missing `--bundle` when `pipeline_required` mode or the phase plan requires it.
-- Missing `--output` when direct invocation is attempted.
+- Missing `--output` when direct invocation is attempted. This one is recorded in
+  the runner state only: the command exits 1 and writes no closeout file.
 - Invalid or unsupported `--mode`.
 - Stale `freshness.source_bundle_hash` when it is a SHA-256 digest.
 - Unknown phase IDs or aliases in the source bundle.

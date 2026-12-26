@@ -69,7 +69,8 @@ group. This is the seam validated by the DECOUPLE Gate-A clean-room harness.
 - `--json`: Emit machine-readable JSON output.
 - `--dry-run`: Enable dry-run mode.
 - `--closeout-mode manual|commit|push`: Closeout mode. The default is `push` for
-  `run` and `resume` (`--no-push` selects `manual`) and `manual` for `execute`.
+  `run`, `resume` and `dry-run` (`--no-push` selects `manual`; `dry-run` only
+  previews) and `manual` for `execute`.
 
 ### External-Runner Invocation Contract
 

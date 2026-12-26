@@ -120,7 +120,8 @@ lane default only for the record-only `serialized` scheduler and for direct lane
 launches with lane placement enabled. Claude/Anthropic model
 lanes default to Claude Code CLI unless policy explicitly selects a Pi-wrapped
 Claude route with an override reason, and Codex/Gemini fallback routes remain
-CLI-based and reason-coded. `manual` and generic `command` routes stay
+CLI-based and reason-coded. The runtime does not enforce the reason: a policy
+that sets only `executor=pi` also keeps the lane on Pi. `manual` and generic `command` routes stay
 non-default unless selected by operator, roadmap, or phase-plan policy.
 
 ## Safe Metadata-Only Auth and Subscription Probes

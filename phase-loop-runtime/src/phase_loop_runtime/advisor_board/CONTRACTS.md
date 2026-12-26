@@ -1978,7 +1978,8 @@ are recorded on agent-harness#1132.
     clamped to 1-300 s (300 s when unset); after three transient failures in a row the wait
     is six times that, at most 1800 s. Any other cached reason stays until the boundary
     changes or `phase-loop seat-sandbox qualify --leg LEG --force` retries it. A lock
-    timeout, `deadline_insufficient` and `binding_changed` are not cached.
+    timeout, `store_unsafe`, `deadline_insufficient` and `binding_changed` write no failure
+    file.
   - **The launch-time re-check** against the built jail still refuses an unrecorded digest.
 - **Closed route resolver (SEATS JAILCORE, agent-harness#1820).** A brokered review walks
   four rungs before launch: the registered local jail profile, the remote rung, native fill,
@@ -2472,7 +2473,8 @@ board's exclusions.
   `board_seat_unauthenticated`;
 - in a one-seat (`docs_only`, `tests_only`) composition only: Grok's tool-surface code
   (`grok_tool_surface_unverified`), or `seat_jail_qualification_failed` for a vendor whose
-  jail has a cached qualification failure. That composition takes the first eligible vendor
+  jail has a cached qualification failure (a composition code, separate from the
+  `seat_jail_qualification_<reason>` launch refusals). That composition takes the first eligible vendor
   in president-ladder order and stops, so later vendors are neither probed nor listed.
 
 The probe gate records the verdict and refusal atomically in a single lock-guarded cache entry
