@@ -310,6 +310,8 @@ from .reconcile import (
     DIAGNOSTIC_EVENT_ACTIONS,
     pending_run_scratch_for_phase,
     reconcile,
+    _event_only_repeats_status,
+    _event_refused_before_launch,
     trusted_work_unit_state_for_phase,
 )
 from .run_scratch import (
@@ -1257,6 +1259,34 @@ def _start_gate_recovery_actions(offending_phase: str, offending_status: str) ->
     return actions
 
 
+def _last_recorded_dirty_owners(events: list[dict]) -> dict[str, str]:
+    """The phase that last recorded each path as its own. A start-gate refusal never counts."""
+    owners: dict[str, str] = {}
+    for event in events:
+        if event.get("action") == "start_gate_refused":
+            continue
+        evidence = _dirty_evidence_from_metadata(event.get("metadata")) or {}
+        for key in ("phase_owned_dirty_paths", "previous_phase_owned_paths"):
+            owners.update((str(path), str(event.get("phase", "")).upper()) for path in evidence.get(key, ()))
+    return owners
+
+
+def _refused_start_evidence(
+    event: dict, recorded_by: dict[str, str], other_owners: set[str], current_dirty: set[str]
+) -> tuple[str, dict[str, object] | None]:
+    """The still dirty paths of one of ``other_owners`` in a start-gate refusal, as its evidence."""
+    metadata = event.get("metadata")
+    gate = metadata.get("start_gate") if isinstance(metadata, dict) else None
+    paths = gate.get("overlapping_dirty_paths") if isinstance(gate, dict) else None
+    named = str(gate.get("offending_phase") or "").upper() if isinstance(gate, dict) else ""
+    for path in paths if isinstance(paths, list) else ():
+        owner = recorded_by.get(str(path), named)
+        if owner in other_owners and path in current_dirty:
+            owned = [str(item) for item in paths if recorded_by.get(str(item), named) == owner]
+            return owner, {"source": "start_gate", "phase_owned_dirty_paths": owned}
+    return named, None
+
+
 def _cross_phase_dirty_start_gate(
     repo: Path,
     current_phase: str,
@@ -1270,19 +1300,41 @@ def _cross_phase_dirty_start_gate(
         str(alias).upper(): str(status)
         for alias, status in (phase_status or {}).items()
     }
+    events = [event for event in read_events(repo) if isinstance(event, dict)]
+    recorded_by = _last_recorded_dirty_owners(events)
+    other_owners = {
+        alias for alias, status in status_by_phase.items()
+        if alias != current_phase and status not in _INACTIVE_DIRTY_OWNER_STATUSES
+    }
     scanned_events = 0
     phases_seen: set[str] = set()
-    for event in list(reversed(read_events(repo)))[:50]:
-        scanned_events += 1
-        if not isinstance(event, dict):
+    for event in reversed(events):
+        # Notes that repeat a status and runs that never started say nothing new about ownership,
+        # so they do not use up the window (agent-harness#2749). A refusal in it is still read.
+        if _event_only_repeats_status(event):
             continue
+        if scanned_events == 50:
+            break
+        if not _event_refused_before_launch(event):
+            scanned_events += 1
         prior_phase = str(event.get("phase", "")).upper()
-        if not prior_phase or prior_phase == current_phase or prior_phase in phases_seen:
+        if not prior_phase or prior_phase == current_phase:
             continue
-        evidence = _dirty_evidence_from_metadata(event.get("metadata"))
-        if evidence is None:
+        if event.get("action") == "start_gate_refused":
+            # agent-harness#2743: a refusal lists the paths of the phase that caused it, not
+            # of the phase it refused. Hold them for the phase that recorded them, and keep
+            # looking for the refused phase's own record.
+            prior_phase, evidence = _refused_start_evidence(event, recorded_by, other_owners, current_dirty)
+            if evidence is None:
+                continue
+        elif _event_refused_before_launch(event):
+            # Nothing ran, so its empty path lists say nothing about the phase's files.
             continue
-        phases_seen.add(prior_phase)
+        else:
+            evidence = None if prior_phase in phases_seen else _dirty_evidence_from_metadata(event.get("metadata"))
+            if evidence is None:
+                continue
+            phases_seen.add(prior_phase)
         # Only an in-flight phase can hold a dirty-path lien. A phase that is
         # unplanned/complete/unknown — or no longer in the roadmap at all (status
         # absent) — has no live claim on the tree, so its stale ownership must not
@@ -1335,7 +1387,7 @@ def _start_gate_refused_event(
             + " or ".join(str(item) for item in start_gate["next_actions"])
         ),
         dirty_paths=tuple(start_gate["overlapping_dirty_paths"]),
-        previous_phase_owned_paths=tuple(start_gate["overlapping_dirty_paths"]),
+        unowned_dirty_paths=tuple(start_gate["overlapping_dirty_paths"]),
     )
     return LoopEvent(
         timestamp=utc_now(),
@@ -1897,6 +1949,7 @@ def run_loop(
                 source=selection.source,
                 override_reason=selection.override_reason,
                 blocker=blocker.to_json(),
+                metadata={"active_loop": {"status": "blocked"}},
                 **event_provenance(roadmap, selected or "UNKNOWN"),
             ),
         )
@@ -2243,6 +2296,15 @@ def run_loop(
                 snapshot = reconcile(repo, roadmap, blocker_for=alias)
             start_gate = _cross_phase_dirty_start_gate(repo, alias, classifications)
             if start_gate is not None and allow_cross_phase_dirty_reason is None:
+                if classifications.get(alias) == "blocked" and snapshot.human_required:
+                    # agent-harness#2743: this phase stops for a person either way. A refusal
+                    # event would replace that blocker with one that needs no person.
+                    print(
+                        f"phase-loop: {alias} also cannot start while {start_gate['offending_phase']} "
+                        f"owns dirty path(s): {', '.join(start_gate['overlapping_dirty_paths'])}",
+                        file=sys.stderr,
+                    )
+                    return (_DispatchOutcome("break", None), None)
                 classifications[alias] = "blocked"
                 blocker = {
                     "human_required": False,
@@ -2385,7 +2447,13 @@ def run_loop(
                         next_action="Resolve the pipeline branch governance blocker before dispatch.",
                     )
                     return (_DispatchOutcome("break", None), None)
-            if (status in {"planned", "executed"} or explicit_product_action in {"execute", "review"}) and stale_pipeline_plan is not None:
+            # agent-harness#2749: a phase that waits for a person stops below with its own blocker.
+            waits_for_person = status == "blocked" and snapshot.human_required
+            if (
+                (status in {"planned", "executed"} or explicit_product_action in {"execute", "review"})
+                and stale_pipeline_plan is not None
+                and not waits_for_person
+            ):
                 stale_plan, execution_diagnostic = stale_pipeline_plan
                 classifications[alias] = "blocked"
                 execution_blocker = pipeline_execution_blocker(execution_diagnostic)
@@ -2676,6 +2744,11 @@ def run_loop(
                         and snapshot.blocker_class == "closeout_scope_violation"
                         and closeout_mode != "manual"
                         and not dry_run
+                        # agent-harness#2749: no closeout under a plan the check above would refuse.
+                        and not (
+                            stale_pipeline_plan is not None
+                            and explicit_product_action in {"execute", "review"}
+                        )
                     ):
                         classifications[alias], closeout_event = _run_deferred_phase_closeout(
                             alias, snapshot, selection
@@ -6202,7 +6275,15 @@ def run_loop(
                                        "blocker_summary": verification.get("blocker_summary") or lane_reason,
                                        "required_human_inputs": ()}
                         dirty_metadata = {}
+                        dirty_summary: dict[str, object] = {}
                         gate_automation = {}
+                        if lane_status == "blocked" and (failed_dirty_paths := _dirty_paths(repo)):
+                            # agent-harness#2749: record what the failed lanes left, so the start
+                            # gate still protects it. This does not change the blocker.
+                            dirty_summary = _classify_dirty_paths(
+                                repo, roadmap, prep.plan, prep.pre_launch_dirty_paths,
+                                failed_dirty_paths, current_phase=alias,
+                            )
                         if lane_status == "complete":
                             # Nonempty automation invokes every ordinary closeout gate;
                             # lane trust alone is not aggregate gate evidence.
@@ -6243,11 +6324,26 @@ def run_loop(
                                 keep_run_tmp=effective_keep_run_tmp,
                             )
                             scratch_finalized = True
+                        # Every phase owns the roadmap and the plan manifest. Holding them for this
+                        # one would refuse all the others.
+                        shared_paths = parse_plan_ownership(repo, roadmap, None).control_paths
                         terminal = build_terminal_summary(
                             terminal_status="complete" if status == "awaiting_phase_closeout" else status,
                             terminal_blocker=blocker,
                             verification_status=("passed" if verification.get("ok") else "not_run") if verification else "not_run",
                             next_action="Inspect lane evidence; phase closeout remains subject to ordinary authority.",
+                            dirty_paths=dirty_summary.get("dirty_paths", ()),
+                            phase_owned_dirty=bool(dirty_summary.get("phase_owned_dirty", False)),
+                            phase_owned_dirty_paths=[
+                                path for path in dirty_summary.get("phase_owned_dirty_paths", ())
+                                if path not in shared_paths
+                            ],
+                            previous_phase_owned_paths=[
+                                path for path in dirty_summary.get("previous_phase_owned_paths", ())
+                                if path not in shared_paths
+                            ],
+                            unowned_dirty_paths=dirty_summary.get("unowned_dirty_paths", ()),
+                            pre_existing_dirty_paths=dirty_summary.get("pre_existing_dirty_paths", ()),
                             run_tmp_cleanup=lane_cleanup,
                         )
                         _persist_terminal_summary(prep.artifacts, terminal)

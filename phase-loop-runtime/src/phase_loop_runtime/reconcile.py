@@ -950,6 +950,14 @@ def reconcile(
             if phases.get(phase) == "blocked" and status in {"planned", "unplanned"} and not _planned_event_clears_blocker(event):
                 ledger_warnings.append(_ledger_warning("event", phase, str(status), "blocker_supersession", raw_event=event))
                 continue
+            if (
+                phases.get(phase) == "blocked"
+                and blockers.get(phase, {}).get("human_required")
+                and _event_refused_before_launch(event)
+            ):
+                # agent-harness#2743: nothing ran, so the phase still waits for a person.
+                ledger_warnings.append(_ledger_warning("event", phase, str(status), "blocker_supersession", raw_event=event))
+                continue
             closeout_summary = _event_closeout_summary(event)
             if _closeout_completed(status, closeout_summary):
                 status = "complete"
@@ -2417,6 +2425,25 @@ def _event_only_repeats_status(event: dict) -> bool:
         or action.startswith("coordinator.")
         or "max_phases_hint" in metadata
         or metadata.get("dry_run_only") is True
+    )
+
+
+def _event_refused_before_launch(event: dict) -> bool:
+    """A blocked event that only says a run could not start: another phase's dirty files, a
+    second runner, a maintenance loop, invalid rotation options or unfinished lane recovery.
+    The runner writes these before it looks at the phase's own blocker. Lanes that ran and
+    then failed give the same lane reason, but that event has a terminal summary."""
+    metadata = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
+
+    def reason(key: str) -> object:
+        return metadata[key].get("reason") if isinstance(metadata.get(key), dict) else None
+
+    return event.get("status") == "blocked" and (
+        event.get("action") == "start_gate_refused"
+        or "dispatch_lock" in metadata
+        or "active_loop" in metadata
+        or reason("rotation") == "invalid_rotation_options"
+        or (reason("lane_scheduler") == "lane_recovery_required" and "terminal_summary" not in metadata)
     )
 
 

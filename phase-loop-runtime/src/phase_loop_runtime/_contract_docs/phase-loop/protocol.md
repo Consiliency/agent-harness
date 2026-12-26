@@ -642,9 +642,12 @@ Portal, Greenfield, or any acknowledged Pipeline contract.
 Before `run`, `resume`, or `dry-run` dispatches planning, execution, lane
 scheduling, work-unit mode, repair, closeout, or `launch_with_spec`, the runner
 performs a cross-phase dirty start gate. The gate scans at most the last 50
-ledger events, ignores malformed events and same-phase evidence, keeps the
-latest dirty evidence per prior phase, and intersects `phase_owned_dirty_paths`
-plus `previous_phase_owned_paths` with current git dirty paths. A prior phase
+ledger events, not counting notes that only repeat a status or refusals from
+before a launch (it still reads the refusals it meets), ignores malformed
+events and same-phase evidence, keeps the latest dirty evidence per prior phase,
+and intersects `phase_owned_dirty_paths` plus `previous_phase_owned_paths` with
+current git dirty paths. The paths in a `start_gate_refused` event count for the
+phase that last recorded them as its own. A prior phase
 holds its dirty-path lien only while it remains in the active plan: an
 `unplanned` phase (dropped by a roadmap edit) or one absent from the roadmap
 entirely is skipped, so its stale ownership cannot perpetually block dispatch.
@@ -660,7 +663,10 @@ path(s) or set them aside with `git stash -u` (untracked output counts as
 dirty); and, only when the offending phase is `blocked`, run `phase-loop
 reconcile --phase <ALIAS> --to-status planned --allow-dirty --reason <text>` to
 record `manual_recovery` for that dirty-state blocker. The terminal summary is
-blocked and the refusal does not launch a child process.
+blocked and the refusal does not launch a child process. A blocked phase that
+needs a person keeps its blocker: the run stops and reports it, and no refusal is
+appended. Replay also ignores a recorded refusal (start gate, dispatch lock,
+maintenance loop, invalid rotation options or lane recovery) over such a blocker.
 
 Operators may pass `--allow-cross-phase-dirty <reason>` to `phase-loop run`,
 `phase-loop resume`, or `phase-loop dry-run`. The reason is required and the
