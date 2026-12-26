@@ -1961,9 +1961,12 @@ def run_loop(
     phase_cycles_completed = 0
     coordinator_waves = tuple(iter_waves(roadmap)) if parallel_dispatch and phase is None else ()
     coordinator_started_waves: set[int] = set()
-    # Blocked phases the concurrent scheduler already gave a serial turn ahead of
-    # independent work in this run (agent-harness#2737).
+    # Blocked phases the concurrent scheduler already gave a serial turn in this run,
+    # ahead of independent work (agent-harness#2737) or because no phase was ready
+    # (agent-harness#2783).
     serial_turn_taken: set[str] = set()
+    # The phases that were already blocked at this run's first scheduling step.
+    blocked_at_start: frozenset[str] | None = None
     # Set per-phase by the concurrent scheduler so _prepare_phase_launch targets
     # the phase's isolated worktree; None for the serial/coordinator paths.
     concurrent_exec_repo: Path | None = None
@@ -6481,10 +6484,11 @@ def run_loop(
             """Dispatch a full ready wave of cross-phase-independent phases in
             isolated git worktrees, concurrently (IF-0-SCHED-1).
 
-            Returns one of: ``"empty"`` (no ready phases — stop the loop),
-            ``"serial"`` (one ready phase, every ready phase waits on a blocked one,
-            or overlapping ownership, and the serial path's own choice may run — caller
-            should fall back to it this iteration), ``"halt"`` (stop the loop), or
+            Returns one of: ``"empty"`` (no ready phases and no blocked phase to give
+            a turn — stop the loop), ``"serial"`` (no or one ready phase, every ready
+            phase waits on a blocked one, or overlapping ownership, and the serial
+            path's own choice may run — caller should fall back to it this iteration),
+            ``"halt"`` (stop the loop), or
             ``"dispatched"`` (a wave was launched; caller should re-evaluate next
             iteration). Phases launch through ``run_phase_worker_pool`` and merge
             back conflict-free thanks to the ownership-disjointness gate; the
@@ -6499,8 +6503,6 @@ def run_loop(
             reconciled = reconcile_against_git_reality(repo, roadmap, dict(classifications))
             waves = tuple(iter_waves(roadmap))
             ready = select_ready_phase_wave(waves, reconciled, "concurrent")
-            if not ready:
-                return "empty"
             # agent-harness#2737: the selector walks past a blocked phase, so what it
             # returns may still depend on one. Start only phases whose dependencies are
             # complete, from the first wave that has any.
@@ -6522,6 +6524,19 @@ def run_loop(
                     and closeout_mode != "manual"
                 )
                 serial_allowed = any(choice in item for item in startable) and (break_glass or not needs_person)
+            if not ready:
+                # agent-harness#2783: every unfinished phase is blocked. Give the serial
+                # choice one turn if it may be repaired. A phase that became blocked during
+                # this run waits for the next one.
+                if (
+                    choice_blocked
+                    and serial_allowed
+                    and choice in (blocked_at_start or ())
+                    and choice not in serial_turn_taken
+                ):
+                    serial_turn_taken.add(choice)
+                    return "serial"
+                return "empty"
             if not wave:
                 # Every ready phase waits on a blocked one.
                 return "serial" if serial_allowed else "halt"
@@ -6856,6 +6871,10 @@ def run_loop(
                 and not coordinator_waves
                 and not dry_run
             ):
+                if blocked_at_start is None:
+                    blocked_at_start = frozenset(
+                        item for item, status in classifications.items() if status == "blocked"
+                    )
                 wave_signal = _dispatch_concurrent_wave()
                 if wave_signal == "empty":
                     current = None
