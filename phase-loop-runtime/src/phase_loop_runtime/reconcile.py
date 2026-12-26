@@ -1075,7 +1075,7 @@ def reconcile(
     if (
         current
         and phases.get(current) == "blocked"
-        and not _needs_person(blocker)
+        and (not _needs_person(blocker) or _cleared_by_a_person(pending_event_warnings.get(current, ())))
         and _clean_planned_artifact_supersedes_blocker(repo, roadmap, current, pending_event_warnings.get(current, ()))
     ):
         phases[current] = "planned"
@@ -1670,6 +1670,18 @@ def _closeout_allow_unowned_attested(repo: Path, roadmap: Path, phase: str) -> b
             if plan_path is not None and resolved_event_plan != plan_path:
                 continue
         return True
+    return False
+
+
+def _cleared_by_a_person(warnings: list[dict] | tuple[dict, ...]) -> bool:
+    """The last thing recorded about the phase's blocker is ``reopen`` or ``reconcile --to-status
+    planned``. ``warnings`` are the phase's events since its last trusted one, set aside because
+    the roadmap changed. A blocker does not lose its trust that way, so it would come back."""
+    for warning in reversed(warnings):
+        if warning.get("status") == "blocked":
+            return False
+        if warning.get("action") in {"phase_reopen", "manual_recovery"}:
+            return True
     return False
 
 

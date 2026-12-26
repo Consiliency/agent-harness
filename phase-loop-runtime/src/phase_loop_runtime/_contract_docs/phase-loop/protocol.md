@@ -810,8 +810,9 @@ state. If a current plan artifact exists, replay reports the phase as
 `planned`; if no current plan artifact exists, replay reports it as
 `unplanned` so the operator can run the planning workflow again.
 
-Sticky or human-required blockers are refused. This includes
-`missing_secret`, `account_or_billing_setup`, `admin_approval`,
+Sticky or human-required blockers are refused, unless the operator passes
+`--force` to state that the cause is resolved. `phase-loop reopen` clears them too.
+They include `missing_secret`, `account_or_billing_setup`, `admin_approval`,
 `product_decision_missing`, and `destructive_operation`. Access, product,
 destructive, contract, repeated-verification, and unknown blockers require
 explicit dirty-state evidence before recovery can clear stale blocker fields.
@@ -850,8 +851,10 @@ reducer recognizes `action: phase_reopen` and flips the phase back to
 `planned` regardless of plan-artifact existence. Subsequent
 `phase-loop run` invocations re-execute the phase.
 
-Refuses if the phase is not currently `complete` (cannot reopen what isn't
-closed). Refuses if the working tree is dirty (override with `--allow-dirty`)
+`reopen` also clears the blocker of a `blocked` phase once its cause is resolved,
+for example after a new sign-in. The phase goes back to `planned`.
+
+Refuses if the phase is neither `complete` nor `blocked`. Refuses if the working tree is dirty (override with `--allow-dirty`)
 so `reopen_commit` references a clean state. The `--reason` field is
 required and recorded on the event for audit.
 

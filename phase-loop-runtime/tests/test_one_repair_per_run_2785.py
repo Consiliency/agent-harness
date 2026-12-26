@@ -20,11 +20,12 @@ def _run(tmp_path, dependencies, recorded, **kwargs):
     return _loop(tmp_path, *_make(tmp_path, dependencies, recorded), max_phases=6, **kwargs)
 
 
-def _block(repo, roadmap, phase, blocker_class, summary, action="run"):
+def _block(repo, roadmap, phase, blocker_class, summary, action="run", human_required=False,
+           timestamp=None):
     append_event(repo, LoopEvent(
-        timestamp=utc_now(), repo=str(repo), roadmap=str(roadmap), phase=phase, action=action, status="blocked",
+        timestamp=timestamp or utc_now(), repo=str(repo), roadmap=str(roadmap), phase=phase, action=action, status="blocked",
         model="stub", reasoning_effort="medium", source="test",
-        blocker={"human_required": False, "blocker_class": blocker_class, "blocker_summary": summary,
+        blocker={"human_required": human_required, "blocker_class": blocker_class, "blocker_summary": summary,
                  "required_human_inputs": (), "access_attempts": ()},
         metadata={"terminal_summary": {
             "terminal_status": "blocked", "verification_status": "not_run", "next_action": "none", "dirty_paths": ()}},
@@ -118,6 +119,24 @@ def test_a_phase_that_only_keeps_being_executed_again_also_stops(tmp_path):
     assert snapshot.phases["ONE"] == "blocked"
 
 
+@pytest.mark.parametrize("dependencies", [{"ONE": (), "TWO": ("ONE",)}, FAN_OUT])
+def test_a_verified_repair_with_uncommitted_files_still_gets_its_closeout(tmp_path, dependencies):
+    launched, snapshot = _run(
+        tmp_path, dependencies, [("ONE", "blocked")], replies={"ONE": ["uncommitted", "blocked"]})
+    assert launched == ["ONE"]
+    assert snapshot.phases["ONE"] == "awaiting_phase_closeout"
+
+
+def test_an_earlier_verified_repair_gives_no_second_repair_once_its_files_are_committed(tmp_path):
+    repo, roadmap, plans = _make(tmp_path, {"ONE": (), "TWO": ("ONE",)}, [("ONE", "blocked")])
+    _loop(tmp_path, repo, roadmap, plans, max_phases=6, replies={"ONE": ["uncommitted"]})
+    commit_fixture_paths(repo, "finish ONE", repo / "src" / "one.py")
+    _block(repo, roadmap, "ONE", "contract_bug", "ONE stopped again")
+    launched, snapshot = _loop(tmp_path, repo, roadmap, plans, max_phases=6, failing=("ONE",))
+    assert launched == ["ONE"]
+    assert snapshot.phases["ONE"] == "blocked"
+
+
 # A blocker that only a person can clear, recorded without the flag, on a plan with lane errors.
 
 
@@ -187,11 +206,14 @@ def test_an_older_planned_event_does_not_clear_a_blocker_that_needs_a_person(tmp
     assert reconcile(repo, roadmap).phases["ONE"] == status
 
 
-@SCHEDULERS
-@pytest.mark.parametrize("command", [
+COMMANDS = pytest.mark.parametrize("command", [
     ["reopen", "--phase", "ONE"],
     ["reconcile", "--phase", "ONE", "--to-status", "planned", "--force"],
 ])
+
+
+@SCHEDULERS
+@COMMANDS
 def test_a_person_clears_it_with_the_existing_commands(tmp_path, command, scheduler, capsys):
     repo, roadmap, plans = _bad_plan(tmp_path)
     assert _loop(tmp_path, repo, roadmap, plans, scheduler=scheduler)[0] == []
@@ -219,3 +241,77 @@ def test_it_is_held_again_when_the_sign_in_fails_again(tmp_path):
     launched, snapshot = _loop(tmp_path, repo, roadmap, plans)
     assert launched == []
     assert _held(snapshot)
+
+
+# A cleared blocker stays cleared when another part of the roadmap changes and the plan is renewed.
+
+
+def _clear(repo, roadmap, command):
+    assert main([*command, "--repo", str(repo), "--roadmap", str(roadmap), "--reason", "done", "--allow-dirty"]) == 0
+
+
+def _edit_roadmap_and_renew_plan(repo, roadmap):
+    before = event_provenance(roadmap, "ONE")
+    roadmap.write_text(
+        roadmap.read_text(encoding="utf-8") + "\n### Phase 9 - Nine (NINE)\n**Depends on**\n- (none)\n",
+        encoding="utf-8")
+    after = event_provenance(roadmap, "ONE")
+    assert (after["phase_sha256"], after["roadmap_sha256"] != before["roadmap_sha256"]) == (before["phase_sha256"], True)
+    plan = write_phase_plan(repo, "ONE", roadmap, body=(
+        "## Lanes\n\n### SL-0 - ONE\n- **Owned files**: `src/one.py`\n\n"
+        "```yaml\nautomation:\n  status: planned\n  human_required: false\n```\n"))
+    commit_fixture_paths(repo, "edit the roadmap and renew the plan", roadmap, plan)
+
+
+def _blocked(tmp_path, human_required):
+    # FOUR keeps ONE from being the last section, which the added phase would change.
+    repo, roadmap, _plans = _make(tmp_path, {"ONE": (), "FOUR": ()}, [])
+    _block(repo, roadmap, "ONE", "account_or_billing_setup", "ONE needs a person", human_required=human_required,
+           timestamp="2026-01-01T00:00:00Z")  # an equal event in the same second counts as a duplicate
+    return repo, roadmap
+
+
+FLAG = pytest.mark.parametrize("human_required", [False, True])
+
+
+@FLAG
+@COMMANDS
+def test_a_cleared_blocker_does_not_come_back(tmp_path, command, human_required):
+    repo, roadmap = _blocked(tmp_path, human_required)
+    _clear(repo, roadmap, command)
+    _edit_roadmap_and_renew_plan(repo, roadmap)
+    snapshot = reconcile(repo, roadmap)
+    assert (snapshot.phases["ONE"], snapshot.blocker_class, snapshot.human_required) == ("planned", None, False)
+
+
+@FLAG
+def test_a_blocker_that_nobody_cleared_stays(tmp_path, human_required):
+    repo, roadmap = _blocked(tmp_path, human_required)
+    stale = {**event_provenance(roadmap, "ONE"), "roadmap_sha256": "stale"}
+    append_event(repo, LoopEvent(
+        timestamp=utc_now(), repo=str(repo), roadmap=str(roadmap), phase="ONE", action="run", status="planned",
+        model="stub", reasoning_effort="medium", source="test", **stale))
+    _edit_roadmap_and_renew_plan(repo, roadmap)
+    assert _held(reconcile(repo, roadmap))
+
+
+@FLAG
+@COMMANDS
+def test_a_blocker_that_returned_after_it_was_cleared_stays(tmp_path, command, human_required):
+    repo, roadmap = _blocked(tmp_path, human_required)
+    _clear(repo, roadmap, command)
+    _block(repo, roadmap, "ONE", "account_or_billing_setup", "ONE needs a person", human_required=human_required)
+    _edit_roadmap_and_renew_plan(repo, roadmap)
+    assert _held(reconcile(repo, roadmap))
+
+
+@COMMANDS
+def test_a_newer_blocker_stays_also_when_the_phase_had_another_text_at_that_time(tmp_path, command):
+    repo, roadmap = _blocked(tmp_path, human_required=False)
+    _clear(repo, roadmap, command)
+    text = roadmap.read_text(encoding="utf-8")
+    roadmap.write_text(text.replace("(ONE)\n", "(ONE)\nA note.\n"), encoding="utf-8")
+    _block(repo, roadmap, "ONE", "account_or_billing_setup", "ONE needs a person")
+    roadmap.write_text(text, encoding="utf-8")
+    _edit_roadmap_and_renew_plan(repo, roadmap)
+    assert _held(reconcile(repo, roadmap))

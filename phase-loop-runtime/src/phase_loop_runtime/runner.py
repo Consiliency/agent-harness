@@ -6538,7 +6538,11 @@ def run_loop(
                 cleared = repair_precondition_for_snapshot(
                     repo, roadmap, choice, find_plan_artifact(repo, choice, roadmap=roadmap), snapshot
                 )["status"] == "cleared"
-                turn_used = choice in (restarted_this_run if cleared else repaired_this_run)
+                turn_used = choice in (restarted_this_run if cleared else repaired_this_run) and not (
+                    # A verified repair that left files to commit: the turn finishes its closeout
+                    # and launches nothing (_recover_verified_dirty_closeout).
+                    _latest_verified_dirty_child_automation(repo, choice) and _dirty_paths(repo)
+                )
                 # Every branch below asks serial_allowed before it returns "serial".
                 serial_allowed = any(choice in item for item in startable) and (
                     break_glass or not (needs_person or turn_used)

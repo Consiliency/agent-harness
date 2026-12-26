@@ -92,6 +92,8 @@ def _loop(
         "blocked": {"status": "blocked", "verification_status": "blocked",
                     "blocker_class": "stalled_child_observation"},
         "dirty": {"status": "blocked", "verification_status": "blocked", "blocker_class": "dirty_worktree_conflict"},
+        # verified work, left uncommitted in the repository
+        "uncommitted": {"status": "blocked", "verification_status": "passed", "blocker_class": "dirty_worktree_conflict"},
         "planned": {"status": "planned", "verification_status": "not_run"},
         "complete": {"status": "complete", "verification_status": "passed"},
     }
@@ -105,7 +107,10 @@ def _loop(
         phase = next(item for item in plans if f"phase-plan-v1-{item}.md" in prompt)
         launched.append(phase)
         reply = replies[phase].pop(0) if replies.get(phase) else "blocked" if phase in failing else "complete"
-        status = dict(reports[reply], **({"blocker_summary": f"{phase} stopped"} if reply in {"blocked", "dirty"} else {}))
+        status = dict(reports[reply], **({"blocker_summary": f"{phase} stopped"} if reports[reply]["status"] == "blocked" else {}))
+        if reply == "uncommitted":
+            (repo / "src").mkdir(exist_ok=True)
+            (repo / "src" / f"{phase.lower()}.py").write_text("done\n", encoding="utf-8")
         output = build_fake_automation_output(**status, artifact=str(plans[phase]), artifact_state="tracked")
         if reply == "planned":  # only the JSON closeout reports a clean tree, which this reply needs
             output = json.dumps({

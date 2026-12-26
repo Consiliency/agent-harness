@@ -905,10 +905,11 @@ def build_parser() -> argparse.ArgumentParser:
             )
         if name == "reopen":
             sub.description = (
-                "Reverse a spurious closeout: append a typed phase_reopen event so the reducer "
-                "flips the named phase from complete back to planned. Use when an executor reported "
-                "complete + verification_status=passed but the underlying IF gates were not actually "
-                "satisfied (e.g., zero-diff repair iteration that did not produce the phase's work)."
+                "Reverse a spurious closeout or clear a blocker: append a typed phase_reopen event so "
+                "the reducer flips the named phase from complete or blocked back to planned. Use when "
+                "an executor reported complete + verification_status=passed but the underlying IF gates "
+                "were not actually satisfied (e.g., zero-diff repair iteration that did not produce the "
+                "phase's work), or once the cause of a blocker, such as a failed sign-in, is resolved."
             )
             sub.add_argument("--reason", required=True, help="Operator-supplied reason for reopening. Recorded on the event.")
             sub.add_argument("--allow-dirty", action="store_true", help="Override the refuse-if-dirty guard. Not recommended.")
