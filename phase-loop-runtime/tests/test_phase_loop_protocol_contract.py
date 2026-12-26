@@ -37,6 +37,17 @@ from phase_loop_runtime.observability import NOTIFICATION_PAYLOAD_FIELDS, build_
 
 
 class PhaseLoopProtocolContractTest(unittest.TestCase):
+    def test_both_shipped_protocol_copies_are_identical(self):
+        shared = Path(__file__).resolve().parents[1] / "protocol" / "protocol.md"
+        if not shared.is_file():
+            self.skipTest("protocol/protocol.md is not part of this layout")
+        self.assertEqual(
+            shared.read_text(encoding="utf-8"),
+            contract_doc_text("phase-loop", "protocol.md"),
+            "edit both copies: phase-loop-runtime/protocol/protocol.md and "
+            "phase_loop_runtime/_contract_docs/phase-loop/protocol.md",
+        )
+
     def test_protocol_documents_baml_closeout_schema_and_strict_transition(self):
         text = contract_doc_text("phase-loop", "protocol.md")
         self.assertIn("## BAML Closeout Schema", text)

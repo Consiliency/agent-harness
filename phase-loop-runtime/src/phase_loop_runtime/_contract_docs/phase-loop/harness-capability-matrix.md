@@ -1,5 +1,14 @@
 # Phase-Loop Harness Capability Matrix
 
+> **Status:** written in the dotfiles repository in April 2026 and amended since. Where it
+> differs from `phase-loop run --help` or `phase_loop_runtime/capability_registry.py`, those
+> are current. Paths below are dotfiles paths: `vendor/phase-loop-runtime/` is now
+> `phase-loop-runtime/`, `shared/phase-loop/protocol.md` is `protocol.md` beside this file,
+> and the workflow skills under `<harness>-config/` are in `skills-src/<harness>/`.
+> `bootstrap.sh`, `scripts/smoke-*`, `shared/skills/`, `phase-loop-pi/`, `pi-config/` and the
+> `claude-code-v6-*`, `dffakesmoke-*`, `dfpromptsync-*` and `dfparsoak-*` documents are not
+> published in this repository.
+
 PROMOTE finalizes the operator-facing maturity story for Codex, Claude Code /
 ThawedCode, Gemini CLI, OpenCode, Pi Agent, and the generic command adapter as of
 2026-04-27. This matrix now serves as the frozen operator contract that
@@ -7,8 +16,11 @@ follows the v6 live-proof ledger: preserve the earlier probe-backed notes,
 compare each harness against the same lifecycle fields, and keep registry
 promotion claims separate from operator-facing maturity labels so public docs
 do not imply broader autonomous support than the disposable live proof actually
-established. Authenticated disposable live proof remains opt-in through
-`scripts/smoke-phase-loop-live-adapters`, while cheap checks and offline smoke
+established. Authenticated disposable live proof remains opt-in. Here, set
+`PHASE_LOOP_ENABLE_<EXECUTOR>_LIVE_TEST=1` (Codex, Claude, Gemini, OpenCode or Pi) and run
+the `test_live_*` cases in `phase-loop-runtime/tests/test_phase_loop_smoke_reentry.py`;
+the wrapper `scripts/smoke-phase-loop-live-adapters` is in the dotfiles repository.
+Meanwhile, cheap checks and offline smoke
 stay the default verification path. The v6 proof ledger lives at
 `docs/phase-loop/claude-code-v6-live-proof.md`.
 
@@ -20,7 +32,8 @@ stay the default verification path. The v6 proof ledger lives at
 | Claude Code | Proof-blocked | `PROMOTE` keeps autonomous Claude closeout conservative even after `LIVEPROOF` and `CTXBUNDLE`; manual reentry and manual-import closeout remain supported. |
 | Gemini CLI | Live-supported | Shared state and closeout contracts are verified; trust posture remains visible in launch metadata. |
 | OpenCode | Live-supported | Shared state and closeout contracts are verified; permission posture remains explicit in launch metadata. |
-| Pi Agent | Live-supported | Preferred simple-lane child runner using repo-local `phase-loop-pi/**` and `pi-config/**`; no global scheduler, ledger, worktree allocation, or merge-reducer authority. |
+| Pi Agent | Live-supported | Bounded lane child runner. The launcher runs `pi-agent-watch`, which must be on `PATH` as well as `pi`; that wrapper, `phase-loop-pi/**` and `pi-config/**` are not published in this repository. No global scheduler, ledger, worktree allocation, or merge-reducer authority. Governed runs refuse Pi. |
+| Grok | No label assigned yet | Launchable with `--executor grok`; registry `promotion_status=proof_gated`. Runs `grok -p` on a local subscription login. Write actions auto-approve; `review` is limited to read-only tools. There is no Grok workflow skill pack. |
 | Generic `command` adapter | Experimental | Opt-in wrapper only, context-file delivery only, and not promoted as a first-class live harness. |
 | ThawedCode-specific automation | Manual-only | Grouped with Claude for docs and manual imports, but not independently proven as a separate autonomous adapter. |
 
@@ -37,19 +50,18 @@ stay the default verification path. The v6 proof ledger lives at
 
 PROFILEDOC adds the v8 default profile story without changing maturity labels:
 roadmap and phase planning are high or xhigh-capable, lane execution and repair
-are medium, and reducer/review/verify work is high. Gemini CLI follows the
-GEMPROBE decision `gemini_cli_config_unverified_but_usable`: normal
-phase-loop use targets built-in Gemini CLI routing aliases (`pro` for
-planning/review, `auto` for execution/repair), while explicit proof runs may
-use run-local user-scope `modelConfigs.customAliases` that carry
-`thinkingConfig.thinkingLevel`. Model provenance and phase-loop metrics stay
+are medium, and reducer/review/verify work is high. That v8 story has been
+replaced: roadmap, plan and review now request `max`, clamped to the provider
+ceiling; execute and repair use medium on Codex and Claude and high elsewhere.
+The `gemini` executor launches the Antigravity CLI (`agy`) with `gemini-4-neon`
+for every action. Model provenance and phase-loop metrics stay
 recorded in launch metadata and `.phase-loop/metrics.jsonl`.
 
 PARITY freezes two different vocabularies and they must not be conflated:
 
 | Contract surface | Frozen labels | Meaning |
 | --- | --- | --- |
-| Operator maturity | `live-supported`, `proof-blocked`, `experimental`, `manual-only` | What the docs may claim operators can trust today. |
+| Operator maturity | `live-supported`, `proof-blocked`, `experimental`, `manual-only` | What the docs may claim operators can trust today. Code and JSON spell these with underscores, for example `proof_blocked`. |
 | Registry promotion | `live`, `proof_gated`, `manual_only` | What the shared code may advertise for autonomous selection and promotion logic. |
 | Failure reduction | `adapter_failure`, `phase_failure` | Whether the executor path failed to satisfy the contract or the requested phase work itself failed inside the contract. |
 | Blocker posture | `human_required`, `repairable_non_human` | Whether a real operator action is required or the runner should route back through repair/planning. |
@@ -96,13 +108,16 @@ frozen lifecycle claims:
 
 `CTXDELIV` freezes shared delivery vocabulary for all adapters as
 `prompt_only`, `inline`, `stdin`, `context_file`, and `manual`. When a harness
-uses `context_file`, the runner writes `.codex/phase-loop/runs/<run-id>/context.md`
-beside `launch.json` and records only redacted metadata such as
+uses `context_file`, the runner writes `.phase-loop/runs/<run-id>/context.md`
+beside `launch.json` (for the Gemini executor,
+`~/.gemini/tmp/<repo-name>/phase-loop/<run-id>/context.md`) and records only redacted metadata such as
 `context_path`, `context_sha256`, `expected_skill_pack`,
 `skill_bundle_sha256`, and `fallback_mode`.
 
-DFHARNESSPOLICY freezes harness selection defaults: simple bounded
-scheduler-assigned lane execution defaults to Pi Agent, Claude/Anthropic model
+DFHARNESSPOLICY freezes harness selection defaults: concurrent lanes in
+`phase-loop run` use the executor resolved for the phase, and Pi Agent is the
+lane default only for the record-only `serialized` scheduler and for direct lane
+launches with lane placement enabled. Claude/Anthropic model
 lanes default to Claude Code CLI unless policy explicitly selects a Pi-wrapped
 Claude route with an override reason, and Codex/Gemini fallback routes remain
 CLI-based and reason-coded. `manual` and generic `command` routes stay
@@ -117,8 +132,10 @@ without mutating repo state.
 
 | Harness | Safe probe contract | Blocker reduction if missing |
 | --- | --- | --- |
+| Codex | `codex --version`, `codex --help`, and `codex login status`; the last must report a logged-in session. | `account_or_billing_setup` |
+| Grok | `grok --version` and `grok --help`. | `account_or_billing_setup` |
 | Claude Code / ThawedCode | `claude --version`, `claude --help`, and metadata-only `claude auth status` to confirm the CLI exists, exposes the documented non-interactive contract, and is logged into a subscription-backed local session. | `account_or_billing_setup` |
-| Gemini CLI | `gemini --version` plus `gemini --help` or another help-only surface to confirm the installed CLI and current approval/output flags. | `account_or_billing_setup` |
+| Gemini CLI | `agy --version` and `agy --help` to confirm the installed Antigravity CLI. The standalone `gemini` CLI is not probed or launched. | `account_or_billing_setup` |
 | OpenCode | `opencode --version`, `opencode run --help`, and `opencode agent list` to confirm the installed CLI, scripted surface, and current agent inventory without mutating repo state. | `account_or_billing_setup` |
 | Pi Agent | `pi --version` and `pi --help` to confirm the installed CLI and help surface without reading provider credentials or mutating repo state. | `account_or_billing_setup` |
 
@@ -142,7 +159,7 @@ may carry `phase-source-bundle.v1` metadata into planning and export
 local substrate receipt at `docs/phase-loop/dffakesmoke-substrate-receipt.md`
 and uses `vendor/phase-loop-runtime/tests/fixtures/phase_loop_fake_smoke/matrix.json` to name the fake
 success, failure, default-dispatch, smoke-wrapper, and receipt proof matrix.
-`phase_loop_closeout.v1` after execution, but standalone phase-loop operation
+Standalone phase-loop operation
 stays supported without Pipeline metadata or `.pipeline/**` state.
 
 Migration triage follows the same boundary: stale protected-source evidence
@@ -177,12 +194,12 @@ Maturity: `live-supported`
 | Prompt input | `codex exec [PROMPT]` accepts a prompt argument; if the prompt is omitted or `-` is used, stdin is read and appended as a `<stdin>` block when both are present. Local probe: `codex exec --help 2>&1 | sed -n '1,220p'`. |
 | CWD selection | `codex exec -C <DIR>` selects the working root, and `--add-dir <DIR>` adds writable directories beside the primary workspace. Local probe: `codex exec --help 2>&1 | sed -n '1,220p'`. |
 | Model flags | `codex exec --model <MODEL>` and `--profile <CONFIG_PROFILE>` are available. Local probe: `codex exec --help 2>&1 | sed -n '1,220p'`. |
-| Reasoning / effort flags | The current local CLI surface does not expose a dedicated `--effort` flag on `codex exec`; the current runner sets reasoning via `-c model_reasoning_effort="..."` against config. Local probe: `codex exec --help 2>&1 | sed -n '1,220p'`; repo-local source inspection: `sed -n '1,240p' vendor/phase-loop-runtime/src/phase_loop_runtime/launcher.py`. |
-| Permission / approval flags | `codex exec --sandbox <read-only|workspace-write|danger-full-access>`, `--full-auto`, and `--dangerously-bypass-approvals-and-sandbox` are available. Local probe: `codex exec --help 2>&1 | sed -n '1,220p'`. Official doc: the Codex CLI docs describe approval modes and scripting with `exec`, but the exact adapter-safe flags in this repo should still be taken from the probed CLI help because the current runner uses them directly. Source: <https://developers.openai.com/codex/cli>. |
+| Reasoning / effort flags | `codex exec` has an `--effort` flag in codex-cli 0.180.0, but the runner does not use it: it sets reasoning via `-c model_reasoning_effort="..."` against config. Local probe: `codex exec --help 2>&1 | sed -n '1,220p'`; repo-local source inspection: `sed -n '1,240p' vendor/phase-loop-runtime/src/phase_loop_runtime/launcher.py`. |
+| Permission / approval flags | `codex exec --sandbox <read-only|workspace-write|danger-full-access>` and `--dangerously-bypass-approvals-and-sandbox` are available; codex-cli 0.180.0 help no longer lists `--full-auto`. The runner passes `--sandbox danger-full-access` for every action except `review`, and `--bypass-approvals` replaces that with `--dangerously-bypass-approvals-and-sandbox`. `review` runs with `--sandbox read-only --ignore-user-config --skip-git-repo-check` against a staged copy of the tree. Local probe: `codex exec --help 2>&1 | sed -n '1,220p'`. Official doc: the Codex CLI docs describe approval modes and scripting with `exec`, but the exact adapter-safe flags in this repo should still be taken from the probed CLI help because the current runner uses them directly. Source: <https://developers.openai.com/codex/cli>. |
 | Streaming / log behavior | `codex exec --json` emits JSONL events and `--output-last-message <FILE>` writes the final message to a file. Local probe: `codex exec --help 2>&1 | sed -n '1,220p'`. |
 | Exit-code semantics | The CLI help does not document detailed exit-code semantics beyond standard process completion; the runner currently trusts the child process return code surfaced by Python subprocess calls. Local probe: `codex exec --help 2>&1 | sed -n '1,220p'`; repo-local source inspection: `sed -n '1,240p' vendor/phase-loop-runtime/src/phase_loop_runtime/launcher.py`. |
-| Context / skill / instruction injection | The current repo injects workflow intent by building prompt strings such as `codex-plan-phase ...` and `codex-execute-phase ...`; there is no separate adapter abstraction yet. Repo-local source inspection: `sed -n '1,260p' vendor/phase-loop-runtime/src/phase_loop_runtime/prompts.py` and `sed -n '1,260p' vendor/phase-loop-runtime/src/phase_loop_runtime/runner.py`. |
-| Installed-skill discovery / install paths | Repo-local docs and bootstrap install Codex workflow skills under `~/.codex/skills/`, with shared skills mirrored from `shared/skills/` and Codex-private workflow skills from `codex-config/skills/`. Repo-local source inspection: `sed -n '1,260p' README.md`, `sed -n '1,240p' claude-config/AGENTS.md`, and `sed -n '1240,1395p' bootstrap.sh`. Official doc: the Codex CLI setup page documents install and sign-in but not repo-specific skill deployment. Source: <https://developers.openai.com/codex/cli>. |
+| Context / skill / instruction injection | The current repo injects workflow intent by building prompt strings such as `codex-plan-phase ...` and `codex-execute-phase ...`; each executor has its own workflow commands (`HARNESS_WORKFLOW_COMMANDS` in `injection.py`) and launch builder (`LAUNCH_COMMAND_BUILDERS` in `launcher.py`). Original source inspection: `sed -n '1,260p' vendor/phase-loop-runtime/src/phase_loop_runtime/prompts.py` and `sed -n '1,260p' vendor/phase-loop-runtime/src/phase_loop_runtime/runner.py`. |
+| Installed-skill discovery / install paths | In this repository the Codex workflow skills are authored in `skills-src/codex/` and `install-agent-harness.sh --harness codex` installs them under `~/.codex/skills/`. The dotfiles sources named below are not published here. Repo-local source inspection: `sed -n '1,260p' README.md`, `sed -n '1,240p' claude-config/AGENTS.md`, and `sed -n '1240,1395p' bootstrap.sh`. Official doc: the Codex CLI setup page documents install and sign-in but not repo-specific skill deployment. Source: <https://developers.openai.com/codex/cli>. |
 
 ## Claude Code / ThawedCode
 
@@ -212,9 +229,11 @@ delivery only after the sidecar records a matching `reply` or `status` tool
 call. The proof remains loopback-only, does not use `claude -p`, and leaves
 permission relay explicitly deferred to `PERMISSION`. On this host, the offline
 contract checks, dry-run proof, and live acknowledgement proof pass under
-Claude Code 2.1.181 with normal Claude Max subscription auth. The proved launch
-shape is
+Claude Code 2.1.181 with normal Claude Max subscription auth. The launch shape
+proved then was
 `claude --dangerously-load-development-channels server:phase-loop-channel --allowedTools mcp__phase-loop-channel__reply,mcp__phase-loop-channel__status --model sonnet`.
+The dotfiles launcher now supplies the server with `--mcp-config`; that form still needs a
+live proof, and the launcher does not support native Windows.
 The Claude-facing channel process uses the MCP SDK over stdio, polls the Python
 loopback sidecar, emits `notifications/claude/channel`, and records delivery
 only after Claude calls the hyphenated MCP tool identifier
@@ -237,7 +256,7 @@ is the dotfiles-owned mirror target for governed-pipeline v25.
 
 `PERMISSION` adds the local-only security envelope for that Channel route.
 `IF-0-PERMISSION-1` freezes permission requests as
-`{request_id, session_id, tool_name, description, input_preview, risk_class, requested_at}`
+`{request_id, session_id, event_id, tool_name, description, input_preview, risk_class, audit_ref, requested_at}`
 and permission verdicts as
 `{request_id, verdict, actor, reason, decided_at}` with `verdict` limited to
 `allow` or `deny`. The sidecar accepts only non-secret `input_preview` metadata
@@ -245,7 +264,8 @@ and rejects raw tool input payload fields. When a local bearer token is
 configured, harness message writes and permission verdict writes require
 `Authorization: Bearer <token>`; missing auth fails with 401 and wrong tokens
 fail with 403. Sender allowlists fail closed before a message can be enqueued.
-Verdict audit entries preserve `{request_id, session_id, verdict, actor, reason, decided_at}`
+Verdict audit entries preserve
+`{request_id, session_id, event_id, verdict, actor, reason, audit_ref, decided_at}`
 and never serialize raw tool inputs or bearer tokens. The Channel plugin
 declares permission relay support while preserving `experimental.claude/channel`
 and the hyphenated `mcp__phase-loop-channel__reply` /
@@ -261,9 +281,9 @@ policy. `IF-0-SESSION-1` freezes `GET /sessions` as
 `{"sessions": [...]}` where each session record contains
 `{session_id, adapter, cwd, state, auth_posture, trust_state, channel_health, last_event_id, last_reply_at, permission_state}`.
 The `claude_channel` adapter records non-secret launch metadata before
-dispatch, keeps `state` to `disconnected`, `starting`, `ready`, `blocked`,
-`stopped`, or `stale`, and keeps `channel_health` to `disconnected`,
-`starting`, `ready`, `blocked`, or `stopped`. Channel replies update
+dispatch, keeps `state` to `disconnected`, `starting`, `ready`, `needs_permission`,
+`needs_input`, `blocked`, `stopped`, or `stale`, and keeps `channel_health` to the
+same values except `stale`. Channel replies update
 `last_event_id`, `last_reply_at`, and ready or blocked health; permission audit
 events update `permission_state` without exposing raw tool input, bearer
 tokens, or local environment values.
@@ -280,7 +300,10 @@ the existing Zellij notification and clear behavior when no sidecar is active.
 Cleanup now recognizes stale managed Channel session processes while retaining
 the protected harness process allowlist.
 
-`HARDEN` packages that Channel path as a repeatable local install contract.
+`HARDEN` packaged that Channel path in the dotfiles repository. The plugin and launch
+script named below are not published here; this repository ships only the sidecar
+(`python -m phase_loop_runtime.claude_channel_sidecar`). Without the plugin, set
+`PHASE_LOOP_CLAUDE_ROUTE` to `agent_view` or `print`.
 `IF-0-HARDEN-1` freezes
 `claude-config/plugins/phase-loop-channel/.claude-plugin/plugin.json`,
 `package.json`, `bun.lock`, the plugin README, root README, ONBOARDING, and
@@ -292,11 +315,10 @@ without secrets and preserves `server:phase-loop-channel` plus the hyphenated
 `mcp__phase-loop-channel__status` tool identifiers. Generated dependency trees
 such as `node_modules` remain install output, not package contract files.
 
-`IF-0-HARDEN-2` keeps the sidecar local-only by default. Remote client posture
-stays blocked unless explicit bearer-token or equivalent harness auth plus
-sender allowlist policy exists before message, reply/status, or
-permission-verdict writes. Permission audit entries remain
-`{request_id, session_id, verdict, actor, reason, decided_at}`; redaction tests
+`IF-0-HARDEN-2` keeps the sidecar local-only. The server binds loopback hosts only
+and the client accepts loopback `http` URLs only; no token or allowlist setting
+enables remote use. Permission audit entries are
+`{request_id, session_id, event_id, verdict, actor, reason, audit_ref, decided_at}`; redaction tests
 cover bearer tokens, local env values, raw tool input, OAuth/keychain payloads,
 terminal transcripts, and provider payload fields.
 
@@ -311,7 +333,7 @@ Claude settings.
 `IF-0-BG-1`. The adapter lists background sessions with
 `claude agents --json --all` and reduces each record to non-secret
 `AgentViewSession` metadata:
-`{id, session_id, cwd, kind, state, status, name, started_at, pid}`. State
+`{id, session_id, cwd, kind, state, status, name, started_at, completed_at, pid, metadata}`. State
 reduction is limited to `running`, `done`, `blocked`, `stopped`, `failed`, and `unknown`;
 unknown CLI states are retained as unknown metadata instead of being treated as
 success. Agent View launch preparation builds `claude --bg` commands only after
@@ -330,10 +352,14 @@ session deleted. BG does not promote Agent View to the default Claude route,
 does not parse `~/.claude/jobs` as the primary API, and does not change the
 Channel-first policy for managed local sessions.
 
-`DFSMOKE` closes the migration baseline for operator routing. The primary local
-route is `PHASE_LOOP_CLAUDE_ROUTE=channel` with
-`PHASE_LOOP_CLAUDE_CHANNEL_URL` and `PHASE_LOOP_CHANNEL_SESSION_ID` or
-`PHASE_LOOP_CLAUDE_CHANNEL_SESSION_ID`; this preserves
+`DFSMOKE` closes the migration baseline for operator routing. When
+`PHASE_LOOP_CLAUDE_ROUTE` is unset the route is Channel, except when `CI` is set,
+where the launch is refused until a route is named. Live `review` launches are
+refused on the Channel and Agent View routes (`executor_review_route_unsupported`);
+use `print` for those. The primary local
+route is `PHASE_LOOP_CLAUDE_ROUTE=channel` with `PHASE_LOOP_CHANNEL_SESSION_ID` or
+`PHASE_LOOP_CLAUDE_CHANNEL_SESSION_ID` (required) and `PHASE_LOOP_CLAUDE_CHANNEL_URL`
+(optional, default `http://127.0.0.1:8765`); this preserves
 subscription-authenticated local Claude Code sessions and blocks on failed
 Channel preflight. The async route is `PHASE_LOOP_CLAUDE_ROUTE=agent_view` and
 uses Agent View / `claude --bg` lifecycle metadata. The CI or one-shot route is
@@ -373,11 +399,11 @@ under child execution.
 | CWD selection | The CLI exposes `--add-dir <directories...>` for additional tool access and `-w, --worktree [name]` for a new git worktree session. Local probe: `claude --help 2>&1 | grep -nE -- '--print|--output-format|--permission-mode|--plugin-dir|--worktree|--add-dir|--effort|--model|--system-prompt|--append-system-prompt'`. Official doc: Anthropic documents both `--add-dir` and `--worktree`. Source: <https://code.claude.com/docs/en/cli-reference>. |
 | Model flags | `claude --model <model>` is available. Local probe: `claude --help 2>&1 | grep -nE -- '--print|--output-format|--permission-mode|--plugin-dir|--worktree|--add-dir|--effort|--model|--system-prompt|--append-system-prompt'`. Official doc: Anthropic documents `--model`. Source: <https://code.claude.com/docs/en/cli-reference>. |
 | Reasoning / effort flags | `claude --effort <low|medium|high|xhigh|max>` is available. Local probe: `claude --help 2>&1 | grep -nE -- '--print|--output-format|--permission-mode|--plugin-dir|--worktree|--add-dir|--effort|--model|--system-prompt|--append-system-prompt'`. Official doc: Anthropic documents the flag in current CLI reference. Source: <https://code.claude.com/docs/en/cli-reference>. |
-| Permission / approval flags | `--permission-mode` supports `acceptEdits`, `auto`, `bypassPermissions`, `default`, `dontAsk`, and `plan`; `--dangerously-skip-permissions` also exists in current local help. Local probe: `claude --help 2>&1 | sed -n '1,120p'`. Official doc: Anthropic documents `--permission-mode`; current repo execution should still probe the live CLI before locking exact values. Source: <https://code.claude.com/docs/en/cli-reference>. |
+| Permission / approval flags | `--permission-mode` supports `acceptEdits`, `auto`, `bypassPermissions`, `manual`, `dontAsk`, and `plan` in Claude Code 2.1.358 help (earlier help listed `default` instead of `manual`); `--dangerously-skip-permissions` also exists in current local help. Local probe: `claude --help 2>&1 | sed -n '1,120p'`. Official doc: Anthropic documents `--permission-mode`; current repo execution should still probe the live CLI before locking exact values. Source: <https://code.claude.com/docs/en/cli-reference>. |
 | Streaming / log behavior | `--output-format <text|json|stream-json>` and `--input-format <text|stream-json>` are documented for print mode. The current runner uses `--output-format stream-json`; downstream reduction consumes the streamed events and closeout text rather than relying on Channel ingress for this compatibility route. Local probe: `claude --help 2>&1 | sed -n '1,120p'`. Official doc: Anthropic documents both surfaces. Source: <https://code.claude.com/docs/en/cli-reference>. |
 | Exit-code semantics | The current official CLI reference enumerates print-mode output formats but does not publish a detailed exit-code contract for automation in the surfaced page reviewed here. Mark as unknown pending a stronger vendor guarantee. |
 | Context / skill / instruction injection | Claude Code supports `--system-prompt`, `--append-system-prompt`, `--plugin-dir`, `--agents`, `--settings`, and `--mcp-config`; `--bare` explicitly says skills still resolve via `/skill-name` when present, but the 2026-06-18 validation keeps bare mode outside the subscription-auth route. The current runner materializes a run-local bundle, passes `--plugin-dir`, `--settings`, inline `--agents` JSON, `--mcp-config`, `--tools`, `--disallowedTools`, `--add-dir`, `--model`, `--effort`, and optional `--json-schema`, and records only redacted bundle-path and hash metadata. Local probe: `claude --help 2>&1 | sed -n '1,120p'`; repo-local source inspection: `build_claude_command(...)`, `_resolve_command_context(...)`, `_claude_bundle_paths(...)`, and `_claude_context_prompt(...)` in `vendor/phase-loop-runtime/src/phase_loop_runtime/launcher.py`. Official docs: Anthropic documents plugin-directory, dynamic `--agents` JSON, and plugin component layout. Sources: <https://code.claude.com/docs/en/cli-usage>, <https://code.claude.com/docs/en/plugins-reference>. |
-| Installed-skill discovery / install paths | Repo-local docs install Claude workflow skills at `~/.claude/skills/`, shared skills from `shared/skills/`, and Claude-private workflow skills from `claude-config/claude-skills/`. Repo-local source inspection: `sed -n '1,260p' README.md`, `sed -n '1,240p' claude-config/AGENTS.md`, and `sed -n '1240,1395p' bootstrap.sh`. ThawedCode status: no separate official ThawedCode CLI documentation was found during this phase, so downstream work should treat ThawedCode as an unverified Claude-compatible variant rather than a separately cleared adapter contract. |
+| Installed-skill discovery / install paths | In this repository the Claude workflow skills are authored in `skills-src/claude/` and `install-agent-harness.sh --harness claude` installs them under `~/.claude/skills/`. The dotfiles sources named below are not published here. Repo-local source inspection: `sed -n '1,260p' README.md`, `sed -n '1,240p' claude-config/AGENTS.md`, and `sed -n '1240,1395p' bootstrap.sh`. ThawedCode status: no separate official ThawedCode CLI documentation was found during this phase, so downstream work should treat ThawedCode as an unverified Claude-compatible variant rather than a separately cleared adapter contract. |
 
 Current permission mapping remains a compatibility-launch inventory item:
 `_claude_permission_mode(...)` maps review to `plan`, execute and repair to
@@ -459,7 +485,10 @@ Binding and observer:
   12-sighting rule fails the launch closed, or, if the opening turn closes without the
   nonce, excluded until the missing-record rule fails it closed. Either way the launch
   never reports another session.
-- Only a pinned, nonce-proven session is ever stopped, and only on an operator timeout.
+- Only a pinned, nonce-proven session is ever stopped, in two cases: on an operator
+  timeout, and after it finishes `done` and its closeout passes schema verification. Set
+  `PHASE_LOOP_KEEP_AGENT_VIEW_SESSIONS=1` to keep finished sessions running. `claude stop`
+  keeps the conversation.
   An unproven candidate is left running, with the attach/stop hint.
 
 Settings principle: the Agent View route honors the operator's own Claude
@@ -490,6 +519,14 @@ warnings:
 
 Maturity: `live-supported`
 
+The `gemini` executor launches the Antigravity CLI (`agy`); the standalone `gemini` CLI was
+sunset. The runner builds
+`agy --model gemini-4-neon-high --dangerously-skip-permissions --add-dir <repo> -p "<pointer to context.md>"`.
+`review` omits `--dangerously-skip-permissions` and points `--add-dir` at a staged copy of
+the tree. The runner does not pass `--output-format`; it requests the closeout in the prompt
+and parses it from text. The table below records April 2026 findings for the retired
+`gemini` CLI and does not describe current launches.
+
 | Field | Current finding |
 | --- | --- |
 | Prompt input | Gemini CLI defaults to interactive mode and uses `-p, --prompt` for non-interactive headless mode; positional query arguments remain interactive by default. Local probe: `gemini --help 2>&1 | sed -n '1,220p'`. Official doc: Gemini CLI configuration docs describe non-interactive output and currently mark `--prompt` as deprecated in favor of positional arguments, which means adapter work must pin to the live CLI it launches. Source: <https://geminicli.com/docs/reference/configuration/>. |
@@ -500,7 +537,7 @@ Maturity: `live-supported`
 | Streaming / log behavior | `--output-format <text|json|stream-json>` is available. Local disposable smoke on 2026-04-26 showed `json` returning a top-level `response` string after warning prelude lines, and `stream-json` emitting assistant `message` deltas before a final `result` record. Official doc: Gemini configuration documents `text`, `json`, and `stream-json`. Source: <https://geminicli.com/docs/reference/configuration/>. |
 | Exit-code semantics | The reviewed Gemini docs and help output do not publish an adapter-safe exit-code contract beyond normal process completion. Mark as unknown. |
 | Context / skill / instruction injection | Gemini supports policy injection via `--policy` and `--admin-policy`, plus extension selection via `--extensions`. Skills are a native surface and load on demand once activated. Local probe: `gemini --help 2>&1 | sed -n '1,220p'; gemini skills --help 2>&1 | sed -n '1,220p'; gemini extensions --help 2>&1 | sed -n '1,220p'`. Official doc: Gemini skills docs describe user, workspace, and extension skill tiers, and extension docs describe extension-based packaging. Sources: <https://geminicli.com/docs/cli/skills/>, <https://geminicli.com/extensions/about/>. |
-| Installed-skill discovery / install paths | Official doc: Gemini discovers workspace skills from `.gemini/skills/` or `.agents/skills/`, user skills from `~/.gemini/skills/` or `~/.agents/skills/`, and extension skills from installed extensions. Source: <https://geminicli.com/docs/cli/skills/>. Repo-local docs and bootstrap deploy Gemini workflow skills to `~/.gemini/skills/` from `gemini-config/skills/`, and shared skills to both `~/.gemini/skills/` and `~/.agents/skills/`. Repo-local source inspection: `sed -n '1,260p' README.md`, `sed -n '1,240p' claude-config/AGENTS.md`, and `sed -n '1240,1395p' bootstrap.sh`. |
+| Installed-skill discovery / install paths | Official doc: Gemini discovers workspace skills from `.gemini/skills/` or `.agents/skills/`, user skills from `~/.gemini/skills/` or `~/.agents/skills/`, and extension skills from installed extensions. Source: <https://geminicli.com/docs/cli/skills/>. In this repository the Gemini workflow skills are authored in `skills-src/gemini/` and `install-agent-harness.sh --harness gemini` installs them under `~/.gemini/skills/`. The dotfiles sources named below are not published here. Repo-local source inspection: `sed -n '1,260p' README.md`, `sed -n '1,240p' claude-config/AGENTS.md`, and `sed -n '1240,1395p' bootstrap.sh`. |
 
 ## OpenCode
 
@@ -512,11 +549,11 @@ Maturity: `live-supported`
 | CWD selection | `opencode run --dir <path>` selects the directory, and `--attach` can target a running server. Local probe: `opencode run --help 2>&1 | sed -n '1,220p'`. Official doc: OpenCode CLI docs document `--attach`; the local help exposes `--dir` in the currently installed build. Source: <https://opencode.ai/docs/cli/>. |
 | Model flags | `opencode run --model <provider/model>` is available. Local probe: `opencode run --help 2>&1 | sed -n '1,220p'`. Official doc: OpenCode CLI docs and model docs use the `provider/model` form. Sources: <https://opencode.ai/docs/cli/>, <https://opencode.ai/docs/models>. |
 | Reasoning / effort flags | `opencode run --variant <provider-specific reasoning effort, e.g. high, max, minimal>` exists in the installed CLI. Local probe: `opencode run --help 2>&1 | sed -n '1,220p'`. Official doc: the reviewed docs show model selection but do not yet surface a stable generic reasoning-variant contract for automation; treat `--variant` as probe-backed, not doc-frozen. |
-| Permission / approval flags | `--dangerously-skip-permissions` exists in the current CLI; OpenCode config and agent docs define permission states such as `allow`, `ask`, and `deny`, and current defaults are permissive unless config narrows them. The phase-loop live adapter therefore records permission posture explicitly and fails closed unless the runner intentionally opts into the permissive path. Local probes: `opencode run --help 2>&1 | sed -n '1,220p'` and `opencode agent list`. Official docs: OpenCode config and permissions docs define the permission model and default allow posture. Sources: <https://opencode.ai/docs/config/>, <https://opencode.ai/docs/permissions/>. |
+| Permission / approval flags | With `--bypass-approvals` the runner passes `--dangerously-skip-permissions`, which OpenCode 1.19.6 accepts as a hidden alias of the `--auto` option shown in its help; OpenCode config and agent docs define permission states such as `allow`, `ask`, and `deny`, and current defaults are permissive unless config narrows them. The phase-loop live adapter therefore records permission posture explicitly and fails closed unless the runner intentionally opts into the permissive path. Local probes: `opencode run --help 2>&1 | sed -n '1,220p'` and `opencode agent list`. Official docs: OpenCode config and permissions docs define the permission model and default allow posture. Sources: <https://opencode.ai/docs/config/>, <https://opencode.ai/docs/permissions/>. |
 | Streaming / log behavior | `opencode run --format <default|json>` exposes formatted vs raw JSON event output; `--print-logs` sends logs to stderr. Local probe: `opencode run --help 2>&1 | sed -n '1,220p'`. Official doc: OpenCode CLI docs document JSON formatting for scripted output. Source: <https://opencode.ai/docs/cli/>. |
 | Exit-code semantics | The reviewed docs do not publish a detailed non-interactive exit-code contract. Mark as unknown. |
-| Context / skill / instruction injection | OpenCode config supports `instructions` files, agent markdown/config files, and prompt files such as `prompt: {file:...}` for agents. The live phase-loop adapter keeps the prompt body minimal and points the child at run-local `.codex/phase-loop/runs/<run-id>/context.md`, treating repo-sourced injected context as authoritative and installed-skill drift as warning-only metadata. Local probes: `opencode agent --help 2>&1 | sed -n '1,220p'` and repo-local source inspection of `vendor/phase-loop-runtime/src/phase_loop_runtime/launcher.py`. Official docs: config and agents docs cover instruction files, prompt files, and markdown agents. Sources: <https://opencode.ai/docs/config/>, <https://opencode.ai/docs/agents/>. |
-| Installed-skill discovery / install paths | Official doc: OpenCode discovers skills from `.opencode/skills/`, `~/.config/opencode/skills/`, `.claude/skills/`, `~/.claude/skills/`, `.agents/skills/`, and `~/.agents/skills/`, walking upward to the git worktree for project-local paths. Source: <https://opencode.ai/docs/skills>. Repo-local docs and bootstrap deploy OpenCode workflow skills to `~/.config/opencode/skills/` from `opencode-config/skills/`, while shared skills are mirrored into both `~/.config/opencode/skills/` and `~/.agents/skills/`. Repo-local source inspection: `sed -n '1,260p' README.md`, `sed -n '1,240p' claude-config/AGENTS.md`, and `sed -n '1240,1395p' bootstrap.sh`. |
+| Context / skill / instruction injection | OpenCode config supports `instructions` files, agent markdown/config files, and prompt files such as `prompt: {file:...}` for agents. The live phase-loop adapter keeps the prompt body minimal and points the child at run-local `.phase-loop/runs/<run-id>/context.md`, treating repo-sourced injected context as authoritative and installed-skill drift as warning-only metadata. Local probes: `opencode agent --help 2>&1 | sed -n '1,220p'` and repo-local source inspection of `vendor/phase-loop-runtime/src/phase_loop_runtime/launcher.py`. Official docs: config and agents docs cover instruction files, prompt files, and markdown agents. Sources: <https://opencode.ai/docs/config/>, <https://opencode.ai/docs/agents/>. |
+| Installed-skill discovery / install paths | Official doc: OpenCode discovers skills from `.opencode/skills/`, `~/.config/opencode/skills/`, `.claude/skills/`, `~/.claude/skills/`, `.agents/skills/`, and `~/.agents/skills/`, walking upward to the git worktree for project-local paths. Source: <https://opencode.ai/docs/skills>. In this repository the OpenCode workflow skills are authored in `skills-src/opencode/` and `install-agent-harness.sh --harness opencode` installs them under `~/.config/opencode/skills/`. The dotfiles sources named below are not published here. Repo-local source inspection: `sed -n '1,260p' README.md`, `sed -n '1,240p' claude-config/AGENTS.md`, and `sed -n '1240,1395p' bootstrap.sh`. |
 
 ## Generic Command Adapter
 
@@ -529,14 +566,14 @@ Maturity: `experimental`
 | Model flags | The adapter does not define a universal model flag, but the template may opt into `{model}` when the wrapped command understands one. Unsupported placeholders fail closed. Repo-local source inspection: `sed -n '260,520p' vendor/phase-loop-runtime/src/phase_loop_runtime/launcher.py`. |
 | Reasoning / effort flags | The template may opt into `{effort}` when the wrapped command exposes a reasoning control. No cross-command effort contract is implied beyond explicit placeholder substitution. Repo-local source inspection: `sed -n '260,520p' vendor/phase-loop-runtime/src/phase_loop_runtime/launcher.py`. |
 | Permission / approval flags | The generic adapter does not normalize wrapped-command approval semantics. Permission posture remains `manual`, keeping the runner's safety policy explicit and preventing the adapter from pretending arbitrary subprocesses are first-class live harnesses. Repo-local source inspection: `sed -n '1,220p' vendor/phase-loop-runtime/src/phase_loop_runtime/capability_registry.py`. |
-| Streaming / log behavior | Current local source uses `subprocess.run(..., capture_output=True, text=True, check=False)` for no-log execution and `subprocess.Popen(..., stdout=PIPE, stderr=STDOUT, text=True)` for log streaming. Repo-local source inspection: `sed -n '1,240p' vendor/phase-loop-runtime/src/phase_loop_runtime/launcher.py`. Official doc: Python subprocess docs define `run`, `Popen`, and `returncode` behavior. Source: <https://docs.python.org/3.11/library/subprocess.html>. |
+| Streaming / log behavior | Both paths launch through `panel_invoker.launch_owned`. Without a log, stdout and stderr are captured separately; with a log, stderr is merged into stdout except when Codex usage is being observed. Repo-local source inspection: `sed -n '1,240p' vendor/phase-loop-runtime/src/phase_loop_runtime/launcher.py`. Official doc: Python subprocess docs define `run`, `Popen`, and `returncode` behavior. Source: <https://docs.python.org/3.11/library/subprocess.html>. |
 | Exit-code semantics | Current local source trusts child `returncode`; Python docs state that `Popen.returncode` is initially `None` and is set once termination is detected. Repo-local source inspection: `sed -n '1,240p' vendor/phase-loop-runtime/src/phase_loop_runtime/launcher.py`. Official doc: Python subprocess docs define `returncode`. Source: <https://docs.python.org/3.11/library/subprocess.html>. |
 | Context / skill / instruction injection | The frozen generic contract is repo-sourced context-file delivery only. Launch metadata records `command_adapter_name`, `command_template`, `wrapped_cwd`, `context_path`, and `context_sha256`; unsupported command shapes such as missing `{context_file}` or unsupported placeholders block before launch. Repo-local source inspection: `sed -n '1,260p' shared/phase-loop/protocol.md`, `sed -n '260,520p' vendor/phase-loop-runtime/src/phase_loop_runtime/launcher.py`, and `sed -n '340,760p' vendor/phase-loop-runtime/src/phase_loop_runtime/runner.py`. |
 | Installed-skill discovery / install paths | Not applicable generically. The command adapter receives the repo-sourced workflow bundle directly and does not claim any installed-skill contract for the wrapped command. |
 
 ## Local Probe Inventory
 
-All local claims above come from metadata-only help, version, path, or source-inspection commands:
+The original local claims above came from these April 2026 commands. Rows that call the runner Codex-only describe it before the per-executor launch builders were added:
 
 | Probe | Purpose |
 | --- | --- |
@@ -553,8 +590,8 @@ All local claims above come from metadata-only help, version, path, or source-in
 
 ## Adapter Constraints and Known Limits
 
-1. `vendor/phase-loop-runtime/src/phase_loop_runtime/launcher.py` and `vendor/phase-loop-runtime/src/phase_loop_runtime/runner.py` are still Codex-only because launch construction flows through `build_codex_command(...)`; ADAPTER must introduce a neutral executor interface before any non-Codex launch is real.
-2. `vendor/phase-loop-runtime/src/phase_loop_runtime/prompts.py` is also Codex-only because the built prompt bodies literally emit `codex-phase-roadmap-builder`, `codex-plan-phase`, `codex-execute-phase`, and `codex-phase-loop` command strings. PROTOCOL can standardize outputs first, but ADAPTER and INJECT must stop assuming the child understands Codex skill names.
+1. Resolved: `phase-loop-runtime/src/phase_loop_runtime/launcher.py` builds launches per executor through `LAUNCH_COMMAND_BUILDERS` (codex, claude, gemini, grok, opencode, pi, command, manual).
+2. Resolved: `phase-loop-runtime/src/phase_loop_runtime/injection.py` gives each harness its own workflow commands (`HARNESS_WORKFLOW_COMMANDS`).
 3. `README.md` and `bootstrap.sh` already distinguish shared private skills from harness-private workflow skills. INJECT should preserve that split instead of flattening all harnesses into one install root.
 4. Gemini and OpenCode both have native skill ecosystems, but they are not contract-compatible with Codex workflow skill names. INJECT should model these as separate delivery modes: native skill discovery where supported, inline or file-based instruction fallback otherwise.
 5. Claude Code currently has a documented non-interactive `--print` path plus prompt and plugin injection surfaces, but the DOCSCLOSE disposable planning smoke timed out before closeout. Operator docs should keep `claude_solo` and `claude_delegated_worker` proof-blocked until that verifier passes, while treating `claude_subagent` and `claude_agent_team` as governed experimental slices and keeping ThawedCode-specific automation manual-only unless a later phase verifies it directly.
@@ -568,7 +605,7 @@ As of `XREPOFIXTURE`, a set of canonical JSON fixtures is available for validati
 ### Usage in Validation
 
 All harnesses (Codex, Claude, Gemini, OpenCode, and Generic) can be tested against these scenarios:
-- **Location**: `vendor/phase-loop-runtime/tests/fixtures/phase_loop_pipeline_bridge/`
+- **Location**: `phase-loop-runtime/tests/fixtures/phase_loop_pipeline_bridge/`
 - **Scenarios**: `complete`, `blocked`, `stale_input`, `failed_verification`, `human_required`.
 
 These fixtures serve as the shared truth for cross-repo compatibility and should be the first point of validation for any new adapter or protocol change.

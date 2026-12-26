@@ -3,8 +3,8 @@
 Runtime-core tests read the runtime's OWN contract docs (e.g.
 ``docs/phase-loop/substrate-soak-*.md``). In dotfiles those live under the
 top-level ``docs/`` tree; in the extracted ``agent-harness`` layout there is no
-such tree, so they travel inside the wheel as the ``_contract_docs`` package-data
-(synced from the canonical sources by ``scripts/sync_runtime_package_data.py``).
+such tree, so they travel inside the wheel as the ``_contract_docs`` package-data.
+Edit them here: this repository owns them, and no sync script exists.
 
 Core tests resolve them HERE via ``importlib.resources`` instead of
 ``Path(__file__).resolve().parents[3] / "docs" / ...`` so they pass standalone.

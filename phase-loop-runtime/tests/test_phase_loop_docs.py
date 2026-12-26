@@ -77,7 +77,8 @@ class PhaseLoopDocsTest(unittest.TestCase):
 
         self.assertIn("Direct Codex, direct Gemini, and direct OpenCode launcher routes remain", matrix)
         self.assertIn("compatibility-supported", matrix)
-        self.assertIn("Claude Code execution continues to use the first-party non-interactive\n`claude -p` path", matrix)
+        self.assertIn("Claude Code execution defaults to the Channel route.", matrix)
+        self.assertIn("non-interactive `claude -p` path, is billing-sensitive, and is never an automatic\nfallback", matrix)
         self.assertNotIn("Pi-backed aliases", matrix)
 
     @pytest.mark.dotfiles_integration

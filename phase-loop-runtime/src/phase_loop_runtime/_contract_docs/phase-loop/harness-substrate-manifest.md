@@ -1,5 +1,21 @@
 # Phase-Loop Harness Substrate Manifest
 
+> **Status:** the paths below are those of the dotfiles repository, where this runtime was
+> first hosted. In `Consiliency/agent-harness` use:
+>
+> | Path below | Path in agent-harness |
+> | --- | --- |
+> | `vendor/phase-loop-runtime/**` | `phase-loop-runtime/**` |
+> | `phase-loop`, `codex-phase-loop` | console scripts installed by `phase-loop-runtime` |
+> | `codex-config/skills/codex-*/**` | `skills-src/codex/codex-*/**` |
+> | `shared/phase-loop/protocol.md` | `protocol.md`, beside this file |
+> | `tests/test_phase_loop*.py` | `phase-loop-runtime/tests/test_phase_loop*.py` |
+> | other `docs/phase-loop/*.md` contract documents | beside this file, in `phase-loop-runtime/src/phase_loop_runtime/_contract_docs/phase-loop/` |
+>
+> `docs/phase-loop/lane-scheduler.md` keeps its path. Not published here:
+> `shared/skills/**`, `scripts/smoke-*`, `collaborator-bootstrap.md`,
+> `collaborator-skill-rollback.md`, `dfadoptbridge-fixtures.md` and `dfskillgovsoak.md`.
+
 This manifest defines the dotfiles paths that downstream repositories may cite
 as the phase-loop harness substrate. It is a path ownership inventory, not a
 schema contract. Shared artifact shapes remain frozen in
@@ -95,6 +111,9 @@ need a stable reference to the dotfiles-hosted phase-loop substrate.
 - `.phase-loop/runs/<run-id>/`: run-local context, launch metadata, logs, and
   closeout artifacts.
 - `.phase-loop/tui-handoff.md`: operator-readable handoff.
+- `.phase-loop/metrics.jsonl`: metrics for each launched work unit.
+- `.phase-loop/fleet-metrics.jsonl`: append-only fleet metric events.
+- `.phase-loop/executor-degradation.json`: executors demoted for the session.
 - `.codex/phase-loop/**`: legacy read fallback only; new writes use
   `.phase-loop/**`.
 

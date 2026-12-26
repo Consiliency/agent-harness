@@ -6,7 +6,7 @@ workflow names, source roots, and recommended install roots before bootstrap,
 sync, cleanup, parity, and bridge-soak phases change install behavior or remove
 vestigial paths.
 The path inventory for the public harness substrate is
-`docs/phase-loop/harness-substrate-manifest.md`; this matrix owns workflow
+`harness-substrate-manifest.md`, beside this file; this matrix owns workflow
 names only.
 
 Harness workflow skill names follow:
@@ -32,6 +32,10 @@ Gemini CLI, and OpenCode. Pi Agent role-style skills and governed-pipeline
 | skill-improvement-planner | `codex-skill-improvement-planner` | `claude-skill-improvement-planner` | `gemini-skill-improvement-planner` | `opencode-skill-improvement-planner` |
 | skill-editor | `codex-skill-editor` | `claude-skill-editor` | `gemini-skill-editor` | `opencode-skill-editor` |
 | run-train | `codex-run-train` | `claude-run-train` | `gemini-run-train` | `opencode-run-train` |
+
+The installer also writes `<harness>-advisor-panel`, an alias copy of
+`<harness>-advisor-board` kept for its former name. The Grok executor has no workflow
+skill pack.
 
 Canonical source roots (CANON / IF-0-CANON-1 — the authored skill *sources* now
 live in this repo under `skills-src/<harness>/`; the dotfiles `*-config` roots
@@ -67,16 +71,21 @@ workflow family.
 
 Direct Codex, direct Gemini, and direct OpenCode launcher routes remain
 compatibility-supported during this roadmap. This contract normalizes workflow
-skill names and metadata; it does not collapse those routes into Pi Agent.
+skill names and metadata; it does not collapse those routes into Pi Agent. The
+Gemini route (`--executor gemini`) launches the Antigravity CLI (`agy`), not the
+retired `gemini` CLI.
 
-Claude Code execution continues to use the first-party non-interactive
-`claude -p` path. Claude Code bridge and workflow skills describe that route;
-they do not imply Anthropic API-key execution or Pi provider fallback.
+Claude Code execution defaults to the Channel route. `PHASE_LOOP_CLAUDE_ROUTE`
+selects `channel`, `agent_view` or `print`; `print` is the first-party
+non-interactive `claude -p` path, is billing-sensitive, and is never an automatic
+fallback. Claude Code bridge and workflow skills do not imply Anthropic API-key
+execution or Pi provider fallback.
 
 ## Vestigial Workflow Candidates
 
 Historical unprefixed `claude-config/skills/plan-phase/**` and
-`claude-config/skills/execute-phase/**` are vestigial workflow candidates.
+`claude-config/skills/execute-phase/**` are vestigial workflow candidates in the
+dotfiles repository; neither path exists here.
 Current inventory shows handoff and reflection residue under those paths, not
 active `SKILL.md` definitions. They are not deleted, archived, or promoted by
 DFSKILLCONTRACT.
@@ -85,8 +94,9 @@ Later cleanup may classify those paths as archived history or remove them only
 after source lookup, bootstrap, sync-skills, expected skill packs, docs, and
 downstream governed-pipeline compatibility proof agree.
 
-DFSKILLCLEAN records the current cleanup classifications and canonical
-replacement names in `docs/phase-loop/legacy-skill-cleanup.md`.
+DFSKILLCLEAN records the cleanup classifications and canonical replacement names
+in `docs/phase-loop/legacy-skill-cleanup.md`. That file and `dfskillgovsoak.md`,
+cited next, are in the dotfiles repository and are not published here.
 
 DFSKILLGOVSOAK records the governed bridge compatibility release gate in
 `docs/phase-loop/dfskillgovsoak.md`, including governed-pipeline mirrored
@@ -119,7 +129,7 @@ names.
 - IF-0-DFSKILLCONTRACT-3: historical unprefixed `plan-phase` and
   `execute-phase` paths are vestigial workflow candidates for later cleanup.
 - IF-0-DFSKILLCONTRACT-4: direct Codex, direct Gemini, and direct OpenCode
-  routes remain compatibility-supported, and Claude Code continues through
-  `claude -p`.
+  routes remain compatibility-supported, and Claude Code runs through the route
+  selected by `PHASE_LOOP_CLAUDE_ROUTE` (Channel by default).
 - IF-0-SKILLPACK-1: this SKILLPACK manifest freezes the active workflow skill
   names and install targets for Codex, Claude Code, Gemini, and OpenCode.
