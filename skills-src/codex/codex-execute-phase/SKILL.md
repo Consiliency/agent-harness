@@ -93,7 +93,7 @@ If no plan path is explicit, read [references/interactive-path.md](references/in
 
 1. Execute lanes in topological order.
 2. For each lane:
-   - resolve executor policy in this order: CLI/operator override, then phase-plan policy, then roadmap policy, then `Dispatch Hints`, then registry defaults;
+   - resolve executor policy in this order: CLI/operator override, then phase-plan hints, then roadmap hints, then registry defaults; for now, an `executor` named in the phase plan's `## Execution Policy` wins over `--executor` (agent-harness#2825);
    - reject disabled or capability-mismatched preferred executors with a typed non-human blocker instead of silently falling through;
    - read the owned files and related tests;
    - write or update tests first when practical;
