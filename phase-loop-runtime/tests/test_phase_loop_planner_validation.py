@@ -232,7 +232,7 @@ def _assert_claude_tiering_example_valid(markdown_text: str, tmp_path: Path, tag
         ("default", None, None, "low"),
         ("execute", "execute", None, "medium"),
         ("SL-3", None, "SL-3", "high"),
-        ("SL-7", None, "SL-7", "minimal"),
+        ("SL-7", None, "SL-7", "low"),
     ]
 
 
