@@ -98,9 +98,10 @@ copied exactly from a supplied Pipeline source bundle and never guessed; or an
 
 A `release_dispatch` plan must not also edit release files: the runner refuses to
 dispatch unless those files are clean and `HEAD` matches the base ref, so put the
-edits in an earlier prepare phase. The plan also needs a final lane that
-back-fills the post-dispatch evidence (commit SHA and workflow result);
-`validate_plan_doc.py` errors without it.
+edits in an earlier prepare phase. The plan also needs a lane that
+depends on the dispatch lane and back-fills the post-dispatch evidence (commit
+SHA and workflow result); `validate_plan_doc.py` errors without it. The docs lane
+stays last and depends on that lane too.
 
 When non-default executor policy is needed, add an optional `## Dispatch Hints`
 section using the frozen vocabulary from `phase-loop-runtime/protocol/protocol.md` (installed copy: `phase_loop_runtime/_contract_docs/phase-loop/protocol.md`).

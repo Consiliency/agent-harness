@@ -310,7 +310,7 @@ Call `ExitPlanMode`. The plan doc is the approval surface. After approval, execu
 ## Plan document template
 Copy the template in [references/plan-document-template.md](references/plan-document-template.md): its frontmatter, headings, lane task tables, ID conventions and task-type rules. The phase-loop runner trusts the frontmatter before the body. The four fields below are required. Add an optional field only when it applies: `phase_loop_mutation: release_dispatch` (and `release_base_ref`, default `origin/main`) for a phase that dispatches an external release workflow; `source_bundle`, `source_bundle_sha256`, `pipeline_phase_id` and `pipeline_mode`, copied exactly from a supplied Pipeline source bundle and never guessed; or an `automation:` mapping.
 
-A `release_dispatch` plan must not also edit release files: the runner refuses to dispatch unless those files are clean and `HEAD` matches the base ref, so put the edits in an earlier prepare phase. The plan also needs a final lane that back-fills the post-dispatch evidence (commit SHA and workflow result); `validate_plan_doc.py` errors without it.
+A `release_dispatch` plan must not also edit release files: the runner refuses to dispatch unless those files are clean and `HEAD` matches the base ref, so put the edits in an earlier prepare phase. The plan also needs a lane that depends on the dispatch lane and back-fills the post-dispatch evidence (commit SHA and workflow result); `validate_plan_doc.py` errors without it. The docs lane stays last and depends on that lane too.
 
 ```markdown
 ---

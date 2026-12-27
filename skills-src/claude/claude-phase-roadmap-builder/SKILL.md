@@ -277,11 +277,11 @@ After approval, invoke `/claude-plan-phase <output-path> <ALIAS>` per phase; wit
 
 After `ExitPlanMode` is approved (or, when not in plan mode, after the roadmap file is written), before exiting:
 
-1. Run `git status --short -- <output-path>`.
-2. If the user explicitly forbade staging, stage nothing. Otherwise, if the roadmap is untracked or modified, follow the case that applies:
+1. Run `git status --short -- <output-path>` and include the `_reviews.md` sibling if `--review-external` produced one.
+2. If the user explicitly forbade staging, stage nothing. Otherwise run `git add <path>` for the roadmap if it is untracked or modified, and for its `_reviews.md` sibling if one was produced. Check each of the two paths on its own first:
 
-   - **The repo has no `specs/roadmap-status.json`, or the roadmap is not a `specs/phase-plans-*.md` file:** run `git add <output-path>`, and also stage the `_reviews.md` sibling if one was produced.
-   - **The repo has that file and the roadmap is a `specs/phase-plans-*.md` file:** never stage the `_reviews.md` sibling. Its name matches that pattern too, so once tracked it counts as an unlisted roadmap and the runner refuses every roadmap. Leave it in place and report its path. If the roadmap is already listed in `specs/roadmap-status.json`, run `git add <output-path>`. Otherwise leave it untracked and do not edit `specs/roadmap-status.json`: tracked without an entry, or listed without being tracked, it makes the runner refuse every roadmap in the repo, including the active one. Report that it is not registered yet, and that the user decides whether to register it as `advisory` or as the new active roadmap. Registering needs an entry there and a matching banner on line 3 of the roadmap; `_BANNER_PATTERNS` in `phase_loop_runtime/roadmap_lint.py` lists the accepted banners.
+   - **In a repo that has the registry `specs/roadmap-status.json`, never stage a path that matches `specs/phase-plans-*.md` (`*` also matches `/`) unless the registry lists it.** A tracked file that matches but is not listed makes the runner refuse every roadmap in the repo, including the active one. The review's name can match even when the roadmap's does not, and a review is never listed. Leave the file where it is and report its path.
+   - **If this keeps the roadmap itself out,** do not edit `specs/roadmap-status.json`: a roadmap that is listed but not tracked is refused in the same way. Report that it is not registered yet, and that the user decides whether to register it as `advisory` or as the new active roadmap. Registering needs an entry there and a matching banner on line 3 of the roadmap; `_BANNER_PATTERNS` in `phase_loop_runtime/roadmap_lint.py` lists the accepted banners.
 3. Rerun `git status --short -- <output-path>` and report `Artifact state: staged|tracked|modified|unstaged|untracked|blocked`.
 4. Do not commit unless the user explicitly asked for a commit.
 
