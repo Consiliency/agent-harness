@@ -232,7 +232,7 @@ branch_not_in_use_anywhere() {
 nested_checkout() {
   local path="$1" found
   if ! found=$(
-    cd -- "$path" &&
+    cd -P -- "$path" &&  # as Git reads it, when the path has a symlink and then `..`
       find . \( -name .git -prune ! -path ./.git -print \) -o \( -name HEAD -print \) 2>/dev/null
   ); then
     printf 'unknown (could not search every folder)'

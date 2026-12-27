@@ -515,7 +515,7 @@ def test_prune_never_trusts_a_local_origin_main(worktree_layout, tmp_path: Path,
 @pytest.mark.parametrize("case", [
     "worktree", "registered_through_symlink", "newline_in_path", "locked_alias_folder",
     "outer_moved", "clone", "bare_clone", "bare_clone_without_sh", "bare_clone_objects_elsewhere",
-    "separate_git_dir", "unreadable_folder", "search_killed",
+    "separate_git_dir", "unreadable_folder", "search_killed", "outer_through_symlink_and_dotdot",
 ])
 def test_prune_keeps_a_worktree_that_contains_another_checkout(
     worktree_layout, tmp_path: Path, case: str,
@@ -556,6 +556,16 @@ def test_prune_keeps_a_worktree_that_contains_another_checkout(
         inner, linked = moved / inner.relative_to(linked), moved
     elif case == "unreadable_folder":
         locked = inner.parent
+    elif case == "outer_through_symlink_and_dotdot":
+        # Read as text, this path is an empty folder. Git and the kernel follow the symlink.
+        (linked.parent / "stub").mkdir()
+        (tmp_path / "alias").symlink_to(linked.parent / "stub", target_is_directory=True)
+        (tmp_path / linked.name).mkdir(exist_ok=True)
+        recorded = tmp_path / "alias" / ".." / linked.name
+        assert recorded.samefile(linked) and not (tmp_path / linked.name).samefile(linked)
+        git_dir = Path(_git(linked, "rev-parse", "--absolute-git-dir").strip())
+        (git_dir / "gitdir").write_text(f"{recorded}/.git\n")
+        assert f"worktree {recorded}\n" in _git(primary, "worktree", "list", "--porcelain")
     assert not _git(linked, "status", "--porcelain").strip()
     _age_wt(linked)
     env = _sweep_env(worktree_layout, tmp_path)
