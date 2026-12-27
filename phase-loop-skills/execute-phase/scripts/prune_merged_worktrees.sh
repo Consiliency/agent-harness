@@ -73,6 +73,12 @@ real_history_git() {
 
 # --- pure predicates (extracted so the self-test can exercise them directly) ---
 
+# physical_dir <path> — the folder's real path, read as Git reads it. Not `realpath -m`: some
+# systems do not have that option, and BusyBox prints the path but still fails.
+physical_dir() {
+  (cd -P -- "$1" 2>/dev/null && pwd -P)
+}
+
 # path_under_base <path> <base> — true iff <path> is strictly under <base>, using a
 # trailing-slash boundary so `/base-evil` does NOT match base `/base`. Both are
 # realpath-normalized. An empty path or base is always false (never confine nothing).
@@ -87,9 +93,10 @@ path_under_base() {
 }
 
 # primary_worktree — the PRIMARY (main) checkout: the FIRST `worktree ` record of
-# `git worktree list --porcelain`. Git always lists the main tree first.
+# `git worktree list --porcelain`. Git always lists the main tree first. The whole list is
+# read, because Git fails with a broken pipe if the reader stops early.
 primary_worktree() {
-  git worktree list --porcelain | awk '/^worktree /{sub(/^worktree /,""); print; exit}'
+  git worktree list --porcelain | awk '/^worktree / && !n++ {sub(/^worktree /,""); print}'
 }
 
 # list_worktrees — every worktree path, one per line, tolerant of spaces in paths
@@ -232,7 +239,7 @@ branch_not_in_use_anywhere() {
 nested_checkout() {
   local path="$1" found
   if ! found=$(
-    cd -P -- "$path" &&  # as Git reads it, when the path has a symlink and then `..`
+    cd -P -- "$path" && # as Git reads it, when the path has a symlink and then `..`
       find . \( -name .git -prune ! -path ./.git -print \) -o \( -name HEAD -print \) 2>/dev/null
   ); then
     printf 'unknown (could not search every folder)'
@@ -366,9 +373,9 @@ if [[ "${#MIN_AGE_HOURS}" -gt 5 || "$MIN_AGE_HOURS" -gt 87600 ]]; then
 fi
 
 SELF_WT=$(git rev-parse --show-toplevel)          # the worktree this invocation runs in
-SELF_WT_REAL=$(realpath -m -- "$SELF_WT" 2>/dev/null || printf '%s' "$SELF_WT")
+SELF_WT_REAL=$(physical_dir "$SELF_WT") || SELF_WT_REAL="$SELF_WT"
 PRIMARY_WT=$(primary_worktree)                     # NEVER remove this
-PRIMARY_WT_REAL=$(realpath -m -- "$PRIMARY_WT" 2>/dev/null || printf '%s' "$PRIMARY_WT")
+PRIMARY_WT_REAL=$(physical_dir "$PRIMARY_WT") || PRIMARY_WT_REAL="$PRIMARY_WT"
 # Approved base for the sudo fallback. Explicit override wins; else the parent of
 # the current worktree (the sibling worktrees live alongside it).
 WORKTREES_BASE="${PHASE_LOOP_WORKTREES_BASE:-$(dirname -- "$SELF_WT")}"
@@ -442,50 +449,53 @@ print(max(mtimes))
   printf '%s' "$newest"
 }
 
+# has_live_cwd_in_worktree <path> — returns 1 only if no process has its working folder in
+# <path>. A check that cannot run, or that sees no process at all, not even this script,
+# returns 0. A process of another user whose working folder cannot be read is not seen.
 has_live_cwd_in_worktree() {
-  local wt="$1" wt_real rc=0
-  wt_real=$(realpath -m -- "$wt" 2>/dev/null || printf '%s' "$wt")
+  local wt="$1" wt_real rc=0 seen=0 cwd_real
+  wt_real=$(physical_dir "$wt") || return 0
   if [[ -d /proc ]]; then
     if command -v python3 >/dev/null 2>&1; then
       python3 -c '
 import os, sys
 target = os.path.realpath(sys.argv[1])
 prefix = target.rstrip("/") + "/"
+seen = False
 for name in os.listdir("/proc"):
     if not name.isdigit():
         continue
     try:
-        cwd = os.path.realpath(f"/proc/{name}/cwd")
+        cwd = os.path.realpath(os.readlink(f"/proc/{name}/cwd"))
     except OSError:
         continue
+    seen = True
     if cwd == target or cwd.startswith(prefix):
         sys.exit(0)
-sys.exit(3)
+sys.exit(3 if seen else 1)
 ' "$wt_real" || rc=$?
       [[ "$rc" -ne 3 ]] # 3 means "none"; if the check itself fails, assume a live process
       return $?
     fi
-    local pid_dir cwd_real
+    local pid_dir
     for pid_dir in /proc/[0-9]*; do
       [[ -L "$pid_dir/cwd" ]] || continue
       cwd_real=$(readlink -f -- "$pid_dir/cwd" 2>/dev/null) || continue
+      seen=1
       if [[ "$cwd_real" == "$wt_real" || "$cwd_real" == "$wt_real"/* ]]; then
         return 0
       fi
     done
-    return 1
-  fi
-  if command -v lsof >/dev/null 2>&1; then
-    local cwd_real
+  elif command -v lsof >/dev/null 2>&1; then
     while IFS= read -r cwd_real; do
       [[ -n "$cwd_real" ]] || continue
-      cwd_real=$(realpath -m -- "$cwd_real" 2>/dev/null || printf '%s' "$cwd_real")
+      seen=1
       if [[ "$cwd_real" == "$wt_real" || "$cwd_real" == "$wt_real"/* ]]; then
         return 0
       fi
     done < <(lsof -a -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')
   fi
-  return 1
+  [[ "$seen" -eq 0 ]]
 }
 
 MERGED_PROOF_KIND=""
@@ -595,7 +605,7 @@ remove_worktree() {
 
 while IFS= read -r wt; do
   [[ -n "$wt" ]] || continue
-  wt_real=$(realpath -m -- "$wt" 2>/dev/null || printf '%s' "$wt")
+  wt_real=$(physical_dir "$wt") || wt_real="$wt"
   [[ "$wt_real" == "$PRIMARY_WT_REAL" ]] && continue        # (a) never touch the primary checkout
   [[ "$wt_real" == "$SELF_WT_REAL" ]] && continue           #     never touch the current worktree
 
@@ -653,7 +663,7 @@ while IFS= read -r wt; do
     continue
   fi
   if has_live_cwd_in_worktree "$wt"; then
-    echo "KEEP:  $wt (branch $wt_branch) — active process cwd inside worktree" >&2
+    echo "KEEP:  $wt (branch $wt_branch) — active process cwd inside worktree, or the check could not run" >&2
     KEPT=$((KEPT + 1))
     continue
   fi

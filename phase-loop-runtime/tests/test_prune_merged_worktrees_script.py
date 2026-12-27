@@ -325,7 +325,7 @@ def test_prune_respects_recency_and_live_cwd_gates(worktree_layout):
     # Once inactive and aged: pruned + branch deleted.
     res_pruned = subprocess.run(["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True, env=env)
     assert res_pruned.returncode == 0, res_pruned.stderr
-    assert not linked.exists()
+    assert not linked.exists(), res_pruned.stdout + res_pruned.stderr
     assert "feat/merged" not in _git(primary, "branch", "--list", "feat/merged")
 
 
@@ -623,6 +623,15 @@ def test_prune_reads_replaced_objects_when_it_checks_for_untracked_files(
     assert (linked / "notes.txt").read_text() == "uncommitted\n"
 
 
+def test_primary_worktree_reads_the_whole_list():
+    """Stopping early breaks Git's pipe, and `pipefail` then ends the script with status 141."""
+    res = _source_and_eval(
+        "git() { printf 'worktree /first one\\n'; for i in {1..20000}; do printf 'worktree /%s\\n' $i; done; }\n"
+        "primary_worktree; echo rc=$?\n"
+    )
+    assert res.stdout == "/first one\nrc=0\n", res.stdout + res.stderr
+
+
 def test_tip_comparison_reads_the_whole_commit_id():
     """IDs that only share a prefix differ, even if a tool such as `tr` is broken."""
     ids = f'"{"a" * 40}" "a{"b" * 39}"'
@@ -759,6 +768,57 @@ def test_prune_keeps_the_worktree_when_the_process_check_fails(worktree_layout, 
     )
     assert res.returncode == 0, res.stderr
     assert linked.exists(), res.stdout + res.stderr
+
+
+@pytest.mark.parametrize("case", [
+    "busybox", "busybox_idle", "busybox_self_through_symlink", "no_python3", "no_python3_idle",
+    "no_python3_or_readlink", "empty_proc", "empty_proc_no_python3", "lsof", "lsof_idle", "lsof_silent", "no_lsof",
+])
+def test_prune_never_misses_a_process_because_a_tool_differs(worktree_layout, tmp_path: Path, case: str):
+    """Each check must see this script's own process, or the worktree counts as in use."""
+    if not case.startswith(("lsof", "no_lsof")) and not Path("/proc/self/cwd").exists():
+        pytest.skip("needs /proc")
+    primary, linked = worktree_layout["primary"], worktree_layout["linked"]
+    env, tools = _sweep_env(worktree_layout, tmp_path), tmp_path / "fake-bin"
+    # BusyBox reads `-m` and `--` as missing files: it prints the real path and then fails.
+    stubs = {"realpath": 'for last; do :; done\nreadlink -f "$last"\nexit 1\n'}
+    script, text = tmp_path / "prune.sh", _SCRIPT.read_text(encoding="utf-8")
+    if "no_python3" in case:
+        text = text.replace("python3", "missing-python3")
+    if case == "no_python3_or_readlink":
+        stubs["readlink"] = "exit 127\n"
+    elif case.startswith("empty_proc"):
+        (tmp_path / "proc").mkdir()
+        text = text.replace("/proc", str(tmp_path / "proc"))
+    elif "lsof" in case:
+        text = text.replace("/proc", str(tmp_path / "no-proc"))
+        listed = {"lsof": f"/\\nn{linked}/sub", "lsof_idle": "/"}.get(case)
+        stubs["lsof"] = f"printf 'p1\\nfcwd\\nn{listed}\\n'\n" if listed else "exit 1\n"
+        if case == "no_lsof":
+            text = text.replace("lsof", "missing-lsof")
+    for name, body in stubs.items():
+        (tools / name).write_text(f"#!/bin/sh\n{body}", encoding="utf-8")
+        (tools / name).chmod(0o755)
+    script.write_text(text, encoding="utf-8")
+    start = primary
+    if case == "busybox_self_through_symlink":
+        (tmp_path / "alias").symlink_to(linked.parent, target_is_directory=True)
+        git_dir = Path(_git(linked, "rev-parse", "--absolute-git-dir").strip())
+        (git_dir / "gitdir").write_text(f"{tmp_path / 'alias' / linked.name}/.git\n")
+        start = linked
+    _age_wt(linked)
+
+    live = subprocess.Popen(["sleep", "60"], cwd=linked) if case in ("busybox", "no_python3") else None
+    try:
+        res = subprocess.run(["bash", str(script)], cwd=start, capture_output=True, text=True, env=env)
+    finally:
+        if live:
+            live.kill()
+            live.wait()
+    assert res.returncode == 0, res.stderr
+    assert linked.exists() is not case.endswith("idle"), res.stdout + res.stderr
+    if start == primary and linked.exists():
+        assert "active process cwd" in res.stderr
 
 
 @pytest.mark.parametrize("filled", [False, True])
