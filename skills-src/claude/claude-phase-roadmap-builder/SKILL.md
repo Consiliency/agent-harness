@@ -277,8 +277,8 @@ After approval, invoke `/claude-plan-phase <output-path> <ALIAS>` per phase; wit
 
 After `ExitPlanMode` is approved (or, when not in plan mode, after the roadmap file is written), before exiting:
 
-1. Run `git status --short -- <output-path>` and include the `_reviews.md` sibling if `--review-external` produced one.
-2. If the roadmap or review artifact is untracked or modified and the user did not explicitly forbid staging, run `git add <output-path>` plus the review sibling if present.
+1. Run `git status --short -- <output-path>`.
+2. If the roadmap is untracked or modified and the user did not explicitly forbid staging, run `git add <output-path>`. Do not stage the `_reviews.md` sibling if one was produced: once it is tracked, it counts as a roadmap that `specs/roadmap-status.json` does not list, and the runner then refuses every roadmap in such a repo. Leave it in place and report its path.
 
    If the repo has `specs/roadmap-status.json`, a new `specs/phase-plans-*.md` file also needs an entry there and a matching lifecycle banner on line 3 (line 1 is the H1, line 2 is blank). Stage both files together: once the roadmap is staged without them, the runner refuses every roadmap in the repo, including the active one. If a file you change for this already had uncommitted changes, ask the user before you stage it. Register it as `advisory` with the banner `> # ADVISORY — not runner-selected (YYYY-MM-DD)` unless the user wants it to replace the active roadmap; the runner never selects or dispatches an advisory roadmap. To replace the active one, use status `active` and the banner `> **Status (YYYY-MM-DD): ACTIVE — created this date, nothing executed yet.**`, update `selected_roadmap`, and change the old roadmap's entry and banner too: exactly one entry may be `active`. Then rerun `phase-loop validate-roadmap <output-path>`.
 3. Rerun `git status --short -- <output-path>` and report `Artifact state: staged|tracked|modified|unstaged|untracked|blocked`.

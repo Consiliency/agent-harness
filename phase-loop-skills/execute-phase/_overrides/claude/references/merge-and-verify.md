@@ -55,10 +55,9 @@ Verdicts (emitted on stdout; details on stderr):
   1. STOP. Do not merge, switch branches or clean up. A merge now would merge the lane into its own branch and leave the target unchanged, and a switch or a merge in the parent can overwrite files that Git ignores.
   2. Report the parent's current branch, the lane's `commit_sha` and the merge target, and ask via `AskUserQuestion` how to continue. Keep the lane's worktree and branch until `git merge-base --is-ancestor <lane-sha> refs/heads/<merge-target>` succeeds, and do not use Step 7's `CONFLICT` salvage for this lane without asking again.
   3. Record the parent-fallback note in state.
-- **`PARENT_ON_MERGE_TARGET`** (alias `LANE_BYPASSED_ISOLATION`) — the script never prints this one. Check it yourself in Step 7, after its file-touch audit and destructiveness check let you proceed and before you merge. Resolve the reply envelope's `commit_sha`; if `git merge-base --is-ancestor <sha> refs/heads/<merge-target>` is already true before any merge step (keep `refs/heads/`, because a tag with the same name would otherwise be used), the commit landed directly on the target via an `EnterWorktree` fallback:
-  1. Skip the merge (already merged).
-  2. Clean up the worktree and branch per Step 7's post-merge cleanup.
-  3. Record the fallback in `.claude/claude-execute-phase-state.json` and note it in the close-out.
+- **`PARENT_ON_MERGE_TARGET`** (alias `LANE_BYPASSED_ISOLATION`) — the script never prints this one. It means that the lane's commit landed directly on the target via an `EnterWorktree` fallback. You see it in Step 7, when `git merge` reports that it is already up to date:
+  1. There is nothing to merge or commit. Everything else in Step 7 still applies: the checks before the merge, the post-merge import smoke and the cleanup checks.
+  2. Record the fallback in `.claude/claude-execute-phase-state.json` and note it in the close-out.
 
 ## Step 7 — Auto-merge
 

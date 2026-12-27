@@ -215,7 +215,7 @@ and then performs the complete agent-harness#28 flow through the broker-only pri
    and file-name checks do not catch a secret inside an owned file. Read the complete diff of
    `owned_paths`, including untracked files, for secrets yourself before calling the adapter.
 3. **Commit + push.** Commits the audited diff and pushes without force. Before the call,
-   check with `git ls-remote --heads origin <branch>`, which must succeed, that the branch name is free or already
+   check with `git ls-remote --heads origin refs/heads/<branch>`, which must succeed, that the branch name is free or already
    belongs to this run; the adapter does not. A rejected push (divergent / non-fast-forward /
    branch protection) returns `publication_blocked` with
    `terminal_state: "outcome_ambiguous_blocked"`. That blocks publishing for this repository
