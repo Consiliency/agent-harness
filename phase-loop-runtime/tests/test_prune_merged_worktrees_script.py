@@ -877,6 +877,39 @@ def test_prune_uses_sudo_only_after_a_failed_delete(worktree_layout, tmp_path: P
         assert (linked / "f").read_text() == "uncommitted\n"
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores folder permissions")
+def test_prune_keeps_other_worktrees_records_after_the_sudo_fallback(worktree_layout, tmp_path: Path):
+    """A worktree inside one that was moved has a stale record, which holds its submodule commits."""
+    primary, linked = worktree_layout["primary"], worktree_layout["linked"]
+    outer, moved = tmp_path / "outer", tmp_path / "moved"
+    _git(primary, "worktree", "add", "-q", "-b", "outer", str(outer), "main")
+    _git(primary, "worktree", "add", "-q", "-b", "inner", str(outer / "build" / "inner"), "main")
+    _git(primary, "worktree", "move", str(outer), str(moved))
+    record = primary / ".git" / "worktrees" / "inner"
+    (record / "modules" / "sub").mkdir(parents=True)
+    (primary / ".git" / "info").mkdir(exist_ok=True)
+    (primary / ".git" / "info" / "exclude").write_text("build/\n")
+    locked = linked / "build"
+    locked.mkdir()
+    (locked / "output.txt").write_text("foreign\n")
+    env = _sweep_env(worktree_layout, tmp_path)
+    sudo = tmp_path / "fake-bin" / "sudo"
+    sudo.write_text(f'#!/usr/bin/env bash\nshift\nchmod -R u+rwx "{locked}"\nexec "$@"\n', encoding="utf-8")
+    sudo.chmod(0o755)
+    _age_wt(linked)
+    _age_wt(moved)
+    locked.chmod(0o555)
+    try:
+        res = subprocess.run(["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True, env=env)
+    finally:
+        if locked.exists():
+            locked.chmod(0o755)
+    assert res.returncode == 0, res.stderr
+    assert not linked.exists() and "using confined" in res.stderr, res.stdout + res.stderr
+    assert str(linked) not in _git(primary, "worktree", "list", "--porcelain")
+    assert moved.is_dir() and (record / "modules" / "sub").is_dir(), res.stdout
+
+
 @pytest.mark.parametrize("case", ["own_name", "folder_name", "lock_reason"])
 def test_prune_never_uses_sudo_because_of_text_in_a_refusal(worktree_layout, tmp_path: Path, case: str):
     """Git prints names and lock reasons when it refuses. They must not pass for its error."""
@@ -1197,6 +1230,23 @@ def test_delete_branch_if_safe_refuses_branch_in_progress_rebase(tmp_path: Path)
     assert res_after.returncode == 0, res_after.stderr
     assert res_after.stdout.strip() == "DEL"
     assert "feat/rebasing" not in _git(primary, "branch", "--list", "feat/rebasing")
+
+
+def test_branch_queued_after_a_name_with_part_of_a_character_is_in_use(tmp_path: Path):
+    """In a UTF-8 locale Bash can take the newline after such a name as part of the character."""
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    _git(primary, "init", "-q", "-b", "main")
+    _git(primary, "commit", "-q", "--allow-empty", "-m", "init")
+    (primary / ".git" / "rebase-merge").mkdir()
+    (primary / ".git" / "rebase-merge" / "git-rebase-todo").write_bytes(
+        b"u refs/heads/odd\xe3\nu refs/heads/feat/queued\n")
+    res = subprocess.run(
+        ["bash", "-c", f'PRUNE_MERGED_WORKTREES_LIB=1 source "{_SCRIPT}"\n'
+         'for b in feat/queued feat/idle; do branch_not_in_use_anywhere "$b" && echo free || echo used; done'],
+        cwd=primary, capture_output=True, text=True, env={**os.environ, "LC_ALL": "C.UTF-8"},
+    )
+    assert res.stdout.split() == ["used", "free"], res.stdout + res.stderr
 
 
 def test_branch_in_a_rebase_is_in_use_when_the_git_folder_name_ends_in_a_newline(tmp_path: Path):

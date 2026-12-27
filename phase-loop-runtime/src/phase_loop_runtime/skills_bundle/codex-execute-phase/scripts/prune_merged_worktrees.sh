@@ -221,7 +221,7 @@ branch_not_in_use_anywhere() {
           rc=1
           break
         fi
-        while IFS= read -r todo_line; do
+        while IFS= LC_ALL=C read -r todo_line; do
           todo_line="${todo_line%$'\r'}"
           read -r todo_cmd todo_ref _ <<<"$todo_line" || true
           if [[ ( "$todo_cmd" == "u" || "$todo_cmd" == "update-ref" ) && "$todo_ref" == "$full_ref" ]]; then
@@ -277,7 +277,7 @@ submodule_folders_empty() {
     [[ "$entry" == 160000\ * ]] || continue
     entry="$path/${entry#*$'\t'}"
     [[ -e "$entry" ]] || continue
-    files=$(ls -Aq -- "$entry" 2>&1) && [[ -z "$files" ]] || exit 1
+    files=$(ls -Aq -- "$entry" 2>&1) && [[ -z "$files" ]] || return 1
   done
 }
 
@@ -628,7 +628,8 @@ remove_worktree() {
     echo "WARN:  $path — 'sudo -n rm -rf' failed (rc=$src; no non-interactive sudo?); skipping" >&2
     return 1
   fi
-  git worktree prune
+  # Git deletes this worktree's own record even if it cannot delete the folder. `git worktree prune`
+  # would also delete the records of other worktrees that were moved, with their submodule commits.
   [[ ! -e "$path" ]]
 }
 
