@@ -2481,6 +2481,8 @@ board's exclusions.
   (`seat_jail.NOTICES`) knows; `why` and `fix` are then that table's literals (for
   `agy_image_unqualified`, among others);
 - otherwise one of `board_seat_cli_not_on_path`, `board_seat_probe_failed`,
+  `board_seat_cli_needs_companion_files` (Grok only: the entry on `PATH` is a script, and the
+  probe reported a missing module or interpreter; a packaging fault, not a sign-in one),
   `board_seat_probe_timed_out`, `board_seat_scratch_unavailable`, `board_seat_not_logged_in`,
   `board_seat_unauthenticated`;
 - in a one-seat (`docs_only`, `tests_only`) composition only: Grok's tool-surface code

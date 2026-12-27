@@ -89,6 +89,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Name the packaging fault when the `grok` on `PATH` is npm's launcher script. The isolated
+  availability probe holds only that one file, so the launcher cannot load the files beside
+  it. The seat is still left out, now with `board_seat_cli_needs_companion_files` and the
+  remedy: put the directory of the self-contained `grok` binary first on `PATH`. Before, it
+  said `board_seat_probe_failed` and to run the probe by hand, which succeeds
+  (agent-harness#2725).
 - Fix a row window (`seat-window qualify`) ending in an `AttributeError` when `grok`
   is installed outside the managed releases. It could also stop another vendor's
   window with a ready Grok beside it. The window now ends in its typed refusal
