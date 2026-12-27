@@ -214,7 +214,7 @@ These gates are the narrowest contracts that unblock downstream phases. `/claude
 
 ## Notes on filling in the template
 
-- The `> How to use` callout at the top is boilerplate — keep it so collaborators know where the file lives and what consumes it. If the repo has `specs/roadmap-status.json`, put the lifecycle banner on line 3 instead, then a blank line, then this callout (see the close-out section of `SKILL.md`).
+- The `> How to use` callout at the top is boilerplate — keep it so collaborators know where the file lives and what consumes it.
 - **Delete `## Architecture North Star` entirely if the work isn't structural.** An empty or placeholder diagram is worse than no diagram.
 - `## Assumptions` should be small (3–7 items). If you have 15, some are really constraints — move them to `## Cross-Cutting Principles`.
 - `## Non-Goals` is the scope-creep filter. Be specific: "no new transport layer" > "keep it simple".
