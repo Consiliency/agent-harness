@@ -89,6 +89,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Block the phase when the executor's CLI is not installed, instead of ending `phase-loop run`
+  with a traceback. The blocker names the missing program and is handled like a failed sign-in,
+  also for a repair, a review, a delegated child and a lane, and when the program disappears
+  between the check and the launch. If the program is there but a file it needs is missing, the
+  check says that instead (agent-harness#2811).
 - Fix a row window (`seat-window qualify`) ending in an `AttributeError` when `grok`
   is installed outside the managed releases. It could also stop another vendor's
   window with a ready Grok beside it. The window now ends in its typed refusal

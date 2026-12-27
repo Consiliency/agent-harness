@@ -190,6 +190,7 @@ from .git_topology import collect_git_topology, resolve_closeout_push_target
 from .handoff import tui_handoff_path, write_tui_handoff
 from . import launcher as _launcher_module
 from .launcher import (
+    EXECUTOR_CLI_MISSING,
     LaunchResult,
     build_launch_request,
     build_launch_spec,
@@ -4118,8 +4119,10 @@ def run_loop(
                         lookup_only=lease_authority is not None,
                     )
                 except AgyImageUnqualified as exc:
-                    detail = f"{exc}: {exc.reason}" if exc.reason else str(exc)
-                    spec = replace(spec, available=False, reason=detail)
+                    # A program that is not there is the preflight's to record, as for the others.
+                    if _launcher_module.missing_cli_summary(spec.executor, spec.command[0], exc) is None:
+                        detail = f"{exc}: {exc.reason}" if exc.reason else str(exc)
+                        spec = replace(spec, available=False, reason=detail)
             if not spec.available and (
                 not dry_run
                 or spec.executor == "command"
@@ -4262,7 +4265,7 @@ def run_loop(
                         terminal_status="blocked",
                         terminal_blocker=event_blocker,
                         verification_status="blocked",
-                        next_action=(
+                        next_action=getattr(preflight, "next_action", None) or (
                             f"Restore {_executor_display_name(spec.executor)} CLI auth or subscription readiness before retrying live execution."
                         ),
                         artifact_paths={key: str(value) for key, value in artifacts.items()} if artifacts else {},
@@ -4511,7 +4514,7 @@ def run_loop(
                 validated_closeout=validated_plan_closeout,
             )
             if result.failed:
-                launch_blocker = launch_contract_blocker or _executor_launch_failure_blocker(
+                launch_blocker = _missing_cli_blocker(result) or launch_contract_blocker or _executor_launch_failure_blocker(
                     spec.executor, alias, result.output, returncode=result.returncode,
                     next_step=(
                         "" if find_plan_artifact(repo, alias, roadmap=roadmap) is not None
@@ -7410,7 +7413,8 @@ def launch_delegated_child(
                 quiet_blocker_seconds=quiet_blocker_seconds,
             )
         child_automation = _parsed_child_automation(result, spec)
-        terminal_status = "planned" if dry_run else ("unknown" if result.failed else "executed")
+        missing_cli = _missing_cli_blocker(result)
+        terminal_status = "blocked" if missing_cli else "planned" if dry_run else ("unknown" if result.failed else "executed")
         preliminary_summary = {
             "terminal_status": terminal_status,
             "verification_status": "failed" if result.failed else ("not_run" if not dry_run else "passed"),
@@ -7439,9 +7443,11 @@ def launch_delegated_child(
             artifacts,
             build_terminal_summary(
                 terminal_status=terminal_status,
-                terminal_blocker=None if not result.failed else {"human_required": False, "blocker_summary": "Delegated child launch failed."},
+                terminal_blocker=missing_cli or (
+                    None if not result.failed else {"human_required": False, "blocker_summary": "Delegated child launch failed."}
+                ),
                 verification_status="failed" if result.failed else ("not_run" if not dry_run else "passed"),
-                next_action=(
+                next_action=str(missing_cli["blocker_summary"]) if missing_cli else (
                     "Inspect the delegated child log and lineage metadata before retrying."
                     if result.failed
                     else "Inspect the delegated child artifacts through the runner metadata."
@@ -8601,6 +8607,31 @@ def launch_harness_lane_work_unit(
                     provenance=precomputed_provenance,
                 )
 
+        def _settle_blocked(reason_text: str) -> WorkUnitState:
+            blocked_wu = replace(state, status="blocked", updated_at=utc_now())
+            write_work_unit_state(
+                repo, blocked_wu, roadmap=roadmap, plan=plan, stamp_provenance=False
+            )
+            append_work_unit_event(
+                repo,
+                WorkUnitEventMetadata(
+                    identity=identity,
+                    status="blocked",
+                    event_type="blocked",
+                    launch_metadata={"reason": reason_text},
+                    artifacts=artifacts_str,
+                    heartbeat_path=blocked_wu.heartbeat_path,
+                    terminal_summary_path=blocked_wu.terminal_summary_path,
+                ),
+                roadmap=roadmap,
+                plan=plan,
+                roadmap_sha256=blocked_wu.roadmap_sha256,
+                phase_sha256=blocked_wu.phase_sha256,
+                plan_sha256=blocked_wu.plan_sha256,
+                stamp_provenance=False,
+            )
+            return blocked_wu
+
         if placement_active:
             cancel_ev = (
                 placement_cancelled
@@ -8608,31 +8639,6 @@ def launch_harness_lane_work_unit(
                 else threading.Event()
             )
             launch_entered = [False]
-
-            def _settle_blocked(reason_text: str) -> WorkUnitState:
-                blocked_wu = replace(state, status="blocked", updated_at=utc_now())
-                write_work_unit_state(
-                    repo, blocked_wu, roadmap=roadmap, plan=plan, stamp_provenance=False
-                )
-                append_work_unit_event(
-                    repo,
-                    WorkUnitEventMetadata(
-                        identity=identity,
-                        status="blocked",
-                        event_type="blocked",
-                        launch_metadata={"reason": reason_text},
-                        artifacts=artifacts_str,
-                        heartbeat_path=blocked_wu.heartbeat_path,
-                        terminal_summary_path=blocked_wu.terminal_summary_path,
-                    ),
-                    roadmap=roadmap,
-                    plan=plan,
-                    roadmap_sha256=blocked_wu.roadmap_sha256,
-                    phase_sha256=blocked_wu.phase_sha256,
-                    plan_sha256=blocked_wu.plan_sha256,
-                    stamp_provenance=False,
-                )
-                return blocked_wu
 
             try:
                 with (
@@ -8859,11 +8865,15 @@ def launch_harness_lane_work_unit(
             work_unit_scratch, succeeded=wu_succeeded, keep_run_tmp=work_unit_keep_tmp
         )
         work_unit_scratch_finalized = True
+        missing_cli = _missing_cli_blocker(result)
+        if missing_cli:
+            state = _settle_blocked(EXECUTOR_CLI_MISSING)
         terminal_summary = build_terminal_summary(
-            terminal_status="complete" if dry_run else "executing",
-            terminal_blocker=None,
-            verification_status="passed" if dry_run else "not_run",
-            next_action="Dry-run fake harness lane launch recorded." if dry_run else "Await harness lane closeout.",
+            terminal_status="blocked" if missing_cli else "complete" if dry_run else "executing",
+            terminal_blocker=missing_cli,
+            verification_status="blocked" if missing_cli else "passed" if dry_run else "not_run",
+            next_action=str(missing_cli["blocker_summary"]) if missing_cli
+            else "Dry-run fake harness lane launch recorded." if dry_run else "Await harness lane closeout.",
             artifact_paths=artifacts_str,
             work_unit=state.to_json(),
             run_tmp_cleanup=wu_cleanup,
@@ -14371,6 +14381,19 @@ def _reopen_without_a_plan(repo: Path, roadmap: Path, phase: str) -> str:
         f"`phase-loop reopen --roadmap {roadmap_arg} --phase {phase} --reason \"<why>\"`, then run the "
         "phase. If the working tree is dirty, commit or stash those files first, or add `--allow-dirty`."
     )
+
+
+def _missing_cli_blocker(result: LaunchResult) -> dict[str, object] | None:
+    """The blocker of a launch whose program was gone, the same as the preflight records."""
+    if result.unavailable_reason != EXECUTOR_CLI_MISSING:
+        return None
+    return {
+        "human_required": False,
+        "blocker_class": "account_or_billing_setup",
+        "blocker_summary": result.output,
+        "required_human_inputs": (),
+        "access_attempts": (),
+    }
 
 
 def _executor_launch_failure_blocker(

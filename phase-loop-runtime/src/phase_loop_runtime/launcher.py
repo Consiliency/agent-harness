@@ -633,6 +633,49 @@ class AuthPreflightResult:
     metadata: dict[str, Any] | None = None
     suggested_ttl_seconds: int | None = None
     demoted_to: str | None = None
+    next_action: str | None = None
+
+
+#: ``LaunchResult.unavailable_reason`` when the executor's program is gone at launch.
+EXECUTOR_CLI_MISSING = "executor_cli_missing"
+#: Refusals that a missing program can cause. Every one of them has other causes as well.
+_PROGRAM_NOT_FOUND_CODES = frozenset({
+    "seat_provider_unavailable", "agy_image_unqualified", "grok_tool_surface_unverified",
+})
+_CLI_LABELS = {
+    "claude": "Claude",
+    "codex": "Codex",
+    "gemini": "Gemini",
+    "opencode": "OpenCode",
+    "pi": "Pi Agent",
+    "command": "command adapter",
+    "manual": "manual handoff",
+}
+
+
+def missing_cli_summary(
+    executor: str, program: str, failure: BaseException, *, cwd: str | None = None,
+) -> str | None:
+    """A summary that names ``program`` if ``failure`` came from its absence, else ``None``.
+
+    The failure alone does not say so: a missing interpreter, helper or directory raises the
+    same error. So look for the program again; one that is there in any form, also as a broken
+    link or without the execute bit, is not "not installed"."""
+    if not isinstance(failure, FileNotFoundError) and str(failure) not in _PROGRAM_NOT_FOUND_CODES:
+        return None
+    label = _CLI_LABELS.get(executor, executor)
+    if os.path.dirname(program):
+        if os.path.lexists(os.path.join(cwd or os.getcwd(), program)):
+            return None
+        return f"{label} CLI is not installed: `{program}` does not exist."
+    from .panel_invoker import _PROVIDER_SEARCH_PATH
+
+    search_path = _PROVIDER_SEARCH_PATH or os.environ.get("PATH", os.defpath)
+    if shutil.which(program, path=search_path) is not None or any(
+        os.path.lexists(os.path.join(entry or os.curdir, program)) for entry in search_path.split(os.pathsep)
+    ):
+        return None
+    return f"{label} CLI is not installed: `{program}` was not found on PATH."
 
 
 # Codex CLI reasoning-effort ceiling is 'xhigh'. The internal 'max' tier (codex's
@@ -2177,8 +2220,34 @@ def run_auth_preflight(spec: LaunchSpec) -> AuthPreflightResult:
         except SandboxSpaceError as exc:  # refused under PHASE_LOOP_SANDBOX_REFUSE_RAM
             completed = subprocess.CompletedProcess(probe, 1, "", str(exc))
         else:
-            completed = run_provider(shlex.split(probe), text=True, capture_output=True,
-                                     check=False, env=probe_env)
+            try:
+                completed = run_provider(shlex.split(probe), text=True, capture_output=True,
+                                         check=False, env=probe_env)
+            except Exception as exc:
+                program = shlex.split(probe)[0]
+                missing_cli = missing_cli_summary(spec.executor, program, exc)
+                if missing_cli is None and not isinstance(exc, FileNotFoundError):
+                    raise
+                metadata["probes"].append({
+                    "probe": probe, "returncode": None, "command_available": False,
+                    "start_failure": "not_installed" if missing_cli else type(exc).__name__,
+                })
+                label = _CLI_LABELS.get(spec.executor, spec.executor)
+                return AuthPreflightResult(
+                    ok=False,
+                    blocker_class="account_or_billing_setup",
+                    blocker_summary=missing_cli or (
+                        f"{label} CLI could not be started for `{probe}`: `{program}` is there, "
+                        "but a file that it needs is missing."
+                    ),
+                    metadata=metadata,
+                    suggested_ttl_seconds=300,
+                    demoted_to="proof_gated",
+                    next_action=(
+                        f"Install the {label} CLI or select another executor before retrying live execution."
+                        if missing_cli else f"Repair the {label} CLI installation before retrying live execution."
+                    ),
+                )
         stdout = completed.stdout.strip()
         stderr = completed.stderr.strip()
         probe_outputs[probe] = " ".join(part for part in (stdout, stderr) if part)
@@ -2199,15 +2268,7 @@ def run_auth_preflight(spec: LaunchSpec) -> AuthPreflightResult:
             probe_metadata["auth_surface_present"] = completed.returncode == 0
         metadata["probes"].append(probe_metadata)
         if completed.returncode != 0:
-            label = {
-                "claude": "Claude",
-                "codex": "Codex",
-                "gemini": "Gemini",
-                "opencode": "OpenCode",
-                "pi": "Pi Agent",
-                "command": "command adapter",
-                "manual": "manual handoff",
-            }.get(spec.executor, spec.executor)
+            label = _CLI_LABELS.get(spec.executor, spec.executor)
             if _looks_like_capacity_exhaustion(probe_outputs[probe]):
                 summary = f"{label} CLI metadata preflight for `{probe}` reported temporary provider capacity or quota exhaustion."
                 return AuthPreflightResult(
@@ -2389,25 +2450,41 @@ def launch_with_spec(
     require_executor_allowed(getattr(spec, "executor", None), boundary="launcher")
     effective_run_tmp = run_tmp_dir if run_tmp_dir is not None else active_run_tmp_dir()
     with run_tmp_context(effective_run_tmp):
-        return _launch_with_spec_impl(
-            spec,
-            dry_run=dry_run,
-            log_path=log_path,
-            stream_output=stream_output,
-            heartbeat_path=heartbeat_path,
-            heartbeat_interval_seconds=heartbeat_interval_seconds,
-            quiet_warning_seconds=quiet_warning_seconds,
-            quiet_blocker_seconds=quiet_blocker_seconds,
-            caller_run_id=caller_run_id,
-            lease_authority=lease_authority,
-            codex_usage_capture=codex_usage_capture,
-            codex_input_capture=codex_input_capture,
-            cancel_event=cancel_event,
-            run_tmp_dir=effective_run_tmp,
-            extra_env=extra_env,
-            _apply_run_tmp_env=apply_run_tmp_env,
-            _run_tmp_dir_str=run_tmp_dir_str,
-        )
+        try:
+            return _launch_with_spec_impl(
+                spec,
+                dry_run=dry_run,
+                log_path=log_path,
+                stream_output=stream_output,
+                heartbeat_path=heartbeat_path,
+                heartbeat_interval_seconds=heartbeat_interval_seconds,
+                quiet_warning_seconds=quiet_warning_seconds,
+                quiet_blocker_seconds=quiet_blocker_seconds,
+                caller_run_id=caller_run_id,
+                lease_authority=lease_authority,
+                codex_usage_capture=codex_usage_capture,
+                codex_input_capture=codex_input_capture,
+                cancel_event=cancel_event,
+                run_tmp_dir=effective_run_tmp,
+                extra_env=extra_env,
+                _apply_run_tmp_env=apply_run_tmp_env,
+                _run_tmp_dir_str=run_tmp_dir_str,
+            )
+        except Exception as exc:
+            # agent-harness#2811: the preflight found the program, or did not look for it (a
+            # command adapter), and now it is not there. The caller records a failed launch.
+            missing_cli = None if dry_run or not spec.command else missing_cli_summary(
+                spec.executor, spec.command[0], exc, cwd=getattr(spec, "wrapped_cwd", None),
+            )
+            if missing_cli is None:
+                raise
+            return _result_with_spec(
+                LaunchResult(
+                    command=list(spec.command), returncode=127, output=missing_cli, available=False,
+                    unavailable_reason=EXECUTOR_CLI_MISSING,
+                ),
+                spec,
+            )
 
 
 def _launch_with_spec_impl(
