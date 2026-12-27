@@ -1026,7 +1026,7 @@ def _resolve_policy_model(
 
     agent-harness#2812 applies the same rule to policy and default models: only an
     unknown ``phase-loop-*`` name is unsupported here. ``inherit_default`` then selects
-    the executor's shipped default model, never an internal alias.
+    the executor's default model, never an internal alias.
     """
 
     capability = provider_policy_capabilities()[executor]

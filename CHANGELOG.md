@@ -158,9 +158,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   because of rounding (agent-harness#2735).
 - A plan or roadmap policy with `unsupported=inherit_default` no longer starts the Gemini
   executor with an internal name such as `phase-loop-execute-medium`, which `agy` rejects.
-  The policy's own model, or the shipped default, is kept, as an explicit `--model` already
-  was (agent-harness#671). An unknown `phase-loop-*` name now inherits the shipped default
-  model, and a named fallback replaces only such a name. A policy that names one of the
+  The policy's own model, or the default model (`PHASE_LOOP_GEMINI_MODEL` if set), is kept,
+  as an explicit `--model` already was (agent-harness#671). An unknown `phase-loop-*` name
+  now inherits the default model, and a named fallback replaces only such a name. A policy that names one of the
   internal aliases itself still passes it through. The sample policy in `protocol.md` now
   names a real model (agent-harness#2812).
 

@@ -1360,6 +1360,9 @@ Unsupported provider policy must resolve to exactly one explicit behavior:
 - `inherit_default`: use the provider or profile default only when that default
   inheritance is explicitly recorded.
 
+For the Gemini executor, `fallback` and `inherit_default` replace a model only when it is an
+unknown `phase-loop-*` name. Any other model name is kept, and one that `agy` cannot use fails.
+
 Silent downgrade is forbidden. A requested effort such as `xhigh` must not
 become `high` unless `fallback` or `inherit_default` was selected and recorded.
 
