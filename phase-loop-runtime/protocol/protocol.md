@@ -2498,11 +2498,14 @@ with the reason `push_failed`, the commit and Git's exit code. What Git printed
 is not recorded, because it can name a URL with a login. The phase is then
 `blocked` for a person, not complete. After the person has fetched and
 integrated the remote branch, the next run in `push` mode does not commit again:
-it pushes the branch and completes the phase. When the governed closeout gate
-pinned the pushed commit, the runner pushes only that commit, so the person
-pushes a merge of it by hand and the next run records it. A commit whose patch
-changed during a rebase is not recognized. The phase then stays blocked until a
-person has verified and pushed the new commit and recorded it with
+it pushes the branch and completes the phase (a phase whose plan was closed out
+becomes `planned`). When the governed closeout gate pinned the pushed commit, the
+runner pushes only that commit, so the person pushes a merge of it by hand and
+the next run records it. The runner recognizes the commit itself or a copy with
+the same patch, and for a pinned commit only the commit itself. When another
+commit replaces it, for example after a rebase, an amended message or a squash,
+the phase can stay blocked until a person has verified and pushed the new commit
+and recorded it with
 `phase-loop reconcile --phase <alias> --closeout-commit <sha> --verification-status passed`.
 
 `manual` preserves verified phase-owned dirty output without mutating git

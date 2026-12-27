@@ -187,7 +187,7 @@ from .events import append_work_unit_event, read_work_unit_events
 from .fab_provenance import atomic_write_text_durable, fsync_run_store_durable
 from .git_ops import expand_dir_dirty_paths, pipeline_write_boundary_diagnostic
 from .git_topology import collect_git_topology, resolve_closeout_push_target
-from .handoff import tui_handoff_path, write_tui_handoff
+from .handoff import PUSH_FAILED_BLOCKER_CLASS, PUSH_FAILED_REASON, tui_handoff_path, write_tui_handoff
 from . import launcher as _launcher_module
 from .launcher import (
     EXECUTOR_CLI_MISSING,
@@ -2756,7 +2756,7 @@ def run_loop(
                         classifications[alias], closeout_event = _run_deferred_phase_closeout(
                             alias, snapshot, selection, failed_push=failed_push
                         )
-                        if phase or classifications[alias] == "blocked":
+                        if phase:
                             return (_DispatchOutcome("break", None), None)
                         return (_DispatchOutcome("continue", None), None)
                     # BREAKGLASS (#71): a non-empty operator
@@ -16470,11 +16470,6 @@ def _fab_pinned_push_eligibility(repo, *, remote: str, push_ref: str, candidate_
     return {"allowed": True}
 
 
-#: agent-harness#2824: ``git push`` itself failed, so the commit is only in this clone.
-PUSH_FAILED_REASON = "push_failed"
-PUSH_FAILED_BLOCKER_CLASS = "branch_sync_conflict"
-
-
 def _push_closeout(repo: Path, remote: object, source: str, push_ref: object) -> int:
     """Push and return Git's exit code. What Git or the remote prints is not kept: it can name
     a URL with a login."""
@@ -16505,6 +16500,8 @@ def _push_failed_blocker(phase: str, closeout: dict[str, object]) -> dict[str, o
         inputs = (
             "Run the push by hand to see the cause. If the remote branch has moved, fetch and merge it and push the merge.",
             f"Then run `phase-loop run` again: it pushes {commit}, or finds it on the remote branch, and finishes {phase}.",
+            f"If another commit replaces {commit} (a rebase, an amended message or a squash), verify and push that one, "
+            f"then run `phase-loop reconcile --phase {phase} --closeout-commit <sha> --verification-status passed`.",
         )
     else:
         inputs = (

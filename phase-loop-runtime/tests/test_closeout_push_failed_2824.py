@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from dataclasses import replace
 from functools import partial
+from types import SimpleNamespace
 
 import pytest
 
 from phase_loop_runtime import runner as R
 from phase_loop_runtime.events import read_events
+from phase_loop_runtime.git_topology import attach_git_topology
+from phase_loop_runtime.handoff import write_tui_handoff
 from phase_loop_runtime.reconcile import reconcile
+from phase_loop_runtime.render import render_status
 from governed_round_fixtures import ignore_runtime_state
 from test_concurrent_blocked_dependencies_2737 import _loop, _make, _record
 from test_fab_closeout_crash_safety import (
@@ -26,6 +31,11 @@ SCHEDULERS = ("off", "concurrent")
 def made(tmp_path):
     """Phases A and B (B needs A), a bare ``origin`` and a second clone of it."""
     repo, roadmap, plans = _make(tmp_path, {"A": (), "B": ("A",)}, ())
+    _with_origin(tmp_path, repo)
+    return repo, roadmap, plans
+
+
+def _with_origin(tmp_path, repo):
     ignore_runtime_state(repo)
     _git(repo, "config", "user.email", "dev@consiliency.ai")
     if _git(repo, "status", "--porcelain"):
@@ -37,7 +47,6 @@ def made(tmp_path):
     branch = _git(repo, "branch", "--show-current")
     _git(repo, "push", "-q", "-u", "origin", branch)
     subprocess.run(["git", "clone", "-q", "-b", branch, str(origin), str(tmp_path / "other")], check=True)
-    return repo, roadmap, plans
 
 
 def _other_pushes(tmp_path, name="other.txt"):
@@ -290,3 +299,144 @@ def test_a_merge_of_the_gated_commit_is_left_to_the_person(tmp_path, gated, monk
     status, third, _event = closeout(R._failed_closeout_push(repo, roadmap, "CONTRACT"))
     assert (status, third["closeout_action"], third["closeout_commit"]) == ("complete", "push", first["closeout_commit"])
     assert pushes == []
+
+
+def test_a_refused_second_push_does_not_stop_an_independent_phase(tmp_path, monkeypatch):
+    """The concurrent scheduler gives A its turn first when only one other phase is ready."""
+    repo, roadmap, plans = made = _make(tmp_path, {"A": (), "C": ()}, ())
+    _with_origin(tmp_path, repo)
+    _reject(tmp_path)
+    with monkeypatch.context() as only_a:
+        only_a.setattr(R, "run_loop", partial(R.run_loop, phase="A"))
+        assert _go(tmp_path, made)[0] == ["A"]
+    for tries, expected in ((2, ["C"]), (3, [])):
+        launched, _after = _loop(tmp_path, repo, roadmap, plans, closeout_mode="push", max_phases=4)
+        assert launched == expected
+        assert len(_closeouts(repo)) == tries, "one more try per run"
+    assert reconcile(repo, roadmap).phases == {"A": "blocked", "C": "complete"}
+
+
+def test_the_output_after_a_failed_push_is_about_the_push(tmp_path, made):
+    repo, roadmap, _plans = made
+    _other_pushes(tmp_path)
+    _launched, snapshot = _go(tmp_path, made)
+    first_step = snapshot.required_human_inputs[0]
+    assert first_step.startswith("Run the push by hand")
+    for shown in (snapshot, reconcile(repo, roadmap)):
+        assert not (shown.dirty_paths or shown.phase_owned_dirty_paths or shown.phase_owned_dirty)
+        text = render_status(attach_git_topology(repo, shown))
+        assert f"Next action: {first_step}" in text and "Working tree: clean" in text
+        assert "Phase-owned dirty: no" in text and "src/a.py" not in text and "dirty_worktree" not in text
+        assert shown.terminal_summary["terminal_blocker"]["blocker_class"] == "branch_sync_conflict"
+        assert "Preserve the verified" not in text
+    handoff = write_tui_handoff(repo, roadmap, reconcile(repo, roadmap), action="run").read_text(encoding="utf-8")
+    assert f"[`branch_sync_conflict`] {first_step}" in handoff
+    assert handoff.split("## Required Action")[1].strip().startswith(first_step)
+    assert "worktree clean" in handoff and "Dirty Path Classification" not in handoff
+    assert "release" not in handoff and "git fetch origin main" not in handoff and "- dirty paths:" not in handoff
+    (repo / "src" / "a.py").write_text("changed later\n", encoding="utf-8")
+    handoff = write_tui_handoff(repo, roadmap, reconcile(repo, roadmap), action="run").read_text(encoding="utf-8")
+    assert "uncommitted changes in the worktree" in handoff and "worktree clean" not in handoff
+
+
+def test_another_blocker_after_the_failed_push_keeps_its_own_advice_and_is_not_pushed(tmp_path, made):
+    repo, roadmap, _plans = made
+    hook = _reject(tmp_path)
+    _go(tmp_path, made)
+    hook.unlink()
+    head = _git(repo, "rev-parse", "HEAD")
+    _record(repo, roadmap, "A", "blocked-human", ("src/a.py",))
+    launched, snapshot = _go(tmp_path, made)
+    assert (launched, snapshot.blocker_class, len(_closeouts(repo))) == ([], "admin_approval", 1)
+    assert not _on_remote(tmp_path, head)
+    assert snapshot.dirty_paths == ("src/a.py",) and "next_action" not in snapshot.terminal_summary
+
+
+def test_a_release_blocker_keeps_the_release_advice(tmp_path, made):
+    repo, roadmap, _plans = made
+    snapshot = replace(
+        _snapshot(repo, roadmap), phases={"A": "blocked"}, current_phase="A", human_required=True, dirty_paths=(),
+        blocker_class="branch_sync_conflict", required_human_inputs=("fetch",),
+        closeout_summary={"closeout_action": "push_refused", "closeout_refusal_reason": "behind_upstream", "closeout_commit": "1" * 40})
+    handoff = write_tui_handoff(repo, roadmap, snapshot, action="run").read_text(encoding="utf-8")
+    assert "Align the target branch with its upstream" in handoff and "git fetch origin main" in handoff
+    # the same when the failed push belongs to another phase
+    other = dict(snapshot.closeout_summary, closeout_refusal_reason="push_failed", phase="B")
+    handoff = write_tui_handoff(repo, roadmap, replace(snapshot, closeout_summary=other), action="run").read_text(encoding="utf-8")
+    assert "Align the target branch with its upstream" in handoff
+
+
+def test_the_same_alias_in_another_roadmap_is_not_the_failed_push(tmp_path, made):
+    repo, roadmap, _plans = made
+    _reject(tmp_path)
+    _go(tmp_path, made)
+    other = roadmap.with_name("phase-plans-v2.md")
+    other.write_bytes(roadmap.read_bytes())
+    assert R._failed_closeout_push(repo, roadmap, "A") is not None
+    assert R._failed_closeout_push(repo, other, "A") is None
+    _record(repo, other, "A", "reopened")
+    assert R._failed_closeout_push(repo, roadmap, "A") is not None
+
+
+def test_a_failed_commit_stays_a_failed_commit_when_the_push_fails_too(tmp_path, made):
+    repo, roadmap, _plans = made
+    _other_pushes(tmp_path)
+    hook = repo / ".git" / "hooks" / "pre-commit"
+    hook.parent.mkdir(exist_ok=True)
+    # The hook refuses and cleans up, so the closeout's own check allows the push.
+    hook.write_text("#!/bin/sh\ngit reset -q --hard\nexit 1\n", encoding="utf-8")
+    hook.chmod(0o755)
+    head = _git(repo, "rev-parse", "HEAD")
+    (repo / "src").mkdir(exist_ok=True)
+    (repo / "src" / "a.py").write_text("done\n", encoding="utf-8")
+    snapshot = replace(_planned_snapshot(repo, roadmap, "src/a.py"), closeout_terminal_status="complete")
+    status, event = R._perform_phase_closeout(
+        repo, roadmap, "A", snapshot, R.resolve_profile("execute"), action="execute", closeout_mode="push")
+    R.append_event(repo, event)
+    closeout = event.metadata["closeout"]
+    assert closeout["push_failure"]["returncode"] == 1 and _git(repo, "rev-parse", "HEAD") == head
+    assert (status, closeout["closeout_action"]) == ("awaiting_phase_closeout", "commit_failed")
+    assert "closeout_commit" not in closeout and "closeout_refusal_reason" not in closeout
+    assert event.blocker["blocker_class"] == "dirty_worktree_conflict"
+    assert R._failed_closeout_push(repo, roadmap, "A") is None
+
+
+def test_an_earlier_block_wins_over_the_failed_push(tmp_path, made, monkeypatch):
+    """The evidence audit blocks after the commit, and the push is tried anyway."""
+    repo, roadmap, _plans = made
+    _other_pushes(tmp_path)
+    monkeypatch.setattr(R, "roadmap_closeout_evidence_audit_enabled", lambda _roadmap: True)
+    monkeypatch.setattr(R, "audit_closeout_evidence", lambda *_args: SimpleNamespace(
+        audit_status="drift_detected", matched_claims=(), unmatched_claims=("src/x.py",)))
+    _go(tmp_path, made)
+    (status, closeout), = _closeouts(repo)
+    assert (status, closeout["closeout_refusal_reason"]) == ("blocked", "push_failed")
+    assert "status_after_push" not in closeout["push_failure"]
+    blocker, = [event["blocker"] for event in read_events(repo) if (event.get("metadata") or {}).get("closeout")]
+    assert blocker["blocker_class"] == "closeout_evidence_drift" and "push" not in blocker["blocker_summary"]
+    assert "Run the push by hand" not in str(reconcile(repo, roadmap).terminal_summary)
+
+
+@pytest.mark.parametrize("change", ("amend", "squash"))
+def test_a_replaced_gated_commit_is_finished_by_the_named_command(tmp_path, gated, change):
+    repo, roadmap, closeout = gated
+    hook = _reject(tmp_path)
+    _status, first, event = closeout()
+    command = "phase-loop reconcile --phase CONTRACT --closeout-commit <sha> --verification-status passed"
+    assert command in event.blocker["required_human_inputs"][-1]
+    hook.unlink()
+    if change == "squash":
+        (repo / "more.txt").write_text("more\n", encoding="utf-8")
+        _git(repo, "add", "more.txt")
+    _git(repo, "commit", "-q", "--amend", "-m", "another message")
+    head = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "push", "-q", "origin", "HEAD:refs/heads/main")
+    _git(repo, "fetch", "-q", "fetchsrc", "main:refs/remotes/origin/main")
+    status, second, event = closeout(R._failed_closeout_push(repo, roadmap, "CONTRACT"))
+    assert (status, second["push_failure"]["refusal_reason"]) == ("blocked", "behind_upstream")
+    assert command in event.blocker["required_human_inputs"][-1]
+    done = subprocess.run(
+        [sys.executable, "-m", "phase_loop_runtime.cli", *command.replace("<sha>", head).split()[1:],
+         "--repo", str(repo), "--roadmap", str(roadmap)], capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stderr
+    assert reconcile(repo, roadmap).phases["CONTRACT"] == "complete"
