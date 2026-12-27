@@ -430,7 +430,8 @@ the launch service's order, binding before activation:
 
 `openshell_route_state()` returns `enabled` only when the packaged policy status is no longer
 `pending_qualification`, the non-local execution driver is on and a production OpenShell
-backend is registered. A state it cannot read is `unknown`, which no launch accepts. While the
+backend is registered. A state it cannot read is `unknown`, which no launch accepts without the
+`qualification_context` of check 2. While the
 route is not disabled, `reserve` applies the same `pi-runner` rule on OpenShell targets: a
 declared provider that is not reached only through the link refuses
 `sandbox_placement_provider_refused`, and a configuration that keeps the route closed refuses

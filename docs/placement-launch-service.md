@@ -147,7 +147,8 @@ sandbox ever holds a model-provider API key, token or refresh token.
   `openshell_transport.py` wire types remain unchanged and fail closed for LaneExec OpenShell
   launches. Offline SL-9 tests exercise remote coordinator behavior only through the
   versioned `openshell_laneexec.v1` `remote_effects` seam on `build_launch_service` (default
-  `None` in production).
+  `None` in production). `openshell_transport.py` also has a revision 14 LaneExec client
+  (`negotiate_laneexec`, `LaneExecGeneration`), but no production code calls it yet.
 
 ## Templates and `toolkit_pins`
 
@@ -166,13 +167,16 @@ sandbox ever holds a model-provider API key, token or refresh token.
   `/lib64`, for both the given and the resolved path.
 - **`agent-toolkit` `toolkit_pins.v1` (`LANEEXEC-v1-errata-6`).** Registration verifies exact
   byte length, SHA-256, canonical JSON, commit, sorted paths, unique roles, required role
-  paths and the 16-file `remote_inner_closure` against the pinned manifest (`cred-proxy.mjs`
-  repinned for `Consiliency/agent-toolkit#103`). Any integrity refusal leaves the entire
+  paths and the 16-file `remote_inner_closure` against the pinned manifest. The pin was last
+  changed for `Consiliency/agent-toolkit#114`; a manifest from the earlier
+  `Consiliency/agent-toolkit#103` pin refuses. Any integrity refusal leaves the entire
   `agent-toolkit` template registry unregistered.
 - **OpenShell runtime record (`LANEEXEC-v1-errata-4` E4-2).** Production OpenShell template
   registration stays closed with reason `runtime_unavailable` until reviewed, image-bound
-  evidence supplies normalized node, helper and tree values. Image allowlist entries accept no
-  `runtime` member.
+  evidence supplies normalized node, helper and tree values. Templates for other workloads than
+  `pi-runner` must first match the validated `review_runner_image` pin, or they refuse with
+  `review_runner_pin_missing`, `image_pin_mismatch` or `helper_pin_mismatch`. Image allowlist
+  entries accept no `runtime` member.
 
 ## The `launch` settings object (binding §7 E3-2)
 

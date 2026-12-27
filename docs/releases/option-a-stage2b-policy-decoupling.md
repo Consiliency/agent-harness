@@ -1,6 +1,6 @@
 # Option A Stage 2B — Grok Jail Policy Decoupling (`Consiliency/agent-harness#2430`)
 
-Retires per-build Grok allowlist items **K1, K2, K4, K5, and K13** behind the installed Stage 2A universal live qualification fence (`Consiliency/agent-harness#2421`):
+Retires per-build Grok allowlist items **K1, K2, K4 and K13**, and splits **K5** (still listed in `per_build_vendor_gate_allowlist.json`), behind the installed Stage 2A universal live qualification fence (`Consiliency/agent-harness#2421`):
 
 - **K1 (`seat_profile_grok.py`)**: Replaces per-SHA256 `GROK_1_0_92_SHA256` / `JAIL_PROTECTION` with binary-independent `GROK_JAIL_POLICY_PROTECTION`.
 - **K2 (`seat_subject.py`)**: Drops hardcoded `"1.0.92"` version and `JAIL_PROTECTION` membership checks in `managed_grok_image_digest()` in favor of canonical ASCII SemVer + root-owned pin-to-bytes SHA-256 + `grok_jail_surface.protection_drift() is None`.

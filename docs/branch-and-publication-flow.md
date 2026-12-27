@@ -33,7 +33,7 @@ Three modes:
 |---|---|---|
 | `manual` | no | no |
 | `commit` | yes | no |
-| `push` (default when no mode is given) | yes | yes, to the current branch's upstream |
+| `push` (default when no mode is given) | yes | yes, to the current branch's upstream, or to `PHASE_LOOP_TARGET_PUSH_REF` when it is set |
 
 Push mode does not create an upstream. Nothing is pushed when the branch has none (unless
 `PHASE_LOOP_TARGET_PUSH_REF` names a push target), when it is behind its upstream, or when the

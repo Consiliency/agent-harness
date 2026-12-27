@@ -43,7 +43,7 @@ in under half that; at today's 55 it fails in a little over half the time.
   **114–118 min** (`45767391324` through `45894848795`) and the `v0.7.47` landing
   push (`45908344224`, `74aca23e`) was **cancelled at 150 min** with Gate A 88% done
   and zero failures (~170 min projected; agent-harness#766). `test.yml` `clean-room`
-  then moved to **210**, matching `publish-pypi.yml`'s tag/dispatch bound (agent-harness#2191,
+  then moved to **210** and later to **300**, matching `publish-pypi.yml`'s tag/dispatch bound (agent-harness#2191,
   agent-harness#2192); agent-harness#1345 still tracks restoring it to 100 once Gate A is
   reliably under ~70 min.
 
