@@ -10,7 +10,10 @@ Resolve the shipped validator before running its examples:
 SKILL_ROOT=$(phase-loop skill-paths bundle-root --harness=claude) && [ -n "$SKILL_ROOT" ] || exit 1
 PLAN_VALIDATOR="$SKILL_ROOT/claude-plan-phase/scripts/validate_plan_doc.py"
 PLAN_PYTHON=$(sed -n '1s/^#!//p' "$(command -v phase-loop)")
-[ -x "$PLAN_PYTHON" ] || PLAN_PYTHON=python3
+case "${PLAN_PYTHON##*/}" in
+  python*) [ -x "$PLAN_PYTHON" ] || PLAN_PYTHON=python3 ;;
+  *) PLAN_PYTHON=python3 ;;  # phase-loop is a shell wrapper or is missing
+esac
 ```
 
 `PLAN_PYTHON` must be able to import `phase_loop_runtime`; the system `python3` usually cannot.
