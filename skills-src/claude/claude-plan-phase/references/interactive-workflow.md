@@ -12,7 +12,7 @@ PLAN_VALIDATOR="$SKILL_ROOT/claude-plan-phase/scripts/validate_plan_doc.py"
 PLAN_PYTHON=$(sed -n '1s/^#!//p' "$(command -v phase-loop)")
 case "${PLAN_PYTHON##*/}" in
   python*) [ -x "$PLAN_PYTHON" ] || PLAN_PYTHON=python3 ;;
-  *) PLAN_PYTHON=python3 ;;  # phase-loop is a shell wrapper or is missing
+  *) PLAN_PYTHON=python3 ;;  # anything else, such as a shell wrapper
 esac
 ```
 

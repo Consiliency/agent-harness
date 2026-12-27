@@ -100,8 +100,9 @@ A `release_dispatch` plan must not also edit release files: the runner refuses t
 dispatch unless those files are clean and `HEAD` matches the base ref, so put the
 edits in an earlier prepare phase. The plan also needs a lane that
 depends on the dispatch lane and back-fills the post-dispatch evidence (commit
-SHA and workflow result); `validate_plan_doc.py` errors without it. The docs lane
-stays last and depends on that lane too.
+SHA and workflow result). The docs lane stays last and depends on that lane too.
+Confirm by hand that the back-fill lane is there and depends on the dispatch lane:
+`validate_plan_doc.py` only searches the lanes for words such as `back-fill`.
 
 When non-default executor policy is needed, add an optional `## Dispatch Hints`
 section using the frozen vocabulary from `phase-loop-runtime/protocol/protocol.md` (installed copy: `phase_loop_runtime/_contract_docs/phase-loop/protocol.md`).
@@ -198,7 +199,7 @@ PLAN_VALIDATOR="$(phase-loop skill-paths bundle-root --harness=gemini)/gemini-pl
 PLAN_PYTHON=$(sed -n '1s/^#!//p' "$(command -v phase-loop)")  # must import phase_loop_runtime
 case "${PLAN_PYTHON##*/}" in
   python*) [ -x "$PLAN_PYTHON" ] || PLAN_PYTHON=python3 ;;
-  *) PLAN_PYTHON=python3 ;;  # phase-loop is a shell wrapper or is missing
+  *) PLAN_PYTHON=python3 ;;  # anything else, such as a shell wrapper
 esac
 [ -f "$PLAN_VALIDATOR" ] && "$PLAN_PYTHON" "$PLAN_VALIDATOR" plans/phase-plan-<VERSION>-<PHASE_ALIAS>.md
 ```

@@ -231,7 +231,7 @@ PLAN_VALIDATOR="$(phase-loop skill-paths bundle-root --harness=<harness>)/<harne
 PLAN_PYTHON=$(sed -n '1s/^#!//p' "$(command -v phase-loop)")  # must import phase_loop_runtime
 case "${PLAN_PYTHON##*/}" in
   python*) [ -x "$PLAN_PYTHON" ] || PLAN_PYTHON=python3 ;;
-  *) PLAN_PYTHON=python3 ;;  # phase-loop is a shell wrapper or is missing
+  *) PLAN_PYTHON=python3 ;;  # anything else, such as a shell wrapper
 esac
 [ -f "$PLAN_VALIDATOR" ] && "$PLAN_PYTHON" "$PLAN_VALIDATOR" plans/phase-plan-<VERSION>-<PHASE_ALIAS>.md
 ```
