@@ -80,7 +80,7 @@ Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for ha
 - Lists are bulleted: `Key files` uses `- ` bullets and `Exit criteria` uses `- [ ]` / `- [x]` checkboxes. Prose in place of bullets reads as empty.
 - Each exit-criterion leads with a stable goal ID `EC-<ALIAS>-<N>` (alias = the phase alias): `- [ ] EC-<ALIAS>-1 — <assertion>`. A downstream plan REFERENCES the ID instead of restating (and drifting from) the goal. Rules: **all-or-none per phase** (every criterion carries an ID or none do — a mixed phase is a `phase-loop validate-roadmap` (H) error); **unique + alias-scoped**; **gaps allowed — never reuse or renumber** a deleted ID (a plan references it by ID). Runtime `goal-coverage` checks each ID is referenced by ≥1 plan acceptance item.
 - Every implementation phase declares a lane hint in `Scope notes` (or a `**Lanes**` block): a literal such as `decompose into N lanes`, `Single lane` (with justification), or partition words (`disjoint`, `owns`, `partition`, `lane A`/`lane B`), unless the phase is marked preamble/interface-only.
-- Required top-level headings, unique aliases, non-decreasing phase numbers, every `IF-0-<ALIAS>-<n>` gate in `Top Interface-Freeze Gates` listed in its phase's `Produces` (the reverse is not checked, so confirm it by eye), `(none)` roots, and an acyclic DAG are enforced too. Run the validator and fix every reported issue before hand review.
+- Required top-level headings, unique aliases, non-decreasing phase numbers, every `IF-0-<ALIAS>-<n>` gate in `Top Interface-Freeze Gates` listed in its phase's `Produces` (the reverse is not checked, so confirm it by eye), `(none)` roots, and an acyclic DAG are checked too, when they are written in the documented form. Run the validator and fix every reported issue before hand review.
 
 ## Artifact Contract
 
@@ -188,7 +188,7 @@ Resolve closeout writes through `phase-loop skill-paths` (backed by `phase_loop_
 - Handoff: `$(phase-loop skill-paths handoff-root --repo .)/gemini-phase-roadmap-builder/<run_id>.md`
 - Latest handoff pointer: `$(phase-loop skill-paths handoff-root --repo .)/gemini-phase-roadmap-builder/latest.md`
 
-Handoff frontmatter must include `from: gemini-phase-roadmap-builder`, `timestamp:`, `repo:`, `repo_root:`, `branch:`, `branch_slug:`, `commit:`, `run_id:`, `artifact:`, `artifact_state:`, `next_skill:`, `next_command:`, and `next_phase:`. Put every value except `from` in double quotes, and write any double quote inside a value as `\"` and any backslash as `\\`: an unquoted branch such as `#12` reads as empty, and an unquoted reason that contains a colon makes the frontmatter invalid. Update `latest.md` with the same handoff content.
+Handoff frontmatter must include `from: gemini-phase-roadmap-builder`, `timestamp:`, `repo:`, `repo_root:`, `branch:`, `branch_slug:`, `commit:`, `run_id:`, `artifact:`, `artifact_state:`, `next_skill:`, `next_command:`, and `next_phase:`. Put every value except `from` in double quotes, and write any double quote inside a value as `\"` and any backslash as `\\`: an unquoted branch such as `#12` reads as empty, and an unquoted reason that contains a colon followed by a space makes the frontmatter invalid. Update `latest.md` with the same handoff content.
 
 ## GOVLEAN Policy
 

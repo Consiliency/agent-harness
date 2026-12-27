@@ -179,7 +179,7 @@ Git's index:
 
 If none of the listed files has an uncommitted change, a new publication returns
 `nothing_staged`; STOP with `publication blocked`. Finish all edits before the call; the adapter
-refuses if any other unstaged or untracked file remains that Git does not ignore.
+refuses if Git reports any other unstaged or untracked file.
 Set the intent:
 - `draft=True` when dependencies remain or verification was partial/skipped;
 - `draft=False` only when verification is complete and passed. The adapter does not enforce

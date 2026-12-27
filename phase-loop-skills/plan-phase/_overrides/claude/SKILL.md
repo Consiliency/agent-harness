@@ -429,7 +429,7 @@ Before final response, write a reflection for every non-trivial run. Write it to
 ## GOVLEAN Policy
 
 - **Content & Behavior Falsifiers**: Runtime evidence primitives evaluate content and behavior bound properties; never commit topology or future-history pins to plan specifications.
-- **External-Only Pins**: Pinned inputs are restricted strictly to declared external inputs in a dedicated section, given as versions, tags or content digests. The pin check rejects a full or backticked short commit SHA anywhere in the plan, that section included; keep an upstream commit SHA in a referenced artifact.
+- **External-Only Pins**: Pinned inputs are restricted strictly to declared external inputs in a dedicated section, given as versions, tags or content digests. Do not write a full or short commit SHA anywhere in the plan, that section included; keep an upstream one in a referenced artifact. Check this by hand, because the pin check misses some forms, for example `owner/repo@<short-sha>`.
 - **Plan Budget**: The execution plan document has a word budget that scales with lane count: 2000 words plus 500 per lane by default, configurable per repo or per phase in `.phase-loop-planning.toml` (keys: `docs/phase-loop/plan-budget.md`). `validate_plan_doc.py` check (S) warns above it. Frozen artifacts the plan references (contracts, schemas, freeze-gate payloads) have no cap: move long detail there and point at it rather than inlining it.
 - **Review Policy**: Ratified review requires cross-vendor ablation evidence for all Sol-authored plans.
 - **Proof-Cost Findings**: Flag proof-cost findings when evaluation is constrained to a single node over roughly five minutes or when a test run is unable to report multiple failures.

@@ -25,7 +25,7 @@ Before writing the plan doc, verify:
 - [ ] **SL-0 re-exports use `__getattr__` lazy form** — declared under Execution Notes' "SL-0 re-exports" block.
 - [ ] **`## Spec Closeout Plan` is complete** — schema, an allowed decision, target surfaces, evidence paths and `redaction posture: metadata_only`.
 - [ ] **Every in-plan producer is a direct dependency** — a lane that consumes another lane's interface lists that lane under `Depends on`; an indirect dependency is not enough.
-- [ ] **No commit pins** — no full or backticked short commit SHA anywhere in the plan.
+- [ ] **No commit pins** — no full or short commit SHA anywhere in the plan. Check this by hand; the validator misses some forms.
 - [ ] **Release-dispatch plans are complete** — a docs lane owns the release docs (or the plan records that none change) and depends on every producer lane, including the lane that back-fills the post-dispatch evidence after the dispatch lane.
 - [ ] **Lane IDs are unique and task tables are well formed** — check by hand. The validator ignores a malformed task table, and reports a lane ID repeated in the index only as a dependency cycle.
 - [ ] **Plan doc passes `validate_plan_doc.py`** — run the validator and confirm zero errors before calling `ExitPlanMode`.

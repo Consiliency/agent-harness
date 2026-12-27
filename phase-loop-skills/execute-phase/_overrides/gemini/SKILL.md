@@ -54,11 +54,7 @@ Interactive only: before execution read [references/interactive-path.md](referen
 ## Preflight
 
 1. Resolve repo root and plan path.
-2. Run `git status --short` and `git branch --show-current`. Merge-target safety gate: in a
-   direct session on `main` or a protected branch, STOP before any lane work. Create a new
-   feature branch from the current `HEAD` with `git switch --no-track -c <name>`, or take explicit
-   instruction. Do not switch to an existing branch without asking, because that can
-   overwrite files that Git ignores.
+2. Run `git status --short` and `git branch --show-current`.
 3. Run `git status --short -- <plan_path>` and warn if the plan is untracked.
 4. If the tree has unrelated dirty files, leave them alone and scope edits around them.
 5. Parse:
@@ -75,6 +71,10 @@ Interactive only: before execution read [references/interactive-path.md](referen
    - any lane that writes a synthesized artifact must be downstream of every producer lane it summarizes;
    - if dependencies are missing, stop and require a plan correction before execution.
 7. For `--dry-run`, report the topological lane order and stop.
+8. Merge-target safety gate: in a direct session on `main` or a protected branch, STOP before
+   any lane work. Create a new feature branch from the current `HEAD` with
+   `git switch --no-track -c <name>`, or take explicit instruction. Do not switch to an
+   existing branch without asking, because that can overwrite files that Git ignores.
 
 ## Execution Workflow
 
@@ -188,7 +188,7 @@ Resolve closeout writes through `phase-loop skill-paths` (backed by `phase_loop_
 - Handoff: `$(phase-loop skill-paths handoff-root --repo .)/<harness>-execute-phase/<run_id>.md`
 - Latest handoff pointer: `$(phase-loop skill-paths handoff-root --repo .)/<harness>-execute-phase/latest.md`
 
-Handoff frontmatter must include `from: <harness>-execute-phase`, `timestamp:`, `repo:`, `repo_root:`, `branch:`, `branch_slug:`, `commit:`, `run_id:`, `artifact:`, `artifact_state:`, `next_skill:`, `next_command:`, and `next_phase:`. Put every value except `from` in double quotes, and write any double quote inside a value as `\"` and any backslash as `\\`: an unquoted branch such as `#12` reads as empty, and an unquoted reason that contains a colon makes the frontmatter invalid. Put open follow-up items in the body, and update `latest.md` with the same handoff content.
+Handoff frontmatter must include `from: <harness>-execute-phase`, `timestamp:`, `repo:`, `repo_root:`, `branch:`, `branch_slug:`, `commit:`, `run_id:`, `artifact:`, `artifact_state:`, `next_skill:`, `next_command:`, and `next_phase:`. Put every value except `from` in double quotes, and write any double quote inside a value as `\"` and any backslash as `\\`: an unquoted branch such as `#12` reads as empty, and an unquoted reason that contains a colon followed by a space makes the frontmatter invalid. Put open follow-up items in the body, and update `latest.md` with the same handoff content.
 
 
 ## Publication mode
