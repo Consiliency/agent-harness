@@ -105,7 +105,7 @@ Under the runner (`phase-loop run`), after its ordinary execute gates, ready lan
 
 - Serial runner execution: `--lane-scheduler off`, `PHASE_LOOP_LANE_SCHEDULER=off` or `--max-parallel-lanes 1`; `serialized` is record-only. Unreadable capacity records `capacity_unknown` and authorizes no heavy work.
 - A lane child executes only its assignment and never publishes or closes the phase; the parent verifies the combined tree and closes out.
-- A direct session runs lanes serially or hands the phase to the runner; no direct-session command executes a lane wave. Worker subagents also need explicit user authorization and scheduler-owned worktree assignments, which no direct-session command provides. The main thread owns integration, diff review, final verification and conflicts.
+- A direct session runs lanes serially or hands the phase to the runner with `--closeout-mode manual` unless the user chooses another mode; no direct-session command executes a lane wave. Worker subagents also need explicit user authorization and scheduler-owned worktree assignments, which no direct-session command provides. The main thread owns integration, diff review, final verification and conflicts.
 - Lane concurrency adds no test capacity: heavy verification stays one admitted run. Adaptive admission is not implemented.
 
 For every worker brief:

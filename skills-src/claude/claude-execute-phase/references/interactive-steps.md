@@ -32,7 +32,7 @@ Plan-location variables are inherited from `claude-plan-phase` so the two skills
 | `PLAN_PHASE_ALIASES` | Built-in alias table | Path to alias-map JSON. |
 | `PLAN_DOC` | `plans/phase-plan-<VERSION>-<PHASE_ALIAS>.md` | Override the resolved plan-doc path directly. |
 | `EXECUTE_MERGE_TARGET` | Current branch at invocation | Branch lanes merge into. |
-| `EXECUTE_MAX_PARALLEL_LANES` | `4` | Max concurrent lane dispatches per wave; `--serial` dispatches one lane per wave. Runner lane waves use `--max-parallel-lanes` / `PHASE_LOOP_MAX_PARALLEL_LANES` instead. Parallel execution still requires authorization, machine-verified disjoint ownership and scheduler-owned worktrees. A direct session has no command that provides the last two: dispatch one lane per wave (`--serial`) or hand the phase to the runner. A clean `validate_plan_doc.py` run is not that proof: check D misses, for example, a glob that covers a file which does not exist yet. Check shared-host capacity and cap inner test workers separately. |
+| `EXECUTE_MAX_PARALLEL_LANES` | `4` | Max concurrent lane dispatches per wave; `--serial` dispatches one lane per wave. Runner lane waves use `--max-parallel-lanes` / `PHASE_LOOP_MAX_PARALLEL_LANES` instead. Parallel execution still requires authorization, machine-verified disjoint ownership and scheduler-owned worktrees. A direct session has no command that provides the last two: dispatch one lane per wave (`--serial`) or hand the phase to the runner with `--closeout-mode manual` unless the user chooses another mode. A clean `validate_plan_doc.py` run is not that proof: check D misses, for example, a glob that covers a file which does not exist yet. Check shared-host capacity and cap inner test workers separately. |
 
 ## Expected helpers
 

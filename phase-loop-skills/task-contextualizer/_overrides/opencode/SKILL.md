@@ -59,7 +59,7 @@ For phase-loop lane work, worker fanout is valid only with explicit user
 authorization, machine-verified disjoint lanes and scheduler-owned worktree
 assignments. Only the runner creates those assignments; a phase plan or a direct
 session does not. Without them, execute lanes serially or hand the phase to the
-runner. Do not turn a prompt-only `Parallel-safe: yes` note into write-capable
+runner with `--closeout-mode manual` unless the user chooses another mode. Do not turn a prompt-only `Parallel-safe: yes` note into write-capable
 parallel execution.
 
 ```text
