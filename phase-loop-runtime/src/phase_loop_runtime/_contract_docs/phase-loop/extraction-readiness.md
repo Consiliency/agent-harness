@@ -1,5 +1,13 @@
 # Phase-Loop Extraction Readiness
 
+> Status: historical record. The extraction has been done: the runtime lives in the
+> public `Consiliency/agent-harness` repository under `phase-loop-runtime/` and is
+> published to PyPI as `phase-loop-runtime`. Do not follow the migration steps below.
+> Paths under `vendor/`, `shared/` and `bootstrap.sh` refer to the original dotfiles
+> repository; the current protocol is `protocol.md` next to this file, and the current
+> installer is `install-agent-harness.sh`. The in-tree dotfiles profile has not been
+> split into its own distribution.
+
 This document evaluates whether the phase-loop runtime should be extracted from the `dotfiles` repository into a standalone shared agent runtime repo.
 
 ## Decision Summary

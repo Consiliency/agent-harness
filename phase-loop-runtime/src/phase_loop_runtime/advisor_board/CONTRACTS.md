@@ -1,9 +1,9 @@
 # Advisor Board — Frozen Contracts (Phase 1 ABDFREEZE)
 
 Interface-freeze for the model-first, multi-harness Advisor Board
-(`specs/phase-plans-v5.md`). Everything here is **additive and behavior-neutral**:
-no running path changes, `panel_invoker` is untouched, and the `default` board
-reproduced the then 3-leg panel byte-for-byte (the `default` board is now four-vendor;
+(`specs/phase-plans-v5.md`). The ABDFREEZE sections were **additive and
+behavior-neutral** when Phase 1 landed: no running path changed, `panel_invoker` was untouched,
+and the `default` board reproduced the then 3-leg panel byte-for-byte (the `default` board is now four-vendor;
 see IF-0-ABDFREEZE-4). Downstream phases (ABDREG,
 ABDRESOLVE, ABDHOME) code against these interfaces so the fan-out integrates
 without a big-bang.
@@ -27,7 +27,7 @@ equivalence is proven by a test (not asserted in prose).
 - **Per-harness model/effort mapping** — `render_seat_invocation(harness, model,
   effort) -> SeatInvocation`. Freezes how `seat.effort` reaches each CLI, incl.
   the **agy/gemini leg where effort is embedded in the model-name string**
-  (`render_gemini_model` in `panel_invoker.py`). Built-in homebrew lanes
+  (`render_gemini_model` in `harness_mapping.py`). Built-in homebrew lanes
   (`claude`, `codex`, `gemini`, `grok`) are concrete; breadth lanes raise
   `EffortMappingError` until ABDREG/ABDHOME/ABDOMNI. Default round-trip
   (proven): claude→`--effort high`, codex→`-c model_reasoning_effort=high`,
@@ -56,8 +56,7 @@ equivalence is proven by a test (not asserted in prose).
   agent-harness#924.
 - **Seat → vendor-family projection** — `vendor_family(model, harness)` /
   `seat_vendor_family(seat)`, model-first with a harness-lane fallback.
-  Byte-consistent with `governed_review.author_vendor_for_model` and
-  `_EXECUTOR_VENDOR`. Two same-vendor seats on different harnesses
+  `governed_review.author_vendor_for_model` delegates to it. Two same-vendor seats on different harnesses
   (`gpt-6-astra` on `codex` and on `opencode`) project to the same family, so the
   governed reviewer≠author disjointness survives model-first. ABDHOME rewires the
   governed gates onto *this* canonical function (not a copy).
@@ -78,12 +77,15 @@ equivalence is proven by a test (not asserted in prose).
 
 ## IF-0-ABDFREEZE-3 — Provider-backing selector + auth enforcement · `backing.py`
 
-- **Backing selector** — `select_backing(seat, gateway_available) ->
+- **Backing selector** — `select_backing(seat, *, gateway_available=True) ->
   BackingDecision`. Per-seat `homebrew | omnigent`; an `omnigent` seat with no
   gateway degrades **skip-with-warning** (fail-closed — never a silent homebrew
-  breadth fallback).
-- **Auth = active env scrubbing** — `resolve_seat_env(seat, base_env,
-  allow_api_key_fallback)`, freezing the `_subscription_env` pattern
+  breadth fallback). Production review boards are narrower: `invoke_board` refuses the
+  whole board when a seat is `omnigent` or api-key
+  (`harden_review_unsupported_route_refused`) or, without a prepared review authorization,
+  when a gateway is supplied (`harden_review_gateway_route_refused`).
+- **Auth = active env scrubbing** — `resolve_seat_env(seat, base_env, *,
+  allow_api_key_fallback=False)`, freezing the `_subscription_env` pattern
   (`panel_invoker._subscription_env`): a subscription seat scrubs **every** vendor
   API-key var; an api-key seat (only behind the board opt-in) scrubs everything
   then injects **only the seat vendor's** key(s). Never silent — an api-key seat
@@ -125,8 +127,8 @@ equivalence is proven by a test (not asserted in prose).
   API remain the frozen three-leg Codex/Gemini/Claude boundary.
 - `advisor-panel` stays a working alias of `advisor-board` — the rename + alias is
   ABDRESOLVE; this contract only *states* the invariant.
-- **Behavior-neutrality proof:** `git diff` on `panel_invoker.py` is empty and the
-  full existing suite is green (this package is purely additive).
+- **Behavior-neutrality proof (at the Phase 1 landing):** `git diff` on `panel_invoker.py`
+  was empty and the full existing suite was green (that change was purely additive).
 
 ## IF-0-ABDFREEZE-5 — Observability contract · `events.py`
 
@@ -154,8 +156,8 @@ endpoint. v0.4.0's HTTP surface is launcher-centric and exposes **no** ingestion
 endpoint for an externally-launched (native) session, so a native leg is
 *observed*, never relaunched.
 
-- **Envelope → sink mapping** — `map_event_to_runtime_event(event, session_id)`
-  and `map_event_to_ledger_record(event, session_id)` project our
+- **Envelope → sink mapping** — `map_event_to_runtime_event(event, *, session_id)`
+  and `map_event_to_ledger_record(event, *, session_id)` project our
   `AdvisorBoardEvent` onto omniagent-plus's *own frozen* wire shapes:
   `runtime_event.v0.1` (`core-contracts/src/events.ts`) inside a
   `state_ledger_record.v0.1`, kind `runtime_event` (`core-contracts/src/state-ledger.ts`)
@@ -193,8 +195,7 @@ endpoint for an externally-launched (native) session, so a native leg is
   native launch **+ optional forward** (this path); `WORKLOAD_PHASE_EXECUTION` =
   Omnigent-as-launcher (CS-2.2, out of scope here). `invoke_board(sink=...)` is
   the ONLY opt-in; `sink=None` builds no envelope (default board byte-neutral).
-  `invoke_panel` is untouched, so the live default panel is byte-neutral by
-  construction.
+  `invoke_panel` takes no `sink`, so forwarding cannot affect the live default panel.
 - **Key-file note (reviewers):** the phase plan lists
   `agent_runtime_provider.py`; the emit lands in `panel_invoker.invoke_board`
   instead, because the envelope's vocabulary is `board.*` / `seat.*` (with
@@ -238,10 +239,12 @@ the real matrix at `load_boards()` time (`tests/test_advisor_board_config.py`,
 - **Catch-alls for unmodeled tasks (`general`, `solo`).** So the board library is not
   limited to the pre-modeled domains: `general` is the domain-agnostic top-tier PANEL
   (three frontier vendors — gpt-6.3-astra/adversarial, gemini-4-neon/alternative,
-  claude-opus-5-6/completeness — hand it any task + brief), and `solo` is the
+  claude-opus-5-6/completeness), and `solo` is the
   single-MEMBER form (one `claude-opus-5-6` seat) for a quick top-end opinion when a
-  panel is overkill. A ONE-seat board validates + resolves through `invoke_board` like
-  any other (bare/single seats are supported). Both default to TOP-END models: an
+  panel is overkill. A ONE-seat board validates + resolves like
+  any other (bare/single seats are supported). Their purpose derives `advisory` mode,
+  which production `invoke_board` refuses to execute (see ABDMODE).
+  Both default to TOP-END models: an
   unanticipated task cannot be assumed low-stakes, so the safe default is frontier —
   dial down explicitly (a cheaper board) when a task is known-cheap. Their lenses
   (`adversarial`/`alternative`/`completeness`) and purpose (`general`) are free-form
@@ -281,8 +284,10 @@ the golden proves byte-identity):
   order. `resolver.key_results_by_seat` re-keys by position and the golden asserts
   order + content, so this is load-bearing.
 - **Fail-closed per seat** — the extracted per-seat/per-leg body returns a DEGRADED
-  `PanelLegResult` on any exception, so a future's `.result()` never raises and one
-  broken leg can never crash the pool or the board.
+  `PanelLegResult` on any ordinary exception, so one broken leg does not crash the pool or
+  the board. The one deliberate exception is `ProviderProcessGroupQuiescenceError` (a
+  provider process not proven stopped): it cancels the pending legs and is raised to the
+  caller.
 - **Single shared reads before the pool** — the one `GET /v1/harnesses` gateway-catalog
   fetch and the seat-validation/host-leg checks stay ABOVE the pool (one fetch, shared
   read); the observability emit stays AFTER, in seat order. Bounded `max_workers =
@@ -294,8 +299,9 @@ the golden proves byte-identity):
   test confirms sequential mode returns byte-identical ordered results.
 - **Thread-safety of the real leg paths** — the leg execs install NO signal handlers or
   timers (`signal.signal` / `alarm` / `setitimer` would raise `ValueError: signal only
-  works in main thread` off the main thread); the only `signal.` use is `os.killpg(pid,
-  SIGTERM/SIGKILL)` (a constant, thread-safe), and timeouts run on `select.select(...)`
+  works in main thread` off the main thread); their `signal.` use is limited to signal constants, as in `os.killpg(pid,
+  SIGTERM/SIGKILL)` (thread-safe). With a `cancel_event`, the fan-out itself installs
+  SIGINT/SIGTERM handlers, only on the main thread (`_review_cancellation_scope`); and timeouts run on `select.select(...)`
   / `subprocess.run(timeout=...)`, not `SIGALRM`. Each leg stages its own temp review
   dir, so concurrent legs never share filesystem state. Verified: the real `spawn=None`
   path runs inside worker threads with no signal-in-thread error.
@@ -309,7 +315,7 @@ the golden proves byte-identity):
   `review_dir` (incremental per-leg verdict files). When BOTH are `None` the path is
   byte-for-byte the historical one — block on the futures in submission order — so the
   golden is untouched. When EITHER is set, results are collected via `as_completed` so
-  each leg is delivered the MOMENT it lands (callback + a `leg-<i>-<label>.verdict.json`
+  each leg is delivered the MOMENT it lands (callback + a `leg-<NNNN>-<label>.verdict.json`
   file written into the dir), while the **consolidated return is still re-sorted to
   submission order** (`result[i]` ↔ `items[i]`). The side-channel is **fail-open**: a
   raising callback or an unwritable dir is swallowed (logged), never breaking the pool
@@ -386,7 +392,8 @@ the caller passes a PATH and the runtime reads it.
     - Retention ceiling: `min(PHASE_LOOP_SANDBOX_MAX_TOTAL_BYTES (40 GiB), 25% of the
       filesystem)`, or 10% on a RAM-backed one.
     - Default floor: 2 GiB capped at 25% of the filesystem, or 25% of a RAM-backed one.
-    - A floor that is configured (by the setting's presence) is used verbatim.
+    - A floor configured with `PHASE_LOOP_SANDBOX_FLOOR_BYTES` (by the setting's presence) is
+      used verbatim.
   - **Reaping.** Before a round is refused for space, retained sandboxes are reaped
     oldest-first. The TTL, footprint and free-space reaps all skip a sandbox whose owning
     process is still running. The owner marker is published atomically (temp file, fsync,
@@ -486,15 +493,29 @@ the caller passes a PATH and the runtime reads it.
     remote destruction or settle cleanup obligations. The historical C1–C12 text
     below is preserved.
   - **Execution driver (agent-harness#896): amendments C1–C12.** `sandbox_placement.place`
-    walks the configured remote rungs and `sandbox_placement.run_placed` is everything
+    walks the configured ranked rungs (remote roots and local paths) and
+    `sandbox_placement.run_placed` is everything
     after `execute`; `placement_lease` is the lease journal and its reaper. The launch
     site does not call them: the execution gate and the fail-closed knob below describe
     the runtime that ships, and `_NONLOCAL_EXECUTION_DRIVER` is still false. The
-    amendments are normative for every backend and every later plan. They are the text of
-    `plans/detailed-remote-seat-placement-896-20261010.md`, unchanged, so "this plan"
-    below means that plan; `LADDER_TABLE` is C7's two tables as data and a test holds the
-    three copies equal, except the first gate row's workload wording, which the
-    finite implementation supplement above extends to ``leg`` or ``implementation``.
+    amendments are normative for every backend and every later plan, except where
+    **Amended since** below supersedes C7. They are the text of
+    `plans/detailed-remote-seat-placement-896-20261010.md` with later additions in C4, C7, C8
+    and C9, so "this plan" below means that plan. The C7 tables here are the historical copy,
+    which a test keeps verbatim. `LADDER_TABLE` holds the amended tables, and the code follows
+    those.
+    - **Amended since (agent-harness#1791).** Where C7 differs, the code does this:
+      - There is no capacity bar. After a full target the walk tries the next ranked rung. When
+        none is left and the last rung is `local`, it tries the launching host, which takes the
+        seat only with budget left, fresh memory, load and live-sandbox headroom, and its own
+        admission. `sandbox_placement_capacity_exhausted` is no longer emitted; the code is
+        `sandbox_placement_at_capacity`.
+      - A rung whose release is not confirmed ends the walk **not run** with
+        `sandbox_placement_release_unconfirmed`. Nothing moves to another rung or to the
+        launching host.
+      - When a lease records a reservation attempt whose answer is unknown, the walk ends even
+        if the release is then confirmed.
+      - The first gate row also covers ``implementation`` (the supplement above).
     - **C1 The unit of execution is a workload the runtime owns, not an argv.** `ExecSpec` is
       `(workload, request, deadline_s, must_end_within_s, output_cap_bytes)`. `workload` is
       `leg` or `qualification`. A backend maps it to the runtime's own packaged worker and
@@ -563,7 +584,7 @@ the caller passes a PATH and the runtime reads it.
       likewise consume a permit permanently; these narrow windows never enlarge the cap.
       The final local readiness check refuses before probe or lease allocation with
       `local_check_failed` / `sandbox_placement_refused`; cancellation wins. Normal next-rung
-      and last-rung resolution and the capacity bar remain unchanged. Cleanup has no extra
+      and last-rung resolution remains unchanged. Cleanup has no extra
       worker allowance: unconfirmed cleanup leaves fenced evidence for independent reaping.
     - **C5 Required capabilities, and no private endpoint for a placed seat.**
       `PlacementRequest.required_capabilities` for a review leg is `inbound_closed`,
@@ -700,7 +721,8 @@ the caller passes a PATH and the runtime reads it.
       | Otherwise, the last rung is `local` and the capacity bar is set | Ends **not run**, `sandbox_placement_capacity_exhausted` |
       | Otherwise (the last rung is `none`) | Ends **not run**, with the code of the last rung left, or `sandbox_placement_required_unavailable` under the knob |
 
-      What follows from the tables, stated once each because a ruling or a reviewer asked:
+      What follows from the tables, stated once each because a ruling or a reviewer asked
+      (the second and third bullets are superseded; see **Amended since** above C1):
       - **A seat is never run twice and never moves after `execute`.** `execute` is reached
         from one state and ends the walk.
       - **A full host never sends load to the launching host.** The capacity bar is set by the
@@ -788,9 +810,9 @@ the caller passes a PATH and the runtime reads it.
         seal.
       - A result echoes the request's digest (C9) when it is a JSON object whose
         `request_sha256` is the SHA-256 of `ExecSpec.request`.
-      - A capacity code raised by `commit` sets the capacity bar (C7: the bar is set by the
-        first capacity answer on any rung); the rung is released as a failed transfer and
-        recorded `sandbox_placement_at_capacity`.
+      - After a capacity code raised by `commit`, the rung is released as a failed transfer and
+        recorded `sandbox_placement_at_capacity`; the next ranked rung is tried only when
+        that release is confirmed.
       - A trail record is `{rung, class, code}`; class `refused_unconfirmed` adds
         `release: sandbox_placement_release_unconfirmed`, and class `cancelled` has no
         code and adds `release_needed` and `release_confirmed`. The rung a seat was
@@ -915,9 +937,10 @@ of the caller context but still stage raw contents for each leg.
   disclosure.
 - **Reliability names.** Direct entry points accept `timeouts_by_leg`; `PanelRequest`
   uses `timeout_seconds_by_leg`. Both feed the same per-leg override. Unset legs keep
-  input-scaled defaults. The codex and gemini CLI legs retry one fast soft-empty or
-  transient-stall result once, guarded by elapsed-time fraction; hard subprocess
-  timeouts return timeout status without retry. CTXRELY owns any follow-on reliability
+  input-scaled defaults. The codex CLI leg retries one fast empty turn (exit 0, no
+  output) once; the gemini and grok CLI legs retry one fast soft-empty or transient-stall
+  result once. The retry is guarded by elapsed-time fraction and is off under
+  `heartbeat_only`; hard subprocess timeouts return timeout status without retry. CTXRELY owns any follow-on reliability
   split beyond these frozen names and retry/timeout invariants.
 
 ## Leg `detail` vocabulary (agent-harness#1096 / agent-harness#1102)
@@ -926,7 +949,7 @@ A `PanelLegResult.detail` is built ONLY from this runtime's closed vocabulary; r
 never enters it. It is a harness code (`_HARNESS_DETAIL_CODES`, or a
 `_HARNESS_DETAIL_CODE_TEMPLATES` pattern whose fields are typed tokens), a failure template
 (`_FAILURE_DETAIL_TEMPLATES`: `timeout`, `signal <N>`, `auth_failure`,
-`usage_limit[ (resets <HH:MM[, Mon D YYYY]>)]`, the five `env_failure: …` forms,
+`usage_limit[ (resets <HH:MM[, Mon D YYYY]>)]`, the six `env_failure: …` forms,
 `tool_denied: …`, `unknown failure[ (exit <N>)]; CLI output: leg-logs/<name>.log | not
 retained`, or an allowlisted jailed Claude TUI failure code followed by
 `; CLI output: leg-logs/<name>.log`), or `<harness code>: <failure template>`. Provenance is
@@ -947,9 +970,12 @@ parent-held journal shows no model turn.
 **Seat-jail codes (agent-harness#1132, F030).** Every seat-jail notice code is an exact
 literal of `_HARNESS_DETAIL_CODES`: `seat_sandbox_unavailable_{host,seat_uid,tiocsti}`,
 `seat_sandbox_not_staged`, each `seat_sandbox_refused:<sub>` as its own literal
-(`jail_build`, `namespace`, `identity`, `preseed`, `token_file_unsafe`,
-`gemini_credential_unsafe`, `stage_not_private`, `stage_changed`, `output_unsafe`),
-`seat_sandbox_retained_after_teardown`, and the `claude_seat_*` / `gemini_seat_*` codes. No
+(`jail_build`, `namespace`, `identity`, `jail_unqualified`, `pass_store_unsafe`, `preseed`,
+`token_file_unsafe`, `gemini_credential_unsafe`, `{gemini,codex,grok}_proxy_token_missing`,
+`{gemini,codex,grok}_proxy_url_invalid`, `stage_not_private`, `stage_changed`,
+`output_unsafe`), `seat_sandbox_retained_after_teardown`, and the `claude_seat_*` /
+`gemini_seat_*` / `codex_seat_*` / `grok_seat_*` codes. `seat_sandbox_refused:watch_unavailable`
+is a detail code only, with no notice row. No
 regex template admits a seat code, and there is no parallel vocabulary: `seat_jail.NOTICES`
 only renders each code's literal what/why/fix, and a test holds the two sets equal.
 
@@ -965,7 +991,7 @@ emit is an exact literal of `_HARNESS_DETAIL_CODES` with a `seat_jail.NOTICES` r
 `sandbox_placement_identity_mismatch`, `sandbox_placement_refused`,
 `sandbox_placement_workload_unsupported`, `sandbox_placement_operation_timeout`,
 `sandbox_placement_code_invalid`, `sandbox_placement_release_unconfirmed`,
-`sandbox_placement_at_capacity`, `sandbox_placement_budget_spent` and
+`sandbox_placement_local_release_unconfirmed`, `sandbox_placement_at_capacity`, `sandbox_placement_budget_spent` and
 `seat_placement_waiting`. A backend's own registered codes (`register_backend(scheme,
 backend, codes)`) are never members: they appear in a placement trail and supply a fix
 line, and anything a backend raises that is neither the runtime's nor registered is
@@ -978,6 +1004,12 @@ recorded as `sandbox_placement_code_invalid` with its text dropped.
 A board's PURPOSE now selects its default panel MODE automatically, so a domain
 board (esp. the legal boards) runs in the right posture instead of being hard
 code-review-gated. `tests/test_advisor_board_advisory_mode.py`.
+
+**Production status.** The mode is derived as described, but production `invoke_board`
+refuses to execute `advisory` mode: every seat comes back UNAVAILABLE with
+`harden_advisory_execution_refused`. For a non-gating analysis of a standalone document
+use `phase-loop advisor-board --advisory <file>`. It runs the composed review board, not a
+domain preset, under the `advisory.v1` contract (`advisor_board/advisory_contract.py`).
 
 - **`_mode_for_purpose(purpose) -> str`.** Code-review-class purposes
   (`code-review`, `premerge-review`) → `"review"` (the strict pre-merge gate:
@@ -1058,23 +1090,27 @@ a landing decision. `tests/test_president_wiring.py`.
   native president request persisted before this rule resumes to the same block when its
   record shows that no seat counted, and is refused when it cannot show that.
 - **No ruling → refusal.** Every ladder outcome that yields no valid ruling
-  (`president_unavailable`, `president_invocation_failed`,
+  (`president_unavailable`, `president_invocation_failed`, `president_attempt_timed_out`,
+  `president_operation_cancelled`,
   `president_ruling_format_missing`, `degraded_president_validation_deferred`)
   refuses EVERY seat with detail `president_ruling_missing:<code>` so the
   unadjudicated verdicts cannot be read as a landing; the finding list the ladder
   was asked to rule on is kept on the refusal (`PanelResult.president_findings`),
   and grammar-failure refusals attach a structured `PresidentGrammarDiagnostic` on
   `PanelResult.president_diagnostic` (Consiliency/agent-harness#1223). Availability
-  fallback (`continue` across ladder rungs) applies only before the first substantive
-  (`ok`/`degraded`) response; once a rung answers substantively, a format re-ask
+  fallback (`continue` across ladder rungs) applies before the first substantive
+  (`ok`/`degraded`) response and on the format re-ask; once a rung answers substantively, a format re-ask
   carries explicit `_PresidentPrompt` metadata (`is_format_reask`, `findings`),
   sanitized finding lines, and the exact mismatch diagnostic (missing/extra/duplicate
-  IDs, order mismatch, malformed lines, or forcing-decision defects), and any re-ask
-  failure or unavailability terminates immediately without descending the ladder.
+  IDs, order mismatch, malformed lines, or forcing-decision defects). A re-ask answered
+  `president_unavailable` also descends to the next rung; any other re-ask failure
+  terminates immediately without descending the ladder.
   `president_invocation_failed` is a refusal rather than an exception because the
   production seam answers every seated rung with it: the governed caller must receive
-  that as a board result it persists, not as an error it never records. Only a
-  caller-contract error (`president_round_limit`) propagates as `PresidentPolicyError`.
+  that as a board result it persists, not as an error it never records. Any
+  code outside that list propagates as `PresidentPolicyError`: a caller-contract error
+  (`president_round_limit`) or a native-fill refusal such as
+  `president_fill_heartbeat_refused` or `president_native_fill_stream_required`.
 - **Execution route — SUPERSEDED by ABDPRESROUTE below** (agent-harness#952): a seated
   rung now runs through `public_board_president.v1`. The text of this bullet records the
   pre-PRESROUTE route. `president_adapter.build_president_invoke`
@@ -1167,7 +1203,9 @@ never through — the review operation `public_board_review.v1`. Frozen falsifie
   `heartbeat_only`. `fable` elsewhere → the brokered print session
   (`_run_claude_print_session`, tools off, no directory grant) by default, or the brokered
   self-PTY session (`_run_claude_tui_session`) when `PHASE_LOOP_PANEL_CLAUDE_ROUTE=tui`. A failed launch is a typed
-  `failed` (`president_invocation_failed`, no descent).
+  `failed` (`president_invocation_failed`, no descent). Under BOUNDED monitoring a launched
+  rung with no output for `PresidentInvoke.no_output_bound_s` (default 300 s, at most
+  1800 s) is ended as `president_attempt_timed_out`, also without descent.
 - **Ladder** (EC-PRESROUTE-3). `PRESIDENT_LADDER` is the seat-alias tuple; each alias
   resolves to its vendor's registry PIN through `DEFAULT_REVIEW_SEAT_ALIASES` (where the
   `model-id-source:` markers live). No model id is spelled in the ladder.
@@ -1190,10 +1228,13 @@ never through — the review operation `public_board_review.v1`. Frozen falsifie
   always brokered.
 - **Configured ladder** (agent-harness#998 follow-up). `PRESIDENT_LADDER` is the BUILT-IN
   order; the effective order is `advisor_board.config.load_president_ladder(repo_dir, *,
-  env, path)`: built-in < the user file's `[president] ladder`
+  env, path, review_base=False)`: built-in < the user file's `[president] ladder`
   (`$XDG_CONFIG_HOME/agent-harness/advisor-boards.toml`) < the repository's
   `<repo>/.agent-harness/advisor-boards.toml` (`[president]` and the narrow
-  `[sandbox.driver]` tunables only; `[[boards]]`, sandbox roots and order remain refused). A ladder is a non-empty list of distinct seat aliases or alias-table model ids
+  `[sandbox.driver]` tunables only; `[[boards]]`, sandbox roots and order remain refused). The runner, the CLI, the governed gate and
+  the auto-wired seam pass `review_base=True`: the repository file is read from the main
+  commit, so an edit that is not on main has no effect, and with no main commit the
+  repository layer is not in force. A ladder is a non-empty list of distinct seat aliases or alias-table model ids
   (`validate_president_ladder`); a malformed one or an unknown key is `BoardConfigError`,
   never a silent fall-back. The seam carries it (`build_president_invoke(..., ladder=)`,
   `PresidentInvoke.ladder`); `invoke_president` walks `effective_president_ladder(invoke)`
@@ -1394,7 +1435,7 @@ as they have since agent-harness#1333. Each member carries its measured help dig
 has its own record v2 (`agy_redacted_qualification_summary.v2`,
 `plans/evidence/agy-<release>-linux-x64-qualification.json`), bound to the seat QCI
 `agy_qualification.seat_qci()` instead of source-file hashes (AGYROLL §3.2).
-`verify_qualified_agy_image.py --contract` runs on every pull request and push and fails
+`verify_qualified_agy_image.py --contract` runs on every pull request and every push to `main` and fails
 naming any member whose QCI differs (`requalify: <members>`). The release gate is the
 strict hermetic conformance suite (`AGY_CONFORMANCE_STRICT=1`, where a skip can never
 pass) plus `--release` in `publish-pypi.yml` (AGYROLL §3.3, §3.4).
@@ -1460,19 +1501,24 @@ A non-release `agy` image is admitted only by verifying it, never by trusting it
   target), the target is opened once (`O_NOFOLLOW`, regular file, size cap) and
   streamed in 1 MiB chunks, hashed as it goes, into a sealed memfd, which is re-hashed
   (`VerifiedImage.from_fd`; see RESTORE below).
-  Help measurement, the three live operations, board legs and the president execute
-  that memfd (an independent, re-hashed read of it per profile) and never open the path
-  again.
+  Help measurement, the three live operations, and board legs and the president outside the
+  seat jail execute that memfd (an independent, re-hashed read of it per profile) and never
+  open the path again. The jailed standalone Gemini route instead re-hashes the file at the
+  admitted path and binds that path into the jail (see HOLD below).
 - **Admission order.** (1) A release-qualified digest is admitted before any config,
   store or network access. (2) If the user config sets `[agy] self_qualification = false`
-  (the repository config cannot), today's `gemini_heartbeat_capability_unavailable`
-  refusal is returned and nothing else is read. (3) A `failed` entry refuses
+  (the repository config cannot), the subject is refused with
+  `gemini_heartbeat_capability_unavailable` and no store entry is read for it. With the hold
+  on (the default), this and later subject refusals first go to the hold, which may admit a
+  held image instead (see HOLD below). (3) A `failed` entry refuses
   (`gemini_heartbeat_self_qualification_failed`) with no execution. (4) Help is measured
   from the memfd only after a `provenance` entry verifies against the live key; the
   `qualified` entry is then verified against the full live key, including that help
-  digest. (5) Otherwise the image is absent: legs and the president refuse; only the
-  whole-board preflight (`_preflight_gemini_heartbeat`) and `phase-loop
-  agy-qualification run` go on to first use. Legs re-admit by lookup rather than
+  digest. (5) Otherwise the image is absent. First use then runs from the
+  board preflight (`board_preflight_requalify`, which `_preflight_gemini_heartbeat` calls),
+  from `phase-loop agy-qualification run`, and from a Gemini review or heartbeat
+  president launch that has no board preflight binding. A launch bound to a board preflight only looks up, and refuses when
+  the image is absent. Such legs re-admit by lookup rather than
   receiving the preflight's Admission object; any future cross-process hand-off of an
   image memfd must reuse the worker's seal check.
 - **Provider failure diagnostics.** A non-OK qualification provider result can retain
@@ -1582,14 +1628,17 @@ A non-release `agy` image is admitted only by verifying it, never by trusting it
 Plan: `plans/detailed-seat-sandbox-permissions-1132-20260928.md`. Maintainer decisions D1-D8
 are recorded on agent-harness#1132.
 
-- **Route (J7).** A production brokered Claude, Gemini or Codex leg decides its route once, after
+- **Route (J7).** A production brokered Claude, Gemini, Codex or Grok leg decides its
+  route once, after
   the public-entry authorization and before staging, in this order; the first failure wins
   and yields exactly one code: (0) no staged tree -> `seat_sandbox_not_staged`; (1) a
   recorded Gemini P4/P3 stop -> its code (none today: the containment probe re-run through
   the seat's egress layer and P3 pass, agent-harness#1170); (2) host capability ->
-  `seat_sandbox_unavailable_host`, `_tiocsti`, or `_seat_uid`; (3) credential presence ->
+  `seat_sandbox_unavailable_host`, `_tiocsti`, or `_seat_uid`; (3) Claude's
+  transport selection -> `panel_claude_route_invalid` or
+  `panel_claude_transport_not_admitted`, then credential presence ->
   `claude_seat_token_missing` / `gemini_seat_credential_missing` /
-  `codex_seat_credential_missing`. Codex's L6 credential checks then refuse
+  `codex_seat_credential_missing` / `grok_seat_credential_missing`. Codex's L6 credential checks then refuse
   `codex_seat_api_key_refused`, `codex_seat_token_expiring` or
   `codex_seat_token_scope_excess`; an unsafe auth file uses
   `seat_sandbox_refused:token_file_unsafe`; (4) other profile preconditions,
@@ -1598,13 +1647,14 @@ are recorded on agent-harness#1132.
   (6) the selected subject and, for a managed release, its contract-§7 authority and declared
   projection -> `seat_dependency_authority_missing` when the managed tooling release has no
   seat authority or pin entry for the vendor, or `seat_sandbox_refused:identity` when the
-  authority or projection is invalid; (7) the jail pass for the resulting live
-  qualification key -> `seat_sandbox_refused:pass_store_unsafe`,
-  `seat_jail_qualification_failed` or `seat_sandbox_refused:jail_unqualified`. A seat stopped
+  authority or projection is invalid; (7) the isolation pass for the resulting live
+  boundary, qualified on first use -> `seat_jail_qualification_<reason>` (the reasons are
+  under First-use qualification, below). A seat stopped
   at any of steps 0-7 is DEGRADED and not run, with that code as its detail and notice
   (agent-harness#1244, below). Grok
-  is not jailed (agent-harness#895) and carries `seat_filesystem_unconfined` when given a
-  tree; without a staged tree it too is DEGRADED and not run, with
+  is jailed too (`GROK_PROFILE`, allowlist `grok-review`) and never runs unconfined as a
+  review seat. At step 4 it refuses `grok_tool_surface_unverified` unless its jailed tool
+  surface has been admitted. Without a staged tree it too is DEGRADED and not run, with
   `seat_sandbox_not_staged`.
 - **Codex boundary (OD-4 accepted 2026-11-08, agent-harness#1916).**
   `CODEX_PROFILE` is registered with its executable and admission gate. Contract L1
@@ -1683,12 +1733,13 @@ are recorded on agent-harness#1132.
   would take the jailed route but cannot (no credential, a failed first-use qualification,
   a login not renewed within the wait, an unqualified or unsafe gate, an unsafe override)
   is DEGRADED and NOT RUN, typed, with a fix. It is never a toolless substitute.
-  `seat_jail.JAIL_NOT_RUN_CODES` names the route codes this applies to; none of them is in
+  `seat_jail.JAIL_NOT_RUN_CODES` names route codes this applies to; a failed first-use
+  qualification is `seat_jail_qualification_<reason>` (below). None of them is in
   `SEALED_FALLBACK_CODES`.
 - **A sealed or toolless review seat is never run and never counted (agent-harness#1244).**
-  A brokered review seat whose route is not jailed (every `SEALED_FALLBACK_CODES` code:
-  a host without the jail prerequisites, an unstaged review, a recorded Gemini stop, a
-  Gemini seat without its egress layer), and a codex or grok seat with no staged tree, is
+  A brokered review seat of any vendor whose route is not jailed (a host without the jail
+  prerequisites, an unstaged review, a recorded Gemini stop, a missing egress layer, or any
+  other refusal of the route) is
   DEGRADED and NOT RUN before anything is staged. Its detail and notice are the route code, with the notice table's fix;
   its seat mode is `degraded`, never `sealed`. It is therefore not a usable leg: the reviewer
   floor and `usable`, the landing vote, the governed gate, the train's recorded reviewers and
@@ -1705,8 +1756,8 @@ are recorded on agent-harness#1132.
   contract and stages no tree on purpose, keeps its seats on the inline route with
   `seat_sandbox_not_staged`: its standalone document is inlined whole and it is non-gating.
   Every other sealed code still refuses its seats there.
-- **The jailed route is Claude and Gemini.** `JAILED_LEGS` is exactly `{"claude",
-  "gemini"}`. The Gemini seat (agent-harness#1170) runs agy with its tools in its own jail:
+- **The jailed route is every registered profile.** `JAILED_LEGS` is `registered_legs()`:
+  `claude`, `codex`, `gemini` and `grok`. The Gemini seat (agent-harness#1170) runs agy with its tools in its own jail:
   the credential config directory (`antigravity-cli`) holds the parent-built access-token-only
   copy and is read-only except `bin`, `cache` and `log`; its read-only ancestor `.gemini` is a
   mount point the seat cannot rename, so the config cannot be made writable through its parent
@@ -1778,19 +1829,26 @@ are recorded on agent-harness#1132.
     measured and admitted jailed receipt.
   - Requalify affected Codex row windows and reissue K-1 grants against the installed runtime.
   The leg's evidence records `egress` (with `tls_inspection: true`). Without the layer the seat is DEGRADED and not
-  run with `gemini_seat_egress_unavailable`; its fix is `phase-loop seat-egress install`.
-- **EC-EXECFIND-2 gate.** A jailed route whose qualification key has no EC-EXECFIND-2
-  falsifier pass recorded on THIS host is REFUSED before any effect with
-  `seat_sandbox_refused:jail_unqualified`. The notice names the per-host qualification as
-  the fix.
+  run with the layer's own code: `seat_egress_not_installed` (its fix is `phase-loop
+  seat-egress install`), `seat_egress_integrity_failed`, `seat_egress_tls_unterminated`,
+  `seat_egress_start_failed` or `seat_egress_allowlist_missing`. With egress isolation opted
+  out the code is `seat_sandbox_egress_opt_out`.
+- **EC-EXECFIND-2 gate.** A jailed route whose isolation boundary has no EC-EXECFIND-2
+  falsifier pass recorded on THIS host is qualified on first use, before any launch. If that
+  fails or cannot run, the seat is REFUSED with `seat_jail_qualification_<reason>`, whose
+  notice names the fix.
   - **Where passes live:** per user and per host, at
-    `$XDG_STATE_HOME/phase-loop/seat-jail-passes/<key-digest>.json`. A record binds
-    the exact key and the run's evidence file, which the gate re-hashes and which
-    must name the same values. The key contains the jail profile digest, packaged
-    allowlist digest, admitted dependency projection digest, transport variant,
-    this host's identity (sha256 of `/etc/machine-id`), and the EC-EXECFIND-2 falsifier-run
-    layout. The layout identity, `seat_jail.falsifier_layout_identity()`, hashes the
-    EXECFIND staging and run code. A change to either invalidates every pass.
+    `$XDG_STATE_HOME/phase-loop/seat-isolation-passes/<boundary-digest>.json`. A record
+    names the boundary digest and the digest of the run's evidence file beside it
+    (`<evidence-sha256>.evidence.json`), which the gate re-hashes and which must hold the
+    same boundary. The boundary (`seat_isolation_boundary.IsolationBoundary`) binds the leg,
+    the jail profile digest, the dependency projection's layout, the packaged allowlist id
+    and digest, the egress mode and policy, the credential channel and environment, the
+    transport variant, this host's identity (sha256 of `/etc/machine-id`), its seat-uid,
+    egress-isolation and resource-cap status, and the probe contract, which covers the
+    falsifier and probe code. A change to any of them needs a new pass; a new provider
+    release with the same projection layout does not. The older `seat-jail-passes/` records
+    do not satisfy this gate.
 
     The record and the evidence must be regular, operator-owned files that are not group- or
     other-writable and are not links. They are read non-blocking with size caps.
@@ -1803,14 +1861,13 @@ are recorded on agent-harness#1132.
     - it lists no other member;
     - no other account has it as its primary group.
 
-    Any other chain is refused with `seat_sandbox_refused:pass_store_unsafe`, whose notice
-    names the chmod. The recorder applies the same rule and never re-permissions an
+    Any other chain is refused with `seat_jail_qualification_store_unsafe`.
+    The recorder applies the same rule and never re-permissions an
     existing directory.
-  - **One fail-closed boundary:** the whole evaluation is inside a single
-    `except Exception`. Any error is the typed refusal `jail_unqualified`, and no provider
-    is launched. The route detail stays the closed code. The verdict's typed reason
-    (`no_record`, `binding_mismatch`, `evidence_mismatch`, `store_unsafe:...` or
-    `error:<ExceptionClass>`) is logged, and is carried in the launch refusal's message.
+  - **One fail-closed boundary:** any failure to read the pass or to qualify the
+    boundary is a typed refusal, and no provider is launched. A qualification failure is
+    `seat_jail_qualification_<reason>`; an unclassified exception is reason `error`, with
+    its class name kept in the failure record.
   - **Checked at launch:** qualification is re-checked against the jail actually built.
   - **Threat model:** the operator's own account can forge a record, and is trusted to. The
     store defends against the seat uid, stale records, other hosts and accidental reuse.
@@ -1893,8 +1950,8 @@ are recorded on agent-harness#1132.
   - **The residual:** a seat can use the credential for its remaining lifetime. That is
     hours for a login access token. The response is to log out and back in; the token also
     expires on its own.
-  - **Gemini:** the D7 access-token-only copy (builder only; the tooled Gemini route is gated
-    on P4 then P3).
+  - **Gemini:** the D7 access-token-only copy, which the parent builds for the jailed tooled
+    route.
 - **Credential outcomes by source.** For the override: `claude_seat_token_rate_limited` and
   `claude_seat_token_rejected`. For the login: `claude_seat_login_rate_limited` and
   `claude_seat_login_rejected`. A login token at or past its launch-time expiry fails as
@@ -1905,17 +1962,24 @@ are recorded on agent-harness#1132.
   hidden behind it; every typed give-up (limits, output budget, rejected transcript) keeps
   its priority.
 - **First-use qualification (plan amendment A2; folds in agent-harness#1186 option C).** A
-  jailed route with no recorded pass for this host, digest and layout runs the host's jail
-  qualification once, before launch. It is serialized by an exclusive lock in the per-user
-  state directory, and on a pass it records the pass.
+  jailed route with no recorded pass for this host's isolation boundary runs the jail
+  qualification once, before launch. It is serialized by an exclusive lock per boundary
+  (`<boundary-digest>.lock` in the pass store), and on a pass it records the pass.
   - **On a pass:** the seat stays jailed, and its mode reports `qualified_now`.
   - **On a failure, or a run that cannot happen (a cached failure included):** the seat is
-    DEGRADED and NOT RUN with `seat_jail_qualification_failed` and a typed reason
-    (`prerequisite_missing`, `store_unsafe`, `uid_switch_denied`, `falsifiers_failed`, `timeout` or
-    `error`),
+    DEGRADED and NOT RUN with `seat_jail_qualification_<reason>`. The reasons are
+    `prerequisite_missing`, `store_unsafe`, `private_dir_unsafe`, `sandbox_refused`,
+    `uid_switch_denied`, `falsifiers_failed`, `timeout`, `deadline_insufficient`,
+    `binding_changed`, `retry_exhausted` and `error`,
     each with a literal fix (plan amendment A3b supersedes A2's sealed fallback).
-  - **The failure cache:** failures are cached per host, digest and layout for
-    `PHASE_LOOP_SEAT_JAIL_QUALIFY_RETRY_S` (default 3600 s). A lock timeout is not cached.
+  - **The failure cache:** failures are cached per boundary, as
+    `<boundary-digest>.failure.json` beside the passes. A cached `error`, `retry_exhausted`
+    or `prerequisite_missing` is retried after `PHASE_LOOP_SEAT_JAIL_QUALIFY_RETRY_S`,
+    clamped to 1-300 s (300 s when unset); after three transient failures in a row the wait
+    is six times that, at most 1800 s. Any other cached reason stays until the boundary
+    changes or `phase-loop seat-sandbox qualify --leg LEG --force` retries it. A lock
+    timeout, `store_unsafe`, `deadline_insufficient` and `binding_changed` write no failure
+    file.
   - **The launch-time re-check** against the built jail still refuses an unrecorded digest.
 - **Closed route resolver (SEATS JAILCORE, agent-harness#1820).** A brokered review walks
   four rungs before launch: the registered local jail profile, the remote rung, native fill,
@@ -1926,9 +1990,9 @@ are recorded on agent-harness#1132.
   rung. `MODE_REMOTE` is published as `remote`, but JAILCORE ships it inactive:
   `REMOTE_DESCEND_CODES` and the packaged capacity grants are empty. Capacity exhaustion
   therefore stays degraded unless an operator-private, receipt-bound grant is installed by
-  a later remote implementation. The named exceptions are Grok `unconfined` and
-  Claude `open egress`; expiry is terminal and typed. The registered Codex review
-  profile ignores its legacy exception row. Route,
+  a later remote implementation. The one live named exception is
+  Claude `open egress`; expiry is terminal and typed. The registered Codex and Grok review
+  profiles ignore their legacy `unconfined` rows. Route,
   egress and skip codes are the closed `seat_route_contract.CODES` table, and unclassified
   codes fail closed.
 - **Seat modes (plan amendment A1).** Before any seat launches, every board publishes one
@@ -1950,9 +2014,10 @@ are recorded on agent-harness#1132.
 - **The override follows the launching session (plan amendment A4).** A seat's credential
   follows the subscription of the session that launched the leg.
   - **Storing:** `phase-loop seat-sandbox store-token` reads the override with no echo, or
-    from stdin. A terminal that cannot hide the input is refused. The token and its account
-    are stored as ONE record, `seat-credentials/claude.override.json`
-    (`{"schema": "seat_credential_override.v1", "account": ..., "token": ...}`).
+    from stdin. A terminal that cannot hide the input is refused. The token, its account
+    and its organization are stored as ONE record, `seat-credentials/claude.override.json`
+    (`{"schema": "seat_credential_override.v2", "account": ..., "organization": ...,
+    "token": ...}`).
     - **The account** is the current login's `oauthAccount.accountUuid`, from
       `$CLAUDE_CONFIG_DIR/.claude.json` or `~/.claude.json`, read without running the CLI.
     - **Refused** with no login. An unsafe account file is named in the refusal.
@@ -2078,8 +2143,8 @@ are recorded on agent-harness#1132.
 ## SEATOWNER — The seat-launch owner (agent-harness#1222)
 
 Every review seat, the president and executor `review` start through one owner,
-`panel_invoker.launch_owned`. A jailed Claude seat (SEATJAIL) launches through its jail
-instead, and the jail is that launch's owner. The W0 capture twin
+`panel_invoker.launch_owned`. A jailed Claude, Codex, Gemini or Grok seat (SEATJAIL)
+launches through its jail instead, and the jail is that launch's owner. The W0 capture twin
 (`claude_bakeoff.launch_capture_twin`, SEATS CLAUDE) is not a review seat: it is the owner's
 measurement on a developer host (principle 5), outside `launch_owned`, classified
 `qualification`, in its own process group that is killed on every exit, on an unlinked copy
@@ -2134,9 +2199,10 @@ of the W0 head; its output is discarded.
   - **The notice:** `gemini_credential_awaiting_refresh`, with the seconds left and the time
     the sleep ends, which is the login's expiry.
   - **What this costs.** A login that agy would have renewed at once is also slept on,
-    because the sleep knows no figure of agy's. A request that is refused for another
-    reason (an unusable bind, a missing provider) is refused after the sleep, with nothing
-    run.
+    because the sleep knows no figure of agy's. A board seat's local
+    refusals (an unusable bind, a missing provider) are checked before the sleep
+    (agent-harness#1484). Executor `review` sleeps first and is refused after it, with
+    nothing run.
   - **The image's `--help` measurement** makes no provider request and asks for no login.
     For a self-qualified image this was the one point before launch (composition, the
     board preflight) where a login that cannot be renewed was noticed; such a login is now
@@ -2298,7 +2364,7 @@ jail and agy's first-use self-qualification (above) keep their own admission.
   transient) that is not a 0600 euid-owned regular file, is a symlink, or fails its schema,
   type or MAC makes lookup return `store_unsafe`, and so does a missing key while entries
   remain. `status` reports directory and key state only.
-  The store is orthogonal to `seat-jail-passes/`: a jailed claude seat needs both.
+  The store is orthogonal to `seat-isolation-passes/`: a jailed claude seat needs both.
 - **Opt-out.** In the user config only:
   - `[qualification.<harness>] self_qualification = false`.
   - `[agy] self_qualification = false` also opts `gemini` out.
@@ -2404,7 +2470,12 @@ board's exclusions.
   `agy_image_unqualified`, among others);
 - otherwise one of `board_seat_cli_not_on_path`, `board_seat_probe_failed`,
   `board_seat_probe_timed_out`, `board_seat_scratch_unavailable`, `board_seat_not_logged_in`,
-  `board_seat_unauthenticated`.
+  `board_seat_unauthenticated`;
+- in a one-seat (`docs_only`, `tests_only`) composition only: Grok's tool-surface code
+  (`grok_tool_surface_unverified`), or `seat_jail_qualification_failed` for a vendor whose
+  jail has a cached qualification failure (a composition code, separate from the
+  `seat_jail_qualification_<reason>` launch refusals). That composition takes the first eligible vendor
+  in the built-in president-ladder order and stops, so later vendors are neither probed nor listed.
 
 The probe gate records the verdict and refusal atomically in a single lock-guarded cache entry
 (`executor_availability.auth_verdict_for`, with read-only `auth_refusal_for` and boolean
@@ -2448,9 +2519,11 @@ on a backfilled board. A board with no seats is refused the same way with
 `review_board_no_seats`.
 
 Not changed: the qualification gate, the review policy, the seat floor, the agy route core
-and every seat sandbox profile. Nothing is qualified automatically by composition. `heartbeat_only` runs seat the frozen board and compose nothing; their whole-board
-preflight (`_preflight_gemini_heartbeat`) is still the only path that qualifies an agy build
-on first use.
+and every seat sandbox profile. Nothing is qualified automatically by composition. `heartbeat_only` runs seat
+the frozen board and compose nothing. An agy build is qualified on first use by the board
+preflight (`board_preflight_requalify`, on bounded and `heartbeat_only` boards), by an owned Gemini launch that has no board-admitted image
+(`gemini_heartbeat.admit_owned_subject`), by `phase-loop agy-qualification run`, and by the
+executor and canary image checks (`agy_integrity.check`).
 
 ## GOVROUND — Bound governed review rounds · `review_rounds.py`, `governed_review.governed_board_gate`, `closeout_classifier.derive_review_landing_tier`
 
@@ -2658,7 +2731,8 @@ nor credential-file presence establishes login state.
 Typed mapping to IF-0-REVIEWTRUTH-1: successful canonical results remain
 `reviewed`; unavailable host evidence is non-auth `errored`; admission gates
 are `refused`; supervision is `timed_out`; cancellation stays cancellation.
-This phase adds no `PanelLegOutcome` variants.
+`PanelLegOutcome` is not implemented; a leg's status stays one of
+`panel_invoker.LEG_STATUSES`, and this phase adds none.
 
 IF-0-FIRSTSEAT-4: composition yields admitted or a policy refusal with unmet
 slots and fix information. President events join start and terminal by attempt
@@ -2673,8 +2747,10 @@ Records omit output and argv values entirely, including prompts. A detector
 error or unavailable credential assurance omits the flag field as well.
 
 `seat_window.v1` is the private per-context window record. Its closed fields
-are implemented in `seat_window.py`; `seat-window verify` joins the three W1
-contexts offline and rejects incomplete records. `seat-window export` is the
+are implemented in `seat_window.py`; `seat-window verify` checks one vendor and
+window offline (Gemini W1 by default). It needs exactly one valid standard-context record:
+more than one is `window_duplicate_records`, incomplete records are rejected, and team
+contexts are ignored. `seat-window export` is the
 reviewed public writer and emits only opaque labels, host classes, digests and
 closed row status/exception metadata. It never copies private record bodies.
 Offline fixture receipts validate this contract and do not establish W1.
@@ -2697,6 +2773,13 @@ command returns `window_owner_approval_required` before composition preflight,
 authentication, storage or provider launch. Missing frozen producers also fail closed.
 The matrix reducer changes only the window vendor's row, observed in the one standard context of a verified
 W1 set; all unexercised rows retain `candidate` (remote rows retain `remote-pending`).
+
+The W1 cutoff has passed, so W1 can no longer start. A vendor row is now qualified with
+`phase-loop seat-window qualify --window row [--vendor V]`, under a private
+`seat_window_row_grant.v1` for that vendor whose pin a reviewed change adds to `ROW_GRANTS` in
+`seat_window_grants.py` (it ships empty). Without `--vendor` the command runs every vendor
+with an eligible grant whose row is not `done-local`. A passing row record sets only that
+vendor's row; when a W1 and a row record both pass, the later one wins.
 
 ## RESTORE — agy size bounds and the streaming seat reader · `agy_provenance.py`, `gemini_heartbeat.py`, `agy_integrity.py` (AGYFRESH §1)
 
@@ -2775,8 +2858,10 @@ W1 set; all unexercised rows retain `candidate` (remote rows retain `remote-pend
   cancellation reaches the hold: it is checked before each candidate is opened, after it is
   streamed, before help (whose run's liveness path carries the caller's event) and before a
   winner is handed off or any miss returned, an early one included; once set, the hold
-  raises `review_operation_cancelled` with every image closed. A repeat board preflight
-  (lookup only, through `gh.admit(..., cancel_event=)`) carries the event too.
+  raises `review_operation_cancelled` with every image closed. A repeat
+  `requalify_once` call without a deadline (lookup only, through
+  `gh.admit(..., cancel_event=)`) carries the event too. The board preflight passes a
+  deadline, so each one calls `ensure_admitted` again.
 - **Candidates (`agy_hold`).** From `<Store.host_dir>/held/<sha256>` (read only here; the
   cache writers are lane SL-4) and the vendor store
   `/opt/consiliency/operational-clis/agy/<x.y.z>-<16 hex>/agy`. A version is authenticated by
@@ -2787,7 +2872,11 @@ W1 set; all unexercised rows retain `candidate` (remote rows retain `remote-pend
   authenticated candidates and 2 for hinted ones, so forged hints can never displace an
   authenticated candidate; at most 2 directories per version and 1,024 names per directory.
   No process memo: every hold rebuilds the list, so a newer eligible candidate that appears
-  between two holds wins the second.
+  between two holds wins the second. Candidates older than the newest-release floor are
+  dropped. The floor is the highest of `PHASE_LOOP_AGY_NEWEST_RELEASE_VERSION`, an active
+  `enforce_newest_version_hold` context and the subject's own version when it sits in a
+  `<x.y.z>-<16 hex>/agy` directory; with none of these there is no floor. A malformed floor
+  means no hold.
 - **Filesystem.** Every access is descriptor-relative from an anchor opened one component
   at a time, no symlink, each directory owned by root or the euid and not group- or
   other-writable; the same for the candidate file, which must also be within
@@ -2838,11 +2927,12 @@ W1 set; all unexercised rows retain `candidate` (remote rows retain `remote-pend
 
 ## HOLD-CACHE — the harness cache · `agy_hold.py`, `agy_qualification.py` (AGYFRESH §2.5, §2.8)
 
-- **What is kept.** After `admit_seat(first_use=True)` (the board preflight and
-  `agy-qualification run`) admits the **subject**, its sealed image is kept as
+- **What is kept.** After `admit_seat(first_use=True)` (the board preflight,
+  `agy-qualification run` and an owned launch with no board-admitted image) admits the
+  **subject**, its sealed image is kept as
   `<Store.host_dir>/held/<image sha256>`: a 0600 file in a 0700 directory, owned by the
-  euid. The hold reads it as a cache candidate. Not kept: an admission on a spawn or
-  heartbeat route (`first_use=False`), a held admission, a managed-release subject, a digest
+  euid. The hold reads it as a cache candidate. Not kept: a lookup-only admission
+  (`first_use=False`), a held admission, a managed-release subject, a digest
   in `[agy] hold_deny`, and anything with the hold off.
 - **How it is written.** `agy_hold.retain(image, store)` is best effort: it never raises
   and leaves the admission's image open. Before anything is created it validates the
@@ -2994,6 +3084,10 @@ Runbook: `docs/ops/agy-upstream-watch.md`. Detail: `plans/artifacts/agyroll-ROLL
   return path writes its printed status to `agy_watch_tick.v1`
   (`<state home>/phase-loop/agy-watch/last-tick.json`), which `watch --check` reads.
   `watch --install-units` installs the hourly user timer; neither flag creates a credential.
+  With `AGY_WATCH_OPTION_A_OUTBOX_DIR` set, a tick needs no INTAKE key and opens no issue: it
+  checks the portable bundle named by `AGY_WATCH_OPTION_A_PORTABLE_BUNDLE` instead. Run from
+  the CLI this mode publishes no new receipt, because no live probe is wired: it exits 2 for a
+  build that is not already qualified.
 - **Streaming.** `read_member(stream, asset, *, sink=None)` and `fetch_member(…, sink=)`
   return the member digest only; with a sink, each member chunk is written as it is hashed,
   and a refusal discards the sink. The read chunk is 256 KiB, so a member read keeps under

@@ -1,5 +1,13 @@
 # PI Loop Control
 
+> Location note: the `phase-loop-pi/` package, `pi-config/` and the `pi-agent-watch`
+> command are not part of the `Consiliency/agent-harness` repository or the
+> `phase-loop-runtime` wheel. They must be supplied separately, and `executor=pi`
+> needs `pi-agent-watch` on `PATH`. `granular-execution-policy.md`, cited below under
+> `docs/phase-loop/`, ships next to this file. The DFPROMPTSYNC contract map and the
+> DFPARSOAK receipt and runbook stayed in the original dotfiles repository and are
+> not published here.
+
 The PI package in `phase-loop-pi/` is a minimal operator harness for the neutral phase-loop runner. PI does not own the state machine. The Python `phase-loop` CLI remains authoritative for roadmap selection, phase reconciliation, closeout policy, blockers, handoffs, and monitor events.
 
 ## Roles
@@ -9,11 +17,13 @@ The PI package in `phase-loop-pi/` is a minimal operator harness for the neutral
 - `.phase-loop/`: canonical runtime artifact root for state, events, runs, stop files, handoffs, active-loop locks, and archives.
 - `.codex/phase-loop/`: legacy compatibility root that remains readable and excluded from git during migration.
 - PI loop control: observes state, runs bounded loop steps, triages non-human blockers, and performs commit-only closeout when explicitly selected.
-- Child harnesses: Codex, Claude Code, Gemini, OpenCode, Pi Agent, or command adapters implement individual roadmap/plan/execute turns.
+- Child harnesses: Codex, Claude Code, Gemini, Grok, OpenCode, Pi Agent, or command adapters implement individual roadmap/plan/execute turns.
 
 Pi Agent as `executor=pi` is the preferred simple bounded lane runner. It is
 still a child executor, not the global scheduler, runtime ledger owner,
-worktree allocator, or merge reducer.
+worktree allocator, or merge reducer. Governed runs (`--governed`) refuse
+`executor=pi` with `governed_executor_unrecorded_provider`; use `codex`, `claude`
+or `gemini` there.
 
 Granular execution policy lives at
 `docs/phase-loop/granular-execution-policy.md`. PI should preserve the runner's high -> medium -> high posture: high planning, medium lane execution and repair, and high reducer/review/verify work.
@@ -23,15 +33,15 @@ Granular execution policy lives at
 Local install:
 
 ```bash
-pi install <HOME-REDACTED>/code/dotfiles/phase-loop-pi -l
+pi install /path/to/phase-loop-pi -l
 ```
 
 Direct load when supported by the PI CLI:
 
 ```bash
-pi -e <HOME-REDACTED>/code/dotfiles/phase-loop-pi/extensions/phase-loop-tools.ts \
-  -e <HOME-REDACTED>/code/dotfiles/phase-loop-pi/extensions/phase-loop-guardrails.ts \
-  --skill <HOME-REDACTED>/code/dotfiles/phase-loop-pi/skills/phase-loop-supervisor
+pi -e /path/to/phase-loop-pi/extensions/phase-loop-tools.ts \
+  -e /path/to/phase-loop-pi/extensions/phase-loop-guardrails.ts \
+  --skill /path/to/phase-loop-pi/skills/phase-loop-supervisor
 ```
 
 ## Run
@@ -46,7 +56,7 @@ phase-loop monitor --repo /path/to/repo --roadmap specs/phase-plans-v1.md --once
 Bounded supervised run:
 
 ```bash
-phase-loop run --repo /path/to/repo --roadmap specs/phase-plans-v1.md --max-phases 1 --observe
+phase-loop run --repo /path/to/repo --roadmap specs/phase-plans-v1.md --max-phases 1 --observe --closeout-mode manual
 ```
 
 PI wrapper run for an existing roadmap:
@@ -72,9 +82,12 @@ pi-agent-watch --repo /path/to/repo --roadmap specs/phase-plans-v1.md --phase-ex
 pi-agent-watch --repo /path/to/repo --roadmap specs/phase-plans-v1.md --phase-executor command --closeout-mode manual --json
 ```
 
-Automatic push is not a published default. Use manual closeout for inspection
-and commit-only closeout when verified phase-owned output should be preserved
-locally.
+`phase-loop run` and `phase-loop resume` push by default: without a closeout flag,
+verified phase-owned work is committed and pushed to the current branch's upstream,
+or to `PHASE_LOOP_TARGET_PUSH_REF` when that is set. `phase-loop dry-run` only previews the closeout.
+Pass `--closeout-mode manual` (or `--no-push`) for inspection, and
+`--closeout-mode commit` when verified phase-owned output should be preserved
+locally only.
 
 `pi-agent-watch` is the appropriate PI entrypoint when a roadmap already
 exists. Roadmap-builder commands are only for creating or extending roadmap
@@ -164,8 +177,10 @@ The PI provider model and the nested phase executor model are separate knobs.
 Use `--model` for the model backing PI's loop-control reasoning. Use
 `--phase-model` when the child phase-loop executor must receive an explicit
 model. For Gemini child execution, prefer `--phase-executor gemini` with no
-`--phase-model` so phase-loop can use Gemini CLI routing defaults: `pro` for
-planning/review and `auto` for execution/repair. Use `--phase-model` only for
+`--phase-model` so phase-loop can use its own default, `gemini-4-neon`, for
+planning, review, execution and repair. It runs through the Antigravity CLI (`agy`);
+the earlier Gemini CLI routing defaults `pro` and `auto` no longer apply.
+`PHASE_LOOP_GEMINI_MODEL` changes the default. Use `--phase-model` only for
 explicit proof runs that intentionally pin a custom phase-loop alias or concrete
 model.
 
@@ -220,7 +235,7 @@ For `human_required=false` blockers, PI can propose or perform mechanical repair
 
 ## Closeout
 
-Default policy is manual. Commit-only closeout is the middle ground for preserving verified phase-owned output without triggering remote CI/CD. Push remains explicit operator policy.
+`phase-loop run` and `phase-loop resume` default to push closeout. Pass `--closeout-mode manual` (or `--no-push`) for manual closeout. Commit-only closeout (`--closeout-mode commit`) is the middle ground for preserving verified phase-owned output without triggering remote CI/CD. `phase-loop execute` and child launches with `executor=pi` default to manual closeout.
 
 Before closeout, confirm:
 
@@ -234,9 +249,10 @@ Before closeout, confirm:
 The PI package calls `phase-loop`, not `codex-phase-loop`. It does not require Codex skills, Codex TUI state, or `.codex/phase-loop/` as the canonical artifact root. Repos with legacy `.codex/phase-loop/` state remain readable so existing loops are not stranded during migration.
 
 For MIGRATELOOP lane scheduling, PI must read canonical `.phase-loop/` state
-and pass `--lane-scheduler serialized` only when the operator intentionally
-opts into runner-owned lane work units. Plain `phase-loop run --max-phases 1`
-remains the coarse compatibility path.
+before a run. `phase-loop run` uses the `concurrent` lane scheduler by default,
+with a ceiling of four lanes. Pass `--lane-scheduler off` or
+`--max-parallel-lanes 1` for the coarse compatibility path;
+`--lane-scheduler serialized` only records lane work units.
 
 ## DFPARSOAK Integrated Soak
 

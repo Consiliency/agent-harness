@@ -1,5 +1,14 @@
 # Phase-Loop Runtime Boundary
 
+> Location note: the extraction this document anticipates has been done. The runtime
+> lives in the `Consiliency/agent-harness` repository and is published as
+> `phase-loop-runtime`. Read `vendor/phase-loop-runtime/` below as
+> `phase-loop-runtime/`, and "dotfiles" as the runtime's owner. The contract
+> documents cited under `docs/phase-loop/` ship next to this file, except
+> `collaborator-bootstrap.md`, `dffakesmoke-substrate-receipt.md`,
+> `dfparsoak-receipt.md` and `dfparsoak-runbook.md`, which stayed in the original
+> dotfiles repository and are not published here.
+
 This document defines the stable public interface for the phase-loop runtime. Components not listed here are considered internal and subject to change without notice.
 
 Path ownership for the dotfiles-hosted harness substrate is recorded in
@@ -46,8 +55,9 @@ The dotfiles-domain commands `adoption-bundle`, `sync-skills`, `build-bundle`, a
 a profile plugin is loaded, via the `phase_loop_runtime.profile_commands`
 entry-point group (declared by a profile distribution) or the
 `PHASE_LOOP_PROFILE_PLUGINS` opt-in (a comma-separated list of `module:callable`
-specs). A clean wheel install with no profile plugin exposes none of them; the
-in-tree dotfiles profile is `phase_loop_runtime.dotfiles_profile_plugin`. Profiles
+specs). The `phase-loop-runtime` wheel itself declares the in-tree dotfiles profile,
+`phase_loop_runtime.dotfiles_profile_plugin`, in that group, so a normal install
+exposes all four; they are absent only when that entry point is removed. Profiles
 likewise contribute skill source roots via the `phase_loop_runtime.skill_sources`
 group. This is the seam validated by the DECOUPLE Gate-A clean-room harness.
 
@@ -58,6 +68,9 @@ group. This is the seam validated by the DECOUPLE Gate-A clean-room harness.
 - `--phase`: Target phase alias.
 - `--json`: Emit machine-readable JSON output.
 - `--dry-run`: Enable dry-run mode.
+- `--closeout-mode manual|commit|push`: Closeout mode. The default is `push` for
+  `run`, `resume` and `dry-run` (`--no-push` selects `manual`; `dry-run` only
+  previews) and `manual` for `execute`.
 
 ### External-Runner Invocation Contract
 
@@ -74,12 +87,16 @@ stability-guaranteed surface; changes are versioned, not silent.
   binding survives non-PATH/venv installs, pinned versions, and renames. Do not
   invent a repo-named (`dotfiles`) command.
 - **Bridge command:**
-  `phase-loop execute <phase> --bundle <phase-source-bundle.v1> --output <path> [--mode execute|repair|review]`.
+  `phase-loop execute <phase> --bundle <phase-source-bundle.v1> --output <path> [--mode execute|repair|review] [--pipeline-mode standalone|pipeline_optional|pipeline_required]`.
+  `--pipeline-mode` defaults to `standalone`, even with `--bundle`; pass
+  `--pipeline-mode pipeline_required` to make a missing bundle fail closed.
 - **Input:** a validated `phase-source-bundle.v1` artifact (`--bundle`). In
   `pipeline_required` mode the bridge fails closed unless the bundle and its
   identity/freshness inputs validate together (see Operating Modes).
 - **Output:** exactly one `phase_loop_closeout.v1` JSON file written to
-  `--output`, plus a typed exit code (see Exit Codes). The closeout is the
+  `--output`, plus a typed exit code (see Exit Codes). An invocation that exits `2`,
+  or exits `1` because `--output` is missing, writes no closeout file, so callers must
+  check the exit code before they read it. The closeout is the
   structured result; callers read it rather than parsing the event ledger.
 - **Capability / version negotiation:** callers gate on `phase-loop --version`
   (top-level `--version` reports the public version string) against a documented
@@ -129,7 +146,7 @@ roots. See `docs/phase-loop/spec-discovery-roots.md`.
 The following modules under `phase_loop_runtime.*` are considered public:
 
 - `phase_loop_runtime.cli`: CLI entrypoint and parser definition.
-- `phase_loop_runtime.conformance`: Named conformance-check surface for actor-side self-check and the CR-fence. Covers the SHAPE / GOVERNANCE tier (the six L0 consiliency gates, `scan_consiliency_gates`) and the CERT / SCHEMA tier (`validate_certificate` — structural conformance of a declared parity certificate to the contract-distributed `certificate` schema; NOT authority / provenance / signing, which stays in gp). It also carries the OBSERVABILITY / EMISSION tier (`reconcile_git_grounded_projection` and `GitGroundedProjection`): a consent-gated, producer-agnostic reconciler that turns raw git reality (read via `git_discipline`, classified against the `pipeline_ref_classes` contract SoT) into a `raw-sha256` digest-bound projection body the Portal's projection-index verify path re-verifies at render; it emits, it does not sign or own Portal ingest.
+- `phase_loop_runtime.conformance`: Named conformance-check surface for actor-side self-check and the CR-fence. Covers the SHAPE / GOVERNANCE tier (the six L0 consiliency gates, `scan_consiliency_gates`) and the CERT / SCHEMA tier (`validate_certificate` — structural conformance of a declared parity certificate to the contract-distributed `certificate` schema; NOT authority / provenance / signing, which stays in gp). It also carries the OBSERVABILITY / EMISSION tier (`reconcile_git_grounded_projection` and `GitGroundedProjection`): a consent-gated, producer-agnostic reconciler that turns raw git reality (read via `git_discipline`, classified against the `pipeline_ref_classes` contract SoT) into a `raw-sha256` digest-bound projection body the Portal's projection-index verify path re-verifies at render; it emits, it does not sign or own Portal ingest. The OUTSIDE-AGENT tier covers pinned contract intake, advisory evidence and governed-pipeline validation verdicts; its intake verdicts confer no merge authority.
 - `phase_loop_runtime.discovery`: Roadmap and repository resolution.
 - `phase_loop_runtime.handoff`: TUI handoff generation and metadata.
 - `phase_loop_runtime.models`: Core data models, schemas, and literals.
@@ -150,8 +167,10 @@ The following modules under `phase_loop_runtime.*` are considered public:
 - `.phase-loop/state.json`: Current loop state.
 - `.phase-loop/events.jsonl`: Append-only event ledger.
 - `.phase-loop/runs/<run-id>/`: Artifacts for a specific run.
-- `.codex/phase-loop/`: Legacy compatibility root. It may be read only when
-  canonical `.phase-loop/` state is absent; new writes target `.phase-loop/`.
+- `.codex/phase-loop/`: Legacy compatibility root. State, events and
+  the TUI handoff are read from it only when the canonical file is absent. Its `runs/`
+  directory is still scanned, and its `stop` file is always honoured. New writes target
+  `.phase-loop/`.
 - `plans/phase-plan-*.md`: Phase-specific execution plans.
 - `specs/phase-plans-*.md`: Multi-phase roadmaps.
 - `specs/**`: Standalone future-spec discovery and advisory intake root unless
@@ -232,8 +251,9 @@ for `<harness>-<workflow>` skill names, the Pi Agent role-style exceptions, and
 compatibility for direct Codex, Gemini, OpenCode, and Claude Code `claude -p`
 routes.
 Collaborator consumption of the runtime and harness workflow skill packs is
-documented in `docs/phase-loop/collaborator-bootstrap.md`. That document is the
-install citation surface for downstream repos; it does not expand the runtime
+documented in `README.md` (Install) and `docs/TEAM-ONBOARDING.md`; the earlier
+`docs/phase-loop/collaborator-bootstrap.md` is not published here. Those documents are
+the install citation surface for downstream repos; they do not expand the runtime
 boundary to host bootstrap, owner dotfiles, personal credentials, terminal
 state, or direct writes to governed-pipeline, Portal, Greenfield, ReGenesis, or
 `.pipeline/**`.
@@ -254,8 +274,16 @@ evidence as handles or hashes and preserving no sibling-repo mutation.
 ## Exit Codes
 
 - `0`: Success (or completion in `run`/`resume`).
-- `1`: General failure or blocked status.
-- `2`: Ambiguous roadmap selection (requires human intervention).
+- `1`: A child launch failed; `execute` rejected a missing `--output`, an
+  unsupported `--mode` or its source bundle; or `monitor` ended on `blocked`, `stale`, `operator_halt`, a timeout or a
+  human-required state.
+- `2`: Usage error or refusal: ambiguous roadmap selection, roadmap authority or
+  status refusal, skill-bundle failure, or a pending Pi plan publication.
+- `5`: `run`, `resume`, `dry-run` or `execute` ended with a blocker and no child
+  launch failed.
+
+`status` and `state` return `0` when the phase they report is blocked. Some other
+commands define further codes.
 
 ## Completeness for Extraction
 
@@ -270,7 +298,8 @@ documented in `docs/phase-loop/dffakesmoke-substrate-receipt.md`.
 The standalone identity must preserve the Python import package `phase_loop_runtime`,
 the neutral `phase-loop` command, and the backward-compatible `codex-phase-loop`
 alias. `phase-loop` and `codex-phase-loop` remain separate entrypoints over the
-same parser; dotfiles bootstrap installs the vendored package in editable mode.
+same parser. The public installer, `install-agent-harness.sh`, installs the package
+with `uv tool install`.
 
 Package-like use of the public modules, parser construction, status rendering,
 direct bridge diagnostics, and runtime path helpers must work from
