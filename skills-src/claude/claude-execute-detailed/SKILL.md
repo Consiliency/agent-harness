@@ -213,9 +213,11 @@ and then performs the complete agent-harness#28 flow through the broker-only pri
    `owned_paths` yourself — path-scoping
    and file-name checks do not catch a secret inside an owned file. Read the complete diff of
    `owned_paths`, including untracked files, for secrets yourself before calling the adapter.
-3. **Commit + push.** Commits the audited diff and pushes without force. Before the call,
-   check with `git ls-remote --heads origin refs/heads/<branch>`, which must succeed, that the branch name is free or already
-   belongs to this run; the adapter does not. A rejected push (divergent / non-fast-forward /
+3. **Commit + push.** Commits the audited diff and pushes without force. Before the call, run
+   `git ls-remote --heads origin`, which must succeed; the adapter does not check the name.
+   The branch name must be free or already belong to this run. No other branch may be one of its
+   parent paths or lie below it: with `docs` on the remote, Git refuses `docs/x`, and the reverse.
+   A rejected push (divergent / non-fast-forward /
    branch protection) returns `publication_blocked` with
    `terminal_state: "outcome_ambiguous_blocked"`. That blocks publishing for this repository
    until an operator resolves it as the returned `handoff` directs, and a retry cannot succeed
