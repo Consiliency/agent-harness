@@ -76,6 +76,7 @@ real_history_git() {
 # physical_dir <path> — the folder's real path, read as Git reads it. Not `realpath -m`: some
 # systems do not have that option, and BusyBox prints the path but still fails.
 physical_dir() {
+  [[ -n "$1" && "$1" != - ]] || return 1 # `cd` would go to another folder
   (cd -P -- "$1" 2>/dev/null && pwd -P)
 }
 
@@ -450,8 +451,7 @@ print(max(mtimes))
 }
 
 # has_live_cwd_in_worktree <path> — returns 1 only if no process has its working folder in
-# <path>. A check that cannot run, or that sees no process at all, not even this script,
-# returns 0. A process of another user whose working folder cannot be read is not seen.
+# <path>. A check that cannot run, is cut short, or sees no process at all returns 0. A process of another user whose working folder cannot be read is not seen.
 has_live_cwd_in_worktree() {
   local wt="$1" wt_real rc=0 seen=0 cwd_real
   wt_real=$(physical_dir "$wt") || return 0
@@ -480,20 +480,27 @@ sys.exit(3 if seen else 1)
     local pid_dir
     for pid_dir in /proc/[0-9]*; do
       [[ -L "$pid_dir/cwd" ]] || continue
-      cwd_real=$(readlink -f -- "$pid_dir/cwd" 2>/dev/null) || continue
+      cwd_real=$(readlink -- "$pid_dir/cwd" 2>/dev/null) || continue # already the real path
       seen=1
       if [[ "$cwd_real" == "$wt_real" || "$cwd_real" == "$wt_real"/* ]]; then
         return 0
       fi
     done
   elif command -v lsof >/dev/null 2>&1; then
+    # `lsof` escapes some characters, so ask how it writes this folder and compare that.
+    # A complete list has this script's own process in it.
+    local listed
+    wt_real=$(cd -P -- "$wt" && sh -c 'lsof -a -p $$ -d cwd -Fn; :' 2>/dev/null | sed -n 's/^n//p') || return 0
+    [[ "$wt_real" == /* ]] || return 0
+    listed=$(lsof -a -d cwd -Fpn 2>/dev/null) || return 0
     while IFS= read -r cwd_real; do
-      [[ -n "$cwd_real" ]] || continue
-      seen=1
+      [[ "$cwd_real" == "p$$" ]] && seen=1
+      [[ "$cwd_real" == n* ]] || continue
+      cwd_real="${cwd_real#n}"
       if [[ "$cwd_real" == "$wt_real" || "$cwd_real" == "$wt_real"/* ]]; then
         return 0
       fi
-    done < <(lsof -a -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')
+    done <<<"$listed"
   fi
   [[ "$seen" -eq 0 ]]
 }

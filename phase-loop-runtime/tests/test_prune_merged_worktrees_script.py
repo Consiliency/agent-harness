@@ -772,10 +772,11 @@ def test_prune_keeps_the_worktree_when_the_process_check_fails(worktree_layout, 
 
 @pytest.mark.parametrize("case", [
     "busybox", "busybox_idle", "busybox_self_through_symlink", "no_python3", "no_python3_idle",
-    "no_python3_or_readlink", "empty_proc", "empty_proc_no_python3", "lsof", "lsof_idle", "lsof_silent", "no_lsof",
+    "no_python3_or_readlink", "empty_proc", "empty_proc_no_python3", "lsof", "lsof_idle", "lsof_silent",
+    "lsof_fails_late", "lsof_without_this_process", "no_lsof",
 ])
 def test_prune_never_misses_a_process_because_a_tool_differs(worktree_layout, tmp_path: Path, case: str):
-    """Each check must see this script's own process, or the worktree counts as in use."""
+    """If the check cannot work or is cut short, the worktree counts as in use."""
     if not case.startswith(("lsof", "no_lsof")) and not Path("/proc/self/cwd").exists():
         pytest.skip("needs /proc")
     primary, linked = worktree_layout["primary"], worktree_layout["linked"]
@@ -792,8 +793,18 @@ def test_prune_never_misses_a_process_because_a_tool_differs(worktree_layout, tm
         text = text.replace("/proc", str(tmp_path / "proc"))
     elif "lsof" in case:
         text = text.replace("/proc", str(tmp_path / "no-proc"))
-        listed = {"lsof": f"/\\nn{linked}/sub", "lsof_idle": "/"}.get(case)
-        stubs["lsof"] = f"printf 'p1\\nfcwd\\nn{listed}\\n'\n" if listed else "exit 1\n"
+        # The real lsof writes a backslash as two, and `é` as \\xc3\\xa9 in the C locale.
+        moved = linked.with_name("café \\x")
+        _git(primary, "worktree", "move", str(linked), str(moved))
+        linked = moved
+        escape = r"sed 's/\\/\\\\/g; s/é/\\xc3\\xa9/g'"
+        everyone = "ps -A -o pid= | while read -r p; do printf 'p%s\\nfcwd\\nn/\\n' $p; done\n"
+        inside = f"printf 'p1\\nfcwd\\nn%s/sub\\n' '{linked}' | {escape}\n"
+        stubs["lsof"] = f"case \"$*\" in *-p*) printf 'p1\\nfcwd\\nn%s\\n' \"$(pwd -P)\" | {escape}; exit;; esac\n" + {
+            "lsof": everyone + inside, "lsof_idle": everyone, "lsof_silent": "exit 1\n",
+            "lsof_fails_late": everyone + "exit 1\n", "lsof_without_this_process": "printf 'p1\\nfcwd\\nn/\\n'\n",
+            "no_lsof": "",
+        }[case]
         if case == "no_lsof":
             text = text.replace("lsof", "missing-lsof")
     for name, body in stubs.items():
