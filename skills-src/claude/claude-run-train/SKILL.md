@@ -21,7 +21,7 @@ Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for ha
   and stop BEFORE any merge (`review_approved`): approval is recorded on the ledger and a
   later `--governed` run reuses approval only for identical packet bytes and current
   identities/reviewer-floor evidence. Review-only publishes nothing: a node
-  without an admitted open PR, or a prebuilt workspace whose HEAD moved past its admitted
+  without an admitted open PR, or a prebuilt workspace whose HEAD is not its admitted
   head, is refused (`review_only_requires_admitted_prs`) before any board or publication; an admitted
   head that no longer matches the live PR head halts as `review_halted` / `stale_head`.
   `--review-only` without `--governed` is a usage error.
@@ -44,7 +44,8 @@ Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for ha
   admitted head). A prebuilt node with ANY upstream edge, order-only included, is
   refused at preflight under `--governed` (its re-verify needs phase-loop state a
   prebuilt node does not carry); run without `--governed` and it stops at
-  `drafts_open`. Do not merge such a PR by hand; that support is a tracked follow-up.
+  `drafts_open`. `--preview-review` does not make this check and can still report ready for
+  such a train. Do not merge such a PR by hand; that support is a tracked follow-up.
 - Refreshing an open prebuilt PR: when the node's workspace HEAD advances past the
   broker-admitted head (a fast-forward), re-running the train republishes the node
   through fresh broker admission and a non-force push to the same branch; the open PR
@@ -52,19 +53,31 @@ Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for ha
   one is kept). The coordinator refuses BEFORE any admission when the live PR head
   differs from the admitted head (`remote_drift`) or when HEAD does not descend from
   the admitted head (`candidate_diverged`). A PR closed out of band is lifecycle
-  drift: the node republishes as a new PR by the existing resume rule.
+  drift: the next run publishes the node again. That opens a new PR only
+  if the branch has a new commit. At an unchanged head the stored result, with the closed
+  PR's URL, is returned; reopen that PR, or commit and run again.
 - Inspect `phase-loop train-status --train <file>` to check the ledger without
   modifying state.
 
 ## Inputs
 
-- Train roadmap path: a Markdown file with `## Nodes` listing
-  `### Node: <repo> / <plan>` entries with `**Depends on:**` and
-  `**Channel:**` fields.
+- Train roadmap path: a Markdown file with a `# Release Train: <title>` heading
+  (required) and `## Nodes` listing `### Node: <repo> / <roadmap-path>` entries, the path
+  relative to that repo's checkout. Each entry has `**Depends on:**` and `**Channel:**`
+  fields, and optionally `**Mode:**` (`execute` or `prebuilt`) and `**Workspace:**`
+  (absolute checkout path).
 - Optional `--governed` flag: activates train-level review → sequential merge →
   downstream re-verify.
-- Optional `--ledger-dir DIR`: coordinator ledger directory for crash-resume.
-- `--review-material FILE`: version-1 manifest keyed by exact node IDs, with admitted
+- Optional `--ledger-dir DIR`: coordinator ledger directory for crash-resume. Default:
+  `<train-file-parent>/.train-ledger/`. Pass the same value to every later `run-train` and
+  `train-status`.
+- Optional `--workspace-root DIR` (default: current directory): each node's checkout is
+  `<workspace-root>/<repo>`, unless the node has a `**Workspace:**` field or you pass
+  `--workspace <repo>=<path>` (repeatable, highest precedence).
+- `--review-material FILE`: required for every review, preview and native request until the
+  ledger records an approval bound to a packet, and again if the train file changes.
+  Version-1 manifest keyed by exact node IDs (`<repo>/<roadmap-path>`, no spaces around
+  the slash), with admitted
   heads, acceptance provenance and head-bound verification evidence.
 - `--preview-review DIR`: with `--governed --review-only`, prepare immutable packet
   files and a ready/hold receipt in a fresh empty directory without models or writes
@@ -72,10 +85,14 @@ Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for ha
 - `--monitoring-policy heartbeat_only`: with `--governed`, run the train-level review
   the way `advisor-board --monitoring-policy heartbeat_only` does: the frozen four-vendor
   default board, no model deadline, no native seat (so it cannot combine with
-  `--emit-native-request` or `--native-leg`). An unqualified agy route is refused before
-  any effect. The preview reports the policy and those seats. Default: `bounded`.
+  `--emit-native-request` or `--native-leg`). An agy image not yet
+  qualified on this host is qualified first, which can download its release and runs three
+  live agy operations. If no qualified image can be admitted, the run is refused before any
+  ledger, broker or packet effect. The preview reports the policy and those seats. Default: `bounded`.
 
-Trusted FAB readmission in ordinary governed execution freezes all proposed-head
+Trusted FAB readmission is an opt-in for direct `run_train` callers
+(`fab_delta_shortcut=True`). `phase-loop run-train` has no flag for it and refuses a PR
+head that moved after admission. When enabled, it freezes all proposed-head
 material before recovery or delta review, then requires matching durable broker
 admission before using those same bytes. Preview, review-only and native request
 emission never readmit. Missing Git objects require separate caller preparation;
@@ -89,16 +106,19 @@ provider consumption or permission for another supplier review round.
    The real draft-publication command below runs preflight before any PR opens.
 3. Open draft PRs across all nodes in topo order:
    `phase-loop run-train --train <file>`
-   The coordinator runs each repo's `run_loop` in series; a preflight failure
+   The coordinator runs each execute node's `run_loop` in series (prebuilt nodes skip it); a preflight failure
    stops before any PR is opened.
 4. After all draft PRs are admitted, prepare the zero-model preview:
    `phase-loop run-train --train <file> --governed --review-only --review-material material.json --preview-review /absolute/empty/preview --json`.
-   Inspect packet scope, evidence, certificates and `receipt.ready`. Ready means
+   Inspect packet scope, evidence, certificates and `ready` (in the JSON output and
+   in `receipt.json`). Ready means
    material preparation, not source approval. Review without merging using
    `phase-loop run-train --train <file> --governed --review-only --review-material material.json`.
 5. On approval, re-run `phase-loop run-train --train <file> --governed`. The
    coordinator merges upstream nodes first, then re-verifies
    each downstream node against the upstream MERGED SHA before merging it.
+   A node that declares no verification commands and no suite command passes re-verify
+   unless `PHASE_LOOP_VERIFY_ENFORCE=hard` is set.
    A re-verify failure halts the merge at that node; upstream merges are
    forward-only (never reverted).
 6. Inspect the outcome: `phase-loop train-status --train <file>`.
@@ -107,29 +127,38 @@ provider consumption or permission for another supplier review round.
 
 - `preflight_failed`: one or more nodes failed preflight checks; zero PRs were
   opened. Fix the reported issues and re-run.
-- `drafts_open`: draft PRs opened; merge phase not yet run. Pass `--governed`
-  to continue to review and merge.
+- `blocked`: one node failed, either while an earlier run's PR was being checked on resume
+  (its live head could not be read, or it was already merged into another base or at a
+  head that was not admitted), or while drafts were being opened or refreshed (its
+  `run_loop`, its publish, or a refusal such as `remote_drift`, `candidate_diverged` or
+  `upstream_changed_downstream_pr_open`). Earlier draft PRs stay open. Inspect `node_id`
+  and `detail.reason`, fix it, and re-run the same command.
+- `drafts_open`: draft PRs opened; merge phase not yet run. Continue with
+  Workflow steps 4 and 5. The first review needs `--review-material`; `--governed` alone
+  stops as `review_halted` / `review_material_required`.
 - `review_approved`: train-level review approved under `--review-only`; ZERO merges.
   Re-run with `--governed`; unchanged bound packets may reuse approval.
 - `review_only_requires_admitted_prs`: `--review-only` refused before any publication
   (a node lacks an admitted open PR, or a prebuilt workspace HEAD is not its admitted head).
-  Bounded-mode note: for a prebuilt node with upstream edges this is the terminal
-  status under the coordinator today.
+  A prebuilt node with upstream edges never gets this far: under `--governed` it is refused
+  as `preflight_failed`, and without `--governed` the train stops at `drafts_open`.
 - `review_halted`: a packet checkpoint refused before recovery/readmission
   began, or the panel/native fill refused. This invocation merged no nodes.
 - `merge_halted`: a packet checkpoint refused after recovery/readmission
   began, or a recovery, re-verify or merge-stage gate refused. Later packet
-  holds retain the latest durable admission without adding a blocked row;
-  only the per-node recovery handler adds one after that helper began.
+  holds retain the latest durable admission without adding a blocked row.
+  A failure in per-node recovery (once that helper began), re-verify, the merge call or the
+  admitted-head checks adds a `blocked` row that keeps the admission.
   Inspect `reason` and `detail`; stale evidence needs a fresh bound packet.
   Earlier merges remain recorded; fix the reported issue before resuming.
-- `merge_failed`: a merge call returned an error (e.g. conflict, branch
+- `merge_halted` with reason `merge_failed`: a merge call returned an error (e.g. conflict, branch
   protection). The ledger records the failed node as `blocked`. Fix and resume.
 
 ## Resume
 
 The coordinator is crash-resumable. If a run is interrupted, re-invoke the
-same command with `--governed`; the ledger state drives which nodes are skipped
+same command with the same flags. Do not add `--governed` to a draft-only run unless you
+want review and merge. The ledger state drives which nodes are skipped
 (already merged), re-verified (upstream merged but downstream not yet merged),
 or retried (blocked).
 
@@ -141,4 +170,6 @@ criteria, context or evidence invalidate cached approval. Missing historical
 packets on partial resume hold; do not reconstruct them from current main.
 The complete rendered prompt must fit 512 KiB; do not truncate or spend extra
 rounds to work around the bound. See `docs/phase-loop/cross-repo-train-authoring.md`
+in the agent-harness repository
+(https://github.com/Consiliency/agent-harness/blob/main/docs/phase-loop/cross-repo-train-authoring.md)
 for the manifest and attestation schemas.
