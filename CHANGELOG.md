@@ -533,7 +533,7 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 ### Fixed
 
 - **Extend Option A strict RFC 8259 JSON and cross-version nesting depth hardening across most runtime modules (`Consiliency/agent-harness#2504` through `Consiliency/agent-harness#2515` and `Consiliency/agent-harness#2517` through `Consiliency/agent-harness#2528`, Refs `Consiliency/agent-harness#2103`, `Consiliency/agent-harness#2107`).**
-  - Enforce strict RFC 8259 finite JSON parsing (rejecting duplicate object keys, non-finite constants/floats `NaN`/`Infinity`/`-Infinity`/`1e500`, and nesting depth `> 128` deterministically across Python 3.12–3.14), explicit UTF-8 decoding, and `allow_nan=False` serialization across most modules in `phase-loop-runtime/src/phase_loop_runtime/` (CLI, runner, broker/convergence, observability, evidence/verdicts, qualification/seat helpers, agy watch/canary, BAML/jevdrill/advisor-board, conformance, docs/fleet/roadmap, openshell/placement, and state/retention modules) while leaving frozen/sealed proof and contract surfaces untouched. Some modules are not fully covered: `task_message_broker.py`, `seat_preflight.py`, `seat_host_admin.py` and `gemini_heartbeat.py` have no nesting limit, and `cli.py` does not pass `allow_nan=False` everywhere.
+  - Enforce strict RFC 8259 finite JSON parsing (rejecting duplicate object keys, non-finite constants/floats `NaN`/`Infinity`/`-Infinity`/`1e500`, and nesting depth `> 128` deterministically across Python 3.12–3.14), explicit UTF-8 decoding, and `allow_nan=False` serialization across most modules in `phase-loop-runtime/src/phase_loop_runtime/` (CLI, runner, broker/convergence, observability, evidence/verdicts, qualification/seat helpers, agy watch/canary, BAML/jevdrill/advisor-board, conformance, docs/fleet/roadmap, openshell/placement, and state/retention modules) while leaving frozen/sealed proof and contract surfaces untouched. Some modules are not fully covered. For example, `task_message_broker.py`, `seat_preflight.py`, `seat_host_admin.py` and `gemini_heartbeat.py` have no nesting limit, and `cli.py` does not pass `allow_nan=False`.
 
 ## [0.7.51] - 2026-12-02
 
@@ -549,7 +549,7 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Changed
 
-- **Fourth `4(b)` per-build vendor gate allowlist shrinkage (`9 -> 8`) (`Consiliency/agent-harness#2498`, Refs `Consiliency/agent-harness#2103`, `Consiliency/agent-harness#2107`).** Retired the satisfied `G2` (`agy_integrity.py:def check(`) allowlist entry now that `agy` release admission operates via stream-json feature probes.
+- **Fourth `4(b)` per-build vendor gate allowlist shrinkage (`9 -> 8`) (`Consiliency/agent-harness#2498`, Refs `Consiliency/agent-harness#2103`, `Consiliency/agent-harness#2107`).** Retired the satisfied `G2` (`agy_integrity.py:def check(`) allowlist entry now that executor and canary checks pass an explicit context and can admit a verified `seat_qualification_receipt.v1` result or a `locally_qualified` record without wheel catalog membership.
 
 ## [0.7.50] - 2026-12-02
 
@@ -567,7 +567,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   hours that can open a GitHub issue (only with `--live`), and a revocation-list refresh
   workflow scheduled every 2 hours that skips until the `SEAT_REVOCATION_SIGNING_KEY`
   secret is set (`Consiliency/agent-harness#2415`, `Consiliency/agent-harness#2416`,
-  `Consiliency/agent-harness#2421` through `Consiliency/agent-harness#2453`,
+  `Consiliency/agent-harness#2421`, `Consiliency/agent-harness#2424` through
+  `Consiliency/agent-harness#2453`,
   `Consiliency/agent-harness#2469`,
   `Consiliency/agent-harness#2475`, `Consiliency/agent-harness#2481`).
 - **v13 LANEEXEC & offline ACTIVATE preparation (remote placement remains disabled,
@@ -576,6 +577,7 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   (`Consiliency/agent-harness#2407`, `Consiliency/agent-harness#2410`), and offline v13
   ACTIVATE SL-0–SL-3 readiness, pin enforcement, Pi shim canary, and three-part cutover
   validators (`Consiliency/agent-harness#2417` through
+  `Consiliency/agent-harness#2420`, `Consiliency/agent-harness#2422`,
   `Consiliency/agent-harness#2423`; Refs `Consiliency/agent-harness#2103`,
   `Consiliency/agent-harness#2107`).
 
@@ -609,7 +611,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `--attended`; passing it exits 2 (`Consiliency/agent-harness#2469`).
   `measure-tools --hosted-check` without `--new-grant`, which imported the hosted boundary
   result, now refuses with `hosted_boundary_retired`, and `GROK_INSTALLED_HEAD` is no longer
-  read (`Consiliency/agent-harness#2475`). A jailed Grok grant no longer reads
+  read (`Consiliency/agent-harness#2475`). Boundary records are now written by
+  `grok_jail_surface.record_option_a_boundary()` from a signed CI proof bundle. A jailed Grok grant no longer reads
   `GROK_SLOT_END_EPOCH` (`Consiliency/agent-harness#2443`), and confirmation records that use
   the manual `approval_id` / `approved_on` form are refused
   (`Consiliency/agent-harness#2481`).
@@ -1880,7 +1883,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 - Reopening a stopped capped seat slice now replaces its old I/O limits when the
   scratch device changes, instead of keeping the previous device's rows (a
   long-standing bug, newly exercised by release CI). Finalizing seat memory
-  telemetry no longer rejects capped launches (agent-harness#2193).
+  telemetry no longer rejects capped launches (agent-harness#2200; the telemetry was added
+  in agent-harness#2193).
 - Gemini self-qualification and jailed agy seats now classify failed native exits
   from bounded stdout and stderr, retaining only the allowlisted failure class and
   existing metadata (agent-harness#2195).
@@ -3077,7 +3081,7 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   configuration parsing has no depth limit and ignores the setting, so an opaque `launch`
   object of any accepted depth still loads; nesting too deep to decode or walk is refused as invalid instead of
   raising. The protocol schema, vectors and CLI fixtures are unchanged; the PLACECLI receipt
-  pins the changed source and test and needs re-stamping (agent-harness#2018). See
+  pins the changed source and test and is re-stamped for them (agent-harness#2018). See
   `docs/placement-process-cli.md`.
 
 ## [0.7.38] - 2026-11-21
@@ -3390,7 +3394,7 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 - CI: honour the org-wide `CI_OFFLOAD_PAUSED` switch in the CI-offload eligibility
   job. `true` diverts runs to the existing hosted path (GitHub compares
-  case-insensitively, so `TRUE` does too), and the job logs `offload paused (CI_OFFLOAD_PAUSED): <value>`. Unset or any other value
+  case-insensitively, so `TRUE` does too), and the job logs `offload paused (CI_OFFLOAD_PAUSED): true` when paused and `false` otherwise. Unset or any other value
   leaves behaviour unchanged. Fail-closed offload, tailnet logic and pins are
   untouched.
 
@@ -4554,8 +4558,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   receipt carries it as completed. Sealed generations are checked against the bytes their
   successor receipts sealed; the active generation is still checked under the admissions
   lock. A disposition therefore authorizes at most one re-admission.
-- The recovery record now names `disposing_generation`, `readmitting_generation` and
-  `intervening_rotations`. Its `generation`, and the record's file name, is the
+- When a rotation intervened, the recovery record names `disposing_generation`,
+  `readmitting_generation` and `intervening_rotations`; without one it omits them
+  (agent-harness#1576, above). Its `generation`, and the record's file name, is the
   re-admitting generation.
 
 ### FABPUB: a refused admission leaves no owner, and a live writer is not made ambiguous (agent-harness#1314, agent-harness#1313, agent-harness#1311)
@@ -4786,7 +4791,7 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   - A sandboxed board's staged tree (measured with codex 0.162 and bubblewrap): since
     0.7.25 the seat's view shows the tree read only, and codex's `workspace-write` sandbox
     cannot create its mount points in it. A tree that already contains those directories
-    starts.
+    starts. agent-harness#1470 (above) repaired this cause in the same release.
   - A host that refuses the nested namespace codex's sandbox needs (agent-harness#1335,
     measured on such a host).
 - **What a board does.** It runs on without the codex seat. The floor is 3 usable seats of
@@ -4794,8 +4799,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   where before it exited 0 with a codex seat that had read nothing. On the plan and
   production_code tiers the composition cannot omit or replace the codex seat; the
   president still rules and receives it as `unusable (DEGRADED)`. The runtime accepts no
-  native fill for a codex seat, so that lens is covered only outside the board run. This
-  holds until the staged tree's presentation to the seat is changed by a separate change.
+  native fill for a codex seat, so that lens is covered only outside the board run. Since
+  agent-harness#1470 (above) changed how the staged tree is presented, this applies only where
+  the command sandbox still cannot start, such as a host that refuses the nested namespace.
 - A board cancel during the probe kills it at once and the leg ends cancelled. The probe is
   one more launch per codex leg, bounded at 30 seconds; its time is not charged to a bounded
   leg's deadline.
@@ -5639,8 +5645,8 @@ contract.
   `agy_cli_linux_x64.tar.gz` asset SHA256 `d4247430…`). Its help digest equals 1.2.15's
   (`8fcf4022…`). The set is now 1.2.11, 1.2.12, 1.2.14, 1.2.15 and 1.2.16.
 - All five members were requalified on the release tree (completion, cancel and
-  owner-loss each, then `--validate`), because agent-harness#1160, agent-harness#1161 and
-  agent-harness#1246 changed `phase_loop_runtime/**/*.py`. Each member has its own regenerated record.
+  owner-loss each, then `--validate`), because agent-harness#1160, agent-harness#1161,
+  agent-harness#1246 and agent-harness#1247 changed `phase_loop_runtime/**/*.py`. Each member has its own regenerated record.
 
 ### Gate A clean-room: the scratch audit hook judges an installed runtime (PR agent-harness#1247)
 
@@ -5799,16 +5805,18 @@ contract.
   After the retry budget the closeout parse and the Tier-3 gate record a `blocked` /
   `unretryable_external_outage` "NOT evaluated" outcome, never a verdict and never a skip, and a
   launch fails typed. A fault that persists through the retry budget can therefore abort
-  `phase-loop run` before launch (#22, #24). `worker_fault_log()` is a new public diagnostic.
+  `phase-loop run` before launch (items 22 and 24 of the divergence
+  register in `.consiliency/plans/detailed-baml-v1-migration-20260928-0436.md`). `worker_fault_log()` is a new public diagnostic.
 - **Closeout prompt text changed (D1).** v1 renders the EmitPhaseCloseout prompt; the request
   envelope, the D1a schema description (`schema_sha256` unchanged) and the Tier-3 evidence
   request are byte-identical to v0.
 - **`injection.py` no longer launches with a fallback instruction** when the closeout contract
-  cannot be rendered (#22).
+  cannot be rendered (register item 22).
 - **Behaviour fixes and limits.** A backslash in a closeout list value no longer crashes the
-  render (#10). A closeout integer beyond i64 now parses as `null` where v0 clamped it (#12). A
+  render (register item 10). A closeout integer beyond i64 now parses as `null` where v0
+  clamped it (register item 12). A
   serialized request over 4 MiB is refused with a plain `BamlValidationError` before anything
-  is sent; the 17 MiB response cap is derived from it (#27).
+  is sent; the 17 MiB response cap is derived from it (register item 27).
 - **No runtime profiling.** The worker disables the v1 runtime's profiling (`BAML_PROFILE=0`,
   forced), so no call data is written to disk.
 - **Message redaction.** Correct the redaction character class and replacement template used
@@ -5817,10 +5825,10 @@ contract.
   keeps a redacted, bounded tail of its stderr (`stderr_tail`).
 - **Not usable in a forked child that has not exec'd.** Call BAML from the parent or from a
   spawn- or exec-started process; a non-exec fork child gets `BamlWorkerError(kind="forked")`
-  (#30). Nothing in-tree forks without exec (agent-harness#1140).
+  (register item 30). Nothing in-tree forks without exec (agent-harness#1140).
 - **Sources.** The `.baml` files move to v1 syntax and gain `phase_loop_bridge.baml` (host glue,
   excluded from adoption-bundle schema refs). The raw digests of the 8 schema files change, so
-  **vendoring repos must run `phase-loop adoption-bundle refresh` after upgrading** (#26). CI
+  **vendoring repos must run `phase-loop adoption-bundle refresh` after upgrading** (register item 26). CI
   gains a blocking `baml-sources` job (sha-verified `baml-cli 0.20.1`, fmt round-trip, `check` on
   raw and rendered sources); C-8 of the 2026-09-01 codebase review is covered by the D3 field
   regex, the schema-dump test and that fmt round-trip.
@@ -6219,7 +6227,7 @@ contract.
 - `[agy] self_qualification = false` in the user board config restores the hard refusal.
 - New `phase-loop agy-qualification {status,run,clear,watch}`. The qualification driver
   moved into the package (`phase_loop_runtime.agy_qualification`);
-  `scripts/qualify_gemini_heartbeat.py` is a shim. The `--route-core` set is the packaged
+  `phase-loop-runtime/scripts/qualify_gemini_heartbeat.py` is a shim. The `--route-core` set is the packaged
   `ROUTE_CORE` (`gemini_heartbeat.py`, `agy_qualification.py`, `agy_provenance.py`).
 
 ### v10 roadmap: EXECFIND seat clauses scoped to the sealed route (agent-harness#1132; PR agent-harness#1134)
@@ -6731,14 +6739,14 @@ contract.
   no longer needs a live Gemini requalification per PR.
 - The full pin set (every package source) blocks publication (`publish-pypi.yml`, before
   the build), blocks a release-cut PR (merging it changes `RELEASE_PIN`) or a PR that
-  changes the qualification evidence (`scripts/agy_full_pin_scope.sh`, judged on the merge
+  changes the qualification evidence (`phase-loop-runtime/scripts/agy_full_pin_scope.sh`, judged on the merge
   commit), and is reported as a non-blocking warning nightly. The latest-upstream-release
   check moves to its own nightly/manual job.
 
 ### The agy requalification observer follows the nested provider namespace (agent-harness#1066; PR agent-harness#1067)
 
 - Since agent-harness#1052, an ordinary owned provider runs in a nested user namespace with no
-  capabilities. The release requalification (`scripts/qualify_gemini_heartbeat.py`) entered the
+  capabilities. The release requalification (`phase-loop-runtime/scripts/qualify_gemini_heartbeat.py`) entered the
   PROVIDER's user namespace to read the egress rules, so every operation failed at "network rule
   observation". The observer now enters the provider's network namespace with the user
   namespace that owns it. The qualified 1.2.10 route was then requalified on the 0.7.18 tree:
@@ -6999,7 +7007,7 @@ contract.
 - This was blocked by the lease-guard SIGIO production bug (agent-harness#950): under
   parallelism `test_clean_settings_detects_a_conflicting_open_lease_break` crashed its
   worker. That fix landed separately (agent-harness#953); this change depends on it.
-- The clean-room/binding Gate A job is NOT in scope here: `scripts/gate_a_cleanroom.sh` is
+- The clean-room/binding Gate A job is NOT in scope here: `phase-loop-runtime/scripts/gate_a_cleanroom.sh` is
   unchanged and is invoked as its own shell command with no `-n auto`.
 
 ### The native-fill hint names the seat's model (agent-harness#994)
@@ -7855,10 +7863,10 @@ contract.
   test.yml wall clock on its head, executions (summed attempts), reruns, and whether the PR
   retained the node; a PR with no run on its head prints `minutes=- executions=0 reruns=-`
   and is excluded from the median and the retained share.
-- `tests/test_ci_chronology_scope.py` now pins the table to the selection consumers in both
+- `phase-loop-runtime/tests/test_ci_chronology_scope.py` now pins the table to the selection consumers in both
   directions (a positive and a negative list) instead of the frozen mutation corpus, and
-  asserts the `main-red` job's shape; `tests/test_ci_main_red.py` drives the reporter
-  against a `gh` stub with the real `jq` behind `--jq`; `tests/test_ci_gate_metrics.py`
+  asserts the `main-red` job's shape; `phase-loop-runtime/tests/test_ci_main_red.py` drives the reporter
+  against a `gh` stub with the real `jq` behind `--jq`; `phase-loop-runtime/tests/test_ci_gate_metrics.py`
   pins the head join and the no-run exclusion.
 
 ### CI offload: one suite per engine host, and a CLI that follows the engine (Consiliency/agent-harness#746)
@@ -7936,7 +7944,7 @@ contract.
   `publish-pypi.yml`'s pull-request Gate A (a release tag still runs everything). Each
   retaining lane writes junit and asserts the node's name is present when retained and absent
   when deselected, so a silent no-op deselect or a silently skipped retain is a red job.
-- `tests/test_ci_chronology_scope.py` pins the retained path set (originally against the frozen
+- `phase-loop-runtime/tests/test_ci_chronology_scope.py` pins the retained path set (originally against the frozen
   `CONFORM_MUTATION_DEFINITIONS`; since Consiliency/agent-harness#746 against the selection
   consumers), the single node-id literal across all consumers, the
   fail-closed branches, and the workflow wiring; the `chronology-retention` job now also
@@ -8124,20 +8132,20 @@ contract.
   cancelling a symlink and naming a file the caller never typed, and a "both identities"
   union reporting a phantom third path. That iteration carried a documented limitation —
   an edit through an internal symlink reported only the typed name's owner. **It is not the
-  shipped behaviour.** The final implementation, described in the two bullets below and in
-  the graduation-instrument entry, evaluates a path under both identities it denotes and
-  unions the owners, with the lexical identity dropped only where `..` cancelled a symlink;
-  `--preflight` still agrees with `audit`, which works by name because
-  `git diff --name-only` reports names.
+  shipped behaviour.** The final implementation, described in the **both identities**
+  bullets above and below, evaluates a path under both identities it denotes and unions the
+  owners, dropping the lexical identity only when it names a different file. `audit` takes its
+  paths from `git diff --name-only`, which names the target when a file is edited through a
+  symlink, so `--preflight` covers what `audit` sees and the typed name as well.
 - A path is evaluated under **both identities it denotes** — the name as written and the
   symlink-resolved target — and the owning phases are unioned. Choosing either alone
   fail-opens in a different direction: lexical-only let a phase preflight `src/link/owned.py`,
   match its own claim on `src/link/`, and exit 0 while the edit mutated another phase's
   `src/real/owned.py`; resolved-only stops a token that names the symlink from matching at
   all. An edit through a symlink touches both the name typed and the bytes the target owns,
-  so both are the caller's business. The lexical form is dropped when `..` cancelled a
-  symlink, because there it denotes neither: `link/../owned.py` with `link -> a/b` names
-  `a/owned.py`, and reporting `owned.py` too would claim an edit that never happens. Resolving first rewrote a repo-*internal* symlink to its target,
+  so both are the caller's business. The lexical form is dropped only when it names a
+  different file, as can happen when `..` cancels a symlink: `link/../owned.py` with
+  `link -> a/b` names `a/owned.py`, and reporting `owned.py` too would claim an edit that never happens. Resolving first rewrote a repo-*internal* symlink to its target,
   so a token naming a symlinked directory matched nothing: ownership describes the
   repository's paths, not where they point. A symlink loop or unreadable path now reports
   CANNOT EVALUATE instead of raising past the handler as exit 1.
@@ -8662,7 +8670,7 @@ listed.
   keeping both interpreter endpoints covered.
 - Both retaining lanes now emit JUnit XML and upload it as a build artifact, so the
   node's per-run verdict is durable evidence rather than runner-local output.
-  `scripts/gate_a_cleanroom.sh` writes its JUnit outside the `$WORK` tree its `EXIT`
+  `phase-loop-runtime/scripts/gate_a_cleanroom.sh` writes its JUnit outside the `$WORK` tree its `EXIT`
   trap wipes, and receives the destination positionally because the suite runs under
   `env -i`.
 - A dedicated `chronology retention guard` job reads the workflow as data and fails if
@@ -8958,8 +8966,8 @@ listed.
   missing or name no usable falsifier. The dispatch and closeout blocks are
   recorded as `contract_bug`.
 - **Phase plans may not pin future history (Consiliency/agent-harness#553).** The phase-plan
-  validator rejects commit IDs, commit counts and merge shapes that the plan's own work
-  would create.
+  validator rejects commit IDs, commit counts and merge shapes, because a plan cannot know
+  them in advance.
 - **Dispatch holds (Consiliency/agent-harness#541).** A roadmap phase can list other phases
   under `**Dispatch holds**`. Those phases are not dispatched until the holding phase is
   recorded `completed` in `plans/manifest.json`. A plan whose `roadmap_sha256` no longer
@@ -8981,7 +8989,7 @@ listed.
   after the first line of a lane are now read.
 - **Smaller fixes.** Recovery of an interrupted FAB merge no longer runs on a resume with FAB
   switched off (Consiliency/agent-harness#333). The docs audit no longer treats files under
-  `tests/` as public pages (Consiliency/agent-harness#436). A missing `gh` during pull-request
+  `tests/` as public surfaces (Consiliency/agent-harness#436). A missing `gh` during pull-request
   evidence checks is reported as an evidence error instead of a crash
   (Consiliency/agent-harness#537).
 
@@ -9134,8 +9142,9 @@ field-by-field, fail-closed on any absence / mismatch / vacuity.
 - **Seat-instance identity + verdict/finding binding** (design v4/v5/v6):
   `SeatOutcomeRecord` and `ProvenanceSeat` gain `seat_instance_id` (a unique
   per-invocation id — `seat_key` is non-unique), and `SeatOutcomeRecord` gains
-  `verdict` + `finding_ids`. All keyword-defaulted and serialized only when set,
-  so non-FAB records are byte-for-byte unchanged.
+  `verdict` + `finding_ids`. All are keyword-defaulted. `SeatOutcomeRecord`
+  serializes them only when set, so non-FAB seat records are byte-for-byte unchanged;
+  `ProvenanceSeat` always writes `seat_instance_id` (`null` when unset).
 - **Durable review-round record** (`fab-review-round.e<epoch>.json`, one file per
   epoch, harness-only-written, run-store-keyed):
   the epoch-scoped EXPECTED-seat manifest (completeness
@@ -9736,7 +9745,7 @@ touched.
   `BoundaryManifestLoadTest.test_dot_and_empty_component_glob_manifest_is_present_not_malformed`),
   with the genuinely-unsafe subset (`..`-anywhere, absolute path) pinned as
   still-rejected in dedicated tests. (93 cases total in the module, up from
-  69; `.git/**`'s `HostileGitTreeDotGitTest` positive coverage from round-5 is
+  71; `.git/**`'s `HostileGitTreeDotGitTest` positive coverage from round-5 is
   unaffected and stays green.)
 - **Round-7 (CONFIRMED, empirically reproduced): round-6's fix was
   asymmetric — the changed-PATH side was normalized but the boundary-GLOB
@@ -9918,7 +9927,7 @@ none of those modules were modified beyond the minimal additive wiring below.
   backstop for "conflict resolved outside the head after a pass" (I4b), which
   holds even when GitHub's "require branches up to date" branch-protection
   setting is absent or misconfigured.
-- **Tests** (`tests/test_fab_gate_d.py`, 20 cases, unmarked): all six #191
+- **Tests** (`tests/test_fab_gate_d.py`, 26 cases, unmarked): all six #191
   acceptance criteria end-to-end against real temporary git repositories —
   disjoint clean delta passes without whole-patch re-review; an unrelated byte
   invalidates; rebase invalidates at the gate AND the promotion re-assertion
@@ -10115,9 +10124,10 @@ New opt-in-to-block closeout validator, `visual_avatar_evidence_validator`, mirr
 `block`-severity, force-downgraded to `warn` (recorded, non-blocking) under the default
 `PHASE_LOOP_REVIEW=warn` posture, blocking only when opted in.
 
-- **Detection contract** (`models.avatar_visual_evidence_required` /
-  `avatar_visual_evidence_required_for_plan`): a phase requires blocking visual evidence only
-  when BOTH a STRUCTURAL signal (the phase owns/touches a browser HTML fixture or a file
+- **Detection contract, as first built** (`models.avatar_visual_evidence_required`; the
+  declared-only trigger of Consiliency/agent-harness#272, below, replaced it in this same
+  release): a phase requires blocking visual evidence only when BOTH
+  a STRUCTURAL signal (the phase owns/touches a browser HTML fixture or a file
   named for media rendering — `getUserMedia`, `MediaStreamTrack`, `getDisplayMedia`, a
   canvas/video/camera/session/track renderer, an avatar renderer) AND an EXPLICIT CLAIM
   signal (the plan text makes an explicit user-visible rendering claim as a deliverable, e.g.
@@ -10139,11 +10149,10 @@ New opt-in-to-block closeout validator, `visual_avatar_evidence_validator`, mirr
 - **Reconcile/manual-repair guard**: `phase-loop reconcile` now re-applies the same
   detection + evidence contract before promoting a matching phase to `complete`
   (`--visual-evidence-path` / `--visual-evidence-observed` / `--visual-evidence-opt-out`),
-  feeding the phase's declared `**Owned files**` lane patterns
-  (`discovery.phase_owned_files`) into the exact SAME `avatar_visual_evidence_required`
-  function and pixel-validity check the closeout validator uses, so the structural signal
-  and evidence check can never diverge between the two enforcement points. Warn-default
-  still applies: under
+  using the same pixel-validity check as the closeout validator. As released, it can
+  block only a phase whose recorded closeout declared `visual_render_declared=true`; the
+  commit's changed paths and the plan text feed only a non-blocking advisory
+  (Consiliency/agent-harness#272, below). Warn-default still applies: under
   `PHASE_LOOP_REVIEW=warn` (default) a missing/blank shortfall is recorded on the
   `manual_repair` audit trail but the promotion proceeds; only `PHASE_LOOP_REVIEW=block`
   refuses it. Never sets `human_required`.
@@ -10163,12 +10172,11 @@ New opt-in-to-block closeout validator, `visual_avatar_evidence_validator`, mirr
   blocked — the block is no longer merely nested under a successful outer status.
 - **Fix 2 — reconcile guard runs independent of `--verification-status`.** Omitting that
   optional flag no longer bypasses the gate (reconcile always promotes to `complete`).
-- **Fix 3 — reconcile/closeout path symmetry.** The reconcile guard now resolves the phase's
-  owned GLOB patterns against the blocked commit's actual tree
-  (`_resolve_owned_paths_at_commit` + `models.glob_match_paths`) into the real files they
-  match, feeding those RESOLVED paths (e.g. `src/avatar_renderer.py` that `src/**` covers)
-  into `avatar_visual_evidence_required` — matching the closeout's actual-changed-paths
-  evaluation instead of feeding a raw glob into a filename heuristic.
+- **Fix 3 — reconcile/closeout path symmetry.** The reconcile guard now reads the
+  paths the closeout commit actually changed (`cli._resolve_changed_paths_at_commit`, no
+  ownership-glob filtering), matching the closeout's own evaluation, instead of feeding a
+  raw glob into a filename heuristic. Since Consiliency/agent-harness#272 (below) those
+  paths feed only the non-blocking advisory.
 - **Fix 4 — evidence is VALIDATED, not asserted.** `VisualEvidenceObservation` now rejects
   out-of-range pixel values (`pixel_min`/`pixel_max` must be 0..255, `non_black_pixels >= 0`),
   and the referenced `visual_evidence_path` must EXIST inside the repo
@@ -10409,14 +10417,17 @@ per-stage byte-offset scheme but explicitly scoped out two hardenings. Both now 
   of a first-party `claude.ai` subscription login (`subscription_auth_unproven` otherwise).
 - **Model tiers (Consiliency/agent-harness#309).** One per-vendor table in `profiles.py`
   maps roles to `ultra`, `heavy`, `regular` and `lite` models. Claude and Codex defaults
-  derive from it; Grok still uses one model for every action.
+  derive from it; Grok still uses one model for every action. Delegated-child and
+  harness-lane launches now also run implementation on the regular model for Claude,
+  Codex, OpenCode and Gemini, where they used the heavy one before.
 - **FAB with a merge queue (Consiliency/agent-harness#265).** A queued FAB merge is followed
   until it merges, its head and base are checked, and any other outcome fails closed.
 - **FAB piece 3b-gate (Consiliency/agent-harness#191).** A delta chain no longer blocks
   outright: every round is authenticated against its own durable per-epoch record.
-- **Broker scope checks (Consiliency/agent-harness#250).** Both ends of a rename must be
+- **Broker scope and merge checks (Consiliency/agent-harness#250).** Both ends of a rename must be
   owned, the push is pinned to the checked commit, `gh pr create` passes `--base`, and an
-  empty branch diff or a base containing git revision syntax is rejected.
+  empty branch diff or a base containing git revision syntax is rejected. The train merge
+  is pinned to the admitted head and refuses a PR whose head or base changed since then.
 - **Breakglass attestations (Consiliency/agent-harness#238).** Events whose `repo` or
   `roadmap` path is missing, empty or relative no longer grant an override.
 - **Gate parity (Consiliency/agent-harness#244, Consiliency/agent-harness#245).** The
@@ -11723,9 +11734,9 @@ Behavioral changes in the executor-governance AUTO gate
 - **Authenticated cross-host task-message proof resolver (`Consiliency/agent-harness#155`).**
   Added neutral `task-message-probe` and `task-message-resolve` commands backed by
   the Codex app-server's authenticated WebSocket `thread/read` protocol. The
-  resolver accepts only an exact, pre-identified two-message envelope (source
-  message plus JSON approval body), binds the body's source identity and
-  SHA-256 claim to the exact source-message UTF-8 bytes,
+  resolver accepts only an exact, pre-identified user-message item with a fixed
+  two-text-input envelope (source message plus JSON approval body), binds the
+  body's source identity and SHA-256 claim to the exact first-input UTF-8 bytes,
   computes the RFC 8785 canonical approval digest, enforces freshness, and fails
   closed with a frozen typed error set. Probe/failure output is metadata-only;
   raw bytes are returned as base64 only on successful exact resolution. No
@@ -12426,7 +12437,9 @@ public); the Consiliency governance layer is opt-in._
 - **CS-0.4 release floor.** Bumped `phase-loop-runtime` to `0.1.12` for the
   Consiliency standardization release floor. The version bump itself changes no
   behavior and `phaseLoopBridgeContract.v1` remains unchanged; this tag is also the
-  first to ship the runtime changes listed below.
+  first to ship the runtime changes listed below and the agent-harness#46 fix, which
+  stops `reconcile` from importing a second manifest row for a phase plan that a
+  planner entry already covers.
 - Updated the public `install-agent-harness.sh` default ref to `v0.1.12` so
   off-tailnet installs resolve the same release by default.
 
@@ -12801,7 +12814,7 @@ Packaging and documentation polish — no runtime behavior change.
 - `phase-loop-runtime` package `version` now tracks the release tag (was reporting
   `0.1.0` on the `v0.1.1` tag).
 - Public package metadata: harness-neutral `description` (no longer "vendored for
-  dotfiles"), `[project.urls]`, license classifier, Python-version classifiers, author.
+  dotfiles"), `[project.urls]`, Python-version classifiers, author.
 - Rewrote `phase-loop-runtime/README.md` for the public install flow (the prior copy
   referenced private `vendor/...` paths and "not published").
 - Added this CHANGELOG, a `phase-loop-skills/` bundle README, and a
