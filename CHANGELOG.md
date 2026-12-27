@@ -152,6 +152,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `plans/manifest.json` (agent-harness#2747).
 - Errors about which roadmap is active, or about `specs/roadmap-status.json` not matching
   the tracked roadmaps and their banners, now say how to fix them (agent-harness#2757).
+- A `pi-runner` launch on OpenShell whose egress grant does not match its reservation now
+  returns the documented refusal, `sandbox_launch_admission_refused` with diagnostic
+  `launch_input_unbound`, and exits 10. It exited 70 with `response_invalid`. Nothing was
+  launched in either case (agent-harness#2816).
 - OpenShell namespace verification works on Python builds without `os.PIDFD_NONBLOCK`
   (agent-harness#2740).
 - OpenShell no longer occasionally refuses a valid time limit with `worker_mapping_invalid`
