@@ -13024,6 +13024,7 @@ def repair_precondition_for_snapshot(
         "pre_existing_dirty_paths": [],
         "phase_owned_dirty": False,
         "ownership_errors": [],
+        "rename_sources_promoted": [],
     }
     if (
         not dirty_summary.get("unowned_dirty_paths")
@@ -14637,7 +14638,7 @@ def _tracked_paths(repo: Path, paths: list[str] | tuple[str, ...] | set[str]) ->
         return set()
     try:
         out = subprocess.check_output(
-            ["git", "-C", str(repo), "ls-files", "-z", "--", *path_list],
+            ["git", "-C", str(repo), "--literal-pathspecs", "ls-files", "-z", "--", *path_list],
             text=True,
             stderr=subprocess.DEVNULL,
         )
@@ -14712,6 +14713,55 @@ def _worktree_clean_probe(repo: Path) -> bool | None:
     return not proc.stdout.strip()
 
 
+def _detect_dirty_renames(repo: Path) -> dict[str, str]:
+    """`{source: destination}` for every exact move in the dirty tree.
+
+    A move is exact if the file at its new name has the blob that HEAD has at the
+    old name. That covers a staged rename (`R src -> dst`), and a filesystem-only
+    move that git did not pair (a deletion plus an untracked file). It is not
+    similarity-based: a move that rewrites content is not returned, by design.
+    Callers should add an explicit ownership declaration for that case.
+    """
+    try:
+        entries = read_git_status(repo)
+    except Exception:
+        return {}
+
+    def blob(*args: str) -> str:
+        try:
+            return subprocess.check_output(
+                ["git", "-C", str(repo), *args], text=True, stderr=subprocess.DEVNULL
+            ).strip()
+        except Exception:
+            return ""
+
+    def is_exact(source: str, destination: str) -> bool:
+        head_blob = blob("rev-parse", f"HEAD:{source}")
+        return bool(head_blob) and (repo / destination).is_file() and blob("hash-object", "--", destination) == head_blob
+
+    renames: dict[str, str] = {}
+    deletions: list[str] = []
+    untracked = [entry.path for entry in entries if entry.xy == "??"]
+    for entry in entries:
+        if entry.origin is not None and "R" in entry.xy and "D" not in entry.xy:
+            if is_exact(entry.origin, entry.path):
+                renames[entry.origin] = entry.path
+        elif "D" in entry.xy:
+            # A file that was staged under a new name and moved again was deleted at its first name.
+            deletions.append(entry.origin if entry.origin is not None and "R" in entry.xy else entry.path)
+    for deletion in deletions:
+        matched = next((candidate for candidate in untracked if is_exact(deletion, candidate)), None)
+        if matched is not None:
+            renames[deletion] = matched
+            untracked.remove(matched)
+    return renames
+
+
+def _sources_of_owned_moves(repo: Path, ownership) -> set[str]:
+    """The old names of the exact moves whose new name the plan owns. They count as owned."""
+    return {src for src, dst in _detect_dirty_renames(repo).items() if ownership.matches_dirty_output(dst)}
+
+
 def _classify_dirty_paths(
     repo: Path,
     roadmap: Path,
@@ -14762,6 +14812,18 @@ def _classify_dirty_paths(
         and ownership.matches_dirty_output(path)
     ]
     phase_owned_set = set(phase_owned)
+
+    rename_map = _detect_dirty_renames(repo)
+    rename_sources_promoted: list[str] = []
+    for src, dst in rename_map.items():
+        if src in phase_owned_set:
+            continue
+        if src not in post_launch_dirty_paths or src in gitignored:
+            continue
+        if dst in phase_owned_set or ownership.matches_dirty_output(dst):
+            phase_owned.append(src)
+            phase_owned_set.add(src)
+            rename_sources_promoted.append(src)
 
     pre_existing = [
         path
@@ -14820,6 +14882,7 @@ def _classify_dirty_paths(
         "pre_existing_dirty_paths": pre_existing,
         "phase_owned_dirty": (ownership.valid or control_only_dirty) and closeout_safe_dirty,
         "ownership_errors": [] if control_only_dirty else list(ownership.errors),
+        "rename_sources_promoted": rename_sources_promoted,
         "runtime_relaxation_evidence": runtime_relaxation,
     }
 
@@ -14962,31 +15025,47 @@ def _closeout_lane_ir_blocker(repo: Path, roadmap: Path, phase: str) -> dict[str
     }
 
 
+def _staged_then_gone(repo: Path) -> set[str]:
+    """New names that are in the index only. They leave nothing to stage once the index is reset."""
+    try:
+        return {entry.path for entry in read_git_status(repo) if entry.xy[0] in "ARC" and entry.xy[1] == "D"}
+    except (OSError, subprocess.SubprocessError):
+        return set()
+
+
 def _complete_renames(
     repo: Path, roadmap: Path, plan: Path | None, paths: tuple[str, ...]
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """``paths`` as the closeout can stage them, and the sides of their renames that the plan does
-    not own.
+    not own. The index must be that of HEAD.
 
-    ``paths`` can come from a report that names one side of a staged rename only. The other side
-    is added if the plan owns it. A file that was staged and is gone again leaves nothing to
-    stage once the index is reset."""
+    ``paths`` can name one side of a rename only. The other side is added if the plan owns it, or
+    if it is the old name of an exact move to a name that the plan owns."""
+    new_files: tuple[str, ...] = ()
     try:
+        # Git pairs a deletion with a new file only if it knows that file. The new name of a file
+        # that ``paths`` deletes can be any of them.
         entries = read_git_status(repo)
-    except Exception:
+        deletes = any("D" in entry.xy and entry.path in paths for entry in entries)
+        new_files = tuple(entry.path for entry in entries if entry.xy == "??" and (deletes or entry.path in paths))
+        if new_files:
+            _run_git_closeout(repo, "add", "--intent-to-add", "--", *new_files)
+        other_side = {}
+        for entry in read_git_status(repo):
+            if entry.origin is not None and "R" in entry.xy:
+                other_side |= {entry.path: entry.origin, entry.origin: entry.path}
+        missing = tuple(side for path in paths if (side := other_side.get(path)) is not None and side not in paths)
+        if not missing:
+            return paths, ()
+        ownership = parse_plan_ownership(repo, roadmap, plan)
+        moved_away = _sources_of_owned_moves(repo, ownership)
+        owned = tuple(path for path in missing if ownership.matches_dirty_output(path) or path in moved_away)
+        return paths + owned, tuple(path for path in missing if path not in owned)
+    except (OSError, subprocess.SubprocessError):
         return paths, ()
-    gone = {entry.path for entry in entries if entry.xy[0] in "ARC" and entry.xy[1] == "D"}
-    other_side = {}
-    for entry in entries:
-        if entry.origin is not None and "R" in entry.xy:
-            other_side |= {entry.path: entry.origin, entry.origin: entry.path}
-    missing = tuple(
-        side for path in paths if (side := other_side.get(path)) is not None and side not in paths and side not in gone
-    )
-    ownership = parse_plan_ownership(repo, roadmap, plan)
-    owned = tuple(path for path in missing if ownership.matches_dirty_output(path))
-    kept = tuple(path for path in paths if path not in gone) + owned
-    return kept, tuple(path for path in missing if path not in owned)
+    finally:
+        if new_files:
+            _run_git_closeout(repo, "reset", "--quiet", "HEAD", "--", *new_files)
 
 
 def _recorded_closeout_unowned_remainder(repo: Path, phase: str) -> frozenset[str]:
@@ -15235,8 +15314,11 @@ def _perform_phase_closeout_impl(
                 # under-enumerated, as reproduced from the real <fleet-stack> INVENTORY
                 # run) defeated `all(...)` and blocked every verified-owned path.
                 # Auto-classify the matching subset so verified owned work commits.
+                # The old name of an exact move to an owned name counts as owned, as in _classify_dirty_paths.
+                moved_away = _sources_of_owned_moves(repo, ownership_for_fallback)
                 matched = tuple(
-                    p for p in fallback_dirty_paths if ownership_for_fallback.matches_dirty_output(p)
+                    p for p in fallback_dirty_paths
+                    if ownership_for_fallback.matches_dirty_output(p) or p in moved_away
                 )
                 matched_set = set(matched)
                 remainder = tuple(p for p in fallback_dirty_paths if p not in matched_set)
@@ -15432,10 +15514,8 @@ def _perform_phase_closeout_impl(
         # is untouched. The governed panel then reviews, and the pathspec-less commit
         # below then commits, the EXACT isolated staged index: "reviewed == committed"
         # by construction, and nothing outside `closeout_dirty_paths` can ever land.
-        closeout_dirty_paths, unowned_sides = _complete_renames(repo, roadmap, plan, closeout_dirty_paths)
-        if new_remainder := [path for path in unowned_sides if path not in unowned_remainder]:
-            unowned_remainder = (*unowned_remainder, *new_remainder)
-            metadata["closeout"]["closeout_unowned_remainder"] = list(unowned_remainder)
+        gone = _staged_then_gone(repo)
+        closeout_dirty_paths = tuple(path for path in closeout_dirty_paths if path not in gone)
         reset_result = _run_git_closeout(repo, "reset", "--quiet", "HEAD")
         if reset_result.returncode != 0:
             # Fail-CLOSED (CR): if index isolation itself fails, do NOT proceed to a
@@ -15447,6 +15527,41 @@ def _perform_phase_closeout_impl(
                 returncode=reset_result.returncode,
                 stderr=reset_result.stderr or reset_result.stdout,
             )
+            return status, _closeout_event()
+        closeout_dirty_paths, unowned_sides = _complete_renames(repo, roadmap, plan, closeout_dirty_paths)
+        if break_glass_reason:
+            # The reason is for what the report or the earlier closeout named, and never for a secret.
+            named = {*snapshot.dirty_paths, *map(names.get, _recorded_closeout_unowned_remainder(repo, phase))}
+            approved = tuple(
+                p for p in unowned_sides if p in named and classify_unowned_path(p).sensitivity_class != "secrets"
+            )
+            closeout_dirty_paths += approved
+            break_glass_commit_paths += approved
+            unowned_sides = tuple(p for p in unowned_sides if p not in approved)
+        if unowned_sides:
+            # Half of a rename is not a change that anyone made: commit nothing.
+            unowned_remainder = tuple(dict.fromkeys((*unowned_remainder, *unowned_sides)))
+            metadata["closeout"].update(
+                {
+                    "closeout_action": "refused",
+                    "closeout_refusal_reason": "unowned_dirty_remainder",
+                    "closeout_unowned_remainder": list(unowned_remainder),
+                    "unowned_dirty_paths": list(unowned_remainder),
+                }
+            )
+            blocker = {
+                "human_required": True,
+                "blocker_class": "closeout_scope_violation",
+                "blocker_summary": (
+                    f"Nothing was committed: {len(unowned_sides)} side(s) of a rename are outside the plan's owned "
+                    f"files and need an ownership declaration or break-glass: {shown_paths(unowned_sides)}"
+                ),
+                "required_human_inputs": (
+                    "Declare the path(s) in the phase plan's owned files, or rerun closeout with break-glass.",
+                ),
+                "access_attempts": (),
+            }
+            status = "blocked"
             return status, _closeout_event()
         # agent-harness#186b: force-add ONLY the TRACKED members of the vetted set.
         # `git add` of an explicitly-named path matching a .gitignore pattern exits
@@ -16007,8 +16122,10 @@ def _append_valid_coauthor_values(value: object, trailers: list[str]) -> None:
 
 
 def _run_git_closeout(repo: Path, *args: str, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+    # What follows ``--`` is a file name, never a pattern. Only then: Git hands the option to hooks.
+    literal = ("--literal-pathspecs",) if "--" in args else ()
     return subprocess.run(
-        ["git", "-C", str(repo), *args],
+        ["git", "-C", str(repo), *literal, *args],
         input=input_text,
         text=True,
         stdout=subprocess.PIPE,

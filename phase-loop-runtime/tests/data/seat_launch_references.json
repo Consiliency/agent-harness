@@ -9263,6 +9263,13 @@
   },
   {
     "count": 1,
+    "function": "_detect_dirty_renames.blob",
+    "module": "runner",
+    "primitive": "subprocess.check_output",
+    "role": "operator-out-of-scope"
+  },
+  {
+    "count": 1,
     "function": "_dispatch_hold_blocker",
     "module": "runner",
     "primitive": "io.read_text",

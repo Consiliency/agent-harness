@@ -71,15 +71,15 @@ class GitStatusEntry(NamedTuple):
     origin: str | None
 
 
-def read_git_status(repo: Path, *pathspecs: str) -> list[GitStatusEntry]:
-    """Every dirty or untracked file under ``pathspecs``, or in the repository. Raises if Git fails.
+def read_git_status(repo: Path, *names: str) -> list[GitStatusEntry]:
+    """Every dirty or untracked file under ``names``, or in the repository. Raises if Git fails.
 
     A reader of ``git status`` without ``-z`` gets names that Git quoted and escaped, and cannot
     tell a rename from a name that contains `` -> ``. A caller chooses the names it wants with
     :func:`both_sides` or, for the new names only, ``entry.path``."""
-    command = ["git", "-C", str(repo), "status", "--porcelain=v1", "-z", "--untracked-files=all"]
-    if pathspecs:
-        command += ["--", *pathspecs]
+    command = ["git", "-C", str(repo), "--literal-pathspecs", "status", "--porcelain=v1", "-z", "--untracked-files=all"]
+    if names:
+        command += ["--", *names]
     output = subprocess.run(command, check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
     records = iter(output.split(b"\0"))
     entries = []

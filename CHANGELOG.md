@@ -90,9 +90,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 ### Fixed
 
 - Commit both sides of a rename in the closeout, and files whose names Git quotes: names with
-  quotes, line breaks or letters outside ASCII. Both sides of a rename are checked. A phase that
-  runs in its own worktree can now hand over a staged rename. Events that hold the old spelling
-  of a name still work (agent-harness#2834).
+  quotes, line breaks or letters outside ASCII. A staged move without a change of content now
+  follows the documented rule for moves, like an unstaged one. If a side of another rename that
+  Git recognizes is outside the plan, the closeout commits nothing and asks a person. A phase
+  that runs in its own worktree can now hand over a staged rename. A name with `*`, `?` or `[`
+  stands for that file only. Events that hold the old spelling of a name still work
+  (agent-harness#2834).
 - Block the phase when the executor's CLI is not installed, instead of ending `phase-loop run`
   with a traceback. The blocker names the missing program and is handled like a failed sign-in,
   also for a repair, a review, a delegated child and a lane, and when the program disappears

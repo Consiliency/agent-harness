@@ -176,27 +176,53 @@ def test_an_ignored_but_tracked_file_with_a_quoted_name_is_committed(made, run):
     assert snapshot.phases["A"] == "complete" and _git(repo, "status", "--porcelain") == ""
 
 
-def _both_edited(repo):
-    _mv(repo, "other/theirs.py", "src/new.py")
-    _write(repo, "src/new.py", "other/theirs.py\ntwo\nthree\nfour\nmore\n")
+def _staged_twice(repo):
+    _mv(repo, "other/theirs.py", "src/first.py")
+    _move(repo, "src/first.py", "src/new.py")
 
 
 @pytest.mark.parametrize("scheduler", ("off", "concurrent"))
 @pytest.mark.parametrize("change", (
     lambda repo: _mv(repo, "other/theirs.py", "src/new.py"),
     lambda repo: _move(repo, "other/theirs.py", "src/new.py"),
-    lambda repo: _mv(repo, "src/old.py", "other/new.py"),
-    _both_edited,
-), ids=("staged", "unstaged", "other direction", "edited"))
-def test_both_sides_of_a_rename_are_checked(made, run, change, scheduler):
+    _staged_twice,
+), ids=("staged", "unstaged", "staged, then moved again"))
+def test_an_exact_move_to_an_owned_name_takes_the_old_name_along(made, run, change, scheduler):
+    """The documented rule for moves, for both forms that Git reports."""
+    repo = made[0]
+    launched, snapshot = run(change, scheduler=scheduler)
+    assert snapshot.phases["A"] == "complete" and launched[:2] == ["A", "B"]
+    assert _files(repo) == BASE - {"other/theirs.py"} | {"new.py"} and _git(repo, "status", "--porcelain") == ""
+
+
+CHANGED = "other/theirs.py\ntwo\nthree\nfour\nmore\n"
+
+
+def _then_edited(move, *, stage=False):
+    def change(repo):
+        move(repo, "other/theirs.py", "src/new.py")
+        _write(repo, "src/new.py", CHANGED)
+        if stage:
+            _git(repo, "add", "src/new.py")
+    return change
+
+
+@pytest.mark.parametrize("scheduler", ("off", "concurrent"))
+@pytest.mark.parametrize("change, named", (
+    (_then_edited(_mv), "other/theirs.py"), (_then_edited(_mv, stage=True), "other/theirs.py"),
+    (_then_edited(_move), "other/theirs.py"),
+    (lambda repo: _mv(repo, "src/old.py", "other/new.py"), "other/new.py"),
+    (lambda repo: _move(repo, "src/old.py", "other/new.py"), "other/new.py"),
+), ids=("staged, then edited", "staged edit", "unstaged edit", "to a name of others", "to a name of others, unstaged"))
+def test_another_rename_with_a_side_outside_the_plan_needs_a_person(made, run, change, named, scheduler):
     repo = made[0]
     before = _git(repo, "rev-parse", "HEAD")
     launched, snapshot = run(change, scheduler=scheduler)
     assert launched[:1] == ["A"] and "B" not in launched and snapshot.phases["A"] == "blocked"
-    assert _git(repo, "rev-parse", "HEAD") == before
+    assert _git(repo, "rev-parse", "HEAD") == before, "not one half of it"
     first = next(event for event in read_events(repo) if (event.get("blocker") or {}).get("blocker_class"))
-    assert first["blocker"]["blocker_class"] == "dirty_worktree_conflict"
-    assert "other/" in first["blocker"]["blocker_summary"]
+    assert first["blocker"]["blocker_class"] == "dirty_worktree_conflict" and first["blocker"]["human_required"]
+    assert named in first["blocker"]["blocker_summary"]
 
 
 # Events that an earlier version recorded.
@@ -239,19 +265,148 @@ def test_a_run_adds_the_side_of_a_rename_that_an_earlier_version_did_not_record(
     assert snapshot.phases["A"] == "complete" and _files(repo) == MOVED and _git(repo, "status", "--porcelain") == ""
 
 
-@pytest.mark.parametrize("recorded, old, new, unowned", (
-    ("src/new.py", "other/theirs.py", "src/new.py", "other/theirs.py"),
-    ("src/old.py", "src/old.py", "other/new.py", "other/new.py"),
-))
-def test_an_unrecorded_side_that_the_plan_does_not_own_needs_a_person(made, run, recorded, old, new, unowned):
+def _report_only(made, run, path):
+    """A closeout is pending whose report names only ``path``."""
     repo = made[0]
     run(lambda repo: _write(repo, "src/first.py"), mode="manual")
     (repo / "src/first.py").unlink()
-    _record_as_before(repo, {"src/first.py": recorded})
-    _mv(repo, old, new)
+    _record_as_before(repo, {"src/first.py": path})
+
+
+def test_an_unrecorded_old_name_of_an_exact_move_is_added(made, run):
+    repo = made[0]
+    _report_only(made, run, "src/new.py")
+    _mv(repo, "other/theirs.py", "src/new.py")
+    _launched, snapshot = run()
+    assert snapshot.phases["A"] == "complete" and _files(repo) == BASE - {"other/theirs.py"} | {"new.py"}
+
+
+@pytest.mark.parametrize("recorded, change, unowned", (
+    ("src/new.py", _then_edited(_mv), "other/theirs.py"),
+    ("src/new.py", _then_edited(_move), "other/theirs.py"),
+    ("src/old.py", lambda repo: _mv(repo, "src/old.py", "other/new.py"), "other/new.py"),
+    ("src/old.py", lambda repo: _move(repo, "src/old.py", "other/new.py"), "other/new.py"),
+))
+def test_an_unrecorded_side_that_the_plan_does_not_own_needs_a_person(made, run, recorded, change, unowned):
+    repo = made[0]
+    _report_only(made, run, recorded)
+    change(repo)
+    before = _git(repo, "rev-parse", "HEAD")
     launched, snapshot = run()
     assert snapshot.phases["A"] == "blocked" and snapshot.human_required and "B" not in launched
     assert snapshot.blocker_class == "closeout_scope_violation" and unowned in snapshot.blocker_summary
+    assert _git(repo, "rev-parse", "HEAD") == before, "not one half of it"
+
+
+def _closeout(made, dirty, *, reason=None, recorded=()):
+    """The closeout of a report that lists ``dirty`` without saying what the phase owns."""
+    repo, roadmap, _plans = made
+    snapshot = replace(
+        reconcile(repo, roadmap), phases={"A": "awaiting_phase_closeout", "B": "planned"}, current_phase="A",
+        dirty_paths=tuple(dirty), phase_owned_dirty_paths=tuple(recorded), phase_owned_dirty=bool(recorded),
+        closeout_terminal_status="complete")
+    status, event = R._perform_phase_closeout(
+        repo, roadmap, "A", snapshot, R.resolve_profile("execute"), action="execute", closeout_mode="commit",
+        allow_unowned_reason=reason)
+    return status, event
+
+
+@pytest.mark.parametrize("move", (_mv, _move))
+def test_a_report_without_ownership_follows_the_same_rule_for_a_move(made, move):
+    repo = made[0]
+    move(repo, "other/theirs.py", "src/new.py")
+    status, event = _closeout(made, R._dirty_paths(repo))
+    assert status == "complete", event.blocker
+    assert _files(repo) == BASE - {"other/theirs.py"} | {"new.py"} and _git(repo, "status", "--porcelain") == ""
+    assert "closeout_exceptions" not in event.metadata["closeout"]
+
+
+@pytest.mark.parametrize("move", (_mv, _move))
+@pytest.mark.parametrize("recorded", ((), ("src/new.py",)))
+def test_break_glass_commits_both_sides_and_records_the_reason(made, recorded, move):
+    repo = made[0]
+    _then_edited(move)(repo)
+    before = _git(repo, "rev-parse", "HEAD")
+    status, event = _closeout(made, R._dirty_paths(repo), recorded=recorded)
+    assert (status, event.blocker["blocker_class"]) == ("blocked", "closeout_scope_violation")
+    assert event.metadata["closeout"]["unowned_dirty_paths"] == ["other/theirs.py"]
+    assert _git(repo, "rev-parse", "HEAD") == before
+    status, event = _closeout(made, R._dirty_paths(repo), recorded=recorded, reason="approved")
+    assert status == "complete", event.blocker
+    assert _files(repo) == BASE - {"other/theirs.py"} | {"new.py"}
+    assert "other/theirs.py" in str(event.metadata["closeout"][R.CLOSEOUT_EXCEPTIONS_METADATA_KEY])
+
+
+def test_a_reason_is_not_for_a_side_that_nobody_named(made):
+    repo = made[0]
+    _then_edited(_mv)(repo)
+    status, event = _closeout(made, ["src/new.py"], recorded=["src/new.py"], reason="approved")
+    assert (status, event.blocker["blocker_class"]) == ("blocked", "closeout_scope_violation")
+    assert "other/theirs.py" in event.blocker["blocker_summary"] and "other/theirs.py" in _files(repo)
+    R.append_event(repo, event)
+    status, event = _closeout(made, ["src/new.py"], recorded=["src/new.py"], reason="approved")
+    assert status == "complete" and "other/theirs.py" not in _files(repo), event.blocker
+
+
+def test_a_refused_closeout_leaves_the_index_as_it_was(made):
+    repo = made[0]
+    _then_edited(_move)(repo)
+    before = _git(repo, "status", "--porcelain")
+    assert _closeout(made, ["src/new.py"], recorded=["src/new.py"])[0] == "blocked"
+    assert _git(repo, "status", "--porcelain") == before
+
+
+def test_break_glass_does_not_commit_a_rename_of_a_secret(made):
+    repo = made[0]
+    _write(repo, "other/.env", CHANGED)
+    _git(repo, "add", "-f", "other/.env")
+    _git(repo, "commit", "-q", "-m", "a file")
+    before = _git(repo, "rev-parse", "HEAD")
+    _mv(repo, "other/.env", "src/new.py")
+    _write(repo, "src/new.py", CHANGED + "more\n")
+    status, event = _closeout(made, R._dirty_paths(repo), reason="approved")
+    assert (status, event.blocker["blocker_class"]) == ("blocked", "closeout_scope_violation")
+    assert _git(repo, "rev-parse", "HEAD") == before
+
+
+# A name is a name, not a pattern.
+
+
+@pytest.mark.parametrize("name", ("src/a*.py", "src/a?.py", "src/a[bc].py", "src/*"))
+def test_a_name_with_a_wildcard_stands_for_that_file_only(made, name):
+    repo = made[0]
+    (repo / ".gitignore").write_text("ab.py\n", encoding="utf-8")
+    _write(repo, name, "one\n")
+    _git(repo, "add", "--all")
+    _git(repo, "commit", "-q", "-m", "a file")
+    _write(repo, name, "two\n")
+    for other in ("src/ab.py", "src/ac.py", "src/dir/ax.py"):  # ab.py is ignored
+        _write(repo, other, "mine\n")
+    assert R._tracked_paths(repo, [name]) == {name}
+    status, event = _closeout(made, [name], recorded=[name])
+    assert _git(repo, "show", "--name-only", "-z", "--format=", "HEAD").split("\0") == [name, ""]
+    assert status == "complete", event.blocker
+
+
+def test_a_name_that_starts_like_an_option_of_a_pattern_is_transferred(tmp_path, made):
+    repo = made[0]
+    handle = create_phase_worktree(
+        repo, phase="a", target_branch=_git(repo, "branch", "--show-current").strip(), base_sha=resolve_base_sha(repo),
+        workspace_mount=tmp_path / "worktrees")
+    _write(handle.worktree_path, ":a.py")
+    _mv(handle.worktree_path, "src/old.py", ":new.py")
+    result = transfer_phase_worktree_dirty(repo, handle, owns_path=lambda _path: True)
+    assert result.applied, result.reason
+    assert R._dirty_paths(repo) == [":a.py", ":new.py", "src/old.py"]
+    status, event = _closeout(made, R._dirty_paths(repo), recorded=R._dirty_paths(repo))
+    assert status == "complete" and _git(repo, "status", "--porcelain") == "", event.blocker
+
+
+def test_a_directory_with_a_wildcard_in_its_name_lists_its_own_files(made):
+    repo = made[0]
+    for name in ("src/a*/one.py", "src/ab/two.py"):
+        _write(repo, name)
+    assert git_ops.expand_dir_dirty_paths(repo, ["src/a*/"]) == ["src/a*/one.py"]
 
 
 def test_a_side_that_is_gone_again_is_not_asked_for(made, run):

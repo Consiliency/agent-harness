@@ -32,6 +32,7 @@ from phase_loop_runtime.runtime_paths import phase_loop_stop_file
 from phase_loop_runtime.runner import (
     _build_repair_context,
     _classify_dirty_paths,
+    _detect_dirty_renames,
     _latest_applied_repair_model_class,
     _recent_repeated_repair_failures,
     _write_deterministic_closeout,
@@ -3555,7 +3556,66 @@ automation:
             self.assertEqual(event["metadata"]["closeout"]["closeout_action"], "push_refused")
             self.assertEqual(event["metadata"]["closeout"]["closeout_refusal_reason"], "behind_upstream")
 
-    def test_classify_dirty_paths_checks_both_sides_of_a_rename(self):
+    def test_detect_dirty_renames_pairs_filesystem_move_by_blob_hash(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_repo(Path(td))
+            services_dir = repo / "services"
+            services_dir.mkdir()
+            src = services_dir / "foo.test.ts"
+            src.write_text("export const foo = 1;\n", encoding="utf-8")
+            subprocess.run(["git", "add", str(src.relative_to(repo))], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "add fixture file"], cwd=repo, check=True)
+
+            tests_dir = repo / "tests"
+            tests_dir.mkdir()
+            dst = tests_dir / "foo.test.ts"
+            dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+            src.unlink()
+
+            renames = _detect_dirty_renames(repo)
+            self.assertEqual(renames.get("services/foo.test.ts"), "tests/foo.test.ts")
+
+    def test_detect_dirty_renames_captures_git_reported_renames(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_repo(Path(td))
+            services_dir = repo / "services"
+            services_dir.mkdir()
+            src = services_dir / "foo.test.ts"
+            src.write_text("export const foo = 2;\n", encoding="utf-8")
+            subprocess.run(["git", "add", str(src.relative_to(repo))], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "add fixture file"], cwd=repo, check=True)
+
+            tests_dir = repo / "tests"
+            tests_dir.mkdir()
+            subprocess.run(
+                ["git", "mv", "services/foo.test.ts", "tests/foo.test.ts"],
+                cwd=repo,
+                check=True,
+            )
+
+            renames = _detect_dirty_renames(repo)
+            self.assertEqual(renames.get("services/foo.test.ts"), "tests/foo.test.ts")
+
+    def test_detect_dirty_renames_skips_content_modified_move(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_repo(Path(td))
+            services_dir = repo / "services"
+            services_dir.mkdir()
+            src = services_dir / "foo.test.ts"
+            src.write_text("export const foo = 3;\n", encoding="utf-8")
+            subprocess.run(["git", "add", str(src.relative_to(repo))], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "add fixture file"], cwd=repo, check=True)
+
+            tests_dir = repo / "tests"
+            tests_dir.mkdir()
+            dst = tests_dir / "foo.test.ts"
+            dst.write_text("export const foo = 999;  // rewrote\n", encoding="utf-8")
+            src.unlink()
+
+            renames = _detect_dirty_renames(repo)
+            self.assertNotIn("services/foo.test.ts", renames)
+
+    def test_classify_dirty_paths_promotes_rename_source_when_destination_owned(self):
         with tempfile.TemporaryDirectory() as td:
             repo = make_repo(Path(td))
             services_dir = repo / "services"
@@ -3588,9 +3648,47 @@ automation:
                 pre_launch_dirty_paths=[],
                 post_launch_dirty_paths=["services/foo.test.ts", "tests/foo.test.ts"],
             )
-            self.assertEqual(summary["phase_owned_dirty_paths"], ["tests/foo.test.ts"])
-            self.assertEqual(summary["unowned_dirty_paths"], ["services/foo.test.ts"])
-            self.assertFalse(summary["phase_owned_dirty"])
+            self.assertIn("services/foo.test.ts", summary["phase_owned_dirty_paths"])
+            self.assertIn("tests/foo.test.ts", summary["phase_owned_dirty_paths"])
+            self.assertEqual(summary["unowned_dirty_paths"], [])
+            self.assertTrue(summary["phase_owned_dirty"])
+            self.assertIn("services/foo.test.ts", summary["rename_sources_promoted"])
+
+    def test_classify_dirty_paths_does_not_promote_when_destination_not_owned(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_repo(Path(td))
+            services_dir = repo / "services"
+            services_dir.mkdir()
+            src = services_dir / "foo.test.ts"
+            src.write_text("export const foo = 5;\n", encoding="utf-8")
+            subprocess.run(["git", "add", str(src.relative_to(repo))], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "add fixture file"], cwd=repo, check=True)
+
+            roadmap = repo / "specs" / "phase-plans-v1.md"
+            plan = write_phase_plan(
+                repo,
+                "RUNNER",
+                roadmap,
+                owned_files=("docs/intentionally-unrelated.md",),
+            )
+            subprocess.run(["git", "add", str(plan.relative_to(repo))], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "add plan"], cwd=repo, check=True)
+
+            elsewhere_dir = repo / "elsewhere"
+            elsewhere_dir.mkdir()
+            dst = elsewhere_dir / "foo.test.ts"
+            dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+            src.unlink()
+
+            summary = _classify_dirty_paths(
+                repo,
+                roadmap,
+                plan,
+                pre_launch_dirty_paths=[],
+                post_launch_dirty_paths=["services/foo.test.ts", "elsewhere/foo.test.ts"],
+            )
+            self.assertNotIn("services/foo.test.ts", summary["phase_owned_dirty_paths"])
+            self.assertEqual(summary["rename_sources_promoted"], [])
 
     def test_run_loop_surfaces_malformed_execution_policy_as_contract_bug(self):
         with tempfile.TemporaryDirectory() as td:

@@ -2398,11 +2398,18 @@ unrelated, or unowned. Ignored phase-owned outputs may be preserved only when
 the plan/source bundle includes an explicit allowlist or staging policy;
 otherwise the executor must report a repairable `dirty_worktree_conflict`.
 
-Both sides of a rename are checked, whether the rename is staged or is a
-deletion plus a new file. The runner reads the names from `git status -z`, so
-spaces, quotes, line breaks and letters outside ASCII are part of the name. A
-name that is not valid UTF-8 keeps Git's escaped spelling and cannot be committed
-by the closeout.
+File-rename pairs in the dirty tree — both the `R src -> dst` form that git
+emits when both sides are staged, and the unpaired `D src` + `?? dst` form
+that arises when an executor performs a filesystem-only `mv` — are detected by
+exact blob-hash equality between the deleted HEAD blob and the untracked
+working-tree file. When the destination is phase-owned, the source path is
+added to `phase_owned_dirty_paths` automatically so a "sensible refactor
+instinct" move does not fire as `unowned_dirty_paths`. Detection is exact,
+not similarity-based: a move that also rewrites content is not paired, and
+must be declared in the plan's owned-file contract explicitly.
+The runner reads the names from `git status -z`, so spaces, quotes, line breaks
+and letters outside ASCII are part of a name. A name that is not valid UTF-8
+keeps Git's escaped spelling and cannot be committed by the closeout.
 
 ## Parallel Plan Safety
 
