@@ -15,18 +15,23 @@ Lane 2 jail work for Consiliency/agent-harness#2622.
 | `phase-loop seat-sandbox qualify` | Optional warmer for registered jails. Uses the same boundary driver and prints the boundary, projection and evidence digests. |
 | Grok tool-surface measurement | Qualifies before leasing a seat ID, then checks the pass for the prepared jail at L8. The final spawn checks the held boundary again. |
 | Qualification probe child | Uses the canonical-jail and projection checks directly inside the reducer. It does not call the production pass gate. |
-| `agy_integrity.trusted_command` | Executor image verification outside the seat jail. The agy image gate, refresh integration and board preflight fold remain in Lane 2 and are coordinated separately from Consiliency/agent-harness#2624. |
+| `agy_integrity.trusted_command` | Executor image verification outside the seat jail. It can qualify the selected agy image on first use. For owned Gemini reviews, see [Owned Gemini images](#owned-gemini-images). |
 
 The store is `$XDG_STATE_HOME/phase-loop/seat-isolation-passes` with the usual
 fallback under the user's home directory. Each boundary has its own lock, pass
 and failure record. The pass references the complete evidence by its digest.
 Lock contention returns a timeout without changing the cached failure.
-A transient probe failure suppresses another attempt for up to five minutes.
+A transient probe failure or a missing host prerequisite suppresses another attempt for up
+to five minutes. From the third consecutive transient failure of the same boundary, the wait
+is up to 30 minutes.
 A deterministic refusal remains cached for the same boundary.
 After fixing the cause, use `phase-loop seat-sandbox qualify --leg LEG --force`
 to retry under the boundary lock. Legacy v2 receipts remain available to
 historical readers. Without retained proof of the full exercised boundary and
-probe contract, first use measures the boundary.
+probe contract, first use measures the boundary. That measurement needs 600 seconds: a
+caller with less time left is refused with
+`seat_jail_qualification_deadline_insufficient`. Use a longer deadline or run
+`phase-loop seat-sandbox qualify --leg LEG` first.
 
 ## Owned launch profiles
 
@@ -62,8 +67,8 @@ observational. Qualification measurements use their candidate image directly.
 
 ## Provider compatibility
 
-For EC-JAILCORE-4, owned review seats discover the command surface of the
-selected executable before starting the review. Claude CLI help covers the
+For EC-JAILCORE-4, owned Claude, Codex and Gemini review seats discover the command
+surface of the selected executable before starting the review. Grok seats have no such check. Claude CLI help covers the
 TUI, print and SDK CLI transports. The SDK worker readiness handshake runs
 independently. Codex exec uses its help, the top-level Codex help and the feature
 listing. A jailed Codex seat does not read the top-level help. A Gemini review

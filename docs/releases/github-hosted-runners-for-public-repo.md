@@ -4,7 +4,9 @@
 GitHub-hosted runners are free and unmetered. Every job in this repo therefore
 uses a standard GitHub-hosted label rather than a Blacksmith label: paid runner
 minutes on a public repo buy nothing that GitHub does not already give away for free.
-Most jobs use `ubuntu-latest`; see the pins below for the four that do not.
+Most jobs use `ubuntu-latest`. Others pin `ubuntu-24.04`, and `jevdrill-companion.yml` also uses
+`macos-15` and `windows-2025` on manual dispatch. List the current pins with
+`grep -nE 'runs-on|"runner"' .github/workflows/*.yml`; the sections below explain the first four.
 
 Blacksmith remains in use for the org's private repositories, where minutes are
 metered and its per-minute rate is the cheaper of the two. Treat a new
@@ -21,13 +23,14 @@ same 17511 tests and passed.
 On 26.04 the causes are known. The tests now account for most of them: they skip, with the
 reason, on a host that refuses a seat uid switch or a namespace nested inside bwrap. They
 also stop assuming that `/usr/bin/true` is a regular file and that `sleep` is single-call.
-One review-route test still needs a runtime change on such hosts. Until that lands, the
-release job stays on the image that both Gate A runs share. Moving it needs its own
-validation.
+One review-route test also needed a runtime change on such hosts, which has since merged
+(agent-harness#2240, for agent-harness#1921). The release job stays on the image that both
+Gate A runs share. Moving it needs its own validation.
 
 Track the runner migration against GitHub's runner-image support policy, which keeps at
 most two GA images per OS. When a newer Ubuntu image reaches GA, `ubuntu-24.04` will be
-deprecated and removed, so this pin and `test.yml`'s three must be revisited before then.
+deprecated and removed, so every `ubuntu-24.04` pin in `.github/workflows/`, and the tests that assert that label, must be
+revisited before then.
 
 ## Native-test jobs pinned to `ubuntu-24.04` (2026-10-25)
 

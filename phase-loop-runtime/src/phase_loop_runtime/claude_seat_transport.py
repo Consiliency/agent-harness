@@ -672,8 +672,9 @@ def _module_facts(source: bytes | None, names: Sequence[str]) -> dict[str, objec
 
 
 def _tree_entries(repo: Path, commit: str, path: str, *, recursive: bool) -> list[tuple[str, str, str]]:
-    """``(mode, object, path)`` for each entry under ``path`` at ``commit``."""
-    out = _git(repo, "ls-tree", "-z", *(("-r",) if recursive else ()), commit, "--", path)
+    """``(mode, object, path)`` for each entry under ``path`` at ``commit``. ``path`` is always
+    from the repository root, also when ``repo`` is a subdirectory."""
+    out = _git(repo, "ls-tree", "--full-tree", "-z", *(("-r",) if recursive else ()), commit, "--", path)
     if out is None:
         raise AuditError("the tree cannot be listed")
     entries = []

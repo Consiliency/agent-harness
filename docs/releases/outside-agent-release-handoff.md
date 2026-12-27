@@ -5,13 +5,19 @@ outside-agent conformance runtime. It is metadata-only: the document itself did
 not publish a package, create a tag, dispatch a workflow, edit governed-pipeline,
 or make production merge enforcement live.
 
+The "preparation" sections were written before each tag and keep that wording,
+including "unpublished" and "candidate only". Of the versions from 0.7.29 to 0.7.63, all
+were published to PyPI except 0.7.32, 0.7.50 and 0.7.52. 0.7.28 was never published either.
+
 ## agy catalog members
 
-A release does not add agy catalog members. They arrive by the rolling catalog job
-(AGYROLL ROLLJOB, `docs/ops/agy-upstream-watch.md`): the qualification host submits
+A release does not add agy catalog members. They are meant to arrive by the rolling catalog
+job (AGYROLL ROLLJOB, `docs/ops/agy-upstream-watch.md`): the qualification host submits
 a signed record, and a workflow on `main` verifies it and opens the catalog pull
-request as the PROMOTION App. A repository writer can also add a member by an
-ordinary pull request, which must pass the `agy catalog provenance` check. A
+request as the PROMOTION App. That job is not live yet: no signing key is enrolled and
+`config/agy-rollout-attestation.json` is `unattested`. Until then, members arrive only by
+an ordinary pull request from a repository writer. The `agy catalog provenance` check runs
+on it; confirm that it passed before merging. A
 release carries whatever catalog `main` has when it is prepared. The strict
 hermetic agy release gate still verifies every member's vendor archive at
 publication. The qualification host installs the released
@@ -19,6 +25,9 @@ publication. The qualification host installs the released
 `cryptography`.
 
 ## 0.7.63 release preparation
+
+Status: published to PyPI and GitHub Releases on 2026-12-26 (`publish-pypi` run
+`51853164182`). The text below was written before the tag.
 
 Expected unpublished artifacts are `phase_loop_runtime-0.7.63-py3-none-any.whl`
 and `phase_loop_runtime-0.7.63.tar.gz`. The runtime requires Python 3.12 or newer.
@@ -1529,7 +1538,7 @@ workflow step's commands from a `umask 022` checkout.
 ## Validator Identity
 
 - Governed-pipeline validator authority: `governed_pipeline_validator`
-- Validator version: `0.7.27`
+- Validator version: the installed `phase_loop_runtime.__version__`, reported as `validator_version`
 - Validator command: `phase-loop outside-agent-validate`
 - Advisory preflight command: `phase-loop outside-agent-preflight`
 - Advisory output remains supporting evidence only; governed-pipeline remains
@@ -1540,9 +1549,10 @@ workflow step's commands from a `umask 022` checkout.
 These values are authoritative as stated here and were verified in-repo by re-hashing
 the raw contract bytes at tag `v0.2.1`. `plans/oapack/RELEASE-ANCHOR.md` in
 Consiliency/spec is cited as *provenance* for which release is canonical, not as the
-authority these values are read from — so this section stays correct even if that
-document is momentarily inconsistent (it currently is: its repin-instruction section
-still names the superseded `v0.2.0`, reported upstream on `Consiliency/spec#118`).
+authority these values are read from — so this section stays correct when that
+document moves on. It has: it now names a later canonical anchor and lists `v0.2.1` as
+superseded, because its router shipped outside the digested surface. This runtime still pins
+`v0.2.1`, and its vendored copy records the router's own digest in `VENDOR.json`.
 
 - `contract_package`: `consiliency-spec`
 - `contract_version`: `0.2.1`
@@ -1560,6 +1570,8 @@ still names the superseded `v0.2.0`, reported upstream on `Consiliency/spec#118`
 - `redaction_posture`: `metadata_only`
 
 ## Release-Check Evidence
+
+The entries before the first "Previous release" heading are for `0.7.27`.
 
 - `publication_status=published`
 - **Revised candidate, live agy qualification renewed after agent-harness#1750.** The integrated 0.7.27 includes
@@ -1579,7 +1591,7 @@ still names the superseded `v0.2.0`, reported upstream on `Consiliency/spec#118`
   Final board/president review assessed that complete history and approved the cut.
 - Revised package builds, Python 3.12 compatibility, cold-wheel import/compile
   and actual Python 3.10 installation refusal passed for the pre-tag prepared
-  artifacts identified under "This release: 0.7.27" below. Later record and
+  artifacts identified under "Release 0.7.27" below. Later record and
   documentation updates preserved the complete runtime package tree. Full I1,
   exact-candidate CI and final review closed before the tag push; earlier package
   measurements remain explicitly labeled historical.
@@ -2383,7 +2395,7 @@ still names the superseded `v0.2.0`, reported upstream on `Consiliency/spec#118`
 
 ## Sealed Implementation Evidence
 
-### This release: 0.7.27 (published)
+### Release 0.7.27 (published)
 
 The published digests are the `release/SHA256SUMS` tuples from trusted-publish workflow
 `39105812347`, built from tagged commit `12849712c5ba094f611ffa31e2ed815265bb44bc`.
@@ -2711,7 +2723,9 @@ this metadata document.
 
 Measured on the pre-tag prepared `0.7.27` package from `d6298091` described above,
 after agent-harness#1750 and the test-only agent-harness#1751.
-These counts were not remeasured on the published distributions.
+These counts were not remeasured on the published distributions or for later releases.
+Since `0.7.27` the package has gained three console scripts: `phase-loop-skill-eval`,
+`agent-harness-placement` and `agent-harness-launch`.
 The earlier build's separate counts remain in its preparation record.
 
 - Wheel artifact: `phase_loop_runtime-0.7.27-py3-none-any.whl`
@@ -2726,8 +2740,12 @@ The earlier build's separate counts remain in its preparation record.
 ## Governed-Pipeline Pinning
 
 `0.7.27` is published on PyPI by trusted-publish workflow `39105812347`, with the
-verified distribution tuples above. Governed-pipeline may now pin
-`phase-loop-runtime==0.7.27` as an authoritative validator, using Python 3.12+.
+verified distribution tuples above. The last version recorded here as cleared for pinning
+as an authoritative validator is `phase-loop-runtime==0.7.27`, using Python 3.12+.
+Governed-pipeline chooses and records its own pin, in its `tools/agent-harness.pin.json`.
+`0.7.27` is the last release whose distribution tuples are recorded here. Later releases, up
+to `0.7.63`, carry the same contract pin; get their hashes from PyPI or, from
+`0.7.33`, from `SHA256SUMS` on the GitHub Release.
 Downstream adoption and production enforcement remain maintainer-owned and are not
 claimed by this record. Call:
 
@@ -2779,17 +2797,22 @@ merge verdict.
 - Upstream membership is not a cut criterion (agent-harness#1333 PR1). A release no
   longer needs the newest upstream agy to be a shipped member, so
   `verify_qualified_agy_image.py --upstream-only` passing on membership is not required.
-  A newer non-member release only warns, and each host self-qualifies it on first use as
+  Being newer than every member only causes a warning, unless `AGY_LAG_ENFORCE` is `true`
+  (see `--upstream-only` below), and each host self-qualifies the release on first use as
   `locally_qualified`.
-- What the cut requires (RECBIND, agent-harness#1008 R1): `publish-pypi.yml` runs the
-  strict hermetic conformance suite (`AGY_CONFORMANCE_STRICT=1`, report under
-  `$RUNNER_TEMP`) and then `verify_qualified_agy_image.py --release`, before the build.
+- What the cut requires (RECBIND, agent-harness#1008 R1): before the build,
+  `publish-pypi.yml` runs `verify_qualified_agy_image.py --release --conformance-report <path>`.
+  That command runs the strict hermetic conformance suite itself (`AGY_CONFORMANCE_STRICT=1`)
+  and writes the report to `<path>`, under `$RUNNER_TEMP` in the workflow. It refuses a report
+  that already exists and uncommitted or untracked files under `phase-loop-runtime/`.
   `--release` requires `--contract` (every member's v2 record bound to the tree's
   `seat_qci()`), every conformance obligation passed exactly once with nothing skipped or
   xfailed, and every member's asset by tag. A cut needs no live run unless the QCI changed,
   in which case `--contract` names the members to requalify. `--source-only` and
-  `--route-core` are removed. `--upstream-only` still fails on a shipped member's vendor
-  asset digest, URL or archive mismatch.
+  `--route-core` are removed. `--upstream-only` runs `--contract`, then
+  fails on a vendor asset digest, URL or archive mismatch of the newest shipped member only, or
+  when the newest upstream archive or executable reaches 90 percent of its size bound. With
+  `AGY_LAG_ENFORCE=true` it also fails when the catalog lag is overdue.
 - The per-release caveats above that say `--upstream-only` and the nightly upstream job
   fail until a newer agy is qualified describe the behaviour before this change.
 

@@ -1,6 +1,6 @@
 # Parallelization Heuristics
 
-Extended rules for phase/lane decomposition. The goal is to minimize wall-clock time to deliver the full roadmap. The main SKILL.md carries the seven core rules; this doc expands them for edge cases.
+Extended rules for phase/lane decomposition. The goal is to minimize wall-clock time to deliver the full roadmap. The main SKILL.md carries nine core rules; this doc expands the first seven for edge cases.
 
 ## Contents
 
@@ -70,7 +70,7 @@ P6B — Docs alignment        parallel after P4
 
 Distinct aliases identify independent phases. Concurrent execution still needs explicit authorization and disjoint ownership; a normal runtime loop selects one phase at a time.
 
-**Test**: if `Phase N` lists `Depends on: P3` and `Phase N+1` also lists `Depends on: P3`, and neither lists the other, they are siblings. Mark them as `NA` / `NB` aliases, not `N` / `N+1`.
+**Test**: if `Phase N` lists `Depends on: P3` and `Phase N+1` also lists `Depends on: P3`, and neither lists the other, they are siblings. Mark them as `P<N>A` / `P<N>B` aliases (for example `P6A` / `P6B`), not `P<N>` / `P<N+1>`.
 
 ## Rule 5 — ≥2 lanes per phase (with exceptions)
 
@@ -98,7 +98,7 @@ Without these hints, `/claude-plan-phase` has to re-derive the partition from sc
 Two phases can execute concurrently when the DAG shows no path between them. Identify these explicitly:
 
 - Annotate the DAG with `parallel after <X>` on branch phases.
-- List cross-phase parallelism in `## Execution Notes` so `/claude-execute-phase` doesn't serialize by default.
+- List cross-phase parallelism in `## Execution Notes` so whoever starts the phases knows which can run concurrently. `/claude-execute-phase` runs one plan and does not read these notes.
 
 Critical path = longest path from root phases to the terminal phase. If you can split a node on the critical path into a sibling pair (Rule 4), the critical path shrinks.
 

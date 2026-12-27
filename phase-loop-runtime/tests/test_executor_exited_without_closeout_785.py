@@ -54,6 +54,15 @@ def test_final_response_schema_excludes_interim_without_changing_lifecycle(tmp_p
 
 def test_golden_delta_is_only_final_schema_exclusion():
     golden = json.loads((Path(__file__).parent / "data/launchspec_golden/launchspec_golden.json").read_text())
+    # Consiliency/agent-harness#2818 corrects the injected codex-execute-phase skill text,
+    # changing only the two command strings that embed it.
+    pre_2818 = json.loads(
+        (Path(__file__).parent / "data/launchspec_golden/pre_2818_skill_corrections.json").read_text()
+    )
+    for change in pre_2818["changes"]:
+        argv = golden[change["case"]][change["field"]]
+        assert argv[change["index"]] == change["current"]
+        argv[change["index"]] = change["pre_2818"]
     # Consiliency/agent-harness#2723 updates the team default and execution model.
     pre_2723 = json.loads(
         (Path(__file__).parent / "data/launchspec_golden/pre_2723_claude_56_defaults.json").read_text()

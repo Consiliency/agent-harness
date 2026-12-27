@@ -31,8 +31,9 @@ On a shared host, agents may run:
 
 Run whole-suite verification on hosted CI. Push the branch and let the required checks
 run, or dispatch Gate A (`gh workflow run test.yml --ref <branch> -f chronology=false`,
-see `CONTRIBUTING.md`). CI's own offload lane decides where the suite runs. Do not
-start a heavy run on another shared host by hand. If heavy local compute is needed,
+see `CONTRIBUTING.md`). CI decides where the suite runs; its
+offload lane is currently disabled, so it runs on GitHub-hosted runners. Do not start a
+heavy run on another shared host by hand. If heavy local compute is needed,
 the owner arranges it with explicit CPU, memory, time and concurrency limits.
 
 When you report results, say which checks ran locally, which were deferred to CI, and

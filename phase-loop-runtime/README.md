@@ -8,10 +8,11 @@ monorepo (Apache-2.0).
 
 ## Install
 
-Version 0.7.31 requires Python 3.12+ (agent-harness#1549). The host-side jail helpers
+The runtime requires Python 3.12+ (since 0.7.27, agent-harness#1549). The host-side jail helpers
 remain 3.10-compatible, but a governed-review falsifier node importing the runtime
 under an older host interpreter ends in `error` and remains a blocking receipt.
-The agy live qualification is renewed on the exact 0.7.31 release-cut commit.
+An agy image is admitted from the shipped catalog or a local qualification, which can run on
+first use; it is not tied to a release cut.
 Exact-candidate package and compatibility checks remain release-cut gates;
 qualification evidence and historical runtime smoke limitations are recorded in the
 [release handoff](https://github.com/Consiliency/agent-harness/blob/main/docs/releases/outside-agent-release-handoff.md).
@@ -23,12 +24,11 @@ git clone https://github.com/Consiliency/agent-harness
 agent-harness/install-agent-harness.sh --harness claude
 ```
 
-To install just this runtime package directly (0.7.63 is an unpublished candidate;
-the exact pin below becomes available only after publication):
+To install just this runtime package directly:
 
 ```sh
 pip install phase-loop-runtime              # latest compatible release
-pip install phase-loop-runtime==0.7.63      # candidate pin; unavailable before publication
+pip install phase-loop-runtime==0.7.63      # exact pin
 ```
 
 To pin a specific tag from source instead, substitute a tag from
@@ -81,7 +81,8 @@ The identity adapter is intended for this strict artifact path. Scanning omits
 VCS, dependency and build directories named `.git`, `node_modules`, `__pycache__`,
 `.venv`, `venv`, `.mypy_cache`, `.pytest_cache`, `dist` and `build`; coverage applies
 to the supported file kinds outside those directories. Unsupported host-path
-identities fail that repository's scan. Branch names and pin refs must satisfy
+identities, any symlink or special file outside those directories, and scanned source files that
+are not UTF-8 fail that repository's scan. Branch names and pin refs must satisfy
 the bounded Git-ref rules in the packaged schema.
 
 ## Contributor test environment
@@ -109,7 +110,7 @@ directories or spawn child Python processes still import the checkout rather
 than an installed package (see `CONTRIBUTING.md` and `phase-loop-runtime/AGENTS.md`
 for shared-host serial test rules). The native repository-wide interpreter guard
 includes the dagger subproject's Python 3.14 floor, which is separate from this
-runtime package's Python 3.12 minimum and CI's interpreter matrix. These
+runtime package's Python 3.12 minimum and CI's single Python 3.12 suite lane. These
 commands verify the two selected files; they do not establish complete CI
 equivalence, behavior without Pillow, full-suite acceptance or production
 readiness.
@@ -150,8 +151,7 @@ a reused shim. Without an explicit pin, distinct satisfying `python` and `python
 aliases keep their environments; metadata and pip prefer `python3`, then `python`.
 Login profiles and explicit overrides can select another environment. Known
 nested-discovery and diagnostic-redaction test failures remain separate work under
-agent-harness#428; this repair does not establish full-suite success or completion
-of agent-harness#841's dependency repair.
+agent-harness#428; this repair does not establish full-suite success.
 
 ## Publication source audit
 
@@ -168,7 +168,8 @@ nodes (`has_error` must be false). A new file requires proven parent absence and
 membership in the frozen changed-path set. Each present revision must contain a named
 function, generator-function or class declaration with a body, optionally wrapped
 in one top-level export; imports, interfaces and type aliases may coexist.
-Other forms alone do not qualify. Declaration files (`.d.ts`), other roots,
+Other forms alone do not qualify. A Python or TypeScript file larger than 1 MiB in either
+revision does not qualify. Declaration files (`.d.ts`), other roots,
 TSX/JavaScript and other languages, data-only files, nonregular entries, deletions,
 and `.env*`, `.key`, `.pem`, `.p12` and `.pfx` path components stay refused.
 
@@ -221,8 +222,10 @@ phase-loop validate-roadmap specs/phase-plans-v1.md
 python3 -m phase_loop_runtime.roadmap_lint specs/phase-plans-v1.md
 ```
 
-Both wrap `phase_loop_runtime.roadmap_lint` (the single source of truth). Exit 0 =
-clean; non-zero prints each issue on stderr.
+Both run the `phase_loop_runtime.roadmap_lint` checks. Without `--train`, the console command
+first also validates the repository's `specs/roadmap-status.json`, so it can fail where the
+module form passes. Exit 0 = no errors (warnings may still print on stderr); non-zero prints
+the errors on stderr.
 
 ## Local Gemini model preference
 
@@ -243,23 +246,27 @@ a review-only environment preference. Explicit Carbon operator and policy pins
 remain valid for execute, plan and repair. Other providers,
 subscription authentication and sandbox admission retain their existing behavior.
 Invalid preferences fail without model fallback. Unsetting the variable restores
-the shipped role defaults, including Flash for the worker class. This setting
+the shipped role defaults, including Neon High (`gemini-4-neon-high`) for the worker class. This setting
 does not change the standalone `agy` CLI's own local configuration.
 
 ## Attended agy canary evidence
 
 The six `phase-loop agy-canary-*` commands are an opt-in, attended evidence
-pipeline for the Gemini/`agy` review seat. They never add an Antigravity allow
+pipeline for the Gemini/`agy` review seat: `clean-settings`, `probe`, `bootstrap-attest`,
+`prepare`, `verify` and `finalize`. They never add an Antigravity allow
 rule or use a permission-bypass flag. `agy-canary-clean-settings` is the sole
 writer for removing the historical `command(pwd)` rule; it requires a direct,
 mode-0700 child of `/tmp`, a quiescent settings tree, and an exclusive maintenance
-lock. The later probe, prepare, verify, and finalize steps fail closed until an
-attended agy 1.1.13 `stream-json` schema probe has selected a complete authority.
+lock. The later prepare, verify, and finalize steps fail closed until an
+attended `stream-json` schema probe has selected a complete authority. The probe accepts an
+admitted agy release (plain `X.Y.Z`) whose `--help` lists `--output-format` and `stream-json`.
 That probe and every capture-enabled Gemini launch use `/usr/bin/bwrap`, a fresh
 `/tmp`, `/run`, and `/proc`, the fixed `/run/phase-loop-review` stage mapping,
 and a reducer-generated minimal HOME. A missing effective namespace, active
 customization source, unsupported stream schema, or absent direct bootstrap
 attestation blocks the canary rather than falling back to the operator HOME.
+The `bootstrap-attest` and `prepare` steps accept only a `uv tool` installation of
+`phase-loop-runtime` 0.7.14, and refuse any other version, including the current release.
 
 When `PHASE_LOOP_AGY_CANARY_EVIDENCE_DIR` is set, `advisor-board --json` consumes
 that variable before spawning any seat. The complete board JSON must be written
@@ -280,7 +287,7 @@ one request on stdin. It writes one response line on stdout and exits 0, 10, 20 
 `~/.config/agent-harness/placement/`, the certificate OU and the inventory. Live routes stay
 disabled: no production OpenShell backend is registered and E2B is off.
 
-The full reference is `docs/placement-process-cli.md`. It covers:
+The full reference is [`docs/placement-process-cli.md`](https://github.com/Consiliency/agent-harness/blob/main/docs/placement-process-cli.md). It covers:
 
 - messages and exit classes;
 - configuration and `config_sha256`;
@@ -302,7 +309,7 @@ Shipped defaults keep every live route closed (`lane_placement: "disabled"`,
 backend, no shipped qualification record, and `policies.json` `pending_qualification`).
 Providers name egress policy only; model credentials stay with the requester.
 
-The full reference is `docs/placement-launch-service.md`. It covers:
+The full reference is [`docs/placement-launch-service.md`](https://github.com/Consiliency/agent-harness/blob/main/docs/placement-launch-service.md). It covers:
 
 - messages, `prepare` replay, exit classes and `--client` selection;
 - writer routes and the L-S7 route table;
@@ -313,9 +320,9 @@ The full reference is `docs/placement-launch-service.md`. It covers:
 
 ## Workflow skills bundle
 
-The runtime also installs the harness-neutral workflow-skills bundle. The skill
-sources live in the [`phase-loop-skills/`](https://github.com/Consiliency/agent-harness/tree/main/phase-loop-skills)
-directory of the monorepo,
+The runtime also installs the harness-neutral workflow-skills bundle. The bundle
+lives in the [`phase-loop-skills/`](https://github.com/Consiliency/agent-harness/tree/main/phase-loop-skills)
+directory of the monorepo (generated from `skills-src/`; edit skills there),
 with unprefixed base directories and optional `_overrides/<harness>/` overlays.
 
 ```sh
@@ -383,15 +390,16 @@ Before apply, stop every `run-train` on the host, not only those for the named
 repositories: the drain counts live `run-train` processes host-wide. A train that
 starts during apply waits behind the writer lock, is counted as live, and makes
 apply fail after DRAINING with `WriterGenerationBlocked`. To recover, stop the
-trains and re-run the same `--apply --inventory <same file>`; that resumes the
+trains and re-run the same `--apply --inventory <same file> --confirm-zero-history`; that resumes the
 sealed bootstrap and must not be preceded by a new probe. Until the resume
 completes, trains in those repositories obtain generation leases but no
 admission or provider effects.
 
 Inventory completeness is bounded to the named worktrees, explicit and
-environment-declared legacy roots, historical-evidence roots, and hashed broker
-directories directly beneath `.train-ledger` directories under each
-`--search-root`. The confirmation attests that no compatible allocator exists
+environment-declared legacy roots, historical-evidence roots, and the `broker`
+directory directly beneath each `.train-ledger` directory under each
+`--search-root` (the hashed per-train directories are inside it). For a ledger created with
+another `--ledger-dir` name, pass its `broker` directory as `--legacy-root`. The confirmation attests that no compatible allocator exists
 outside that inspected universe.
 Standalone historical receipts are hashed and left in place; they are not
 silently adopted as current allocator authority.
@@ -423,7 +431,7 @@ The `phase-loop-closeout-audit --repo .` command grades **ignored** paths by pro
 accepts harness handoffs that carry the handoff contract, and a project's declared build
 outputs backed by a recorded producer run. Declare those outputs in a committed
 `.phase-loop-generated-outputs.json`; anything else still blocks. See
-`docs/phase-loop/closeout-generated-outputs.md` (agent-harness#1139).
+[`docs/phase-loop/closeout-generated-outputs.md`](https://github.com/Consiliency/agent-harness/blob/main/docs/phase-loop/closeout-generated-outputs.md) (agent-harness#1139).
 
 ## Conformance library (one library, two roles)
 
@@ -467,7 +475,7 @@ failing verify — as a pass:
 |---|---|---|
 | adopted, verify clean (or `warn`) | `verify` | `0` |
 | adopted, gate scan `blocked` | `verify` | `1` |
-| un-adopted (no `.consiliency/manifest`) | `not-adopted` | `3` |
+| un-adopted (no `.consiliency/manifest.json`) | `not-adopted` | `3` |
 | usage error | — | `2` |
 
 The plain (non-`--check-only`) path is unchanged — it keeps the silent green

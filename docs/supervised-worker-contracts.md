@@ -3,8 +3,9 @@
 `phase_loop_runtime.supervised_contracts.load_contract_bundle()` preserves the
 v1 default. `load_contract_bundle(version="v2")` selects the separately pinned
 public v2 envelope and unchanged `supervised_run_status.v1`. Both return captured,
-immutable resource bytes. `validate_record(bundle, family, raw, definition=None)`
-checks structure and returns `None`, or a closed `ContractError`. Structural
+immutable resource bytes. `validate_record(bundle, family, record, *, definition=None)`
+checks structure. It returns `None` when the record is valid and raises a closed
+`ContractError` otherwise. Structural
 validity alone grants no admission or qualification.
 
 The reviewed inputs are [SCHEMA](../plans/artifacts/v12-SCHEMA-inputs.md) and

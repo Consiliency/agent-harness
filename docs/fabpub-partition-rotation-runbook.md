@@ -10,9 +10,12 @@ that exercises the real verb over byte copies, and the post-flip steps.
 
 It was written for Lane D5 of Consiliency/agent-harness#789 — rotating the
 omniagent-plus partition blocked in the 2026-09-05 incident — and the worked
-values below are that partition's. Every step before "Execute" is read-only
-against live state; the state-changing steps are marked and each needs the
-maintainer's explicit go.
+values below are that partition's. **That rotation was executed on 2026-09-10**
+(generation 1; recorded on Consiliency/agent-harness#789). Read its values, scan and
+rehearsal results as a dated worked example, do not re-run them, and substitute your
+own partition's. Before "Execute" (§7), the runtime re-pin (§2.1) and the lease removal
+(§6) change live state, and §3 writes the attestation file; the other steps are
+read-only against live state. §6 and §7 are marked and each needs the maintainer's explicit go.
 
 ## 0. Vocabulary and paths
 
@@ -38,8 +41,9 @@ runtime that is v3-aware — §2):
 
 - `fabpub_v3_probe.py` — does *this* interpreter's `phase_loop_runtime` know
   `LegacyRepositoryPartitionReceipt.v3`? exit 0 yes / 2 no / 3 not importable.
-- `fabpub_rotation_attestation.py` — builds the attestation from the live
-  container (read-only; the only write is `--out`).
+- `fabpub_rotation_attestation.py` — builds a generation-0, `observed_landed`
+  attestation from the live container (read-only; the only write is `--out`). Any
+  other attestation is written by hand (§8a, §8c).
 - `fabpub_rotation_preflight.py` — runs the verb's zero-write validation checks
   (including its two resume paths) and the drain facts, and prints the verdict
   the verb would reach.
@@ -106,19 +110,24 @@ Result of the 2026-09-09 scan:
 ### 2.1 Runtime re-pin
 
 The ceremony (D2, Consiliency/agent-harness#816) and D4 ship in every release
-from `v0.7.15`. The rotation retry in §8a also needs agent-harness#1296, first
-released in `v0.7.25`. Install a released runtime at or above `0.7.25`, then
-confirm it with the probe, because `--version` alone does not prove what a
-git-pinned install carries:
+from `v0.7.15`, and the rotation retry in §8a (agent-harness#1296) from `v0.7.25`.
+The protections and recovery steps in §8a to §8c need `v0.7.29`, so install a released
+runtime at or above `0.7.29`, then probe it. The probe checks v3 awareness only: it
+also exits 0 on `0.7.15` to `0.7.27`, so check the version as well. For a
+git-pinned install the version does not prove what it carries: check the commit in the
+`install_source` field of the probe's `--json` report:
 
 ```bash
-uv tool install --force phase-loop-runtime   # or pin: phase-loop-runtime==<version >= 0.7.25>
-python3 phase-loop-runtime/scripts/fabpub_v3_probe.py   # against that interpreter; expect exit 0
+uv tool install --force phase-loop-runtime   # or pin: phase-loop-runtime==<version >= 0.7.29>
+# use the installed tool's own interpreter, without PYTHONPATH; expect exit 0
+env -u PYTHONPATH "$(uv tool dir)/phase-loop-runtime/bin/python" \
+  phase-loop-runtime/scripts/fabpub_v3_probe.py --json
 ```
 
 The protections described in §8a for an `attested_not_landed` decision
-(agent-harness#1313, agent-harness#1577, agent-harness#1591) are newer than
-`v0.7.26`; see §8a.
+(agent-harness#1313, agent-harness#1577, agent-harness#1591) first shipped in
+`v0.7.27`; see §8a. Unadmitted prebuilt retirement (§0), scope correction (§8b) and
+exact-PR settlement (§8c) first shipped in `v0.7.29` (`v0.7.28` was never published).
 
 ## 3. Attestation (read-only build, reviewed by hand)
 
@@ -294,14 +303,16 @@ used the documented default.
 ## 6. Stop writers and clear orphaned leases — STATE CHANGE, needs go
 
 A writer-generation lease (`<namespace>/generation-leases/<nonce>.json`) is
-released only by `_RoutingBrokerService.close()`; a broker process that exits
-without closing leaves the file behind, and the lease carries no pid or
+released only by the process that took it: when it closes its routing client
+(`_RepositoryRoutingBrokerService.close()`), or when its activation barrier, `run-train`
+lease scope, provider call or exact-PR commit (§8c) ends. A process that exits
+without releasing leaves the file behind, and the lease carries no pid or
 liveness token (Consiliency/agent-harness#820). The ceremony counts files, so an
 orphan blocks the drain exactly like a live writer.
 
 **No check can prove a lease is orphaned, and the scans below are not
-jointly complete either.** `acquire` writes a JSON file and returns: it takes no
-`flock`, records no pid, and need not keep a descriptor open. A broker embedded
+jointly complete either.** `acquire` writes a JSON file and returns: it leaves no
+`flock` held, records no pid, and need not keep a descriptor open. A broker embedded
 in a process whose argv names neither `phase-loop` nor `run-train`, whose cwd is
 outside the worktree, and which holds no open descriptor under the namespace,
 escapes **all three** scans at once; a detached child reparents to init and
@@ -479,7 +490,10 @@ lease acquisition, the call itself) still makes one provider call, reported with
 `provider_call_made: true`. When that call returns a definite outcome the broker keeps
 it in `post-ambiguity-observations.jsonl` and every attempt and retry is answered with
 reason `effect_observed_after_ambiguity` (or `no_effect_observed_after_ambiguity`)
-and `observed_after_ambiguity` (agent-harness#1591). For an effect, the handoff keeps
+and `observed_after_ambiguity` (agent-harness#1591). If
+`observed_after_ambiguity.durable` is `false`, the outcome could not be saved: retries,
+the preflight and the ceremony may not repeat or enforce it, so keep that first result
+and act on it. For an effect, the handoff keeps
 `next_step: adjudicate_publication_by_partition_rotation` and adds
 `required_disposition: observed_landed`, `forbidden_disposition:
 attested_not_landed` and `attestation_inputs` (observed head, evidence URL, effect-key
@@ -516,6 +530,12 @@ the retry names it; typically a torn final line from a crash mid-append), do thi
      not a no-effect observation.
 4. Otherwise escalate to the maintainer. Do not rotate `attested_not_landed` while the
    file is unreadable: the ceremony refuses it for every key, and so does the retry.
+5. Since `v0.7.49`, a retry that finds an unsealed owner while the file is unreadable
+   writes nothing and answers `retry_once_before_partition_rotation`, naming this file.
+   The row is then still `provider_call_in_flight`, so the ceremony refuses every
+   disposition, `observed_landed` included, with "intents without a terminal". Retry
+   once after a transient read error clears; if the file stays unreadable, escalate to
+   the maintainer with the file unchanged.
 
 The same applies to a well-formed row this runtime cannot read, such as one carrying a
 field from a newer runtime: read it, act on what it names, and escalate if it is unclear.
@@ -523,7 +543,7 @@ field from a newer runtime: read it, act on what it names, and escalate if it is
 **Before attesting `attested_not_landed`, check which runtimes write the partition.**
 The liveness lock, the guard and the observation protect a partition only once every
 runtime that writes it, and every runtime that runs its ceremony, is upgraded. These
-protections landed on `main` after `v0.7.26`; a `v0.7.26` or older runtime counts as
+protections first shipped in `v0.7.27`; a `v0.7.26` or older runtime counts as
 not upgraded. An
 older writer records no observation, a crash between the provider's return and the
 side-file write loses it, and an older re-admitter can still publish an effect an
@@ -638,6 +658,9 @@ verification artifact, base, draft intent and PR body; leave `prebuilt=False`.
 The corrected scope must strictly include the original scope and cover the real
 branch-to-base diff. The SDK creates a successor checkpoint with the original
 commit bytes and trailer, without creating a commit or changing a branch ref.
+The worktree must be clean (no staged, unstaged or untracked changes) and `HEAD` must be
+the original commit. Otherwise the call refuses, currently with the unhelpful next step
+`repair_fabpub_authority`.
 
 The broker authenticates the active generation's exact original
 `no_effect_terminal_proven` row with an `owned-scope-exceeded:` reason and sealed
@@ -670,14 +693,24 @@ publication checkpoint. The active generation retains its
 `outcome_ambiguous_blocked` row and gains two records: a compatible
 `PostAmbiguityObservation.v1` row and an immutable `ExactPRSettlement.v1` file.
 
-Use only a runtime release that contains agent-harness#1849 and record its
-installed path, version and source commit in the one-shot execution packet.
+Use only runtime `v0.7.29` or later (exact-PR reconciliation, agent-harness#1849,
+landed in PR agent-harness#1876) and record its installed path, version and source commit in the one-shot execution packet.
 The packet must also bind the current canonical repository identity and common
 directory, active receipt and generation, ACTIVE writer latch, transaction
 checkpoint and pointer, exact owner bytes and liveness result, ambiguity row,
 pull-request URL/head/base/draft/title, the complete two-pass provider witness,
 the exact original and observed body digests, the owner instruction reference
 and digest, and the plan digest. Changed bytes require a newly qualified packet.
+
+`$DISPOSITION_JSON` is the path of an `ExactPRReconciliationDisposition.v1` file with a
+closed key set (`_DISPOSITION_KEYS` in `convergence/broker/exact_pr_reconciliation.py`).
+`$CHECKPOINT_ROOT` is the publication's absolute checkpoint root (`checkpoint_root` in the
+human route's blocked result), not the FABPUB authority root. The pull request must be
+open, in the same repository, the only one for its branch in any state, and titled with the
+frozen commit subject. Its body must equal the original (`correction_kind: "none"`) or
+differ only by the one hard-coded assertion-count phrase
+(`assertion_count_correction`). Any other body difference refuses, even with the
+owner's approval.
 
 First run the point-in-time, zero-write check:
 
@@ -716,8 +749,12 @@ provider entry.
 Future partition rotation also requires the settlement-aware runtime. For every
 settled blocked key, the attestation must use `observed_landed` with the exact PR
 URL, observed head and `settlement_digest`, and must bind the predecessor's
-`exact_pr_settlement_snapshot_sha256`. The successor inventory embeds the full
-settlement proof. `attested_not_landed` or a wrong binding refuses. A successor
+`exact_pr_settlement_snapshot_sha256`. The §3 builder emits neither field, so add them by
+hand: `settlement_digest` in the effect entry (`fabpub-inspect-exact-pr` prints it), and
+the top-level snapshot digest from
+`exact_pr_settlement_snapshot_sha256(<active store root>)` in
+`phase_loop_runtime.convergence.broker.exact_pr_reconciliation`. The successor inventory
+embeds the full settlement proof. `attested_not_landed` or a wrong binding refuses. A successor
 sealed by an older runtime loses the
 embedded proof; the settlement-aware runtime then refuses the settled key
 (typed, no provider entry) while routing unrelated work. Later qualified
