@@ -106,12 +106,13 @@ Stage this skill's `assets/review_prompt.md` verbatim as `## Panel charter` in a
 single bundle alongside the roadmap or plan, then run:
 
 ```bash
-REVIEW_OUT="${ARTIFACT_PATH}_reviews.json"
+REVIEW_OUT="${ARTIFACT_PATH}_reviews-$(date -u +%Y%m%dT%H%M%SZ).json"
+echo "$REVIEW_OUT"
 (set -C; phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json > "$REVIEW_OUT")
 ```
 
-`set -C` refuses to overwrite an earlier review. If `REVIEW_OUT` already exists, keep that file and
-set another name, such as `${ARTIFACT_PATH}_reviews-2.json`.
+Each review gets its own file, and `set -C` refuses to overwrite one. Use the printed path wherever
+these instructions name the `_reviews-<time>.json` file.
 
 This is non-gating pre-implementation advice. Do not combine it with
 `--landing-tier` or use it to satisfy the separate gating plan-landing review.

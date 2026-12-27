@@ -122,13 +122,13 @@ Before hypothesizing test pollution on a post-merge failure, run the failing tes
 Prune stale worktrees at phase start. Skip on `--resume`. The helper examines **every** linked worktree of this repository except the primary and current ones, not only `.claude/worktrees/`; a `.keep` file or `git worktree lock` protects one.
 
 ```bash
-bash "$SKILL_DIR/scripts/sweep_stale_worktrees.sh" --min-age-hours 24
-# Use a larger number if PHASE_LOOP_WORKTREE_MIN_AGE_HOURS sets one.
+bash "$SKILL_DIR/scripts/sweep_stale_worktrees.sh"
 # Pass --dry-run to preview decisions without removing anything.
 ```
 
 The helper removes only clean incorporated worktrees that have no lock, no `.keep`
-file, no live process found inside and no activity for 24 hours. Do not add `unlock` or double-force removal after the helper: a lock or
+file, no live process found inside and no recent activity: none for 24 hours, or for the number
+of hours in `PHASE_LOOP_WORKTREE_MIN_AGE_HOURS` (`0` turns this check off). Do not add `unlock` or double-force removal after the helper: a lock or
 failed removal is a reason to keep the tree and report it. It deletes only the
 auto-named branch patterns encoded by the helper; human-named branches remain.
 

@@ -142,7 +142,7 @@ required artifacts or ownership checks.
 | `<phase-name-or-id>` | yes | A phase heading, short alias declared in the roadmap (e.g. `P1`, `FOUND`), or any fuzzy match. Ambiguous → stop and ask via `AskUserQuestion`. |
 | `--output <path>` | no | Override the default output path. Default: `plans/phase-plan-<VERSION>-<PHASE_ALIAS>.md`. `<PHASE_ALIAS>` MUST be uppercase exactly as declared in the roadmap (e.g., `FOUND`, `DESIGNFOUND`); lowercase or alternate filename variants force an extra plan-iteration roundtrip because the runner uses the uppercase alias to locate the plan artifact. |
 | `--consensus` | no | Enable multi-agent architectural consensus (2–3 Plan teammates with different framings). |
-| `--review-external` | no | After drafting the plan, run the advisory planning review with the skill rubric as bundle charter. Uses `phase-loop advisor-board` and its selected subscription CLIs; follow `<harness>-advisor-board` for native fills. Produces a `_reviews.json` sibling file. |
+| `--review-external` | no | After drafting the plan, run the advisory planning review with the skill rubric as bundle charter. Uses `phase-loop advisor-board` and its selected subscription CLIs; follow `<harness>-advisor-board` for native fills. Produces a `_reviews-<time>.json` sibling file. |
 
 Repos may supply a phase alias table (JSON file) via `$PLAN_PHASE_ALIASES`; otherwise use the aliases declared in the roadmap headings. If the alias isn't recognized, stop and ask via `AskUserQuestion` with the actual spec headings.
 
@@ -296,12 +296,13 @@ Stage this skill's `assets/review_prompt.md` verbatim as `## Panel charter` in a
 single bundle alongside the roadmap or plan, then run:
 
 ```bash
-REVIEW_OUT="${ARTIFACT_PATH}_reviews.json"
+REVIEW_OUT="${ARTIFACT_PATH}_reviews-$(date -u +%Y%m%dT%H%M%SZ).json"
+echo "$REVIEW_OUT"
 (set -C; phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json > "$REVIEW_OUT")
 ```
 
-`set -C` refuses to overwrite an earlier review. If `REVIEW_OUT` already exists, keep that file and
-set another name, such as `${ARTIFACT_PATH}_reviews-2.json`.
+Each review gets its own file, and `set -C` refuses to overwrite one. Use the printed path wherever
+these instructions name the `_reviews-<time>.json` file.
 
 This is non-gating pre-implementation advice. Do not combine it with
 `--landing-tier` or use it to satisfy the separate gating plan-landing review.
@@ -374,7 +375,7 @@ After `ExitPlanMode` is approved, before exiting:
    before copying or staging the project-path artifact; stop with the
    validation_failed closeout if it returns findings.
 3. Run `"$PLAN_PYTHON" "$PLAN_VALIDATOR" plans/phase-plan-<VERSION>-<PHASE_ALIAS>.md` when the script is present; fix every error before continuing. A scratch file outside the repo skips the roadmap-hash, commit-pin and tracked-file checks, so new errors can first appear here.
-4. Run `git status --short -- plans/phase-plan-<VERSION>-<PHASE_ALIAS>.md` and include the `_reviews.json` sibling if `--review-external` produced one.
+4. Run `git status --short -- plans/phase-plan-<VERSION>-<PHASE_ALIAS>.md` and include the `_reviews-<time>.json` sibling if `--review-external` produced one.
 5. If the plan or review artifact is untracked or modified and the user did not explicitly forbid staging, run `git add plans/phase-plan-<VERSION>-<PHASE_ALIAS>.md` plus the review sibling if present.
 6. Rerun `git status --short -- plans/phase-plan-<VERSION>-<PHASE_ALIAS>.md` and report `Artifact state: staged|tracked|modified|unstaged|blocked`.
 7. Do not commit unless the user explicitly asked for a commit.

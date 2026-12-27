@@ -33,12 +33,13 @@ verbatim under `## Panel charter` and the roadmap or plan under
 `## Planning artifact` in the same `REVIEW_BUNDLE`, then run:
 
 ```bash
-REVIEW_OUT="${ARTIFACT_PATH}_reviews.json"
+REVIEW_OUT="${ARTIFACT_PATH}_reviews-$(date -u +%Y%m%dT%H%M%SZ).json"
+echo "$REVIEW_OUT"
 (set -C; phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json > "$REVIEW_OUT")
 ```
 
-`set -C` refuses to overwrite an earlier review. If `REVIEW_OUT` already exists, keep that file and
-set another name, such as `${ARTIFACT_PATH}_reviews-2.json`.
+Each review gets its own file, and `set -C` refuses to overwrite one. Use the printed path wherever
+these instructions name the `_reviews-<time>.json` file.
 
 Keep `--advisory` on native-fill emit and invoke calls as that procedure
 requires. This optional review is non-gating and cannot use `--landing-tier`;

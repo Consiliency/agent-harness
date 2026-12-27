@@ -141,12 +141,13 @@ single bundle alongside the roadmap or plan. Under Claude Code, follow that
 procedure's emit → fill → invoke steps; otherwise run:
 
 ```bash
-REVIEW_OUT="${ARTIFACT_PATH}_reviews.json"
+REVIEW_OUT="${ARTIFACT_PATH}_reviews-$(date -u +%Y%m%dT%H%M%SZ).json"
+echo "$REVIEW_OUT"
 (set -C; phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json > "$REVIEW_OUT")
 ```
 
-`set -C` refuses to overwrite an earlier review. If `REVIEW_OUT` already exists, keep that file and
-set another name, such as `${ARTIFACT_PATH}_reviews-2.json`.
+Each review gets its own file, and `set -C` refuses to overwrite one. Use the printed path wherever
+these instructions name the `_reviews-<time>.json` file.
 
 This is non-gating pre-implementation advice. Do not combine it with
 `--landing-tier` or use it to satisfy the separate gating plan-landing review.
@@ -168,7 +169,7 @@ Run this close-out on **either** path — in Plan Mode after `ExitPlanMode` appr
 ```bash
 # <plan-path> is the file written in Step 4: the .consiliency/plans/ default OR the --output override.
 git add <plan-path>
-# Plus the _reviews.json sibling if --review-external produced one.
+# Plus the _reviews-<time>.json sibling if --review-external produced one.
 git commit -m "chore(plan): detailed plan for <short task summary>"
 ```
 
