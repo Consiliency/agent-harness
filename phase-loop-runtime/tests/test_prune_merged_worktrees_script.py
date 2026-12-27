@@ -613,13 +613,163 @@ def test_prune_reads_replaced_objects_when_it_checks_for_untracked_files(
     assert (linked / "notes.txt").read_text() == "uncommitted\n"
 
 
-def test_tip_comparison_refuses_when_tr_fails():
-    """Two commit IDs that both came back empty are not the same commit."""
-    ids = f'"{"a" * 40}" "{"b" * 40}"'
+def test_tip_comparison_reads_the_whole_commit_id():
+    """IDs that only share a prefix differ, even if a tool such as `tr` is broken."""
+    ids = f'"{"a" * 40}" "a{"b" * 39}"'
     res = _source_and_eval(
-        f"tr() {{ return 1; }}\ntip_incorporated_in_head {ids} && echo MERGED || echo REFUSED\n"
+        f"tr() {{ head -c 1; return 1; }}\ntip_incorporated_in_head {ids} && echo MERGED || echo REFUSED\n"
     )
     assert res.stdout.strip() == "REFUSED", res.stderr
+
+
+@pytest.mark.parametrize("case", ["other_inside", "itself_elsewhere", "not_effective"])
+def test_prune_follows_core_worktree(worktree_layout, tmp_path: Path, case: str):
+    """A worktree's config can put its files in another folder, with no .git or HEAD there."""
+    primary, linked = worktree_layout["primary"], worktree_layout["linked"]
+    (primary / ".git" / "info").mkdir(exist_ok=True)
+    (primary / ".git" / "info" / "exclude").write_text("build/\n")
+    other, files = tmp_path / "other", linked / "build"
+    if case == "itself_elsewhere":
+        redirected, files = linked, tmp_path / "files"
+        (linked / "f").write_text("uncommitted\n")
+    else:
+        _git(primary, "worktree", "add", "-q", "-b", "feat/other", str(other), "main")
+        redirected = other
+    files.mkdir()
+    _git(primary, "config", "extensions.worktreeConfig", "true")
+    _git(redirected, "config", "--worktree", "core.worktree", str(files))
+    if case == "not_effective":
+        _git(primary, "config", "--unset", "extensions.worktreeConfig")
+    else:
+        assert _git(redirected, "rev-parse", "--show-toplevel").strip() == str(files)
+        _git(redirected, "checkout-index", "-af")
+    if case == "itself_elsewhere":
+        assert not _git(linked, "status", "--porcelain").strip()
+    _age_wt(linked)
+
+    res = subprocess.run(
+        ["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True,
+        env=_sweep_env(worktree_layout, tmp_path),
+    )
+    assert res.returncode == 0, res.stderr
+    assert linked.exists() is (case != "not_effective"), res.stdout + res.stderr
+    if case != "not_effective":
+        assert "core.worktree puts a checkout's files in" in res.stderr
+
+
+def test_prune_keeps_an_edit_made_during_the_search(worktree_layout, tmp_path: Path):
+    """Git checks the tree again before it deletes, because removal is not forced."""
+    primary, linked = worktree_layout["primary"], worktree_layout["linked"]
+    _git(primary, "config", "status.showUntrackedFiles", "no")
+    _age_wt(linked)
+    env = _sweep_env(worktree_layout, tmp_path)
+    stub = tmp_path / "fake-bin" / "find"
+    stub.write_text(f'#!/usr/bin/env bash\nprintf uncommitted > "{linked}/notes.txt"\n', encoding="utf-8")
+    stub.chmod(0o755)
+
+    res = subprocess.run(["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True, env=env)
+    assert res.returncode == 0, res.stderr
+    assert (linked / "notes.txt").read_text() == "uncommitted"
+    assert "feat/merged" in _git(primary, "branch", "--list", "feat/merged")
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores folder permissions")
+@pytest.mark.parametrize("dirty", [False, True])
+def test_prune_uses_sudo_only_after_a_failed_delete(worktree_layout, tmp_path: Path, dirty: bool):
+    """Git reports a permission warning for an unreadable folder and for a refused dirty tree
+    alike. Only a delete that Git started and could not finish may escalate."""
+    primary, linked = worktree_layout["primary"], worktree_layout["linked"]
+    (primary / ".git" / "info").mkdir(exist_ok=True)
+    (primary / ".git" / "info" / "exclude").write_text("build/\n")
+    locked = linked / "build"
+    locked.mkdir()
+    (locked / "output.txt").write_text("foreign\n")
+    env = _sweep_env(worktree_layout, tmp_path)
+    fake = tmp_path / "fake-bin"
+    (fake / "sudo").write_text(
+        f'#!/usr/bin/env bash\nshift\necho called >> "{tmp_path}/sudo.log"\n'
+        f'chmod -R u+rwx "{locked}"\nexec "$@"\n', encoding="utf-8")
+    (fake / "sudo").chmod(0o755)
+    if dirty:
+        # The folder becomes unreadable and an edit appears after the script's own checks.
+        (fake / "find").write_text(
+            f'#!/usr/bin/env bash\nmkdir -p "{linked}/new"; echo uncommitted > "{linked}/f"\n'
+            f'chmod 000 "{linked}/new"\n', encoding="utf-8")
+        (fake / "find").chmod(0o755)
+    _age_wt(linked)
+    locked.chmod(0o555)
+    try:
+        res = subprocess.run(["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True, env=env)
+    finally:
+        for folder in (locked, linked / "new"):
+            if folder.exists():
+                folder.chmod(0o755)
+    assert res.returncode == 0, res.stderr
+    assert (tmp_path / "sudo.log").exists() is not dirty, res.stderr
+    assert linked.exists() is dirty, res.stderr
+    if dirty:
+        assert (linked / "f").read_text() == "uncommitted\n"
+
+
+def test_prune_keeps_the_worktree_when_the_process_check_fails(worktree_layout, tmp_path: Path):
+    """A broken python3 must not read as `no live process`."""
+    primary, linked = worktree_layout["primary"], worktree_layout["linked"]
+    env = _sweep_env(worktree_layout, tmp_path)
+    stub = tmp_path / "fake-bin" / "python3"
+    stub.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+    stub.chmod(0o755)
+
+    res = subprocess.run(
+        ["bash", str(_SCRIPT), "--min-age-hours", "0"], cwd=primary, capture_output=True, text=True, env=env,
+    )
+    assert res.returncode == 0, res.stderr
+    assert linked.exists(), res.stdout + res.stderr
+
+
+@pytest.mark.parametrize("edited", [False, True])
+def test_prune_handles_a_submodule_that_was_never_initialised(
+    worktree_layout, tmp_path: Path, edited: bool,
+):
+    """Git refuses to remove any tree that lists a submodule unless it is forced. An empty
+    one holds nothing, so it is still pruned, but not if the tree has changed meanwhile."""
+    primary, linked = worktree_layout["primary"], worktree_layout["linked"]
+    tip = _git(primary, "rev-parse", "HEAD").strip()
+    _git(linked, "update-index", "--add", "--cacheinfo", f"160000,{tip},sub")
+    _git(linked, "commit", "-q", "-m", "add submodule")
+    _git(linked, "push", "-q", "origin", "HEAD:main")
+    (linked / "sub").mkdir()
+    env = _sweep_env(worktree_layout, tmp_path)
+    if edited:
+        stub = tmp_path / "fake-bin" / "find"
+        stub.write_text(f'#!/usr/bin/env bash\necho uncommitted > "{linked}/f"\n', encoding="utf-8")
+        stub.chmod(0o755)
+    _age_wt(linked)
+
+    res = subprocess.run(["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True, env=env)
+    assert res.returncode == 0, res.stderr
+    assert linked.exists() is edited, res.stdout + res.stderr
+    if edited:
+        assert (linked / "f").read_text() == "uncommitted\n"
+
+
+def test_prune_keeps_submodule_repositories(worktree_layout, tmp_path: Path):
+    """Git keeps a submodule's commits in the worktree's own Git folder, even after
+    `git submodule deinit`, and removing the worktree would delete them."""
+    primary, linked = worktree_layout["primary"], worktree_layout["linked"]
+    _git(linked, "-c", "protocol.file.allow=always", "submodule", "add", "-q",
+         str(tmp_path / "origin.git"), "sub")
+    _git(linked, "commit", "-q", "-m", "add submodule")
+    _git(linked, "push", "-q", "origin", "HEAD:main")
+    _git(linked, "submodule", "deinit", "-q", "-f", "sub")
+    _age_wt(linked)
+
+    res = subprocess.run(
+        ["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True,
+        env=_sweep_env(worktree_layout, tmp_path),
+    )
+    assert res.returncode == 0, res.stderr
+    assert linked.exists(), res.stdout + res.stderr
+    assert "holds submodule repositories" in res.stderr
 
 
 def test_prune_removes_ordinary_ignored_files(worktree_layout, tmp_path: Path):

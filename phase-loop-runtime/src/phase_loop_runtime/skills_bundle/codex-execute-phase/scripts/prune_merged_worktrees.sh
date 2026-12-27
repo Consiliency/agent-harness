@@ -18,12 +18,14 @@
 #              check is skipped (Consiliency/agent-harness#2827).
 #              OR `gh pr view <branch> --json state,headRefOid` reports state MERGED
 #                 AND local tip equals headRefOid or is an ancestor of headRefOid.
-#   CLEAN    = `git -C <path> status --porcelain` is empty.
+#   CLEAN    = `git -C <path> status --porcelain` is empty. `git worktree remove` checks
+#              this again just before it deletes anything.
 #   INACTIVE = no git worktree/index/HEAD lock, no `.keep` pin, no live process with
 #              cwd inside the worktree, and activity mtime (HEAD, index, root dir) is
 #              at least `--min-age-hours` old (default 24; 0 disables the age check).
 # KEEP       = unmerged, reused branch tip, dirty, locked/pinned, live cwd, or recent, or
-#              another Git checkout (worktree, clone or submodule) is inside it.
+#              another Git checkout (worktree, clone or submodule) or a file named HEAD is
+#              inside it, or its Git folder still holds a submodule's repository.
 #
 # SAFETY (three independent guards — a linked-worktree invocation must NEVER remove
 # the PRIMARY checkout, which would destroy the shared object store):
@@ -94,14 +96,7 @@ tip_incorporated_in_head() {
   local local_tip="$1" head_ref_oid="$2"
   [[ "$local_tip" =~ ^[0-9a-fA-F]{40}$ ]] || return 1
   [[ "$head_ref_oid" =~ ^[0-9a-fA-F]{40}$ ]] || return 1
-  local tip_lc head_lc
-  tip_lc=$(printf '%s' "$local_tip" | tr '[:upper:]' '[:lower:]')
-  head_lc=$(printf '%s' "$head_ref_oid" | tr '[:upper:]' '[:lower:]')
-  [[ -n "$tip_lc" && -n "$head_lc" ]] || return 1 # `tr` failed: two empty IDs are no match
-  if [[ "$tip_lc" == "$head_lc" ]]; then
-    return 0
-  fi
-  real_history_git merge-base --is-ancestor "$tip_lc" "$head_lc" 2>/dev/null
+  real_history_git merge-base --is-ancestor "$local_tip" "$head_ref_oid" 2>/dev/null
 }
 
 # branch_not_in_use_anywhere <branch> — returns 0 ONLY after completing a full
@@ -237,6 +232,35 @@ nested_checkout() {
   fi
   [[ -n "$found" ]] || return 1
   printf '%s' "${found%%$'\n'*}"
+}
+
+# redirected_checkout <path> <git_dir> — a worktree's own config can put its files in another
+# folder with `core.worktree`, without leaving a `.git` or HEAD there. Prints the folder and
+# returns 0 if <path>'s Git folder is redirected like that, or if any worktree's files are
+# inside <path>. Returns 1 if neither is true. Anything that cannot be read counts as unknown,
+# and <path> is kept.
+redirected_checkout() {
+  local path="$1" own="$2" real common admin top rc
+  if ! real=$(cd -P -- "$path" && pwd -P) ||
+    ! common=$(cd -- "$(git rev-parse --git-common-dir)" && pwd -P); then
+    printf 'unknown (could not read the worktree paths)'
+    return 0
+  fi
+  for admin in "$common" "$common"/worktrees/*; do
+    [[ "$admin" == "$common" || -e "$admin/config.worktree" ]] || continue
+    rc=0
+    git --git-dir="$admin" config --get core.worktree >/dev/null 2>&1 || rc=$?
+    [[ "$rc" -eq 1 ]] && continue
+    if [[ "$rc" -ne 0 ]] || ! top=$(git --git-dir="$admin" rev-parse --show-toplevel 2>/dev/null); then
+      printf 'unknown (could not read core.worktree for %s)' "$admin"
+      return 0
+    fi
+    if [[ "$admin" -ef "$own" || "$top/" == "$real"/* ]]; then
+      printf '%s' "$top"
+      return 0
+    fi
+  done
+  return 1
 }
 
 # remote_main_oid — prints the commit origin's refs/heads/main points to right now, if
@@ -398,7 +422,7 @@ print(max(mtimes))
 }
 
 has_live_cwd_in_worktree() {
-  local wt="$1" wt_real
+  local wt="$1" wt_real rc=0
   wt_real=$(realpath -m -- "$wt" 2>/dev/null || printf '%s' "$wt")
   if [[ -d /proc ]]; then
     if command -v python3 >/dev/null 2>&1; then
@@ -415,8 +439,9 @@ for name in os.listdir("/proc"):
         continue
     if cwd == target or cwd.startswith(prefix):
         sys.exit(0)
-sys.exit(1)
-' "$wt_real"
+sys.exit(3)
+' "$wt_real" || rc=$?
+      [[ "$rc" -ne 3 ]] # 3 means "none"; if the check itself fails, assume a live process
       return $?
     fi
     local pid_dir cwd_real
@@ -512,19 +537,28 @@ if isinstance(data, dict):
 
 # remove_worktree <path> — returns 0 iff <path> is gone afterward. Tries the
 # git-native removal first; escalates to a CONFINED, PERMISSION-ONLY sudo fallback.
+# Without `--force`, Git checks again that the tree is clean, so an edit made after this
+# script's own check is kept. Only a failed delete escalates, never a refusal.
+# Git refuses every tree that lists a submodule, even an empty one. The sweep keeps those
+# that hold a submodule's repository, so the rest are checked once more and then forced.
 remove_worktree() {
   local path="$1"
   # Empty-var guard: never operate on an unset/empty path.
   [[ -n "$path" ]] || { echo "WARN:  refusing removal of empty path" >&2; return 1; }
 
   local err rc=0
-  err=$(git worktree remove --force "$path" 2>&1) || rc=$?
+  err=$(LC_ALL=C git -c status.showUntrackedFiles=normal worktree remove "$path" 2>&1) || rc=$?
+  if [[ "$rc" -ne 0 && "$err" == *"containing submodules cannot be"* ]] &&
+    [[ "$(git -C "$path" status --porcelain --untracked-files=normal 2>&1 && echo ok)" == ok ]]; then
+    rc=0
+    err=$(LC_ALL=C git worktree remove --force "$path" 2>&1) || rc=$?
+  fi
   if [[ "$rc" -eq 0 ]]; then
     return 0
   fi
 
   # Escalate ONLY on a genuine permission lock (foreign-uid build output).
-  if ! grep -qi 'permission denied' <<<"$err"; then
+  if ! grep 'failed to delete' <<<"$err" | grep -qi 'permission denied'; then
     echo "WARN:  $path — git worktree remove failed (not a permission lock): ${err%%$'\n'*}; skipping" >&2
     return 1
   fi
@@ -627,6 +661,19 @@ while IFS= read -r wt; do
   wt_nested=$(nested_checkout "$wt") || nested_rc=$?
   if [[ "$nested_rc" -ne 1 ]]; then # only 1 means "none"; a killed search is not proof
     echo "KEEP:  $wt (branch $wt_branch) — contains another Git checkout or a file named HEAD: ${wt_nested:-unknown}" >&2
+    KEPT=$((KEPT + 1))
+    continue
+  fi
+
+  redirected_rc=0
+  wt_redirected=$(redirected_checkout "$wt" "$wt_git_dir") || redirected_rc=$?
+  if [[ "$redirected_rc" -ne 1 ]]; then
+    echo "KEEP:  $wt (branch $wt_branch) — core.worktree puts a checkout's files in: ${wt_redirected:-unknown}" >&2
+    KEPT=$((KEPT + 1))
+    continue
+  fi
+  if [[ -e "$wt_git_dir/modules" ]]; then # `git worktree remove` would delete these too
+    echo "KEEP:  $wt (branch $wt_branch) — holds submodule repositories: $wt_git_dir/modules" >&2
     KEPT=$((KEPT + 1))
     continue
   fi
