@@ -182,8 +182,11 @@ without `--full-phase`, the runner may emit a non-blocking legacy-unit hint once
 per run session. `--no-deprecation-hints` suppresses that hint for `run` and
 `resume`.
 
-`PIPELINE_PROTECTED_SOURCE_CATEGORIES` freezes the protected source vocabulary
-for Pipeline bridge work:
+`protected_source_categories()` returns the accepted protected source vocabulary
+for Pipeline bridge work. It reads the `consiliency-contract` registry, which
+lists the six categories below and `governance_contracts`.
+`PIPELINE_PROTECTED_SOURCE_CATEGORIES` holds only these six and is the fallback
+when the registry cannot be read:
 
 - `specs` - Pipeline specs.
 - `diagrams` - Pipeline diagrams.
@@ -387,9 +390,11 @@ names retain the harness prefix, for example `codex-execute-phase` and
 Harness-specific differences are escape hatches, not a second source tree.
 Per-harness overlays live under
 `vendor/phase-loop-skills/<skill-name>/_overrides/<harness>/` and are layered
-over the unprefixed source during installation. Operators author those overlay
-files explicitly; the installer does not auto-generate operator-authored
-exceptions.
+over the unprefixed source during installation. In `agent-harness` the bundle
+and its overlays are generated: edit `skills-src/<harness>/` and regenerate, as
+described in `docs/phase-loop/skills-canonical-source.md`. Hand edits to the
+bundle are overwritten and fail the parity test. The installer only copies
+overlays; it does not create them.
 
 `phase_loop_runtime.skill_paths` exposes the resolver API used by workflow
 skills and installers:
@@ -488,7 +493,7 @@ The dotfiles BAML schema pack lives under
 `vendor/phase-loop-runtime/src/phase_loop_runtime/baml_src/` and freezes the direct import contracts
 for downstream consumers. The authority class names are
 `DotfilesAdoptionManifest`, `DotfilesRuntimeProjection`,
-`DotfilesC4Document`, and `DotfilesTaskCatalog`.
+`DotfilesC4Document`, `DotfilesTaskCatalog`, and `DotfilesPlanManifest`.
 
 Consumers import the `.baml` contracts directly or use
 `phase_loop_runtime.baml_modular.export_function_schema(<class name>)` for a
@@ -764,7 +769,7 @@ vendor-disjoint from the author, the review loop is bounded, and every escalatio
 terminal is a non-human `review_gate_block` surfaced in the run-end summary —
 never a synchronous human wait.
 
-Governed mode is **live on the serial dispatch path** (model-routing-v2). The
+Governed mode is **live on the serial and concurrent-wave dispatch paths** (model-routing-v2). The
 plan-stage gate runs before any execution or repair whose exact plan has no recorded
 approval for the phase. GOVROUND in `advisor_board/CONTRACTS.md` defines binding,
 rounds and holds. The pre-merge gate runs **inside the closeout, after `git add` stages
@@ -785,7 +790,7 @@ with two author vendors usually leaves fewer than the three seats the board need
 is HELD with `below_reviewer_floor`. Where the repository has switched to the tier
 policy, plan and production-code reviews need codex, claude, gemini and grok, so a
 phase authored by any of them is HELD before launch. Out of scope / remaining threads:
-concurrent-wave dispatch is **not** governed yet; a held phase is not auto-repaired
+a held phase is not auto-repaired
 (the findings-driven executor re-dispatch is the remaining thread). The
 `model_class` escalation is live: when a governed repair keeps failing, the
 runner switches from the `implementer` to the `planner` class model. An explicit
@@ -1304,8 +1309,9 @@ Harness-local workflow skills follow the `<harness>-<workflow>` pattern frozen
 in `docs/phase-loop/harness-skill-matrix.md`. The active harness families are
 Codex, Claude Code, Gemini CLI, and OpenCode. Direct Codex, direct Gemini, and
 direct OpenCode launcher routes remain compatibility-supported during this
-roadmap. Claude Code execution defaults to the Channel route; `claude -p` is the
-opt-in `print` route. In CI there is no default: set
+roadmap. Claude Code execution defaults to the Channel route, which needs a session
+id in `PHASE_LOOP_CHANNEL_SESSION_ID` or `PHASE_LOOP_CLAUDE_CHANNEL_SESSION_ID`;
+without one the launch is blocked. `claude -p` is the opt-in `print` route. In CI there is no default: set
 `PHASE_LOOP_CLAUDE_ROUTE`. `CI` counts as off when it is unset, empty, `0`,
 `false` or `no`, ignoring case and surrounding spaces.
 
@@ -1417,6 +1423,13 @@ The canonical closeout schema (`phase_loop_closeout.v1`) is a nested object that
 - `lane`: Optional scheduler-owned lane closeout metadata for work-unit
   launches, containing lane identity, wave identity, worktree identity,
   verification status, changed paths, and redacted evidence refs.
+- `work_unit`: Optional work-unit metadata, present together with `lane`.
+- `spec_delta_closeout`: Optional spec-delta decision record.
+- `docs_freshness`, `docs_freshness_detail`, `consiliency_gates` and
+  `consiliency_gates_detail`: Status and details of the docs-freshness and
+  `.consiliency/` gate scans, present when the scan was run.
+- `pipeline_execution_preflight`: Present only when the Pipeline preflight
+  blocked the phase.
 
 Native v1 JSON closeout must not include deprecated root-level v5 automation aliases
 such as `status`, `next_skill`, `next_command`,
@@ -1444,11 +1457,12 @@ Codex live launches that require a closeout (`execute`, `repair`, `review`)
 write `CLOSEOUT_SCHEMA`, without the `executing` terminal status, to
 `codex-output-schema.json` beside the run log (a temporary file when there is no
 log), pass it as `--output-schema <path>`, and remove it after subprocess
-completion; `LaunchSpec.cleanup_paths` stays empty for Codex. Claude
+completion; `LaunchSpec.cleanup_paths` stays empty for Codex. Claude `print`-route
 live launches that require a closeout append `--json-schema <compact-json>`
 with that schema minus its `$schema` declaration (ah#291: the Claude CLI's Ajv
 rejects a draft-2020-12 `$schema` at arg-parse time; the constraint body is
-byte-identical otherwise). Grok, Gemini, OpenCode, PI, command adapters, and manual paths
+byte-identical otherwise). The Claude Channel and Agent View routes get no schema
+flag and no schema text in the prompt. Grok, Gemini, OpenCode, PI, command adapters, and manual paths
 do not receive native CLI schema flags during NATIVE.
 
 The NATIVE runner still accepts legacy rendered `automation:` blocks during the
@@ -1558,7 +1572,7 @@ existing callers and is computed from
 launches that require closeout write that schema to `--output-schema <path>`;
 Claude launches pass that same canonical schema, minus its `$schema`
 declaration, through `--json-schema <compact-json>` (ah#291 — constraints
-unchanged; only the meta-schema declaration is dropped). Gemini, Grok, OpenCode, and PI do not expose matching
+unchanged; only the meta-schema declaration is dropped); only the `print` route does this. Gemini, Grok, OpenCode, and PI do not expose matching
 native flags, so their closeout prompts embed deterministic schema-description
 text from `inject_schema_description(prompt, schema)` with the canonical schema
 hash and ordered fields.
@@ -1615,6 +1629,9 @@ automation:
   artifact: <absolute artifact path or none>
   artifact_state: <staged|tracked|modified|unstaged|untracked|blocked|none>
 ```
+
+Emit `artifact` as an absolute path. The closeout writer then stores a path inside
+the repository as repo-relative and leaves a path outside it unchanged.
 
 #### Artifacts Object
 
@@ -1684,7 +1701,10 @@ declares `automation.suite_command`. Operators may set
 `PHASE_LOOP_VERIFY_ENFORCE=warn` to preserve the reported closeout with structured
 warning metadata, but only for a missing artifact or an evidence-integrity failure
 on an attempt without a recorded phase-test context. A nonzero command,
-env-refresh or suite exit always blocks. Operational
+env-refresh or suite exit always blocks. When the variable is unset, the execute
+preflight and train re-verification use `warn` instead. Setting it applies to all
+three, and `hard` then also blocks an execute launch when no
+`automation.suite_command` can be resolved. Operational
 evidence amendments must use
 `verification_evidence.append_evidence_entry(doc_path, entry)`, which appends a
 fresh entry with a runner timestamp and preserves prior document bytes. A
@@ -2027,8 +2047,8 @@ Observed launches reduce into these shared artifacts:
   denied by default outside governed native-team mode, and native-team policy
   metadata must stay distinct from runner-brokered delegation lineage.
 - Live Gemini launches use the Antigravity CLI: `agy --model <model>
-  --add-dir <repo> -p <prompt>`, with a minimal prompt that points at the
-  `context.md` copy in the Gemini workspace mirror. Actions other than `review`
+  --add-dir <repo> --add-dir <context-dir> -p <prompt>`, with a minimal prompt that
+  points at the `context.md` copy in the Gemini workspace mirror, `<context-dir>`. Actions other than `review`
   add `--dangerously-skip-permissions`; `review` runs on a staged copy of the
   repo. The closeout is requested in the prompt and parsed from plain-text output
   into the shared `automation:` contract. Installed-skill conflicts stay
@@ -2066,7 +2086,8 @@ capability matrix, while this document stays limited to the common artifact and
 monitoring contract.
 
 Operator-facing maturity labels remain distinct from registry promotion
-statuses:
+statuses. Launch metadata and handoffs spell them with underscores
+(`live_supported`, `proof_blocked`, `manual_only`):
 
 - `live-supported` means the current roadmap closeout and disposable proof
   support autonomous use of that executor.
@@ -2101,7 +2122,7 @@ These fields are the shared child-exit reduction contract. Adapters may add
 transport-specific metadata elsewhere, but they must not rename or omit these
 summary fields.
 
-The following visual-avatar-evidence fields (FAV, issue #91) are OPTIONAL — they
+The following visual-avatar-evidence fields (FAV, agent-harness#91) are OPTIONAL — they
 are emitted only when the native closeout carried them (an avatar/browser-media
 phase that attached runner-owned visual evidence or a typed opt-out). Ordinary
 phases omit them entirely, but when present they are part of the reduction
@@ -2111,7 +2132,7 @@ contract the closeout validator inspects, so they must not be silently dropped:
 - `visual_evidence_observed`
 - `visual_evidence_opt_out`
 
-`visual_render_declared` (FAV, issue #272) is likewise OPTIONAL and emitted
+`visual_render_declared` (FAV, agent-harness#272) is likewise OPTIONAL and emitted
 only when carried by the native closeout. It is the DECLARED signal: the
 visual-evidence gate's BLOCK decision reads this bool (plus evidence
 validity once declared) and NOTHING else -- an owned avatar/browser-media
@@ -2188,7 +2209,7 @@ a local-integrity, git-discipline or spec-conformance finding blocks when its
 posture in the contract registry resolves to `enforce`. The default is `warn`
 (`PHASE_LOOP_CONSILIENCY_GATES` unset or `warn`): findings are recorded in the
 closeout's `consiliency_gates`/`consiliency_gates_detail` fields but never
-block. A repo with no `.consiliency/manifest` is a pure no-op (`skipped`) --
+block. A repo with no `.consiliency/manifest.json` is a pure no-op (`skipped`) --
 the gates only ever act on repos that have opted in. The version-skew gate
 never escalates past `warn` regardless of this control (the version-skew
 protocol pins Phase 0 severity to `warn`). It never sets `human_required` —
@@ -2196,7 +2217,7 @@ the fix is to resolve the named finding (author the missing doc, repair the
 manifest, etc.) or drop back to `warn`/`off`.
 
 `docs_freshness_stale` is the non-human blocker raised by the docs-freshness
-closeout gate (issue #18) when a **release/package phase** closes `complete`
+closeout gate (agent-harness#18) when a **release/package phase** closes `complete`
 while a public-doc surface (top-level/package `README.md`, `CHANGELOG`,
 release-notes) still carries an unambiguous stale placeholder
 (`recovery commit pending`, `TBD`, …). Unlike the `PHASE_LOOP_REVIEW` review
@@ -2379,7 +2400,7 @@ emits when both sides are staged, and the unpaired `D src` + `?? dst` form
 that arises when an executor performs a filesystem-only `mv` — are detected by
 exact blob-hash equality between the deleted HEAD blob and the untracked
 working-tree file. When the destination is phase-owned, the source path is
-promoted to `phase_owned_dirty` automatically so a "sensible refactor
+added to `phase_owned_dirty_paths` automatically so a "sensible refactor
 instinct" move does not fire as `unowned_dirty_paths`. Detection is exact,
 not similarity-based: a move that also rewrites content is not paired, and
 must be declared in the plan's owned-file contract explicitly.
@@ -2505,7 +2526,8 @@ includes:
 - `priority`
 - optional `review_context`
 - optional `repair_context`
-- optional metadata-only `budget`
+- metadata-only `budget`: without at least one of `max_tokens`, `max_seconds`,
+  `max_cost_usd` or `notes` the request is denied (`missing_budget_metadata`)
 
 Delegation approval is validated in this order:
 
@@ -2756,7 +2778,7 @@ receipt at `docs/phase-loop/dfparsoak-receipt.md`, the operator runbook at
 `vendor/phase-loop-runtime/tests/fixtures/phase_loop_dfparsoak/matrix.json`.
 
 The soak closeout records `lane_id`, `wave_id`, `worktree_path`,
-`isolation_mode`, `base_sha`, `harness_route`, `work_unit_kind`, `model`,
+`worktree_isolation_mode`, `base_sha`, `harness_route`, `work_unit_kind`, `model`,
 `effort`, `policy_source`, `fallback_reason`, verification status, changed
 paths, and redacted evidence refs. Governed Pipeline still owns scheduling and
 closeout ingest; Greenfield still owns authority schemas and contract-pack
@@ -2832,8 +2854,8 @@ count. `soft` and `break_glass` exceptions share the tally, distinguished by
 Classifier precedence is load-bearing: UNSAFE-specific patterns (`secrets`,
 `lockfile`, `ci`) are matched before any broad SAFE rule, then `tests` → `source`
 (UNSAFE), then the narrow SAFE rules, then deny-by-default → `source`.
-`config_nonsource` is a tight filename allowlist (not a `.toml`/`.yaml`/`.json`
-suffix rule), and a bare `.txt` is docs only under `docs/`.
+`config_nonsource` is a filename allowlist plus every `.cfg` and `.ini` file (there is
+no `.toml`/`.yaml`/`.json` suffix rule), and a bare `.txt` is docs only under `docs/`.
 
 **`tests` are UNSAFE.** The taxonomy has no `tests` class; test paths only earn
 owned status via structural sibling matching upstream (`_runtime_relaxation_evidence`,
@@ -2881,7 +2903,7 @@ since it was written) no longer matches and does not authorize a later closeout;
 a recorded `secrets`-class remainder never recovers (the clean-worktree guard is
 the real backstop — SL-1 never commits a secret, so the worktree stays dirty).
 
-## Cross-Repo Release Train (#29)
+## Cross-Repo Release Train (agent-harness#29)
 
 The cross-repo release-train coordinator (`train_runner.run_train`) orchestrates
 multi-repo changes in a single atomic train: draft PRs open across all nodes in
@@ -3020,11 +3042,13 @@ Before merging each downstream node, the coordinator:
 3. **Only** if reverify passes does
    `merge_pr_fn(workspace, branch, base=..., head_sha=...)` execute for the
    downstream. `head_sha` is the admitted head; a node without one is refused
-   (`missing_admitted_head_sha`).
+   (`missing_admitted_head_sha`). A node with a FAB run id also passes `run_id` and
+   `fab_fetch_origin`.
 
 Step 1 **must precede** step 2. This ordering is structural (not advisory):
 the `set_upstream_ref` call is in the call log before the `reverify` call, as
-asserted by `tests/test_train_invariants.py::TestInvariant2FalseGreenKiller`.
+asserted by
+`phase-loop-runtime/tests/test_train_invariants.py::TestInvariant2FalseGreenKiller`.
 
 A downstream that was green only against the draft ref (step 1 skipped) would
 produce a false-green verdict — the entire reason for the merged-SHA-pinned
@@ -3033,7 +3057,7 @@ gate.
 ### Merge and Re-Verify Invariants
 
 The following invariants are enforced by the coordinator and asserted in the
-test suite (`tests/test_train_invariants.py`):
+test suite (`phase-loop-runtime/tests/test_train_invariants.py`):
 
 **INV-1 — No merge before approval.** `merge_pr_fn` is never called until the
 train-level review panel approves. A rejection returns

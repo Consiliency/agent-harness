@@ -69,8 +69,9 @@ OAuth bearer to OpenAI.
 Remote waves are capped at the total configured sandbox capacity. A full
 gateway queues a lane until a slot opens or the lane deadline expires. An
 unavailable gateway fails the lane. Failures distinguish rejected OAuth,
-inference routes, relay link loss, process exit, relay setup, and a provider usage limit
-(`quota`), which includes the retry delay when the provider gives one. A toolkit
+inference routes, relay link loss, process exit, relay setup, and `quota`: a provider usage
+limit, or a rate limit with a wait longer than 60 seconds. A `quota` failure includes the retry
+delay when the provider gives one. A toolkit
 hash mismatch is reported before guest upload. Configurations using the old
 gateway `provider` field must be migrated.
 

@@ -1571,6 +1571,8 @@ superseded, because its router shipped outside the digested surface. This runtim
 
 ## Release-Check Evidence
 
+The entries before the first "Previous release" heading are for `0.7.27`.
+
 - `publication_status=published`
 - **Revised candidate, live agy qualification renewed after agent-harness#1750.** The integrated 0.7.27 includes
   agent-harness#1738 (linked skill references; plan agent-harness#1690), the
@@ -2721,7 +2723,9 @@ this metadata document.
 
 Measured on the pre-tag prepared `0.7.27` package from `d6298091` described above,
 after agent-harness#1750 and the test-only agent-harness#1751.
-These counts were not remeasured on the published distributions.
+These counts were not remeasured on the published distributions or for later releases.
+Since `0.7.27` the package has gained three console scripts: `phase-loop-skill-eval`,
+`agent-harness-placement` and `agent-harness-launch`.
 The earlier build's separate counts remain in its preparation record.
 
 - Wheel artifact: `phase_loop_runtime-0.7.27-py3-none-any.whl`
@@ -2793,7 +2797,8 @@ merge verdict.
 - Upstream membership is not a cut criterion (agent-harness#1333 PR1). A release no
   longer needs the newest upstream agy to be a shipped member, so
   `verify_qualified_agy_image.py --upstream-only` passing on membership is not required.
-  A newer non-member release only warns, and each host self-qualifies it on first use as
+  Being newer than every member only causes a warning, unless `AGY_LAG_ENFORCE` is `true`
+  (see `--upstream-only` below), and each host self-qualifies the release on first use as
   `locally_qualified`.
 - What the cut requires (RECBIND, agent-harness#1008 R1): before the build,
   `publish-pypi.yml` runs `verify_qualified_agy_image.py --release --conformance-report <path>`.

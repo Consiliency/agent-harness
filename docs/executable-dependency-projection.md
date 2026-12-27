@@ -64,8 +64,8 @@ collisions, case-fold collisions, protected destinations, source or ancestor
 links, escaping/absolute links, chains, cycles, undeclared targets, and
 owner/mode mismatches refuse.
 
-The seat jail adds its own non-overridable destination floor at entry to both
-provider preparation functions, before creating seat directories, resolving or
+The seat jail adds its own non-overridable destination floor at entry to the
+Claude, Gemini and Codex preparation functions, before creating seat directories, resolving or
 copying credentials, waiting for login, refreshing credentials, or writing config.
 The builder repeats that check before creating jail directories. Dependency
 destinations may not equal, descend from, or be ancestors of harness-owned or system mount points. The sole `/seat` exception is
@@ -138,8 +138,8 @@ The following compositions raise `dependency_route_unwired` in required sessions
   return a refusal with this code instead of raising it.
 - Gemini heartbeat profiles, before ambient image admission or capability checks,
   credential copies, output allocation, or spawn. These guards live in the heartbeat callers
-  (board preflight, president, review legs and seat profiles), not in the
-  qualification-pinned agy route-core files. Combining a projection with the
+  (board preflight, president, review legs and seat profiles) and in
+  `agy_qualification.requalify_once`. Combining a projection with the
   heartbeat gate/settings descriptor protocol is not implemented.
 - Gemini host credential renewal. A required Gemini review/jail launch needs a
   fresh pre-existing login; otherwise it refuses before output/config writes and

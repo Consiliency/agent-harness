@@ -56,7 +56,7 @@ Two phases in this repository, `Consiliency/agent-harness`:
 | | CONFORM (before) | GOVLEAN (after) |
 |---|---|---|
 | Plan | **20,839 words, 55 pinned commit SHAs** | **2,173 words, 0** |
-| Merged PRs | 48 | 6 |
+| Merged PRs | 48 | 5 (6 with the closeout PR) |
 | Implementation PRs | 5 | 1 |
 | PRs modifying the plan | 14 | 3 (one of which *created* it) |
 | Span | 2026-07-02 → 08-13, finished by hand | 2026-08-14 22:48Z → 08-15 16:26Z |
@@ -73,7 +73,7 @@ hours" as a clean result should not:
 - **The window was not exclusive.** During CONFORM's six weeks the repository merged **41
   pull requests belonging to other phases** (19 LEGIBLE, 15 FAB, 4 PROOFGATE, 3 REVIEWTRUTH).
   The six weeks were not six weeks of undivided attention.
-- **The phases differ in size.** 48 PRs versus 6 is not a difference in style. If GOVLEAN was
+- **The phases differ in size.** 48 PRs versus 5 is not a difference in style. If GOVLEAN was
   simply a smaller job, pinning cannot account for the gap.
 - **Several treatments landed together.** GOVLEAN ran under a new plan *and* a pin ban *and*
   goal-ID references *and* tests-first *and* pre-registered metrics — and it *built* some of

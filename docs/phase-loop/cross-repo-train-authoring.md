@@ -12,9 +12,10 @@ dependency edges. The coordinator (`train_runner.run_train`) reads this file,
 derives a topological execution order, and drives:
 
 1. **Preflight** — before any PR opens, the train file is validated and every workspace is
-   checked: `gh` login, no uncommitted changes, `origin` reachable, `origin/main` present, and
-   prebuilt branches ahead of it. Plan files are not checked here: a missing or invalid one
-   blocks its node, after earlier nodes' PRs may already be open.
+   checked: `gh` login, no uncommitted changes, `origin` reachable, `origin/main` present,
+   prebuilt branches ahead of it, and no conflicting or unresolved publish transaction. Plan
+   files are not checked here: a missing or invalid one blocks its node, after earlier nodes'
+   PRs may already be open.
 2. **Drafts-open (P3)** — per-repo `run_loop` calls open draft PRs in topo order.
 3. **Governed merge (P4, `--governed` only)** — a train-level review panel
    reviews the entire multi-repo diff, then merges sequentially. Each downstream

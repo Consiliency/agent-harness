@@ -18,7 +18,8 @@ equivalence is proven by a test (not asserted in prose).
   is a cognition; the harness is a defaulted-but-overridable execution *lane*, not
   the primary key. `effort` is a canonical level in `EFFORT_LEVELS =
   (low, medium, high, max)`. Frozen dataclass with fail-closed validation.
-- **`Board{name, purpose, seats:[Seat], allow_api_key_fallback=false}`** —
+- **`Board{name, purpose, seats:(Seat, ...), allow_api_key_fallback=false,
+  research_policy=ResearchPolicy()}`** —
   named, purpose-tagged, open-ended seat list; rejects api-key seats unless the
   board opts in.
 - **Config format + location** — `$XDG_CONFIG_HOME/agent-harness/advisor-boards.toml`
@@ -122,7 +123,8 @@ equivalence is proven by a test (not asserted in prose).
 ## IF-0-ABDFREEZE-4 — Back-compat contract · `fixtures.py` + `tests/test_advisor_board_backcompat.py`
 
 - The model-first `default` board (`DEFAULT_BOARD`) resolves four vendors in
-  `DEFAULT_BOARD_VENDOR_ORDER`: Codex/Sol, Gemini/NEON high, Claude/Opus 5.6, and
+  `DEFAULT_BOARD_VENDOR_ORDER`: Codex/Astra 6.3 (the `sol` seat), Gemini/NEON high,
+  Claude/Opus 5.6, and
   Grok 4.7. The separate legacy `PANEL_LEGS` tuple and explicit `invoke_panel`
   API remain the frozen three-leg Codex/Gemini/Claude boundary.
 - `advisor-panel` stays a working alias of `advisor-board` — the rename + alias is
@@ -472,9 +474,10 @@ the caller passes a PATH and the runtime reads it.
     Direct internal call groups without a placement snapshot use packaged settings, so
     independent reaping does not inherit malformed placement overrides.
   - **Root parsing.** A value is stripped; anything containing `://` is a URL and keeps only
-    scheme, host, port and path. A malformed scheme (`sandbox_root_scheme_invalid`), a
+    scheme, host, port and path. A malformed scheme (`sandbox_root_scheme_invalid`), a URL
+    that does not parse (`sandbox_root_url_invalid`), a
     built-in scheme written as a URL (`sandbox_root_scheme_builtin`), and a non-URL value
-    with `user:…@` or a query (`sandbox_root_unrecognised`) are refused without a probe and
+    with `user:…@`, a query or whitespace in its host part (`sandbox_root_unrecognised`) are refused without a probe and
     rendered as a placeholder. No warning, reason, recorded path or probe argument is built
     from the configured text; all use the parsed form.
   - **Finite implementation supplement (r54).** The unregistered model integration
@@ -950,8 +953,9 @@ never enters it. It is a harness code (`_HARNESS_DETAIL_CODES`, or a
 `_HARNESS_DETAIL_CODE_TEMPLATES` pattern whose fields are typed tokens), a failure template
 (`_FAILURE_DETAIL_TEMPLATES`: `timeout`, `signal <N>`, `auth_failure`,
 `usage_limit[ (resets <HH:MM[, Mon D YYYY]>)]`, the six `env_failure: …` forms,
-`tool_denied: …`, `unknown failure[ (exit <N>)]; CLI output: leg-logs/<name>.log | not
-retained`, or an allowlisted jailed Claude TUI failure code followed by
+`tool_denied: …`, `unknown failure[ (exit <N>)]; CLI output not retained` or
+`…; CLI output: leg-logs/<name>.log`,
+`claude_tui_stalled; <stall diagnostic>[; CLI output: leg-logs/<name>.log]`, or an allowlisted jailed Claude TUI failure code followed by
 `; CLI output: leg-logs/<name>.log`), or `<harness code>: <failure template>`. Provenance is
 by type. A parametrized harness code is kept only as a `_HarnessCode` built by this runtime.
 A plain string survives only by equality with a fixed literal. Every template field is
@@ -997,7 +1001,7 @@ backend, codes)`) are never members: they appear in a placement trail and supply
 line, and anything a backend raises that is neither the runtime's nor registered is
 recorded as `sandbox_placement_code_invalid` with its text dropped.
 
-**Threat model.** I3 defends against untrusted TEXT: CLI stdout/stderr, leg bodies, exception messages and PTY output. None of it can choose or enter `detail`. In-process Python code is trusted runtime code and is out of scope: it can do anything (for example `object.__setattr__` on arbitrary objects, or replacing this module's functions). The exact-type checks (`PanelLegResult` refuses any subclass instance; only an exact `_HarnessCode` / `_LegFailure` has provenance; contents are read with `str.__str__` and re-created as a fresh `_HarnessCode`) close the cheap structural bypasses, but they are not a sandbox against hostile in-process code.
+**Threat model.** I3 defends against untrusted TEXT: CLI stdout/stderr, leg bodies, exception messages and PTY output. None of it can choose or enter `detail`. In-process Python code is trusted runtime code and is out of scope: it can do anything (for example `object.__setattr__` on arbitrary objects, or replacing this module's functions). The exact-type checks (`PanelLegResult` refuses any subclass instance; only an exact `_HarnessCode`, `_LegFailure`, `_AgyBoardDependencyDetail` or `_ProviderCompatibilityDetail` has provenance; contents are read with `str.__str__` and re-created as a fresh `_HarnessCode`) close the cheap structural bypasses, but they are not a sandbox against hostile in-process code.
 
 ## ABDMODE — Purpose-derived default mode + advisory prompt hygiene · `panel_invoker.py` (agent-harness#107)
 
@@ -1362,7 +1366,8 @@ give-up detector are views of it, so they cannot disagree:
   `isApiErrorMessage` record or explicitly stopped with `end_turn` /
   `stop_sequence` and carries text, and that state was seen unchanged on two
   consecutive checks, so the refusal comes on the second check (2 s later by
-  default). A last line still being written, or a record with no
+  default). If other records, such as a subagent's, keep changing the journal, it comes on
+  the fifth consecutive check that sees the same turn ended (agent-harness#1486). A last line still being written, or a record with no
   `stop_reason`, is in flight and waits. The output is read once more after the
   journal, since the seat writes it before it journals the end of its turn.
   Then either the file is a completed review with an admitted journal
@@ -1582,16 +1587,19 @@ A non-release `agy` image is admitted only by verifying it, never by trusting it
   before hashing, requires a regular-file memfd with `F_SEAL_WRITE`, `F_SEAL_GROW`,
   `F_SEAL_SHRINK` and `F_SEAL_SEAL` (`F_SEAL_FUTURE_WRITE` alone is refused). It admits
   the fd as a candidate only if its digest is a release constant (the manual shim and the
-  upstream watch's prepared tree) or has a provenance entry for the current runtime
-  identity. It sets `PR_SET_PDEATHSIG`, so a killed coordinator leaves no worker.
+  upstream watch's prepared tree) or has a provenance entry for the current
+  `agy_profile_digest()`. It sets `PR_SET_PDEATHSIG`, so a killed coordinator leaves no worker.
 - **Store.** `$XDG_STATE_HOME/phase-loop/agy-qualification/hosts/<machine>/`, per user,
   namespaced by machine-id. Directories 0700 and files 0600, owned by the euid, opened
   `O_NOFOLLOW`; otherwise the store is absent to lookups and first use refuses
   (`gemini_heartbeat_self_qualification_store_unsafe`). Every entry is HMAC-SHA256'd under
   a per-host key over its type, the euid, the machine-id and a context recomputed from the
-  live key. The qualification entries (`provenance`, `qualified`, `failed`, `member_cache`,
-  `transient`) bind the image digest, platform and runtime identity, plus the asset name,
-  profile id or help digest as the type requires. The `fetch_ledger` entry binds only the
+  live key. The qualification entries (`provenance`, `qualified`, `failed`, `transient`)
+  bind the image digest, platform and `agy_profile_digest()`, plus the asset name, profile id
+  or help digest as the type requires. `member_cache` binds the asset name and digest instead
+  of the image digest. The runtime version is only recorded in the payload
+  (`written_under`), so an upgrade that leaves the profile digest unchanged keeps the entries
+  valid. The `fetch_ledger` entry binds only the
   image digest and platform (PROVFWD below). The watch's `watch_push` entry now holds its
   intake receipt (ROLLJOB below): context `{"kind": "intake_receipt.v1", version, qci}`,
   payload `{issue, record_sha256, at}`. A historical push receipt (context `{branch, version,
@@ -1603,8 +1611,8 @@ A non-release `agy` image is admitted only by verifying it, never by trusting it
   store after acquiring. Qualification happens once per key per user per host.
 - **Runtime identity (D2).** `__version__` plus the digests of the installed
   `agy_qualification.ROUTE_CORE` files (`gemini_heartbeat.py`, `agy_qualification.py`,
-  `agy_provenance.py`). No CI gate pins these files since RECBIND; records bind to
-  `seat_qci()` instead.
+  `agy_provenance.py`). No CI gate pins these files since RECBIND, and no store entry
+  binds them: records bind to `seat_qci()` and store entries to `agy_profile_digest()`.
 - **Counting (D1).** At `governed_review`'s gate (the rule itself is
   `agy_qualification.counts_toward_landing`), a usable heartbeat Gemini leg is a vote at every
   tier only if its recorded class is `release_qualified` or `locally_qualified`. A
@@ -1642,15 +1650,18 @@ are recorded on agent-harness#1132.
   `codex_seat_api_key_refused`, `codex_seat_token_expiring` or
   `codex_seat_token_scope_excess`; an unsafe auth file uses
   `seat_sandbox_refused:token_file_unsafe`; (4) other profile preconditions,
-  including Gemini's tooled profile -> `gemini_seat_profile_unqualified`; (5) the profile's
+  including Gemini's tooled profile -> `gemini_seat_profile_unqualified`, and last, for
+  every seat, the host's resource caps -> `seat_resource_caps_unavailable`; (5) the profile's
   allowlisted egress layer, or its named open-egress exception -> the route's egress code;
   (6) the selected subject and, for a managed release, its contract-§7 authority and declared
-  projection -> `seat_dependency_authority_missing` when the managed tooling release has no
+  projection -> `seat_provider_unavailable` when the provider's executable is missing,
+  `seat_dependency_authority_missing` when the managed tooling release has no
   seat authority or pin entry for the vendor, or `seat_sandbox_refused:identity` when the
   authority or projection is invalid; (7) the isolation pass for the resulting live
   boundary, qualified on first use -> `seat_jail_qualification_<reason>` (the reasons are
-  under First-use qualification, below). A seat stopped
-  at any of steps 0-7 is DEGRADED and not run, with that code as its detail and notice
+  under First-use qualification, below); (8) a
+  free local seat id -> `seat_local_capacity_exhausted`. A seat stopped
+  at any of steps 0-8 is DEGRADED and not run, with that code as its detail and notice
   (agent-harness#1244, below). Grok
   is jailed too (`GROK_PROFILE`, allowlist `grok-review`) and never runs unconfined as a
   review seat. At step 4 it refuses `grok_tool_surface_unverified` unless its jailed tool
@@ -2516,7 +2527,8 @@ landing_tier}, composition}`. The policy is not changed by this: `plan` and
 `production_code` still require exactly one seat of each of `fable`, `sol`, `gemini`, `grok`,
 so every composed board with an exclusion is refused under them and a president never rules
 on a backfilled board. A board with no seats is refused the same way with
-`review_board_no_seats`.
+`review_board_no_grounded_seat` under `docs_only` or `tests_only`, and with
+`review_board_no_seats` otherwise.
 
 Not changed: the qualification gate, the review policy, the seat floor, the agy route core
 and every seat sandbox profile. Nothing is qualified automatically by composition. `heartbeat_only` runs seat
@@ -2787,7 +2799,7 @@ vendor's row; when a W1 and a row record both pass, the later one wins.
   agy image accepted anywhere), `MAX_ARCHIVE_BYTES` (256,000,000: the largest compressed
   release asset) and `MAX_EXPANDED_BYTES` (1,024,000,000: the largest decompressed tar stream
   of one archive). Every reader looks them up as `agy_provenance.<NAME>` when it runs; no
-  module keeps an alias. `scripts/verify_qualified_agy_image.py` keeps `MAX_MEMBER_BYTES` and
+  module keeps an alias. `phase-loop-runtime/scripts/verify_qualified_agy_image.py` keeps `MAX_MEMBER_BYTES` and
   `MAX_ARCHIVE_BYTES` as script literals, tested equal to the module's. These are ceilings,
   not a measure of what a host can afford.
 - **Archive reading (`read_member`).** The archive is decompressed below the tar parser, one
@@ -3063,7 +3075,7 @@ vendor's row; when a W1 and a row record both pass, the later one wins.
 - **Not changed.** The seat QCI, the keys and MAC contexts of the existing store entries, the
   shipped catalog, records and pins. Nothing needs requalification.
 
-## ROLLJOB — the rolling catalog job · `agy_watch.py`, `agy_intake.py`, `agy_catalog_policy.py`, `agy_watch_units.py`, `scripts/verify_qualified_agy_image.py`, `ci/agy_catalog_promote.py` (AGYROLL §6, R6′, R9′)
+## ROLLJOB — the rolling catalog job · `agy_watch.py`, `agy_intake.py`, `agy_catalog_policy.py`, `agy_watch_units.py`, `phase-loop-runtime/scripts/verify_qualified_agy_image.py`, `ci/agy_catalog_promote.py` (AGYROLL §6, R6′, R9′)
 
 Runbook: `docs/ops/agy-upstream-watch.md`. Detail: `plans/artifacts/agyroll-ROLLJOB-detail.md`.
 

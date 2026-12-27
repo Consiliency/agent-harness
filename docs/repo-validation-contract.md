@@ -26,7 +26,7 @@ A migrated repo exposes these six targets. Each maps to a validation *tier*:
 | `full` | 2 | Full local suite where feasible; expensive matrix/GPU/self-hosted checks may report a clear local skip and run in CI/nightly. |
 | `fix` | 0 | Safe formatters and safe autofix tools only. |
 | `affected` | 0/1 | Changed-file / workspace-aware affected-test selection; fall back to `gate` when the mapping is uncertain. |
-| `doctor` | n/a | Environment and prerequisite report: tools, Docker/engine, Dagger, package manager, declared contracts, worktree assumptions. Exits 0 inside a git work tree (10 outside one). |
+| `doctor` | n/a | Built-in environment report: repo root, tools (including Docker, Dagger and package managers), stack hints and declared contracts. The resolver never runs a repo's own `doctor` recipe or script. Exits 0 inside a git work tree (10 outside one). |
 
 `check` is accepted as an alias for `doctor`.
 

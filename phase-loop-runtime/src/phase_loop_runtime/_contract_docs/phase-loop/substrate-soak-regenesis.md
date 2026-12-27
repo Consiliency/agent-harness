@@ -1,5 +1,9 @@
 # SUBSTRATESOAK ReGenesis v46 Support Surface
 
+> Status: historical record of the SUBSTRATESOAK phase, written when these surfaces were
+> part of dotfiles. The runtime, skill packs, contract documents and bridge fixtures now
+> live in `Consiliency/agent-harness`.
+
 ReGenesis v46 may cite these dotfiles-owned surfaces:
 
 - phase-loop runtime

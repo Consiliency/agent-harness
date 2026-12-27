@@ -59,7 +59,7 @@ specs). The `phase-loop-runtime` wheel itself declares the in-tree dotfiles prof
 `phase_loop_runtime.dotfiles_profile_plugin`, in that group, so a normal install
 exposes all four; they are absent only when that entry point is removed. Profiles
 likewise contribute skill source roots via the `phase_loop_runtime.skill_sources`
-group. This is the seam validated by the DECOUPLE Gate-A clean-room harness.
+group or the `PHASE_LOOP_SKILL_SOURCE_PLUGINS` opt-in (the same list format). This is the seam validated by the DECOUPLE Gate-A clean-room harness.
 
 ### Core Flags
 
@@ -80,8 +80,9 @@ name, the bridge subcommand, its argument shape, and the in/out schemas are a
 stability-guaranteed surface; changes are versioned, not silent.
 
 - **Entrypoint:** the console script `phase-loop` (legacy alias
-  `codex-phase-loop`). There is no `dotfiles` command — the runtime ships
-  `phase-loop`/`codex-phase-loop` only. Callers SHOULD resolve the entrypoint
+  `codex-phase-loop`). There is no `dotfiles` command — this contract
+  uses `phase-loop`/`codex-phase-loop` only; the wheel's other console scripts do not
+  accept the bridge command. Callers SHOULD resolve the entrypoint
   configurably (a documented default of `phase-loop`, overridable via an env var
   such as `PHASE_LOOP_CLI`) rather than hardcoding a command name, so the
   binding survives non-PATH/venv installs, pinned versions, and renames. Do not
@@ -275,15 +276,17 @@ evidence as handles or hashes and preserving no sibling-repo mutation.
 
 - `0`: Success (or completion in `run`/`resume`).
 - `1`: A child launch failed; `execute` rejected a missing `--output`, an
-  unsupported `--mode` or its source bundle; or `monitor` ended on `blocked`, `stale`, `operator_halt`, a timeout or a
-  human-required state.
+  unsupported `--mode` or its source bundle; or `monitor` ended on
+  `blocked`, `stale`, `operator_halt`, a timeout or a human-required state.
 - `2`: Usage error or refusal: ambiguous roadmap selection, roadmap authority or
   status refusal, skill-bundle failure, or a pending Pi plan publication.
 - `5`: `run`, `resume`, `dry-run` or `execute` ended with a blocker and no child
   launch failed.
 
 `status` and `state` return `0` when the phase they report is blocked. Some other
-commands define further codes.
+commands use codes of their own: `evidence-audit` returns `5` for suspect findings, and
+`consiliency-ingest --check-only` returns `3` for a repository that has not adopted
+Consiliency.
 
 ## Completeness for Extraction
 

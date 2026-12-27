@@ -38,6 +38,8 @@ unavailable worktrees or specs, and capacity below one block the phase instead. 
 placement disabled and `PHASE_LOOP_THIN_OPENSHELL_CONFIG` set, autonomous Pi waves take
 their capacity from the configured gateways' `max_sandboxes`, not from host memory, and
 block when it is zero. A plan without verified lanes still runs as one serial phase.
+In a governed run, a lane spec for any executor other than the phase's selected one also
+blocks.
 
 ## Capacity policy boundary
 
