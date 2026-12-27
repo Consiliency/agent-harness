@@ -77,7 +77,7 @@ def test_no_blanket_sudo_rm_only_confined_permission_path():
     assert len(sudo_cmds) == 1, f"exactly one sudo command expected, got {sudo_cmds}"
     assert "sudo -n rm -rf -- \"$path\"" in text, "sudo rm must be -n and -- guarded"
     # It must be reachable only after both the permission-error and base checks.
-    assert "grep -Fxq -- \"error: failed to delete '$path': Permission denied\"" in text
+    assert "[[ \"$err\" != \"error: failed to delete '$path': Permission denied\" ]]" in text
     assert "path_under_base" in text
 
 
@@ -93,6 +93,30 @@ def test_path_under_base_predicate():
     assert res.returncode == 0, res.stderr
     out = res.stdout.split()
     assert out == ["under-yes", "eq-no", "evil-no", "empty-no", "nobase-no"], out
+
+
+@pytest.mark.parametrize("default", [False, True])
+def test_prune_keeps_a_newline_at_the_end_of_the_approved_base(tmp_path: Path, default: bool):
+    """Without it, a sibling folder would count as approved, and `sudo` could run there."""
+    if subprocess.run(["realpath", "-m", "/"], capture_output=True).returncode:
+        pytest.skip("this system has no `realpath -m`, so the helper never uses sudo")
+    primary, base, sibling = tmp_path / "primary", tmp_path / "base\n", tmp_path / "base"
+    primary.mkdir()
+    _git(primary, "init", "-q", "-b", "main")
+    _git(primary, "commit", "-q", "--allow-empty", "-m", "init")
+    for folder in (base, sibling):
+        _git(primary, "worktree", "add", "-q", "--detach", str(folder / "wt"))
+    env = {k: v for k, v in os.environ.items() if k != "PHASE_LOOP_WORKTREES_BASE"}
+    if not default:
+        env["PHASE_LOOP_WORKTREES_BASE"] = str(base)
+    # The sweep sets WORKTREES_BASE itself, so run it and then ask the predicate.
+    res = subprocess.run(
+        ["bash", "-c", f'source "{_SCRIPT}" --dry-run >/dev/null 2>&1\n'
+         'for folder in "$@"; do path_under_base "$folder" "$WORKTREES_BASE" && echo yes || echo no; done',
+         "bash", str(base / "wt"), str(sibling / "wt")],
+        cwd=base / "wt", env=env, capture_output=True, text=True,
+    )
+    assert res.stdout.split() == ["yes", "no"], res.stdout + res.stderr
 
 
 @pytest.fixture()
@@ -697,8 +721,26 @@ def test_prune_says_so_when_git_is_too_old_to_list_worktrees(worktree_layout, tm
     stub.chmod(0o755)
     _age_wt(linked)
     res = subprocess.run(["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True, env=env)
-    assert res.returncode == 1 and "Git 2.36 or later" in res.stderr, res.stdout + res.stderr
+    assert res.returncode == 1 and "Git is 2.36 or later" in res.stderr, res.stdout + res.stderr
     assert linked.exists()
+
+
+def test_prune_reads_a_name_that_ends_in_part_of_a_character(worktree_layout, tmp_path: Path):
+    """In a UTF-8 locale Bash can take the NUL after such a name as part of the character."""
+    primary, linked = worktree_layout["primary"], worktree_layout["linked"]
+    odd = os.fsencode(tmp_path / "a") + b"\xe3"
+    try:
+        subprocess.run(["git", "worktree", "add", "-q", "-b", "feat/odd", odd, "main"], cwd=primary,
+                       check=True, capture_output=True)
+        os.stat(odd)
+    except (OSError, subprocess.CalledProcessError):
+        pytest.skip("this file system does not accept the name")
+    after = tmp_path / "b"
+    _git(primary, "worktree", "add", "-q", "-b", "feat/after", str(after), "main")
+    res = subprocess.run(["bash", str(_SCRIPT), "--min-age-hours", "0"], cwd=primary, capture_output=True,
+                         env={**_sweep_env(worktree_layout, tmp_path), "LC_ALL": "C.UTF-8"})
+    assert res.returncode == 0, res.stderr
+    assert not (os.path.exists(odd) or after.exists() or linked.exists()), res.stdout + res.stderr
 
 
 def test_physical_dir_reads_a_path_as_the_kernel_does(tmp_path: Path):
@@ -835,23 +877,38 @@ def test_prune_uses_sudo_only_after_a_failed_delete(worktree_layout, tmp_path: P
         assert (linked / "f").read_text() == "uncommitted\n"
 
 
-def test_prune_never_uses_sudo_because_of_the_text_in_a_name(worktree_layout, tmp_path: Path):
-    """Git prints the path when it refuses a dirty tree. A name must not pass for its error."""
-    primary = worktree_layout["primary"]
-    linked = worktree_layout["linked"].with_name("a\nerror: failed to delete 'b': Permission denied\nc")
-    _git(primary, "worktree", "move", str(worktree_layout["linked"]), str(linked))
+@pytest.mark.parametrize("case", ["own_name", "folder_name", "lock_reason"])
+def test_prune_never_uses_sudo_because_of_text_in_a_refusal(worktree_layout, tmp_path: Path, case: str):
+    """Git prints names and lock reasons when it refuses. They must not pass for its error."""
+    primary, linked = worktree_layout["primary"], worktree_layout["linked"]
+    if case == "own_name":
+        moved = linked.with_name("a\nerror: failed to delete 'b': Permission denied\nc")
+        _git(primary, "worktree", "move", str(linked), str(moved))
+        linked = moved
     _age_wt(linked)
+    forged = f"error: failed to delete '{linked}': Permission denied"
+    folder = f"{linked}/a\n{forged}\nb"
     env = _sweep_env(worktree_layout, tmp_path)
+    env.update(FORGED=forged, FOLDER=folder, LINKED=str(linked), PRIMARY=str(primary))
+    late = {  # after the script's own check, which runs before `find`
+        "own_name": "",
+        "folder_name": 'mkdir -p "$FOLDER"; chmod 0 "$FOLDER"',
+        "lock_reason": 'git -C "$PRIMARY" worktree lock --reason "no\n$FORGED\nno" "$LINKED"',
+    }[case]
     for name, body in {
-        "find": f'echo uncommitted > "{linked}/f"',  # an edit after the script's own check
-        "sudo": f'touch "{tmp_path}/sudo-ran"; exit 1',
+        "find": f'echo uncommitted > "$LINKED/f"\n{late}', "sudo": f'touch "{tmp_path}/sudo-ran"; exit 1',
     }.items():
         stub = tmp_path / "fake-bin" / name
         stub.write_text(f"#!/usr/bin/env bash\n{body}\n", encoding="utf-8")
         stub.chmod(0o755)
-    res = subprocess.run(["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True, env=env)
+    try:
+        res = subprocess.run(["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True, env=env)
+    finally:
+        if case == "folder_name":
+            Path(folder).chmod(0o755)
     assert res.returncode == 0, res.stderr
     assert (linked / "f").read_text() == "uncommitted\n"
+    assert "git worktree remove failed" in res.stderr
     assert not (tmp_path / "sudo-ran").exists(), res.stderr
 
 
@@ -1140,6 +1197,25 @@ def test_delete_branch_if_safe_refuses_branch_in_progress_rebase(tmp_path: Path)
     assert res_after.returncode == 0, res_after.stderr
     assert res_after.stdout.strip() == "DEL"
     assert "feat/rebasing" not in _git(primary, "branch", "--list", "feat/rebasing")
+
+
+def test_branch_in_a_rebase_is_in_use_when_the_git_folder_name_ends_in_a_newline(tmp_path: Path):
+    """Reading the sibling folder instead would miss the rebase."""
+    primary, real = tmp_path / "primary", tmp_path / "real\n"
+    primary.mkdir()
+    _git(primary, "init", "-q", "-b", "main")
+    _git(primary, "commit", "-q", "--allow-empty", "-m", "init")
+    _git(primary, "checkout", "-q", "--detach")
+    (primary / ".git").rename(real)
+    (primary / ".git").symlink_to(real)
+    (real / "rebase-merge").mkdir()
+    (real / "rebase-merge" / "head-name").write_text("refs/heads/feat/rebasing\n")
+    res = subprocess.run(
+        ["bash", "-c", f'PRUNE_MERGED_WORKTREES_LIB=1 source "{_SCRIPT}"\n'
+         'for b in feat/rebasing feat/idle; do branch_not_in_use_anywhere "$b" && echo free || echo used; done'],
+        cwd=primary, capture_output=True, text=True,
+    )
+    assert res.stdout.split() == ["used", "free"], res.stdout + res.stderr
 
 
 def test_branch_not_in_use_anywhere_fails_closed_when_git_worktree_list_fails(tmp_path: Path):

@@ -55,7 +55,7 @@
 #
 # Needs Git 2.36 or later, and removes nothing with an older one.
 # Idempotent: re-running after a clean sweep is a no-op. Exit 0 on success; 1 if the
-# worktrees cannot be listed; 2 on invalid arguments.
+# worktrees cannot be listed; 2 on invalid arguments; Git's own status outside a working tree.
 
 set -euo pipefail
 # These could send a relative `cd`, or Git itself, to another repository, folder or config.
@@ -88,22 +88,25 @@ physical_dir() {
 
 # path_under_base <path> <base> — true iff <path> is strictly under <base>, using a
 # trailing-slash boundary so `/base-evil` does NOT match base `/base`. Both are
-# realpath-normalized. An empty path or base is always false (never confine nothing).
+# realpath-normalized; the `x` keeps a newline at the end of a name. An empty path or base is
+# always false (never confine nothing).
 path_under_base() {
   local path="$1" base="$2"
   [[ -n "$path" && -n "$base" ]] || return 1
   local rp rb
-  rp=$(realpath -m -- "$path" 2>/dev/null) || return 1
-  rb=$(realpath -m -- "$base" 2>/dev/null) || return 1
+  rp=$(realpath -m -- "$path" 2>/dev/null && printf x) || return 1
+  rb=$(realpath -m -- "$base" 2>/dev/null && printf x) || return 1
+  rp="${rp%$'\n'x}" rb="${rb%$'\n'x}"
   [[ "$rp" == "$rb" ]] && return 1          # equal to base ≠ strictly under
   [[ "$rp" == "$rb"/* ]]
 }
 
 # list_worktrees — every worktree path, each followed by a NUL, because a path can contain a
-# newline. `-z` needs Git 2.36 or later.
+# newline. `-z` needs Git 2.36 or later. `LC_ALL=C` makes `read` stop at the NUL after a name that
+# ends in part of a character.
 list_worktrees() {
   local record
-  git worktree list --porcelain -z | while IFS= read -r -d '' record; do
+  git worktree list --porcelain -z | while IFS= LC_ALL=C read -r -d '' record; do
     [[ "$record" != worktree\ * ]] || printf '%s\0' "${record#worktree }"
   done
 }
@@ -112,7 +115,7 @@ list_worktrees() {
 # whole list is read, because Git fails with a broken pipe if the reader stops early.
 primary_worktree() {
   list_worktrees | {
-    IFS= read -r -d '' first
+    IFS= LC_ALL=C read -r -d '' first || exit 1
     printf '%s' "$first"
     cat >/dev/null
   }
@@ -125,6 +128,16 @@ tip_incorporated_in_head() {
   [[ "$local_tip" =~ ^[0-9a-fA-F]{40}$ ]] || return 1
   [[ "$head_ref_oid" =~ ^[0-9a-fA-F]{40}$ ]] || return 1
   real_history_git merge-base --is-ancestor "$local_tip" "$head_ref_oid" 2>/dev/null
+}
+
+# resolve_worktree_git_dir <path> — the worktree's own Git folder and a final `/`, which keeps a
+# newline at the end of the name.
+resolve_worktree_git_dir() {
+  local gd
+  gd=$(git -C "$1" rev-parse --path-format=absolute --git-dir 2>/dev/null && printf x) || return 1
+  gd="${gd%$'\n'x}"
+  [[ "$gd" == /* ]] || return 1
+  printf '%s/' "$gd"
 }
 
 # branch_not_in_use_anywhere <branch> — returns 0 ONLY after completing a full
@@ -145,7 +158,7 @@ branch_not_in_use_anywhere() {
   fi
 
   local rc=0 record wt wt_git_dir marker val
-  while IFS= read -r -d '' record; do
+  while IFS= LC_ALL=C read -r -d '' record; do
     if [[ "$record" == "branch $full_ref" ]]; then
       rc=1
       break
@@ -159,14 +172,7 @@ branch_not_in_use_anywhere() {
       # If the directory was already removed (prunable admin record), skip git-dir probe
       # unless its porcelain `branch` line matched above.
       [[ -d "$wt" ]] || continue
-      if ! wt_git_dir=$(git -C "$wt" rev-parse --path-format=absolute --git-dir 2>/dev/null); then
-        if ! wt_git_dir=$(git -C "$wt" rev-parse --git-dir 2>/dev/null); then
-          rc=1
-          break
-        fi
-        [[ "$wt_git_dir" == /* ]] || wt_git_dir="$wt/$wt_git_dir"
-      fi
-      if [[ -z "$wt_git_dir" ]]; then
+      if ! wt_git_dir=$(resolve_worktree_git_dir "$wt"); then
         rc=1
         break
       fi
@@ -267,7 +273,7 @@ nested_checkout() {
 # initialised, and removing <path> would delete them.
 submodule_folders_empty() {
   local path="$1" entry files
-  git -C "$path" ls-files --stage -z | while IFS= read -r -d '' entry; do
+  git -C "$path" ls-files --stage -z | while IFS= LC_ALL=C read -r -d '' entry; do
     [[ "$entry" == 160000\ * ]] || continue
     entry="$path/${entry#*$'\t'}"
     [[ -e "$entry" ]] || continue
@@ -390,14 +396,14 @@ SELF_WT=$(git rev-parse --show-toplevel && printf x) # the worktree this invocat
 SELF_WT="${SELF_WT%$'\n'x}"
 SELF_WT_REAL=$(physical_dir "$SELF_WT") || SELF_WT_REAL="$SELF_WT/"
 if ! PRIMARY_WT=$(primary_worktree 2>/dev/null && printf x); then # NEVER remove this
-  echo "prune_merged_worktrees: could not list the worktrees, so nothing was removed. This needs Git 2.36 or later (\`git worktree list -z\`)." >&2
+  echo "prune_merged_worktrees: could not list the worktrees, so nothing was removed. Check that Git is 2.36 or later (\`git worktree list -z\`)." >&2
   exit 1
 fi
 PRIMARY_WT="${PRIMARY_WT%x}"
 PRIMARY_WT_REAL=$(physical_dir "$PRIMARY_WT") || PRIMARY_WT_REAL="$PRIMARY_WT/"
 # Approved base for the sudo fallback. Explicit override wins; else the parent of
 # the current worktree (the sibling worktrees live alongside it).
-WORKTREES_BASE="${PHASE_LOOP_WORKTREES_BASE:-$(dirname -- "$SELF_WT")}"
+WORKTREES_BASE="${PHASE_LOOP_WORKTREES_BASE:-${SELF_WT%/*}}"
 NOW_EPOCH=$(date +%s)
 PRUNED=0
 KEPT=0
@@ -412,15 +418,6 @@ fi
 
 CORE_WORKTREE_RC=0
 CORE_WORKTREE_DIR=$(core_worktree_setting) || CORE_WORKTREE_RC=$?
-
-resolve_worktree_git_dir() {
-  local wt="$1" gd
-  gd=$(git -C "$wt" rev-parse --path-format=absolute --git-dir 2>/dev/null) || {
-    gd=$(git -C "$wt" rev-parse --git-dir 2>/dev/null) || return 1
-    [[ "$gd" == /* ]] || gd="$wt/$gd"
-  }
-  printf '%s' "$gd"
-}
 
 file_mtime_epoch() {
   local path="$1"
@@ -612,16 +609,15 @@ remove_worktree() {
     return 0
   fi
 
-  # Escalate ONLY on a genuine permission lock (foreign-uid build output): Git's own line for
-  # exactly this path. Git also prints the path when it refuses, so a path with a newline could
-  # look like that line, and never escalates.
-  if [[ "$path" == *$'\n'* ]] || ! grep -Fxq -- "error: failed to delete '$path': Permission denied" <<<"$err"; then
-    echo "WARN:  $path — git worktree remove failed (not a permission lock): ${err%%$'\n'*}; skipping" >&2
+  # Escalate ONLY on a genuine permission lock (foreign-uid build output): this must be all that
+  # Git printed. A refusal can have the same text in a line, from a name or a lock reason.
+  if [[ "$err" != "error: failed to delete '$path': Permission denied" ]]; then
+    echo "WARN:  $path — git worktree remove failed (not recognised as a permission lock): ${err%%$'\n'*}; skipping" >&2
     return 1
   fi
   # Confine the sudo path: must be strictly under the approved worktrees base.
   if ! path_under_base "$path" "$WORKTREES_BASE"; then
-    echo "WARN:  $path — permission-locked but OUTSIDE approved base ($WORKTREES_BASE); refusing sudo rm" >&2
+    echo "WARN:  $path — permission-locked but not confirmed to be inside the approved base ($WORKTREES_BASE); refusing sudo rm" >&2
     return 1
   fi
 
@@ -637,7 +633,7 @@ remove_worktree() {
 }
 
 PRIMARY_SEEN=0
-while IFS= read -r -d '' wt; do
+while IFS= LC_ALL=C read -r -d '' wt; do
   if [[ "$PRIMARY_SEEN" -eq 0 ]]; then # Git lists the primary checkout first
     PRIMARY_SEEN=1
     continue
@@ -738,7 +734,7 @@ while IFS= read -r -d '' wt; do
     continue
   fi
   if [[ -e "$wt_git_dir/modules" ]]; then # `git worktree remove` would delete these too
-    echo "KEEP:  $wt (branch $wt_branch) — holds submodule repositories: $wt_git_dir/modules" >&2
+    echo "KEEP:  $wt (branch $wt_branch) — holds submodule repositories: ${wt_git_dir}modules" >&2
     KEPT=$((KEPT + 1))
     continue
   fi
