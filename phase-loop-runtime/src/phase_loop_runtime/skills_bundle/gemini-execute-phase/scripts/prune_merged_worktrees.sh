@@ -225,12 +225,17 @@ branch_not_in_use_anywhere() {
 # found by its HEAD, objects and refs. If any folder cannot be searched, the answer is
 # unknown and <path> is kept.
 nested_checkout() {
-  local path="$1" found
-  # shellcheck disable=SC2016  # $1 belongs to the inner sh
-  if ! found=$(cd -- "$path" && find . \
-    \( -name .git -prune ! -path ./.git -print \) -o \
-    \( -name HEAD -exec sh -c '[ -d "${1%HEAD}objects" ] && [ -d "${1%HEAD}refs" ]' _ {} \; -print \) \
-    2>/dev/null); then
+  local path="$1" found hit
+  if ! found=$(
+    set -o pipefail
+    cd -- "$path" &&
+      find . \( -name .git -prune ! -path ./.git -print0 \) -o \( -name HEAD -print0 \) 2>/dev/null |
+      while IFS= read -r -d '' hit; do
+        if [[ "$hit" == */.git || ( -d "${hit%HEAD}objects" && -d "${hit%HEAD}refs" ) ]]; then
+          printf '%s\n' "$hit"
+        fi
+      done
+  ); then
     printf 'unknown (could not search every folder)'
     return 0
   fi

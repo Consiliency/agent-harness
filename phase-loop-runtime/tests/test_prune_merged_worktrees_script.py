@@ -514,7 +514,7 @@ def test_prune_never_trusts_a_local_origin_main(worktree_layout, tmp_path: Path,
 
 @pytest.mark.parametrize("case", [
     "worktree", "registered_through_symlink", "newline_in_path", "locked_alias_folder",
-    "outer_moved", "clone", "bare_clone", "separate_git_dir", "unreadable_folder",
+    "outer_moved", "clone", "bare_clone", "bare_clone_without_sh", "separate_git_dir", "unreadable_folder",
 ])
 def test_prune_keeps_a_worktree_that_contains_another_checkout(
     worktree_layout, tmp_path: Path, case: str,
@@ -529,7 +529,7 @@ def test_prune_keeps_a_worktree_that_contains_another_checkout(
     locked = None
     if case == "clone":
         _git(primary, "clone", "-q", str(tmp_path / "origin.git"), str(inner))
-    elif case == "bare_clone":
+    elif case.startswith("bare_clone"):
         _git(primary, "clone", "-q", "--bare", str(tmp_path / "origin.git"), str(inner))
     elif case == "separate_git_dir":
         inner.parent.mkdir(parents=True)
@@ -554,12 +554,17 @@ def test_prune_keeps_a_worktree_that_contains_another_checkout(
         locked = inner.parent
     assert not _git(linked, "status", "--porcelain").strip()
     _age_wt(linked)
+    env = _sweep_env(worktree_layout, tmp_path)
+    if case == "bare_clone_without_sh":
+        stub = tmp_path / "fake-bin" / "sh"
+        stub.write_text("#!/usr/bin/env bash\nexit 127\n", encoding="utf-8")
+        stub.chmod(0o755)
     if locked:
         locked.chmod(0)
     try:
         res = subprocess.run(
             ["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True,
-            env=_sweep_env(worktree_layout, tmp_path),
+            env=env,
         )
     finally:
         if locked:
