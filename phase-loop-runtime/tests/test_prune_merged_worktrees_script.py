@@ -514,7 +514,7 @@ def test_prune_never_trusts_a_local_origin_main(worktree_layout, tmp_path: Path,
 
 @pytest.mark.parametrize("case", [
     "worktree", "registered_through_symlink", "newline_in_path", "locked_alias_folder",
-    "outer_moved", "clone", "unreadable_folder",
+    "outer_moved", "clone", "bare_clone", "separate_git_dir", "unreadable_folder",
 ])
 def test_prune_keeps_a_worktree_that_contains_another_checkout(
     worktree_layout, tmp_path: Path, case: str,
@@ -529,6 +529,11 @@ def test_prune_keeps_a_worktree_that_contains_another_checkout(
     locked = None
     if case == "clone":
         _git(primary, "clone", "-q", str(tmp_path / "origin.git"), str(inner))
+    elif case == "bare_clone":
+        _git(primary, "clone", "-q", "--bare", str(tmp_path / "origin.git"), str(inner))
+    elif case == "separate_git_dir":
+        inner.parent.mkdir(parents=True)
+        _git(primary, "init", "-q", f"--separate-git-dir={inner}", str(tmp_path / "elsewhere"))
     elif case in ("registered_through_symlink", "newline_in_path", "locked_alias_folder"):
         alias = aliases / ("in\nner" if case == "newline_in_path" else "inner")
         _git(primary, "worktree", "add", "-q", "-b", "feat/inner", str(alias), "main")
@@ -562,6 +567,52 @@ def test_prune_keeps_a_worktree_that_contains_another_checkout(
     assert res.returncode == 0, res.stderr
     assert "contains another Git checkout" in res.stderr
     assert (inner / "notes.txt").read_text() == "uncommitted\n"
+
+
+def test_prune_reads_replaced_objects_when_it_checks_for_untracked_files(
+    worktree_layout, tmp_path: Path,
+):
+    """Only the merge proof ignores `git replace`. With a skip-worktree .gitignore, status
+    reads the ignore rules from the replaced object, and must show the untracked file."""
+    primary, linked = worktree_layout["primary"], worktree_layout["linked"]
+    ignore = linked / ".gitignore"
+    ignore.write_text("notes.txt\n")
+    _git(linked, "add", ".gitignore")
+    _git(linked, "commit", "-q", "-m", "ignore notes")
+    _git(linked, "push", "-q", "origin", "HEAD:main")
+    _git(primary, "replace", _git(linked, "rev-parse", "HEAD:.gitignore").strip(),
+         _git(linked, "rev-parse", "HEAD:f").strip())
+    _git(linked, "update-index", "--skip-worktree", ".gitignore")
+    ignore.unlink()
+    (linked / "notes.txt").write_text("uncommitted\n")
+    status = ("status", "--porcelain", "--untracked-files=normal")
+    assert _git(linked, *status).strip() == "?? notes.txt"
+    assert not _git(linked, "--no-replace-objects", *status).strip()
+    _age_wt(linked)
+
+    res = subprocess.run(
+        ["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True,
+        env=_sweep_env(worktree_layout, tmp_path),
+    )
+    assert res.returncode == 0, res.stderr
+    assert (linked / "notes.txt").read_text() == "uncommitted\n"
+
+
+def test_prune_ignores_an_unrelated_file_named_head(worktree_layout, tmp_path: Path):
+    """Positive control: only a HEAD beside objects and refs marks a repository."""
+    primary, linked = worktree_layout["primary"], worktree_layout["linked"]
+    (primary / ".git" / "info").mkdir(exist_ok=True)
+    (primary / ".git" / "info" / "exclude").write_text("build/\n")
+    (linked / "build").mkdir()
+    (linked / "build" / "HEAD").write_text("not a repository\n")
+    _age_wt(linked)
+
+    res = subprocess.run(
+        ["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True,
+        env=_sweep_env(worktree_layout, tmp_path),
+    )
+    assert res.returncode == 0, res.stderr
+    assert not linked.exists(), res.stdout + res.stderr
 
 
 def test_prune_sees_a_merge_that_only_the_remote_has(worktree_layout, tmp_path: Path):

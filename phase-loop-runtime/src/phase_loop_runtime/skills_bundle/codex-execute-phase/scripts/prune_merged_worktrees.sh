@@ -53,9 +53,13 @@
 
 set -euo pipefail
 
-# Read real history only: a local `git replace` or grafts file could otherwise make an
-# unmerged commit look like an ancestor of main (Consiliency/agent-harness#2827).
-export GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null
+# real_history_git — Git that reads real history only: a local `git replace` or grafts file
+# could otherwise make an unmerged commit look like an ancestor of main
+# (Consiliency/agent-harness#2827). Use it for merge proofs only. `git status` must see what
+# the user sees, because a replaced `.gitignore` changes which files are untracked.
+real_history_git() {
+  GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null git "$@"
+}
 
 # --- pure predicates (extracted so the self-test can exercise them directly) ---
 
@@ -96,7 +100,7 @@ tip_incorporated_in_head() {
   if [[ "$tip_lc" == "$head_lc" ]]; then
     return 0
   fi
-  git merge-base --is-ancestor "$tip_lc" "$head_lc" 2>/dev/null
+  real_history_git merge-base --is-ancestor "$tip_lc" "$head_lc" 2>/dev/null
 }
 
 # branch_not_in_use_anywhere <branch> — returns 0 ONLY after completing a full
@@ -213,15 +217,20 @@ branch_not_in_use_anywhere() {
   return "$rc"
 }
 
-# nested_checkout <path> — prints any other Git checkout inside <path> (a worktree, clone
-# or submodule) and returns 0, or returns 1 if there is none. Removing <path> would delete
-# it, and `git status` does not show one in an ignored folder. This searches the folder
-# instead of comparing the paths that `git worktree list` reports, because those can be
-# stale or go through symlinks. If any folder cannot be searched, the answer is unknown and
-# <path> is kept.
+# nested_checkout <path> — prints any other Git checkout or repository inside <path> (a
+# worktree, clone, bare clone or submodule) and returns 0, or returns 1 if there is none.
+# Removing <path> would delete it, and `git status` does not show one in an ignored folder.
+# This searches the folder instead of comparing the paths that `git worktree list` reports,
+# because those can be stale or go through symlinks. A repository without a `.git` entry is
+# found by its HEAD, objects and refs. If any folder cannot be searched, the answer is
+# unknown and <path> is kept.
 nested_checkout() {
   local path="$1" found
-  if ! found=$(cd -- "$path" && find . -name .git -prune ! -path ./.git -print 2>/dev/null); then
+  # shellcheck disable=SC2016  # $1 belongs to the inner sh
+  if ! found=$(cd -- "$path" && find . \
+    \( -name .git -prune ! -path ./.git -print \) -o \
+    \( -name HEAD -exec sh -c '[ -d "${1%HEAD}objects" ] && [ -d "${1%HEAD}refs" ]' _ {} \; -print \) \
+    2>/dev/null); then
     printf 'unknown (could not search every folder)'
     return 0
   fi
@@ -239,7 +248,7 @@ remote_main_oid() {
   oid=$(git ls-remote origin refs/heads/main 2>/dev/null) || return 1
   oid=$(awk '$2 == "refs/heads/main" {print $1; exit}' <<<"$oid")
   [[ "$oid" =~ ^[0-9a-fA-F]{40}$ ]] || return 1
-  git cat-file -e "$oid^{commit}" 2>/dev/null || return 1
+  real_history_git cat-file -e "$oid^{commit}" 2>/dev/null || return 1
   printf '%s' "$oid"
 }
 
@@ -256,7 +265,7 @@ delete_branch_if_safe() {
   case "$proof_kind" in
     ancestor_main)
       [[ "$proof_oid" =~ ^[0-9a-fA-F]{40}$ ]] || return 1
-      git merge-base --is-ancestor "$expected_tip" "$proof_oid" 2>/dev/null || return 1
+      real_history_git merge-base --is-ancestor "$expected_tip" "$proof_oid" 2>/dev/null || return 1
       ;;
     pr_head)
       tip_incorporated_in_head "$expected_tip" "$proof_oid" || return 1
@@ -446,7 +455,7 @@ check_merged_proof() {
   UNMERGED_REASON=""
 
   # (1) branch tip is an ancestor of origin's main → its PR merged (or fast-forwarded).
-  if [[ -n "$MAIN_OID" ]] && git merge-base --is-ancestor "$local_tip" "$MAIN_OID" 2>/dev/null; then
+  if [[ -n "$MAIN_OID" ]] && real_history_git merge-base --is-ancestor "$local_tip" "$MAIN_OID" 2>/dev/null; then
     MERGED_PROOF_KIND="ancestor_main"
     MERGED_PROOF_OID="$MAIN_OID"
     return 0
