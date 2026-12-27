@@ -166,17 +166,20 @@ owned_paths, plan_path=<plan>, verification_artifact_path=<artifact>, draft=<int
 pr_body=<body>, commit_message=<subject>, base=<base-branch>)`, where `<base-branch>` is the
 base chosen in Workflow step 6 without `origin/` (the default is `main`)
 (IF-0-P1-1 — the supported human publication adapter), supplying the worktree root, the
-complete list of changed files, the exact detailed plan and verification artifact, and the
+complete list of this run's changed files, the exact detailed plan and verification artifact, and the
 draft/ready intent. `owned_paths` must name every file the branch changes relative to
 `origin/<base-branch>`, already committed or not: the plan's changes, recorded permitted
 deviations, a committed plan file, and `plans/manifest.json` if a lifecycle update changed it.
+If the branch or the working tree changes any other file, or a listed file also holds changes that
+do not belong to this plan, STOP with `publication blocked`; do not list or publish them.
 Give exact repo-relative file paths, including the old path of a deleted or renamed file.
 Do not stage a removal yourself with `git rm` or `git mv`. Delete or rename the file in the
 working tree only, after you check that this loses no edits and overwrites no file, and let the
 adapter stage it. Its `git add` fails, or tracks the file again, on a path that has already left
 Git's index:
 - if the removal is staged but not committed, STOP with `publication blocked`. Do not unstage it:
-  that could lose other staged work, or publish a file that is still on disk;
+  that could lose other staged work, or publish a file that is still on disk. An earlier blocked
+  call of the adapter can also leave a removal staged; the user decides how to clear it;
 - if the removal is already committed, list the nearest parent directory that still has a tracked
   file, in place of the old path, and still list every other changed file. Do this only if the
   plan owns every change in that directory, committed or not. If it does not, or only the

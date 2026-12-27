@@ -106,7 +106,7 @@ Stage this skill's `assets/review_prompt.md` verbatim as `## Panel charter` in a
 single bundle alongside the roadmap or plan, then run:
 
 ```bash
-phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json > "${ARTIFACT_PATH}_reviews.json"
+phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json > "${ARTIFACT_PATH}_reviews.md"
 ```
 
 This is non-gating pre-implementation advice. Do not combine it with

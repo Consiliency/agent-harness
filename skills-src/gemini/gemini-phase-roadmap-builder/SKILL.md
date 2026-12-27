@@ -157,7 +157,7 @@ Stage this skill's `assets/review_prompt.md` verbatim as `## Panel charter` in a
 single bundle alongside the roadmap or plan, then run:
 
 ```bash
-phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json > "${ARTIFACT_PATH}_reviews.json"
+phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json > "${ARTIFACT_PATH}_reviews.md"
 ```
 
 This is non-gating pre-implementation advice. Do not combine it with
@@ -165,9 +165,9 @@ This is non-gating pre-implementation advice. Do not combine it with
 
 ## Closeout
 
-In Default mode, write the roadmap with the active session's file-editing tool, then run `git status --short -- <artifact>`. If the artifact is untracked or modified and the user did not explicitly forbid staging, run `git add <artifact>` and include the `_reviews.json` sibling if one was produced. Rerun `git status --short -- <artifact>` and report `Artifact state: staged|tracked|modified|unstaged|untracked|blocked`. Do not commit unless the user asked for a commit.
+In Default mode, write the roadmap with the active session's file-editing tool, then run `git status --short -- <artifact>`. If the artifact is untracked or modified and the user did not explicitly forbid staging, run `git add <artifact>` and include the `_reviews.md` sibling if one was produced. Rerun `git status --short -- <artifact>` and report `Artifact state: staged|tracked|modified|unstaged|untracked|blocked`. Do not commit unless the user asked for a commit.
 
-If the repo has `specs/roadmap-status.json`, a new `specs/phase-plans-*.md` file also needs an entry there and a matching lifecycle banner on line 3 (line 1 is the H1, line 2 is blank). Stage both files together: once the roadmap is staged without them, the runner refuses every roadmap in the repo, including the active one. Register it as `advisory` with the banner `> # ADVISORY — not runner-selected (YYYY-MM-DD)` unless the user wants it to replace the active roadmap; the runner never selects or dispatches an advisory roadmap. To replace the active one, use status `active` and the banner `> **Status (YYYY-MM-DD): ACTIVE — created this date, nothing executed yet.**`, update `selected_roadmap`, and change the old roadmap's entry and banner too: exactly one entry may be `active`. Then rerun `phase-loop validate-roadmap <artifact>`.
+If the repo has `specs/roadmap-status.json`, a new `specs/phase-plans-*.md` file also needs an entry there and a matching lifecycle banner on line 3 (line 1 is the H1, line 2 is blank). Stage both files together: once the roadmap is staged without them, the runner refuses every roadmap in the repo, including the active one. If a file you change for this already had uncommitted changes, ask the user before you stage it. Register it as `advisory` with the banner `> # ADVISORY — not runner-selected (YYYY-MM-DD)` unless the user wants it to replace the active roadmap; the runner never selects or dispatches an advisory roadmap. To replace the active one, use status `active` and the banner `> **Status (YYYY-MM-DD): ACTIVE — created this date, nothing executed yet.**`, update `selected_roadmap`, and change the old roadmap's entry and banner too: exactly one entry may be `active`. Then rerun `phase-loop validate-roadmap <artifact>`.
 
 Before final response and handoff, choose the next phase to plan from the roadmap DAG. If at least one phase is ready, report `Next phase: <alias> - <phase name>` and `Next command: gemini-plan-phase <artifact> <alias>`. If no phase should be planned next, report `Next phase: none - <reason>` and `Next command: none - <reason>`.
 

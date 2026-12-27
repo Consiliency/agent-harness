@@ -105,7 +105,7 @@ verbatim under `## Panel charter` and the roadmap or plan under
 `## Planning artifact` in the same `REVIEW_BUNDLE`, then run:
 
 ```bash
-phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json > "${ARTIFACT_PATH}_reviews.json"
+phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json > "${ARTIFACT_PATH}_reviews.md"
 ```
 
 Keep `--advisory` on native-fill emit and invoke calls as that procedure

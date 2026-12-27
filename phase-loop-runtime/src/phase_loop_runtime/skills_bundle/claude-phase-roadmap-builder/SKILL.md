@@ -42,7 +42,7 @@ Produces the `specs/phase-plans-v<N>.md` roadmap that `/<harness>-plan-phase` co
 | `<spec-path>` | no | Path to an input markdown spec to fold into the roadmap. Optional; conversation context is the primary source. |
 | `--output <path>` | no | Override the default output path. Default: `specs/phase-plans-v<N>.md` at the repo root. |
 | `--append` | no | Force append mode even if the resolved output path is new (rare). |
-| `--review-external` | no | After writing the roadmap, run the advisory planning review with the skill rubric as bundle charter. Follow `<harness>-advisor-board` for subscription CLI prerequisites and native fills. Produces a `_reviews.json` sibling file. |
+| `--review-external` | no | After writing the roadmap, run the advisory planning review with the skill rubric as bundle charter. Follow `<harness>-advisor-board` for subscription CLI prerequisites and native fills. Produces a `_reviews.md` sibling file. |
 
 ## Prerequisites
 
@@ -217,7 +217,7 @@ Stage this skill's `assets/review_prompt.md` verbatim as `## Panel charter` in a
 single bundle alongside the roadmap or plan, then run:
 
 ```bash
-phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json > "${ARTIFACT_PATH}_reviews.json"
+phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json > "${ARTIFACT_PATH}_reviews.md"
 ```
 
 This is non-gating pre-implementation advice. Do not combine it with
@@ -277,10 +277,10 @@ After approval, invoke `/<harness>-plan-phase <output-path> <ALIAS>` per phase; 
 
 After `ExitPlanMode` is approved (or, when not in plan mode, after the roadmap file is written), before exiting:
 
-1. Run `git status --short -- <output-path>` and include the `_reviews.json` sibling if `--review-external` produced one.
+1. Run `git status --short -- <output-path>` and include the `_reviews.md` sibling if `--review-external` produced one.
 2. If the roadmap or review artifact is untracked or modified and the user did not explicitly forbid staging, run `git add <output-path>` plus the review sibling if present.
 
-   If the repo has `specs/roadmap-status.json`, a new `specs/phase-plans-*.md` file also needs an entry there and a matching lifecycle banner on line 3 (line 1 is the H1, line 2 is blank). Stage both files together: once the roadmap is staged without them, the runner refuses every roadmap in the repo, including the active one. Register it as `advisory` with the banner `> # ADVISORY — not runner-selected (YYYY-MM-DD)` unless the user wants it to replace the active roadmap; the runner never selects or dispatches an advisory roadmap. To replace the active one, use status `active` and the banner `> **Status (YYYY-MM-DD): ACTIVE — created this date, nothing executed yet.**`, update `selected_roadmap`, and change the old roadmap's entry and banner too: exactly one entry may be `active`. Then rerun `phase-loop validate-roadmap <output-path>`.
+   If the repo has `specs/roadmap-status.json`, a new `specs/phase-plans-*.md` file also needs an entry there and a matching lifecycle banner on line 3 (line 1 is the H1, line 2 is blank). Stage both files together: once the roadmap is staged without them, the runner refuses every roadmap in the repo, including the active one. If a file you change for this already had uncommitted changes, ask the user before you stage it. Register it as `advisory` with the banner `> # ADVISORY — not runner-selected (YYYY-MM-DD)` unless the user wants it to replace the active roadmap; the runner never selects or dispatches an advisory roadmap. To replace the active one, use status `active` and the banner `> **Status (YYYY-MM-DD): ACTIVE — created this date, nothing executed yet.**`, update `selected_roadmap`, and change the old roadmap's entry and banner too: exactly one entry may be `active`. Then rerun `phase-loop validate-roadmap <output-path>`.
 3. Rerun `git status --short -- <output-path>` and report `Artifact state: staged|tracked|modified|unstaged|untracked|blocked`.
 4. Do not commit unless the user explicitly asked for a commit.
 

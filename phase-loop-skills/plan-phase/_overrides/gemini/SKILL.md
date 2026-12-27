@@ -240,7 +240,7 @@ Stage this skill's `assets/review_prompt.md` verbatim as `## Panel charter` in a
 single bundle alongside the roadmap or plan, then run:
 
 ```bash
-phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json > "${ARTIFACT_PATH}_reviews.json"
+phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json > "${ARTIFACT_PATH}_reviews.md"
 ```
 
 This is non-gating pre-implementation advice. Do not combine it with
@@ -261,7 +261,7 @@ when validating a scratch file; backed by `validate_plan_dispatch_hints`), write
 the plan with the active session's file-editing tool only when there are no
 findings, then run `git status --short -- <plan_path>`. If the plan is untracked
 or modified and the user did not explicitly forbid staging, run `git add <plan_path>`
-and include the `_reviews.json` sibling if one was produced. Rerun `git status --short -- <plan_path>`
+and include the `_reviews.md` sibling if one was produced. Rerun `git status --short -- <plan_path>`
 and report `Artifact state: staged|tracked|modified|unstaged|blocked`. Do not
 commit unless requested.
 

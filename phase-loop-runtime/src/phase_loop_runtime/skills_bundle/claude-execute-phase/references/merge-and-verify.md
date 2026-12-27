@@ -49,14 +49,14 @@ Verdicts (emitted on stdout; details on stderr):
   1. Verify byte-equality: for each leaked path, `git diff <lane-sha> -- <path>` must be zero lines (confirms the leak is a redundant copy of committed lane work). If non-zero, treat as independent uncommitted work and STOP.
   2. Clean the parent: `git checkout -- <modified>` for tracked changes; `rm <untracked>` for new files. Do NOT `git stash`.
   3. Record in `.claude/claude-execute-phase-state.json` under the lane's `notes`.
-  4. Run the leakage check again and follow its new verdict.
+  4. Confirm that `git branch --show-current` prints the merge target, because this verdict hides a wrong branch. If it does, proceed to Step 7; otherwise follow `PARENT_ON_WRONG_BRANCH`.
 - **`UNRELATED_DIRTY_TREE`** (dirty files outside the lane's globs) → STOP. Ask via `AskUserQuestion` whether to stash, commit, or abort. The script has no allowlist, so it also returns this for `.claude/worktrees/` and `.claude/claude-execute-phase-state.json` when Git does not ignore them. If those are the only entries, say so. This verdict hides a wrong branch: if the user lets you continue, first confirm that `git branch --show-current` prints the merge target.
 - **`PARENT_ON_WRONG_BRANCH`** (tree clean but parent on a non-merge-target branch — `EnterWorktree` fell back to in-place branch creation):
   1. Run `git checkout <merge-target>` in the parent and confirm that `git branch --show-current` prints the merge target. If either fails, STOP. Merging before this would merge the lane into its own branch and leave the target unchanged.
   2. Merge by SHA per Step 7.
   3. Before Step 7's cleanup, confirm that the lane's work is on the merge target: `git merge-base --is-ancestor <lane-sha> <merge-target>` succeeds, or, after a `CONFLICT` salvage, the salvage commit is on it. If not, keep the worktree and the branch and STOP.
   4. Record parent-fallback note in state.
-- **`PARENT_ON_MERGE_TARGET`** (alias `LANE_BYPASSED_ISOLATION`) — the script never prints this one; check it yourself after `CLEAN`, and after the user lets you continue from `UNRELATED_DIRTY_TREE`. Resolve the reply envelope's `commit_sha`; if `git merge-base --is-ancestor <sha> <merge-target>` is already true before any merge step, the commit landed directly on the target via an `EnterWorktree` fallback:
+- **`PARENT_ON_MERGE_TARGET`** (alias `LANE_BYPASSED_ISOLATION`) — the script never prints this one; check it yourself after `CLEAN`, after you clean up `LEAKAGE_DETECTED`, and after the user lets you continue from `UNRELATED_DIRTY_TREE`. Resolve the reply envelope's `commit_sha`; if `git merge-base --is-ancestor <sha> <merge-target>` is already true before any merge step, the commit landed directly on the target via an `EnterWorktree` fallback:
   1. Skip the merge (already merged).
   2. Clean up the worktree and branch per Step 7's post-merge cleanup.
   3. Record the fallback in `.claude/claude-execute-phase-state.json` and note it in the close-out.
@@ -95,9 +95,12 @@ addition-count or added-line threshold. Use the owned-file auditor for scope.
 Validate both Git refs and the merge base before invoking the deletion helper;
 its verdict alone is not proof that a three-way merge is safe.
 
+The helper does not list a file that the lane renamed away. Before you act on `SAFE` or
+`STALE_BASE_DETECTED`, run `git diff --no-renames --diff-filter=D --name-only "$(git merge-base <merge-target> <lane-sha>)" <lane-sha>`. If it lists a path that the plan does not remove or rename, STOP and ask the user; do not use the `CONFLICT` salvage for it.
+
 Verdicts:
 
-- **`SAFE`** — deletion list empty or all whitelisted. A file the lane renamed away is not in that list, so first run `git diff --no-renames --diff-filter=D --name-only "$(git merge-base <merge-target> <lane-sha>)" <lane-sha>`; if it lists a path that the plan does not remove or rename, STOP and ask the user; do not use the `CONFLICT` salvage for it. Otherwise merge with `git merge --no-ff <lane-sha>`.
+- **`SAFE`** — deletion list empty or all whitelisted. Merge with `git merge --no-ff <lane-sha>`.
 - **`STALE_BASE_DETECTED`** — lane branched from a pre-peer-merge main but did not actively delete. Preview, then finalize with the 3-way merge:
   ```bash
   git merge --no-ff --no-commit <lane-sha>

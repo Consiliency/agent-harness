@@ -141,7 +141,7 @@ single bundle alongside the roadmap or plan. Under Claude Code, follow that
 procedure's emit → fill → invoke steps; otherwise run:
 
 ```bash
-phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json > "${ARTIFACT_PATH}_reviews.json"
+phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json > "${ARTIFACT_PATH}_reviews.md"
 ```
 
 This is non-gating pre-implementation advice. Do not combine it with
@@ -164,7 +164,7 @@ Run this close-out on **either** path — in Plan Mode after `ExitPlanMode` appr
 ```bash
 # <plan-path> is the file written in Step 4: the .consiliency/plans/ default OR the --output override.
 git add <plan-path>
-# Plus plans/manifest.json (see Manifest write) and any _reviews.json sibling.
+# Plus the _reviews.md sibling if --review-external produced one.
 git commit -m "chore(plan): detailed plan for <short task summary>"
 ```
 
@@ -280,7 +280,7 @@ Closeout payload shape is defined by `EmitPhaseCloseout` in `phase_loop_runtime/
 
 After the plan artifact path and repo-local handoff path are known, best-effort append a `type=detailed` entry to `plans/manifest.json` through `phase_loop_runtime.plan_manifest.append_entry`. `append_entry(repo, entry)` takes a typed `phase_loop_runtime.plan_manifest.DotfilesPlanEntry` constructed with keyword fields (`slug`, `file`, `type`, `status`, `created_at`, `updated_at`, `owner_skill`, …), NOT a plain dict — passing a dict fails. Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for any reflection or handoff paths needed by the metadata. The manifest entry must record `status=committed`, `slug`, `file`, `created_at`, `updated_at`, `owner_skill=claude-plan-detailed`, `task_summary`, `acceptance_criteria_count`, and the handoff path metadata (`handoff_ref`). Include a committed lifecycle event with `by=claude-plan-detailed` when the helper contract requires lifecycle provenance.
 
-Do this before the Step 7 commit, and choose the Step 8 run ID first: it gives the handoff path. Use a slug that no other row has, such as `<slug>-<YYYYMMDD-HHMM>`; `append_entry` replaces a row with the same `slug`.
+Use a slug that no other row has, such as `<slug>-<YYYYMMDD-HHMM>`; `append_entry` replaces a row with the same `slug`.
 
 Manifest write failures are non-fatal during the dual-mode window: emit a ledger warning, add the failure to the mandatory reflection, and preserve the existing closeout, handoff, and final response behavior.
 
