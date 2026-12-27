@@ -97,6 +97,7 @@ tip_incorporated_in_head() {
   local tip_lc head_lc
   tip_lc=$(printf '%s' "$local_tip" | tr '[:upper:]' '[:lower:]')
   head_lc=$(printf '%s' "$head_ref_oid" | tr '[:upper:]' '[:lower:]')
+  [[ -n "$tip_lc" && -n "$head_lc" ]] || return 1 # `tr` failed: two empty IDs are no match
   if [[ "$tip_lc" == "$head_lc" ]]; then
     return 0
   fi
@@ -222,19 +223,14 @@ branch_not_in_use_anywhere() {
 # Removing <path> would delete it, and `git status` does not show one in an ignored folder.
 # This searches the folder instead of comparing the paths that `git worktree list` reports,
 # because those can be stale or go through symlinks. A repository without a `.git` entry is
-# found by its HEAD, objects and refs. If any folder cannot be searched, the answer is
-# unknown and <path> is kept.
+# found by its HEAD, which every repository has; its objects can be stored elsewhere. Any
+# file named HEAD counts, so an unrelated one keeps <path> too. If any folder cannot be
+# searched, the answer is unknown and <path> is kept.
 nested_checkout() {
-  local path="$1" found hit
+  local path="$1" found
   if ! found=$(
-    set -o pipefail
     cd -- "$path" &&
-      find . \( -name .git -prune ! -path ./.git -print0 \) -o \( -name HEAD -print0 \) 2>/dev/null |
-      while IFS= read -r -d '' hit; do
-        if [[ "$hit" == */.git || ( -d "${hit%HEAD}objects" && -d "${hit%HEAD}refs" ) ]]; then
-          printf '%s\n' "$hit"
-        fi
-      done
+      find . \( -name .git -prune ! -path ./.git -print \) -o \( -name HEAD -print \) 2>/dev/null
   ); then
     printf 'unknown (could not search every folder)'
     return 0
@@ -340,7 +336,7 @@ KEPT=0
 
 # Best-effort fetch of main's objects. Non-fatal: only the commit origin itself reports
 # is used as proof, and without it the sweep relies on merged-PR evidence alone.
-git fetch --quiet origin main 2>/dev/null || true
+git fetch --quiet origin refs/heads/main 2>/dev/null || true
 if ! MAIN_OID=$(remote_main_oid); then
   MAIN_OID=""
   echo "WARN:  could not confirm main on origin; only merged-PR evidence will be used" >&2
@@ -627,8 +623,10 @@ while IFS= read -r wt; do
     fi
   fi
 
-  if wt_nested=$(nested_checkout "$wt"); then
-    echo "KEEP:  $wt (branch $wt_branch) — contains another Git checkout: $wt_nested" >&2
+  nested_rc=0
+  wt_nested=$(nested_checkout "$wt") || nested_rc=$?
+  if [[ "$nested_rc" -ne 1 ]]; then # only 1 means "none"; a killed search is not proof
+    echo "KEEP:  $wt (branch $wt_branch) — contains another Git checkout or a file named HEAD: ${wt_nested:-unknown}" >&2
     KEPT=$((KEPT + 1))
     continue
   fi

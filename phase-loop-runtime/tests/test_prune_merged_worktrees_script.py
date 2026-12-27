@@ -514,7 +514,8 @@ def test_prune_never_trusts_a_local_origin_main(worktree_layout, tmp_path: Path,
 
 @pytest.mark.parametrize("case", [
     "worktree", "registered_through_symlink", "newline_in_path", "locked_alias_folder",
-    "outer_moved", "clone", "bare_clone", "bare_clone_without_sh", "separate_git_dir", "unreadable_folder",
+    "outer_moved", "clone", "bare_clone", "bare_clone_without_sh", "bare_clone_objects_elsewhere",
+    "separate_git_dir", "unreadable_folder", "search_killed",
 ])
 def test_prune_keeps_a_worktree_that_contains_another_checkout(
     worktree_layout, tmp_path: Path, case: str,
@@ -531,6 +532,9 @@ def test_prune_keeps_a_worktree_that_contains_another_checkout(
         _git(primary, "clone", "-q", str(tmp_path / "origin.git"), str(inner))
     elif case.startswith("bare_clone"):
         _git(primary, "clone", "-q", "--bare", str(tmp_path / "origin.git"), str(inner))
+        if case == "bare_clone_objects_elsewhere":
+            # What `git clone --bare` leaves when GIT_OBJECT_DIRECTORY is set.
+            (inner / "objects").rename(tmp_path / "objects")
     elif case == "separate_git_dir":
         inner.parent.mkdir(parents=True)
         _git(primary, "init", "-q", f"--separate-git-dir={inner}", str(tmp_path / "elsewhere"))
@@ -558,6 +562,12 @@ def test_prune_keeps_a_worktree_that_contains_another_checkout(
     if case == "bare_clone_without_sh":
         stub = tmp_path / "fake-bin" / "sh"
         stub.write_text("#!/usr/bin/env bash\nexit 127\n", encoding="utf-8")
+        stub.chmod(0o755)
+    elif case == "search_killed":
+        # Kill the shell that runs the whole check, so that it reports nothing at all.
+        stub = tmp_path / "fake-bin" / "find"
+        stub.write_text('#!/usr/bin/env bash\nkill -9 "$(ps -o ppid= -p "$PPID" | tr -d " ")"\n',
+                        encoding="utf-8")
         stub.chmod(0o755)
     if locked:
         locked.chmod(0)
@@ -603,13 +613,22 @@ def test_prune_reads_replaced_objects_when_it_checks_for_untracked_files(
     assert (linked / "notes.txt").read_text() == "uncommitted\n"
 
 
-def test_prune_ignores_an_unrelated_file_named_head(worktree_layout, tmp_path: Path):
-    """Positive control: only a HEAD beside objects and refs marks a repository."""
+def test_tip_comparison_refuses_when_tr_fails():
+    """Two commit IDs that both came back empty are not the same commit."""
+    ids = f'"{"a" * 40}" "{"b" * 40}"'
+    res = _source_and_eval(
+        f"tr() {{ return 1; }}\ntip_incorporated_in_head {ids} && echo MERGED || echo REFUSED\n"
+    )
+    assert res.stdout.strip() == "REFUSED", res.stderr
+
+
+def test_prune_removes_ordinary_ignored_files(worktree_layout, tmp_path: Path):
+    """Positive control: ignored files that are not part of a repository do not block."""
     primary, linked = worktree_layout["primary"], worktree_layout["linked"]
     (primary / ".git" / "info").mkdir(exist_ok=True)
     (primary / ".git" / "info" / "exclude").write_text("build/\n")
     (linked / "build").mkdir()
-    (linked / "build" / "HEAD").write_text("not a repository\n")
+    (linked / "build" / "HEAD.txt").write_text("not a repository\n")
     _age_wt(linked)
 
     res = subprocess.run(
