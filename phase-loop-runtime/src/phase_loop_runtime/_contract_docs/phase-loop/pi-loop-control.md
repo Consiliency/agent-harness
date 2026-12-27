@@ -27,7 +27,7 @@ worktree allocator, or merge reducer. Governed runs (`--governed`) refuse
 or `gemini` there.
 
 Granular execution policy lives at
-`docs/phase-loop/granular-execution-policy.md`. PI should preserve the runner's shipped effort policy, which replaced the runner's high -> medium -> high posture. Planning and review request `max` effort, lowered to `high` on Gemini and Pi. Lane execution and repair use `medium` on Codex and Claude Code, and `high` on Gemini, Grok, OpenCode and Pi.
+`docs/phase-loop/granular-execution-policy.md`. PI should preserve the runner's shipped effort policy. Planning and review request `max` effort, lowered to `high` on Gemini and Pi. Lane execution and repair use `medium` on Codex and Claude Code, and `high` on Gemini, Grok, OpenCode and Pi.
 
 ## Install Or Load
 

@@ -1612,7 +1612,8 @@ A non-release `agy` image is admitted only by verifying it, never by trusting it
 - **Runtime identity (D2).** `__version__` plus the digests of the installed
   `agy_qualification.ROUTE_CORE` files (`gemini_heartbeat.py`, `agy_qualification.py`,
   `agy_provenance.py`). No CI gate pins these files since RECBIND, and no store entry
-  binds them: records bind to `seat_qci()` and store entries to `agy_profile_digest()`.
+  binds them: records bind to `seat_qci()` and qualification entries to
+  `agy_profile_digest()`.
 - **Counting (D1).** At `governed_review`'s gate (the rule itself is
   `agy_qualification.counts_toward_landing`), a usable heartbeat Gemini leg is a vote at every
   tier only if its recorded class is `release_qualified` or `locally_qualified`. A

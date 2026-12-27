@@ -64,7 +64,7 @@ Two phases in this repository, `Consiliency/agent-harness`:
 The plan-size and pin figures are the strongest evidence here, and they are directly
 measured. The amendment ratio is suggestive: CONFORM amended its plan roughly thirteen times
 against five implementation PRs; GOVLEAN amended once against one. **By rate, though, the
-comparison cuts the other way** — GOVLEAN touched its plan in 3 of 6 PRs (50%) versus
+comparison cuts the other way** — GOVLEAN touched its plan in 3 of 6 PRs (50%, counting the closeout PR) versus
 CONFORM's 14 of 48 (29%). We report that because it partially undercuts our own claim.
 
 **What this comparison does not control for.** Anyone treating "six weeks versus seventeen
