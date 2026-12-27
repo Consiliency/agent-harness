@@ -46,13 +46,8 @@ bundle.write_bytes(
     + artifact.read_bytes()
 )
 PYBUNDLE
-REVIEW_OUT=$(mktemp -- "${ARTIFACT_PATH}_reviews.json.XXXXXXXXXX") && printf '%s\n' "$REVIEW_OUT" &&
-  phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json >| "$REVIEW_OUT"
+phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json > "${ARTIFACT_PATH}_reviews.md"
 ```
-
-`mktemp` creates a new file with a random name, so an earlier review is never replaced. Use the
-printed path wherever these instructions name the `_reviews.json.<random>` file. If the command
-fails, do not stage that file.
 
 Both inputs must be UTF-8 documents. The result file contains the CLI's JSON
 response. Report failed or unavailable legs as incomplete advisory evidence.

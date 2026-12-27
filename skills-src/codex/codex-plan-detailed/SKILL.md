@@ -106,13 +106,8 @@ Stage this skill's `assets/review_prompt.md` verbatim as `## Panel charter` in a
 single bundle alongside the roadmap or plan, then run:
 
 ```bash
-REVIEW_OUT=$(mktemp -- "${ARTIFACT_PATH}_reviews.json.XXXXXXXXXX") && printf '%s\n' "$REVIEW_OUT" &&
-  phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json >| "$REVIEW_OUT"
+phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json > "${ARTIFACT_PATH}_reviews.md"
 ```
-
-`mktemp` creates a new file with a random name, so an earlier review is never replaced. Use the
-printed path wherever these instructions name the `_reviews.json.<random>` file. If the command
-fails, do not stage that file.
 
 This is non-gating pre-implementation advice. Do not combine it with
 `--landing-tier` or use it to satisfy the separate gating plan-landing review.

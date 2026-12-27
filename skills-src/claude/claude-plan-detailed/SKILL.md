@@ -141,13 +141,8 @@ single bundle alongside the roadmap or plan. Under Claude Code, follow that
 procedure's emit → fill → invoke steps; otherwise run:
 
 ```bash
-REVIEW_OUT=$(mktemp -- "${ARTIFACT_PATH}_reviews.json.XXXXXXXXXX") && printf '%s\n' "$REVIEW_OUT" &&
-  phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json >| "$REVIEW_OUT"
+phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json > "${ARTIFACT_PATH}_reviews.md"
 ```
-
-`mktemp` creates a new file with a random name, so an earlier review is never replaced. Use the
-printed path wherever these instructions name the `_reviews.json.<random>` file. If the command
-fails, do not stage that file.
 
 This is non-gating pre-implementation advice. Do not combine it with
 `--landing-tier` or use it to satisfy the separate gating plan-landing review.
@@ -169,7 +164,7 @@ Run this close-out on **either** path — in Plan Mode after `ExitPlanMode` appr
 ```bash
 # <plan-path> is the file written in Step 4: the .consiliency/plans/ default OR the --output override.
 git add <plan-path>
-# Plus the _reviews.json.<random> sibling if --review-external produced one.
+# Plus the _reviews.md sibling if --review-external produced one.
 git commit -m "chore(plan): detailed plan for <short task summary>"
 ```
 

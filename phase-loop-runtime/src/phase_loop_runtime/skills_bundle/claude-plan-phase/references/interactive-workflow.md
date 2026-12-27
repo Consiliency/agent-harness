@@ -105,13 +105,8 @@ verbatim under `## Panel charter` and the roadmap or plan under
 `## Planning artifact` in the same `REVIEW_BUNDLE`, then run:
 
 ```bash
-REVIEW_OUT=$(mktemp -- "${ARTIFACT_PATH}_reviews.json.XXXXXXXXXX") && printf '%s\n' "$REVIEW_OUT" &&
-  phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json >| "$REVIEW_OUT"
+phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json > "${ARTIFACT_PATH}_reviews.md"
 ```
-
-`mktemp` creates a new file with a random name, so an earlier review is never replaced. Use the
-printed path wherever these instructions name the `_reviews.json.<random>` file. If the command
-fails, do not stage that file.
 
 Keep `--advisory` on native-fill emit and invoke calls as that procedure
 requires. This optional review is non-gating and cannot use `--landing-tier`;
