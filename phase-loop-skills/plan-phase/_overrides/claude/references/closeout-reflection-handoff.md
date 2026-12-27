@@ -128,5 +128,8 @@ After the files are written, print to the user:
 > Plan written to `<plan-doc-path>`.
 > Reflection saved to `<REFLECTION_PATH>`.
 > Handoff written to `<REPO_LOCAL_HANDOFF>`.
->
+
+For a blocked or review-only draft, give the reason and `Next command: none`.
+Only for an execution-ready handoff, append:
+
 > Recommended next step: run `/clear` to reset your context window, then invoke `/claude-execute-phase <plan-doc-path>`. The next skill reads the handoff automatically.
