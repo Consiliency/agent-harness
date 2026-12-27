@@ -186,6 +186,10 @@ def test_other_vendors_keep_their_own_sign_in_refusal(monkeypatch, tmp_path):
             "probe", 0, stdout='{"loggedIn": false}' if executor == "claude" else "Not logged in",
             stderr=MISSING_COMPANION))
         assert (ok, refusal.kind) == (False, "not_logged_in")
+    script = tmp_path / "npm/bin/codex"
+    script.write_text(LAUNCHER)
+    script.chmod(0o755)
+    assert panel_invoker._seat_provider_source("codex", os.environ) == ("codex", str(script))
     ok, refusal = ea._probes_verdict("codex", ("codex --version",), lambda _p: _done(1, MISSING_COMPANION))
     assert (ok, refusal.kind) == (False, "nonzero_exit")
 
