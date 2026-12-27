@@ -53,8 +53,8 @@ Verdicts (emitted on stdout; details on stderr):
 - **`UNRELATED_DIRTY_TREE`** (dirty files outside the lane's globs) → STOP. Ask via `AskUserQuestion` whether to stash, commit, or abort. The script has no allowlist, so it also returns this for `.claude/worktrees/` and `.claude/claude-execute-phase-state.json` when Git does not ignore them. If those are the only entries, say so. This verdict hides a wrong branch: if the user lets you continue, first confirm that `git branch --show-current` prints the merge target.
 - **`PARENT_ON_WRONG_BRANCH`** (tree clean but parent on a non-merge-target branch — `EnterWorktree` fell back to in-place branch creation):
   1. Run `git checkout <merge-target>` in the parent and confirm that `git branch --show-current` prints the merge target. If either fails, STOP. Merging before this would merge the lane into its own branch and leave the target unchanged.
-  2. Merge by SHA per Step 7.
-  3. Before Step 7's cleanup, confirm that the lane's work is on the merge target: `git merge-base --is-ancestor <lane-sha> <merge-target>` succeeds, or, after a `CONFLICT` salvage, the salvage commit is on it. If not, keep the worktree and the branch and STOP.
+  2. Merge by SHA per Step 7. If its destructiveness check returns `CONFLICT`, STOP and ask the user; do not salvage here, because that can revert newer work on the merge target.
+  3. Before Step 7's cleanup, confirm that the lane's work is on the merge target: `git merge-base --is-ancestor <lane-sha> <merge-target>` succeeds. If not, keep the worktree and the branch and STOP.
   4. Record parent-fallback note in state.
 - **`PARENT_ON_MERGE_TARGET`** (alias `LANE_BYPASSED_ISOLATION`) — the script never prints this one; check it yourself after `CLEAN`, after you clean up `LEAKAGE_DETECTED`, and after the user lets you continue from `UNRELATED_DIRTY_TREE`. Resolve the reply envelope's `commit_sha`; if `git merge-base --is-ancestor <sha> <merge-target>` is already true before any merge step, the commit landed directly on the target via an `EnterWorktree` fallback:
   1. Skip the merge (already merged).

@@ -175,8 +175,8 @@ If the branch or the working tree changes any other file, or a listed file also 
 do not belong to this plan, STOP with `publication blocked`; do not list or publish them.
 Give exact repo-relative file paths, including the old path of a deleted or renamed file.
 Do not stage a removal yourself with `git rm` or `git mv`. Delete or rename the file in the
-working tree only, after you check that this loses no edits and overwrites no file, and let the
-adapter stage it. Its `git add` fails, or tracks the file again, on a path that has already left
+working tree only, after you check that this loses no edits and overwrites no file, on disk or in
+Git's index, and let the adapter stage it. Its `git add` fails, or tracks the file again, on a path that has already left
 Git's index:
 - if the removal is staged but not committed, STOP with `publication blocked`. Do not unstage it:
   that could lose other staged work, or publish a file that is still on disk. An earlier blocked
