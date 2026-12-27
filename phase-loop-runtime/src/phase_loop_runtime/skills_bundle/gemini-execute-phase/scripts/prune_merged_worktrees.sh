@@ -18,14 +18,15 @@
 #              check is skipped (Consiliency/agent-harness#2827).
 #              OR `gh pr view <branch> --json state,headRefOid` reports state MERGED
 #                 AND local tip equals headRefOid or is an ancestor of headRefOid.
-#   CLEAN    = `git -C <path> status --porcelain` is empty. `git worktree remove` checks
-#              this again just before it deletes anything.
+#   CLEAN    = `git -C <path> status --porcelain --untracked-files=normal` is empty.
+#              `git worktree remove` checks this again just before it deletes anything.
 #   INACTIVE = no git worktree/index/HEAD lock, no `.keep` pin, no live process with
 #              cwd inside the worktree, and activity mtime (HEAD, index, root dir) is
 #              at least `--min-age-hours` old (default 24; 0 disables the age check).
 # KEEP       = unmerged, reused branch tip, dirty, locked/pinned, live cwd, or recent, or
-#              another Git checkout (worktree, clone or submodule) or a file named HEAD is
-#              inside it, or its Git folder still holds a submodule's repository.
+#              a `.git` entry or a file named HEAD is inside it (another worktree, clone or
+#              submodule), or a submodule's files or repository are left in it, or
+#              `core.worktree` makes it unclear whose files it holds.
 #
 # SAFETY (three independent guards — a linked-worktree invocation must NEVER remove
 # the PRIMARY checkout, which would destroy the shared object store):
@@ -54,6 +55,7 @@
 # invalid arguments.
 
 set -euo pipefail
+unset CDPATH # it could send a relative `cd` to another repository
 
 # real_history_git — Git that reads real history only: a local `git replace` or grafts file
 # could otherwise make an unmerged commit look like an ancestor of main
@@ -234,32 +236,70 @@ nested_checkout() {
   printf '%s' "${found%%$'\n'*}"
 }
 
-# redirected_checkout <path> <git_dir> — a worktree's own config can put its files in another
-# folder with `core.worktree`, without leaving a `.git` or HEAD there. Prints the folder and
-# returns 0 if <path>'s Git folder is redirected like that, or if any worktree's files are
-# inside <path>. Returns 1 if neither is true. Anything that cannot be read counts as unknown,
-# and <path> is kept.
+# submodule_folders_empty <path> — true iff every submodule folder in <path> is missing or
+# empty. `git status` says nothing about files in the folder of a submodule that was never
+# initialised, and removing <path> would delete them.
+submodule_folders_empty() {
+  local path="$1" entry
+  git -C "$path" ls-files --stage -z | while IFS= read -r -d '' entry; do
+    [[ "$entry" == 160000\ * ]] || continue
+    entry="$path/${entry#*$'\t'}"
+    [[ ! -e "$entry" || -z "$(ls -A -- "$entry" 2>&1)" ]] || exit 1
+  done
+}
+
+# common_git_dir — the absolute Git folder that all worktrees of this repository share.
+common_git_dir() {
+  local common
+  common=$(git rev-parse --git-common-dir 2>/dev/null) || return 1
+  [[ -n "$common" ]] && cd -- "$common" && pwd -P
+}
+
+# redirecting_config — `core.worktree` can put a worktree's files in another folder, without
+# a `.git` or HEAD there. Prints the first linked worktree's config that sets it and returns
+# 0. Returns 1 if none does. One that cannot be read counts as setting it.
+redirecting_config() {
+  local common admin config rc
+  common=$(common_git_dir) || return 2
+  for admin in "$common"/worktrees/*; do
+    [[ -d "$admin" ]] || continue
+    config="$admin/config.worktree"
+    if [[ ! -x "$admin" ]]; then # nothing in it can be seen, not even that it is missing
+      printf '%s' "$config"
+      return 0
+    fi
+    [[ -e "$config" || -L "$config" ]] || continue
+    rc=0
+    git config --includes --file "$config" --get core.worktree >/dev/null 2>&1 || rc=$?
+    [[ "$rc" -eq 1 ]] && continue # 1 means "not set"
+    printf '%s' "$config"
+    return 0
+  done
+  return 1
+}
+
+# redirected_checkout <path> — prints the reason and returns 0 if `core.worktree` puts
+# <path>'s own files elsewhere, or the primary's files inside <path>. Returns 1 if neither
+# is true. Anything that cannot be read counts as unknown, and <path> is kept. This cannot
+# see a checkout of another repository that is redirected into <path>.
 redirected_checkout() {
-  local path="$1" own="$2" real common admin top rc
-  if ! real=$(cd -P -- "$path" && pwd -P) ||
-    ! common=$(cd -- "$(git rev-parse --git-common-dir)" && pwd -P); then
-    printf 'unknown (could not read the worktree paths)'
+  local path="$1" real common top rc=0
+  if ! real=$(cd -P -- "$path" && pwd -P) || ! common=$(common_git_dir) ||
+    ! top=$(git -C "$path" rev-parse --show-toplevel 2>/dev/null); then
+    printf 'could not be checked'
     return 0
   fi
-  for admin in "$common" "$common"/worktrees/*; do
-    [[ "$admin" == "$common" || -e "$admin/config.worktree" ]] || continue
-    rc=0
-    git --git-dir="$admin" config --get core.worktree >/dev/null 2>&1 || rc=$?
-    [[ "$rc" -eq 1 ]] && continue
-    if [[ "$rc" -ne 0 ]] || ! top=$(git --git-dir="$admin" rev-parse --show-toplevel 2>/dev/null); then
-      printf 'unknown (could not read core.worktree for %s)' "$admin"
-      return 0
-    fi
-    if [[ "$admin" -ef "$own" || "$top/" == "$real"/* ]]; then
-      printf '%s' "$top"
-      return 0
-    fi
-  done
+  if [[ "$top" != "$real" ]]; then
+    printf 'its files are in %s' "$top"
+    return 0
+  fi
+  git --git-dir="$common" config --get core.worktree >/dev/null 2>&1 || rc=$?
+  [[ "$rc" -eq 1 ]] && return 1
+  if [[ "$rc" -ne 0 ]] || ! top=$(git --git-dir="$common" rev-parse --show-toplevel 2>/dev/null) ||
+    [[ "$top/" == "$real"/* ]]; then
+    printf 'the primary checkout may be inside it'
+    return 0
+  fi
   return 1
 }
 
@@ -365,6 +405,11 @@ if ! MAIN_OID=$(remote_main_oid); then
   MAIN_OID=""
   echo "WARN:  could not confirm main on origin; only merged-PR evidence will be used" >&2
 fi
+
+# A linked worktree that sets `core.worktree` can claim files in any other worktree, so this
+# keeps them all.
+REDIRECT_RC=0
+REDIRECT_CONFIG=$(redirecting_config) || REDIRECT_RC=$?
 
 resolve_worktree_git_dir() {
   local wt="$1" gd
@@ -539,8 +584,6 @@ if isinstance(data, dict):
 # git-native removal first; escalates to a CONFINED, PERMISSION-ONLY sudo fallback.
 # Without `--force`, Git checks again that the tree is clean, so an edit made after this
 # script's own check is kept. Only a failed delete escalates, never a refusal.
-# Git refuses every tree that lists a submodule, even an empty one. The sweep keeps those
-# that hold a submodule's repository, so the rest are checked once more and then forced.
 remove_worktree() {
   local path="$1"
   # Empty-var guard: never operate on an unset/empty path.
@@ -548,17 +591,12 @@ remove_worktree() {
 
   local err rc=0
   err=$(LC_ALL=C git -c status.showUntrackedFiles=normal worktree remove "$path" 2>&1) || rc=$?
-  if [[ "$rc" -ne 0 && "$err" == *"containing submodules cannot be"* ]] &&
-    [[ "$(git -C "$path" status --porcelain --untracked-files=normal 2>&1 && echo ok)" == ok ]]; then
-    rc=0
-    err=$(LC_ALL=C git worktree remove --force "$path" 2>&1) || rc=$?
-  fi
   if [[ "$rc" -eq 0 ]]; then
     return 0
   fi
 
   # Escalate ONLY on a genuine permission lock (foreign-uid build output).
-  if ! grep 'failed to delete' <<<"$err" | grep -qi 'permission denied'; then
+  if ! grep -qiE '^error: failed to delete .*: permission denied$' <<<"$err"; then
     echo "WARN:  $path — git worktree remove failed (not a permission lock): ${err%%$'\n'*}; skipping" >&2
     return 1
   fi
@@ -665,10 +703,20 @@ while IFS= read -r wt; do
     continue
   fi
 
+  if [[ "$REDIRECT_RC" -ne 1 ]]; then
+    echo "KEEP:  $wt (branch $wt_branch) — may hold another worktree's files, set by core.worktree in ${REDIRECT_CONFIG:-an unreadable config}" >&2
+    KEPT=$((KEPT + 1))
+    continue
+  fi
   redirected_rc=0
-  wt_redirected=$(redirected_checkout "$wt" "$wt_git_dir") || redirected_rc=$?
+  wt_redirected=$(redirected_checkout "$wt") || redirected_rc=$?
   if [[ "$redirected_rc" -ne 1 ]]; then
-    echo "KEEP:  $wt (branch $wt_branch) — core.worktree puts a checkout's files in: ${wt_redirected:-unknown}" >&2
+    echo "KEEP:  $wt (branch $wt_branch) — core.worktree: ${wt_redirected:-could not be checked}" >&2
+    KEPT=$((KEPT + 1))
+    continue
+  fi
+  if ! submodule_folders_empty "$wt"; then
+    echo "KEEP:  $wt (branch $wt_branch) — a submodule folder holds files" >&2
     KEPT=$((KEPT + 1))
     continue
   fi

@@ -76,7 +76,7 @@ def test_no_blanket_sudo_rm_only_confined_permission_path():
     assert len(sudo_cmds) == 1, f"exactly one sudo command expected, got {sudo_cmds}"
     assert "sudo -n rm -rf -- \"$path\"" in text, "sudo rm must be -n and -- guarded"
     # It must be reachable only after both the permission-error and base checks.
-    assert "grep -qi 'permission denied'" in text
+    assert "grep -qiE '^error: failed to delete .*: permission denied$'" in text
     assert "path_under_base" in text
 
 
@@ -622,7 +622,9 @@ def test_tip_comparison_reads_the_whole_commit_id():
     assert res.stdout.strip() == "REFUSED", res.stderr
 
 
-@pytest.mark.parametrize("case", ["other_inside", "itself_elsewhere", "not_effective"])
+@pytest.mark.parametrize("case", [
+    "other_inside", "other_above", "other_unreadable", "primary_inside", "itself_elsewhere",
+])
 def test_prune_follows_core_worktree(worktree_layout, tmp_path: Path, case: str):
     """A worktree's config can put its files in another folder, with no .git or HEAD there."""
     primary, linked = worktree_layout["primary"], worktree_layout["linked"]
@@ -632,29 +634,35 @@ def test_prune_follows_core_worktree(worktree_layout, tmp_path: Path, case: str)
     if case == "itself_elsewhere":
         redirected, files = linked, tmp_path / "files"
         (linked / "f").write_text("uncommitted\n")
+    elif case == "primary_inside":
+        redirected = primary
     else:
         _git(primary, "worktree", "add", "-q", "-b", "feat/other", str(other), "main")
         redirected = other
-    files.mkdir()
+        if case == "other_above":
+            files = linked.parent
+    files.mkdir(exist_ok=True)
     _git(primary, "config", "extensions.worktreeConfig", "true")
     _git(redirected, "config", "--worktree", "core.worktree", str(files))
-    if case == "not_effective":
-        _git(primary, "config", "--unset", "extensions.worktreeConfig")
-    else:
-        assert _git(redirected, "rev-parse", "--show-toplevel").strip() == str(files)
-        _git(redirected, "checkout-index", "-af")
+    assert _git(redirected, "rev-parse", "--show-toplevel").strip() == str(files)
+    _git(redirected, "checkout-index", "-af")
     if case == "itself_elsewhere":
         assert not _git(linked, "status", "--porcelain").strip()
     _age_wt(linked)
 
-    res = subprocess.run(
-        ["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True,
-        env=_sweep_env(worktree_layout, tmp_path),
-    )
+    env = _sweep_env(worktree_layout, tmp_path)
+    git_dir = Path(_git(redirected, "rev-parse", "--absolute-git-dir").strip())
+    if case == "other_unreadable":
+        if os.geteuid() == 0:
+            pytest.skip("root ignores folder permissions")
+        git_dir.chmod(0)
+    try:
+        res = subprocess.run(["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True, env=env)
+    finally:
+        git_dir.chmod(0o755)
     assert res.returncode == 0, res.stderr
-    assert linked.exists() is (case != "not_effective"), res.stdout + res.stderr
-    if case != "not_effective":
-        assert "core.worktree puts a checkout's files in" in res.stderr
+    assert linked.exists(), res.stdout + res.stderr
+    assert "core.worktree" in res.stderr
 
 
 def test_prune_keeps_an_edit_made_during_the_search(worktree_layout, tmp_path: Path):
@@ -726,30 +734,48 @@ def test_prune_keeps_the_worktree_when_the_process_check_fails(worktree_layout, 
     assert linked.exists(), res.stdout + res.stderr
 
 
-@pytest.mark.parametrize("edited", [False, True])
+@pytest.mark.parametrize("filled", [False, True])
 def test_prune_handles_a_submodule_that_was_never_initialised(
-    worktree_layout, tmp_path: Path, edited: bool,
+    worktree_layout, tmp_path: Path, filled: bool,
 ):
-    """Git refuses to remove any tree that lists a submodule unless it is forced. An empty
-    one holds nothing, so it is still pruned, but not if the tree has changed meanwhile."""
+    """An empty submodule folder does not block. Git status hides files placed in one."""
     primary, linked = worktree_layout["primary"], worktree_layout["linked"]
     tip = _git(primary, "rev-parse", "HEAD").strip()
     _git(linked, "update-index", "--add", "--cacheinfo", f"160000,{tip},sub")
     _git(linked, "commit", "-q", "-m", "add submodule")
     _git(linked, "push", "-q", "origin", "HEAD:main")
     (linked / "sub").mkdir()
-    env = _sweep_env(worktree_layout, tmp_path)
-    if edited:
-        stub = tmp_path / "fake-bin" / "find"
-        stub.write_text(f'#!/usr/bin/env bash\necho uncommitted > "{linked}/f"\n', encoding="utf-8")
-        stub.chmod(0o755)
+    if filled:
+        (linked / "sub" / "notes.txt").write_text("uncommitted\n")
+    assert not _git(linked, "status", "--porcelain", "--untracked-files=normal").strip()
     _age_wt(linked)
 
-    res = subprocess.run(["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True, env=env)
+    res = subprocess.run(
+        ["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True,
+        env=_sweep_env(worktree_layout, tmp_path),
+    )
     assert res.returncode == 0, res.stderr
-    assert linked.exists() is edited, res.stdout + res.stderr
-    if edited:
-        assert (linked / "f").read_text() == "uncommitted\n"
+    assert linked.exists() is filled, res.stdout + res.stderr
+
+
+def test_prune_reads_this_repository_even_with_cdpath_set(worktree_layout, tmp_path: Path):
+    """An exported CDPATH must not send the checks to another repository's `.git`."""
+    primary, linked = worktree_layout["primary"], worktree_layout["linked"]
+    other = tmp_path / "other"
+    _git(primary, "worktree", "add", "-q", "-b", "feat/other", str(other), "main")
+    _git(primary, "config", "extensions.worktreeConfig", "true")
+    _git(other, "config", "--worktree", "core.worktree", str(linked / "build"))
+    decoy = tmp_path / "decoy"
+    decoy.mkdir()
+    _git(decoy, "init", "-q")
+    _age_wt(linked)
+
+    res = subprocess.run(
+        ["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True,
+        env={**_sweep_env(worktree_layout, tmp_path), "CDPATH": str(decoy)},
+    )
+    assert res.returncode == 0, res.stderr
+    assert linked.exists(), res.stdout + res.stderr
 
 
 def test_prune_keeps_submodule_repositories(worktree_layout, tmp_path: Path):
