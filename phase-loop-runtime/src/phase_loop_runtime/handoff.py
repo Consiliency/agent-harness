@@ -352,6 +352,8 @@ def _operator_current_state_line(repo: Path, roadmap: Path, snapshot: StateSnaps
     if snapshot.dirty_paths:
         owned = len(snapshot.phase_owned_dirty_paths or ())
         parts.append(f"{len(snapshot.dirty_paths)} dirty path(s) ({owned} phase-owned)")
+    elif (snapshot.git_topology or {}).get("clean") is False and _snapshot_push_failed(snapshot):
+        parts.append("uncommitted changes in the worktree")
     else:
         parts.append("worktree clean")
     topology = snapshot.git_topology or {}
@@ -486,7 +488,28 @@ def _what_happened(snapshot: StateSnapshot, action: str, current_status: str) ->
     return f"The latest loop action was `{action}` and the current phase is `{phase}`."
 
 
+PUSH_FAILED_REASON = "push_failed"
+PUSH_FAILED_BLOCKER_CLASS = "branch_sync_conflict"
+
+
+def push_failed(blocker_class: object, closeout: dict[str, Any] | None) -> bool:
+    """agent-harness#2824: ``git push`` failed in this closeout, so its commit is only in this
+    clone. A release dispatch uses the same blocker class for another reason."""
+    return (
+        blocker_class == PUSH_FAILED_BLOCKER_CLASS
+        and (closeout or {}).get("closeout_refusal_reason") == PUSH_FAILED_REASON
+        and bool((closeout or {}).get("closeout_commit"))
+    )
+
+
+def _snapshot_push_failed(snapshot: StateSnapshot) -> bool:
+    closeout = snapshot.closeout_summary or {}
+    return closeout.get("phase") in {None, snapshot.current_phase} and push_failed(snapshot.blocker_class, closeout)
+
+
 def _required_action(snapshot: StateSnapshot) -> str:
+    if snapshot.required_human_inputs and _snapshot_push_failed(snapshot):
+        return snapshot.required_human_inputs[0]
     pr_action = _pr_required_action(snapshot.git_topology or {})
     if pr_action:
         return pr_action
@@ -582,6 +605,8 @@ def _verify_commands(snapshot: StateSnapshot, current_status: str) -> list[str]:
                 "phase-loop status --json",
             ]
         )
+    elif _snapshot_push_failed(snapshot):
+        commands.extend(["git status --short --branch", "phase-loop status --json"])
     elif snapshot.blocker_class == "branch_sync_conflict":
         commands.extend(
             [

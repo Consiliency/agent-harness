@@ -20,6 +20,7 @@ from .discovery import (
     roadmap_repo_relative_path,
 )
 from .events import read_events
+from .handoff import push_failed
 from .pi_plan_publication import PendingPublication, Publication, require_settled
 from .models import (
     BLOCKER_CLASSES,
@@ -1031,18 +1032,18 @@ def reconcile(
         dirty = dirty_summary_by_phase.get(phase, {}) if unchanged else {}
         terminal = terminal_summary_by_phase.get(phase) if unchanged else None
         return {
-            **{
-                key: tuple(dirty.get(key, ()))
-                for key in (
-                    "dirty_paths", "phase_owned_dirty_paths", "previous_phase_owned_paths",
-                    "unowned_dirty_paths", "pre_existing_dirty_paths",
-                )
-            },
+            **{key: tuple(dirty.get(key, ())) for key in _DIRTY_PATH_FIELDS},
             "phase_owned_dirty": bool(dirty.get("phase_owned_dirty", False)),
             "terminal_summary": {"phase": phase, **terminal} if terminal else None,
             "closeout_terminal_status": _optional_text(dirty.get("terminal_status"))
             or _optional_text((terminal or {}).get("terminal_status")),
+            **(_committed_but_not_pushed(
+                phase, terminal, closeout_summary_by_phase[phase], blockers[phase]) if waits_for_push(phase) else {}),
         }
+
+    def waits_for_push(phase: str | None) -> bool:
+        return phases.get(phase) == "blocked" and push_failed(
+            blockers.get(phase, {}).get("blocker_class"), closeout_summary_by_phase.get(phase))
 
     def closeout_for(phase: str, latest: dict[str, object] | None) -> dict[str, object] | None:
         """The current phase's closeout summary, or the latest one when it has none."""
@@ -2453,6 +2454,10 @@ def _planned_event_clears_blocker(event: dict) -> bool:
     # status (typed event with --reason); always clears any prior blocker.
     if event.get("action") == "phase_reopen" and event.get("status") == "planned":
         return True
+    # agent-harness#2824: the plan's commit is pushed now; only that push blocked the phase.
+    closeout = metadata.get("closeout") if isinstance(metadata := event.get("metadata"), dict) else None
+    if isinstance(closeout, dict) and closeout.get("pushed_after_failure") is True:
+        return True
     if event.get("action") != "manual_repair":
         return False
     metadata = event.get("metadata")
@@ -2560,6 +2565,29 @@ def _needs_person(blocker: dict) -> bool:
     """The flag says so, or the class is one that only a person can clear. The runner
     records a failed sign-in without the flag (agent-harness#2785)."""
     return _truthy(blocker.get("human_required")) or blocker.get("blocker_class") in STICKY_BLOCKER_CLASSES
+
+
+_DIRTY_PATH_FIELDS = (
+    "dirty_paths", "phase_owned_dirty_paths", "previous_phase_owned_paths", "unowned_dirty_paths",
+    "pre_existing_dirty_paths",
+)
+
+
+def _committed_but_not_pushed(
+    phase: str, terminal: dict[str, object] | None, closeout: dict[str, object], blocker: dict
+) -> dict[str, object]:
+    """agent-harness#2824: the snapshot fields of a phase whose push failed. What its launch
+    recorded as dirty is committed since, and the way on is the blocker's own first step."""
+    clean = {**{key: () for key in _DIRTY_PATH_FIELDS}, "phase_owned_dirty": False}
+    return {
+        **clean,
+        "terminal_summary": {
+            "verification_status": closeout.get("verification_status"), **(terminal or {}), "phase": phase, **clean,
+            "terminal_status": "blocked",
+            "terminal_blocker": {key: blocker.get(key) for key in ("human_required", "blocker_class", "blocker_summary")},
+            "next_action": next(iter(blocker.get("required_human_inputs") or ()), None),
+        },
+    }
 
 
 def _phase_blocker(

@@ -107,8 +107,8 @@ engine (it ships no code and no console script of its own; the obvious PyPI name
   the phase with `phase-loop reopen --phase <ALIAS> --reason "<why>"` before running again. For
   five minutes after such a failure (30 when the check before launch reports a quota problem) dispatch skips that executor and
   may use another one, even if you name it with `--executor`; add `--reset-capability` to try it
-  again at once. If the executor's CLI is not installed, the run can stop with an error instead
-  of a blocked phase.
+  again at once. An executor CLI that is not installed is handled like a failed sign-in, and
+  the blocker names the missing program.
 - **Skills already inside the wheel.** `phase-loop run` / `dry-run` resolve their
   workflow skill packs from `skills_bundle/**` shipped **in the wheel** — no
   dotfiles checkout. (A custom `PHASE_LOOP_SKILL_SOURCE_PLUGINS` provider, if you
