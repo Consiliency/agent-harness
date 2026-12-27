@@ -47,8 +47,9 @@ Two authoring and parsing rules to follow (malformed assignments fail the whole
 section, not just that line):
 
 - **Planner authoring contract — lane selectors are numeric lane ids** (`SL-3`). Do not use a letter suffix such as `SL-3A`: `validate_plan_doc.py` does not parse it. Newly authored plans must use numeric `SL-N` selectors: `validate_plan_dispatch_hints` rejects non-numeric lane names and custom action selectors (even though `discovery.py` still accepts legacy forms for older plans), so descriptive names belong after the lane heading separator.
-- **No commas or semicolons inside an unquoted `reason=` value** — either one ends the value, so an
-  unquoted comma like `reason=docs sweep, no logic` silently truncates the reason
+- **No commas or semicolons inside a `reason=` value**, unless backticks enclose the whole value
+  (quotation marks do not help) — either one ends the value, so a
+  comma like `reason=docs sweep, no logic` silently truncates the reason
   to `docs sweep` (and stray tokens after it can fail parsing). Keep reasons
   comma-free.
 

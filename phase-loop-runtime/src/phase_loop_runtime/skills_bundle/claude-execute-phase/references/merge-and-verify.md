@@ -131,7 +131,7 @@ fi
 
 On non-zero exit, diagnose the import failure against the merge and base. Preserve the failed state and report it; do not reset away work. Repair within the active lane or follow explicitly authorized recovery, then re-run the same check. A second failure halts the phase.
 
-**Post-merge cleanup.** First, `cd "$(git rev-parse --show-toplevel)"` so subsequent Bash calls survive. Then `git worktree remove --force` any worktrees the lane used. `git branch -D` (not `-d`) every lane branch — salvaged work leaves branches unreachable from the merge target. If Step 6.5 returned `PARENT_ON_WRONG_BRANCH`, do this only after its step 3 has confirmed that the lane's work is on the merge target.
+**Post-merge cleanup.** First, `cd "$(git rev-parse --show-toplevel)"` so subsequent Bash calls survive. Then check each worktree the lane used, because the parent's status does not show uncommitted work inside one: `git -C <path> rev-parse HEAD` must still be the `commit_sha` you merged or salvaged, and `git -C <path> status --porcelain --untracked-files=normal --ignore-submodules=none` must succeed and print nothing. If either check fails, keep that worktree and its branch, STOP and report what is in it. Otherwise run `git worktree remove --force <path>` and then `git branch -D` (not `-d`) the branch of each worktree you removed — salvaged work leaves branches unreachable from the merge target. If Step 6.5 returned `PARENT_ON_WRONG_BRANCH`, do this only after its step 3 has confirmed that the lane's work is on the merge target.
 
 ## Step 8 — Retry-once, then halt
 

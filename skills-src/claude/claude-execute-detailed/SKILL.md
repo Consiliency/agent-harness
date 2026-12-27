@@ -168,10 +168,18 @@ base chosen in Workflow step 6 without `origin/` (the default is `main`)
 (IF-0-P1-1 — the supported human publication adapter), supplying the worktree root, the
 complete list of changed files, the exact detailed plan and verification artifact, and the
 draft/ready intent. `owned_paths` must name every file the branch changes relative to
-`origin/<base-branch>`, already committed or not, as exact repo-relative file paths, not
-directories: the plan's changes, recorded permitted deviations, a committed plan file, and
-`plans/manifest.json` if a lifecycle update changed it. Finish those edits before the call;
-the adapter refuses if any other unstaged or untracked file remains that Git does not ignore.
+`origin/<base-branch>`, already committed or not: the plan's changes, recorded permitted
+deviations, a committed plan file, and `plans/manifest.json` if a lifecycle update changed it.
+Give exact repo-relative file paths, including the old path of a deleted or renamed file.
+`git add` fails on an old path that is no longer in Git's index, so for each of those:
+- if the removal is staged but not committed, run `git restore --staged -- <old-path>` first;
+- if it is already committed, list the nearest parent directory that still has a tracked file,
+  in place of the old path, and still list every other changed file. Do this only if the plan
+  owns every branch change in that directory. If it does not, or only the repository root is
+  left, STOP with `publication blocked`.
+
+Finish all edits before the call; the adapter refuses if any other unstaged or untracked file
+remains that Git does not ignore.
 Set the intent:
 - `draft=True` when dependencies remain or verification was partial/skipped;
 - `draft=False` only when verification is complete and passed. The adapter does not enforce
@@ -215,7 +223,7 @@ construct authority preimages, receipts, bootstrap claims, or checkpoint roots b
 
 ## Worktree lifecycle — prune after merge (standing rule)
 
-**Prune MERGED worktrees at closeout — a sweep, not "delete the tree you're standing in." The current run's own worktree is KEPT (its PR has not merged yet); never leave merged or abandoned worktrees behind.** The worktree established in Workflow step 6 (at the `<root>/<project>-<branch-slug>` path from Workflow step 6) must NOT be pruned at closeout — you have just opened the PR and the branch is still unmerged; a prune here would discard unmerged work, which the Git safety invariant forbids. Keep it until the PR merges.
+**Prune MERGED worktrees at closeout — a sweep, not "delete the tree you're standing in." The current run's own worktree is KEPT (its PR has not merged yet); never leave merged or abandoned worktrees behind.** The worktree established in Workflow step 6 (at `<root>/<project>-<branch-slug>`) must NOT be pruned at closeout — you have just opened the PR and the branch is still unmerged; a prune here would discard unmerged work, which the Git safety invariant forbids. Keep it until the PR merges.
 
 The prune is a later sweep, gated on a SAFE criterion, never a blind delete:
 

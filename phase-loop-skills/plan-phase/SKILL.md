@@ -229,6 +229,7 @@ also run the structural validator when it is installed, and fix every error:
 ```bash
 PLAN_VALIDATOR="$(phase-loop skill-paths bundle-root --harness=<harness>)/<harness>-plan-phase/scripts/validate_plan_doc.py"
 PLAN_PYTHON=$(sed -n '1s/^#!//p' "$(command -v phase-loop)")  # must import phase_loop_runtime
+[ -x "$PLAN_PYTHON" ] || PLAN_PYTHON=python3
 [ -f "$PLAN_VALIDATOR" ] && "$PLAN_PYTHON" "$PLAN_VALIDATOR" plans/phase-plan-<VERSION>-<PHASE_ALIAS>.md
 ```
 
