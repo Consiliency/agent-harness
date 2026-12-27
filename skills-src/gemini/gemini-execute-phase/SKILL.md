@@ -72,9 +72,7 @@ Interactive only: before execution read [references/interactive-path.md](referen
    - if dependencies are missing, stop and require a plan correction before execution.
 7. For `--dry-run`, report the topological lane order and stop.
 8. Merge-target safety gate: in a direct session on `main` or a protected branch, STOP before
-   any lane work. Create a new feature branch from the current `HEAD` with
-   `git switch --no-track -c <name>`, or take explicit instruction. Do not switch to an
-   existing branch without asking, because that can overwrite files that Git ignores.
+   any lane work and ask the user which branch to use.
 
 ## Execution Workflow
 

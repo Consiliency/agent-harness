@@ -87,9 +87,7 @@ If no plan path is explicit, read [references/interactive-path.md](references/in
 7. For Pipeline-aware plans, run `pipeline_execution_plan_diagnostic`: parse `phase-source-bundle.v1`, recompute `source_bundle_sha256` from source bundle bytes, re-check protected sources, and compare `freshness.source_bundle_hash` only when it is sha256-shaped. Stale source bundles, changed protected sources, missing Pipeline phase artifacts, and unknown Pipeline phase ids are repairable non-human blockers routed to planning or repair with `human_required=false` and `blocker_class=contract_bug`.
 8. For `--dry-run`, report the topological lane order and stop.
 9. Merge-target safety gate: in a direct session on `main` or a protected branch, STOP before
-   any lane work. Create a new feature branch from the current `HEAD` with
-   `git switch --no-track -c <name>`, or take explicit instruction. Do not switch to an
-   existing branch without asking, because that can overwrite files that Git ignores.
+   any lane work and ask the user which branch to use.
 
 ## Execution Workflow
 
