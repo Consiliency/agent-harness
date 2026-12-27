@@ -2453,6 +2453,10 @@ def _planned_event_clears_blocker(event: dict) -> bool:
     # status (typed event with --reason); always clears any prior blocker.
     if event.get("action") == "phase_reopen" and event.get("status") == "planned":
         return True
+    # agent-harness#2824: the plan's commit is pushed now; only that push blocked the phase.
+    closeout = metadata.get("closeout") if isinstance(metadata := event.get("metadata"), dict) else None
+    if isinstance(closeout, dict) and closeout.get("pushed_after_failure") is True:
+        return True
     if event.get("action") != "manual_repair":
         return False
     metadata = event.get("metadata")

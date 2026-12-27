@@ -2493,8 +2493,17 @@ when that is set, otherwise to the branch's upstream. The closeout records
 `push_refused` when its own check refuses the push, for example because there is
 no target or the local remote-tracking ref shows the branch behind its upstream.
 It does not fetch first. If `git push`
-itself fails, the command exits with an error, the commit stays local, and no
-closeout event is written.
+itself fails, the commit stays local and the closeout records `push_refused`
+with the reason `push_failed`, the commit and Git's exit code. What Git printed
+is not recorded, because it can name a URL with a login. The phase is then
+`blocked` for a person, not complete. After the person has fetched and
+integrated the remote branch, the next run in `push` mode does not commit again:
+it pushes the branch and completes the phase. When the governed closeout gate
+pinned the pushed commit, the runner pushes only that commit, so the person
+pushes a merge of it by hand and the next run records it. A commit whose patch
+changed during a rebase is not recognized. The phase then stays blocked until a
+person has verified and pushed the new commit and recorded it with
+`phase-loop reconcile --phase <alias> --closeout-commit <sha> --verification-status passed`.
 
 `manual` preserves verified phase-owned dirty output without mutating git
 state. `commit` may preserve only trusted phase-owned dirty paths in a local

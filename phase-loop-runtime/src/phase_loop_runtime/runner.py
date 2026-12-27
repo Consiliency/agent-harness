@@ -1976,6 +1976,12 @@ def run_loop(
     restarted_this_run: set[str] = set()
     # The phases that were already blocked at this run's first scheduling step.
     blocked_at_start: frozenset[str] | None = None
+    # agent-harness#2824: closeouts of earlier runs whose commit still waits for a push. A run
+    # tries each of them once.
+    unpushed_closeouts: dict[str, dict[str, object]] = {
+        item: closeout for item, status in classifications.items() if status == "blocked"
+        and (closeout := _failed_closeout_push(repo, roadmap, item)) is not None
+    } if closeout_mode == "push" and not dry_run else {}
     # Set per-phase by the concurrent scheduler so _prepare_phase_launch targets
     # the phase's isolated worktree; None for the serial/coordinator paths.
     concurrent_exec_repo: Path | None = None
@@ -2027,6 +2033,7 @@ def run_loop(
             phase_alias: str,
             closeout_snapshot: StateSnapshot,
             closeout_selection,
+            failed_push: dict[str, object] | None = None,
         ) -> tuple[str, LoopEvent]:
             pending_meta = pending_run_scratch_for_phase(repo, phase_alias, roadmap=roadmap)
             pending_handle = RunScratchHandle.from_metadata(repo, pending_meta) if pending_meta else None
@@ -2046,6 +2053,7 @@ def run_loop(
                     closeout_mode=closeout_mode,
                     allow_unowned_reason=allow_unowned_reason,
                     run_mode=run_mode,
+                    failed_push=failed_push,
                 )
             cleanup_result: dict[str, object] = {}
             if pending_handle is not None:
@@ -2743,6 +2751,14 @@ def run_loop(
             launch_action = None
             if explicit_product_action == "repair" or status == "blocked":
                 if snapshot.human_required:
+                    failed_push = unpushed_closeouts.pop(alias, None)
+                    if failed_push is not None and snapshot.blocker_class == PUSH_FAILED_BLOCKER_CLASS:
+                        classifications[alias], closeout_event = _run_deferred_phase_closeout(
+                            alias, snapshot, selection, failed_push=failed_push
+                        )
+                        if phase or classifications[alias] == "blocked":
+                            return (_DispatchOutcome("break", None), None)
+                        return (_DispatchOutcome("continue", None), None)
                     # BREAKGLASS (#71): a non-empty operator
                     # ``--closeout-allow-unowned`` reason breaks through a sticky
                     # human-required ``closeout_scope_violation`` — route into
@@ -6538,6 +6554,7 @@ def run_loop(
                     and bool((allow_unowned_reason or "").strip())
                     and closeout_mode != "manual"
                 )
+                push_again = choice in unpushed_closeouts and snapshot.blocker_class == PUSH_FAILED_BLOCKER_CLASS
                 # What a turn would do: start the phase again, or repair it.
                 cleared = repair_precondition_for_snapshot(
                     repo, roadmap, choice, find_plan_artifact(repo, choice, roadmap=roadmap), snapshot
@@ -6549,7 +6566,7 @@ def run_loop(
                 )
                 # Every branch below asks serial_allowed before it returns "serial".
                 serial_allowed = any(choice in item for item in startable) and (
-                    break_glass or not (needs_person or turn_used)
+                    break_glass or push_again or not (needs_person or turn_used)
                 )
             if not ready:
                 # agent-harness#2783: every unfinished phase is blocked. Give the serial
@@ -15057,6 +15074,7 @@ def _perform_phase_closeout(
     closeout_mode: str,
     allow_unowned_reason: str | None = None,
     run_mode: str = "autonomous",
+    failed_push: dict[str, object] | None = None,
 ) -> tuple[str, LoopEvent]:
     """agent-harness#211: wrap the canonical closeout with the goal-coverage gate as the
     FINAL word. The gate must run AFTER the inner closeout decides the terminal status —
@@ -15067,7 +15085,7 @@ def _perform_phase_closeout(
     status, event = _perform_phase_closeout_impl(
         repo, roadmap, phase, snapshot, selection,
         action=action, closeout_mode=closeout_mode,
-        allow_unowned_reason=allow_unowned_reason, run_mode=run_mode,
+        allow_unowned_reason=allow_unowned_reason, run_mode=run_mode, failed_push=failed_push,
     )
     if status != "complete":
         return status, event
@@ -15138,7 +15156,10 @@ def _perform_phase_closeout_impl(
     closeout_mode: str,
     allow_unowned_reason: str | None = None,
     run_mode: str = "autonomous",
+    failed_push: dict[str, object] | None = None,
 ) -> tuple[str, LoopEvent]:
+    """``failed_push``: the closeout of an earlier run (``_failed_closeout_push``). Its commit
+    exists, so only the push is done again."""
     terminal_status = snapshot.closeout_terminal_status or "executed"
     verification_status = "passed" if terminal_status == "complete" else "not_run"
     metadata = {
@@ -15187,6 +15208,11 @@ def _perform_phase_closeout_impl(
             metadata=metadata,
             **event_provenance(roadmap, phase),
         )
+
+    if failed_push is not None:
+        status, blocker, metadata["closeout"] = _push_closeout_again(repo, phase, failed_push)
+        return status, _closeout_event()
+    push_failure: dict[str, object] | None = None
 
     # CR gemini#5/#1: expand collapsed owned directories on the TRUSTED path too
     # (not only the fallback), so a collapsed owned dir's TRACKED members are
@@ -15837,10 +15863,14 @@ def _perform_phase_closeout_impl(
                         repo, remote=str(remote), push_ref=str(push_ref), candidate_sha=fab_gated_sha
                     )
                     if eligibility.get("allowed"):
-                        _git(repo, "push", str(remote), f"{fab_gated_sha}:{push_ref}")
-                        metadata["closeout"].update(
-                            {"closeout_action": "push", "closeout_push_ref": f"{remote} {push_ref}"}
-                        )
+                        returncode = _push_closeout(repo, remote, fab_gated_sha, push_ref)
+                        if returncode:
+                            push_failure = {"remote": remote, "push_ref": push_ref, "source": "gated_commit",
+                                            "returncode": returncode}
+                        else:
+                            metadata["closeout"].update(
+                                {"closeout_action": "push", "closeout_push_ref": f"{remote} {push_ref}"}
+                            )
                     else:
                         metadata["closeout"].update(
                             {
@@ -15853,13 +15883,17 @@ def _perform_phase_closeout_impl(
                 # Non-FAB path — byte-for-byte unchanged: resolve fresh, push HEAD.
                 decision = resolve_closeout_push_target(repo, collect_git_topology(repo))
                 if decision.get("allowed"):
-                    _git(repo, "push", str(decision["remote"]), f"HEAD:{decision['push_ref']}")
-                    metadata["closeout"].update(
-                        {
-                            "closeout_action": "push",
-                            "closeout_push_ref": f"{decision['remote']} {decision['push_ref']}",
-                        }
-                    )
+                    returncode = _push_closeout(repo, decision["remote"], "HEAD", decision["push_ref"])
+                    if returncode:
+                        push_failure = {"remote": decision["remote"], "push_ref": decision["push_ref"],
+                                        "source": "head", "returncode": returncode}
+                    else:
+                        metadata["closeout"].update(
+                            {
+                                "closeout_action": "push",
+                                "closeout_push_ref": f"{decision['remote']} {decision['push_ref']}",
+                            }
+                        )
                 else:
                     metadata["closeout"].update(
                         {
@@ -15868,6 +15902,14 @@ def _perform_phase_closeout_impl(
                             "closeout_refusal_reason": decision.get("refusal_reason"),
                         }
                     )
+    if push_failure is not None:
+        metadata["closeout"]["push_failure"] = push_failure
+        if metadata["closeout"].get("closeout_commit"):
+            metadata["closeout"].update({
+                "closeout_action": "push_refused",
+                "closeout_push_ref": push_failure["push_ref"],
+                "closeout_refusal_reason": PUSH_FAILED_REASON,
+            })
     # OWNFIX #36-item1: if the owned subset committed cleanly but a genuinely-unowned
     # remainder exists, surface it loudly AFTER preserving the owned work. Only fires on
     # commit success (status complete/planned) so it never overrides an earlier block
@@ -15920,6 +15962,9 @@ def _perform_phase_closeout_impl(
                     "unowned_dirty_paths": list(unowned_remainder),
                 }
             )
+    if push_failure is not None and status in ("complete", "planned"):
+        push_failure["status_after_push"] = status
+        status, blocker = "blocked", _push_failed_blocker(phase, metadata["closeout"])
     return status, _closeout_event()
 
 
@@ -16404,6 +16449,137 @@ def _fab_pinned_push_eligibility(repo, *, remote: str, push_ref: str, candidate_
     except ValueError:
         return {"allowed": False, "refusal_reason": "behind_upstream_uncertain"}
     return {"allowed": True}
+
+
+#: agent-harness#2824: ``git push`` itself failed, so the commit is only in this clone.
+PUSH_FAILED_REASON = "push_failed"
+PUSH_FAILED_BLOCKER_CLASS = "branch_sync_conflict"
+
+
+def _push_closeout(repo: Path, remote: object, source: str, push_ref: object) -> int:
+    """Push and return Git's exit code. What Git or the remote prints is not kept: it can name
+    a URL with a login."""
+    try:
+        _git(repo, "push", str(remote), f"{source}:{push_ref}")
+    except subprocess.CalledProcessError as exc:
+        return exc.returncode or 1
+    return 0
+
+
+def _push_failed_blocker(phase: str, closeout: dict[str, object]) -> dict[str, object]:
+    failure = closeout["push_failure"]
+    assert isinstance(failure, dict)
+    commit = str(closeout["closeout_commit"])[:12]
+    gated = failure["source"] == "gated_commit"
+    why = (
+        f"`git push` to `{failure['remote']} {failure['push_ref']}` failed with exit code {failure['returncode']}"
+        if failure.get("returncode") else f"the push was refused ({failure.get('refusal_reason')})"
+    )
+    if failure.get("refusal_reason") == "closeout_commit_not_in_branch":
+        inputs = (
+            f"The branch contains neither {commit} nor a rebased copy with the same patch. Restore the commit "
+            "and run `phase-loop run` again.",
+            f"If a new commit replaces it, verify and push that one, then run `phase-loop reconcile --phase {phase} "
+            "--closeout-commit <sha> --verification-status passed`.",
+        )
+    elif gated:
+        inputs = (
+            "Run the push by hand to see the cause. If the remote branch has moved, fetch and merge it and push the merge.",
+            f"Then run `phase-loop run` again: it pushes {commit}, or finds it on the remote branch, and finishes {phase}.",
+        )
+    else:
+        inputs = (
+            "Run the push by hand to see the cause. If the remote branch has moved, fetch it and merge or rebase onto it.",
+            f"Then run `phase-loop run` again: it pushes the branch and finishes {phase}.",
+        )
+    return {
+        "human_required": True,
+        "blocker_class": PUSH_FAILED_BLOCKER_CLASS,
+        "blocker_summary": (
+            f"{phase} is verified and committed as {commit}, but {why}. The phase is not complete until "
+            "the commit is pushed."
+        ),
+        "required_human_inputs": inputs,
+        "access_attempts": (),
+    }
+
+
+def _failed_closeout_push(repo: Path, roadmap: Path, phase: str) -> dict[str, object] | None:
+    """The phase's newest closeout, if its commit still waits for a push that failed."""
+    for event in reversed(read_events(repo)):
+        if (
+            str(event.get("phase", "")).upper() != phase.upper()
+            or not roadmap_paths_match(event.get("repo"), event.get("roadmap"), repo, roadmap)[0]
+        ):
+            continue
+        if event.get("action") == "phase_reopen" or event.get("status") == "complete":
+            return None
+        metadata = event.get("metadata")
+        closeout = metadata.get("closeout") if isinstance(metadata, dict) else None
+        if not isinstance(closeout, dict):
+            continue
+        waits = (
+            closeout.get("closeout_refusal_reason") == PUSH_FAILED_REASON
+            and closeout.get("closeout_commit") and isinstance(closeout.get("push_failure"), dict)
+        )
+        return closeout if waits else None
+    return None
+
+
+def _commit_in_head(repo: Path, commit: str) -> str | None:
+    """``commit`` if HEAD contains it, else the commit of HEAD that a rebase made of it. A
+    rebase that changed the patch itself gives ``None``."""
+    if _run_git_closeout(repo, "merge-base", "--is-ancestor", commit, "HEAD").returncode == 0:
+        return commit
+    same = _git_output_or_empty(
+        repo, "rev-list", "--cherry-mark", "--right-only", "--no-merges", f"{commit}...HEAD", f"^{commit}^",
+    ).splitlines()
+    return next((line[1:] for line in same if line.startswith("=")), None)
+
+
+def _push_closeout_again(
+    repo: Path, phase: str, earlier: dict[str, object]
+) -> tuple[str, dict[str, object] | None, dict[str, object]]:
+    """Push the commit of an ``earlier`` closeout. Returns (status, blocker, closeout)."""
+    commit = str(earlier["closeout_commit"])
+    before = earlier["push_failure"]
+    assert isinstance(before, dict)
+    remote, push_ref = before.get("remote"), before.get("push_ref")
+    failure = {key: value for key, value in before.items() if key not in {"returncode", "refusal_reason"}}
+    refusal: object = None
+    returncode = 0
+    if before.get("source") == "gated_commit":
+        # Only the gated commit is pushed. A merge that a person made of it is theirs to push.
+        tracking = f"{remote}/{str(push_ref).removeprefix('refs/heads/')}"
+        if _run_git_closeout(repo, "merge-base", "--is-ancestor", commit, tracking).returncode != 0:
+            decision = _fab_pinned_push_eligibility(
+                repo, remote=str(remote), push_ref=str(push_ref), candidate_sha=commit)
+            refusal = None if decision.get("allowed") else decision.get("refusal_reason")
+            if refusal is None:
+                returncode = _push_closeout(repo, remote, commit, push_ref)
+    elif (present := _commit_in_head(repo, commit)) is None:
+        refusal = "closeout_commit_not_in_branch"
+    else:
+        commit = present
+        decision = resolve_closeout_push_target(repo, collect_git_topology(repo))
+        remote, push_ref = decision.get("remote") or remote, decision.get("push_ref") or push_ref
+        refusal = None if decision.get("allowed") else decision.get("refusal_reason")
+        if refusal is None:
+            returncode = _push_closeout(repo, remote, "HEAD", push_ref)
+    closeout = {key: value for key, value in earlier.items() if key not in {"closeout_refusal_reason", "push_failure"}}
+    closeout["closeout_commit"] = commit
+    if refusal is None and returncode == 0:
+        closeout.update({
+            "closeout_action": "push", "closeout_push_ref": f"{remote} {push_ref}", "pushed_after_failure": True,
+        })
+        return str(before.get("status_after_push") or "complete"), None, closeout
+    failure.update({"remote": remote, "push_ref": push_ref})
+    failure.update({"returncode": returncode} if returncode else {"refusal_reason": refusal})
+    closeout.update({
+        "closeout_action": "push_refused", "closeout_push_ref": push_ref,
+        "closeout_refusal_reason": PUSH_FAILED_REASON, "push_failure": failure,
+    })
+    return "blocked", _push_failed_blocker(phase, closeout), closeout
 
 
 def _fab_advance_ref(repo, new_sha: str, *, ref: str, expected_old: str) -> bool:

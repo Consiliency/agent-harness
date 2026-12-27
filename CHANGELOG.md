@@ -94,6 +94,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   also for a repair, a review, a delegated child and a lane, and when the program disappears
   between the check and the launch. If the program is there but a file it needs is missing, the
   check says that instead (agent-harness#2811).
+- Record a `git push` that fails in the closeout as `push_refused` with the reason `push_failed`,
+  instead of ending the run with a traceback and no closeout event. The commit is kept and the
+  phase is blocked for a person. After the remote branch is integrated, the next run in `push`
+  mode only pushes; it does not commit again. The output of Git is not recorded, because it can
+  name a URL with a login (agent-harness#2824).
 - Fix a row window (`seat-window qualify`) ending in an `AttributeError` when `grok`
   is installed outside the managed releases. It could also stop another vendor's
   window with a ready Grok beside it. The window now ends in its typed refusal
