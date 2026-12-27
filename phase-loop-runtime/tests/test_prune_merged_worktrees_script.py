@@ -1291,6 +1291,44 @@ def test_prune_reads_this_repository_whatever_is_exported(worktree_layout, tmp_p
     assert "core.worktree" in res.stderr
 
 
+@pytest.mark.parametrize("start", [
+    "file", "found_through_path", "standard_input", "command_string", "privileged_caller",
+])
+@pytest.mark.parametrize("exported", [
+    {}, {"SHELLOPTS": "privileged"}, {"SHELLOPTS": "physical", "BASHOPTS": "nocasematch"},
+    {"BASH_FUNC_exec%%": "() { :; }", "BASH_FUNC_return%%": "() { :; }"},
+], ids=["function", "privileged", "physical_nocasematch", "builtin_names"])
+def test_prune_restarts_in_a_clean_shell_however_it_is_started(
+    worktree_layout, tmp_path: Path, start: str, exported: dict[str, str],
+):
+    """An exported function that hides a nested clone must not reach the checks."""
+    primary, linked = worktree_layout["primary"], worktree_layout["linked"]
+    (primary / ".git" / "info").mkdir(exist_ok=True)
+    (primary / ".git" / "info" / "exclude").write_text("build/\n")
+    _git(primary, "clone", "-q", str(tmp_path / "origin.git"), str(linked / "build"))
+    _age_wt(linked)
+    script = tmp_path / "on-path" / _SCRIPT.name
+    script.parent.mkdir()
+    shutil.copy(_SCRIPT, script)
+    env = {**_sweep_env(worktree_layout, tmp_path), **exported,
+           "BASH_FUNC_find%%": '() { command find "$@" | sed "/build/d"; }'}
+    env["PATH"] = f"{script.parent}:{env['PATH']}"
+    command = {
+        "file": ["bash", str(script)],
+        "found_through_path": ["bash", script.name],
+        "standard_input": ["bash", "-s"],
+        "command_string": ["bash", "-c", script.read_text(encoding="utf-8")],
+        "privileged_caller": ["bash", "-c", f'export SHELLOPTS; set -p; bash "{script}"'],
+    }[start]
+    res = subprocess.run(command, cwd=primary, capture_output=True, text=True, env=env,
+                         input=script.read_text(encoding="utf-8") if start == "standard_input" else None)
+    assert (linked / "build" / ".git").exists(), res.stdout + res.stderr
+    if start in ("standard_input", "command_string"):
+        assert res.returncode == 1 and "Start it as" in res.stderr, res.stdout + res.stderr
+    else:
+        assert res.returncode == 0 and "contains another Git checkout" in res.stderr, res.stdout + res.stderr
+
+
 def test_branch_in_use_check_reads_every_record_whatever_the_shell_options(worktree_layout, tmp_path: Path):
     """A bisect in another checkout needs the branch, also after the first worktree is gone."""
     primary, linked, peer = worktree_layout["primary"], worktree_layout["linked"], tmp_path / "peer"

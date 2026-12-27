@@ -57,9 +57,20 @@
 # Idempotent: re-running after a clean sweep is a no-op. Exit 0 on success; 1 if the
 # worktrees cannot be listed; 2 on invalid arguments; Git's own status outside a working tree.
 
-# Start again with `-p`, which ignores BASH_ENV, SHELLOPTS, BASHOPTS, GLOBIGNORE and exported
-# functions. Any of them could make a check below skip something. Not when this file is sourced.
-[[ $- == *p* || "${BASH_SOURCE[0]:-}" != "$0" ]] || exec "$BASH" -p -- "$0" "$@"
+# Start again with `bash -p`, which ignores BASH_ENV, SHELLOPTS, BASHOPTS, GLOBIGNORE and exported
+# functions. Any of them could make a check below skip something. `--clean-shell` is for this
+# restart only: neither `$-` nor `$0` can show that the shell is clean. In POSIX mode `return`,
+# `exec`, `exit` and `shift` are the builtins, not functions. A file that is sourced stays in the
+# caller's shell. This is no defence against a start-up file that is made to get past it.
+if ! (POSIXLY_CORRECT=1; return 0 2>/dev/null); then
+  if [[ "${1:-}" != --clean-shell ]]; then
+    POSIXLY_CORRECT=1
+    [[ -z "${BASH_SOURCE[0]:-}" ]] || exec "$BASH" -p -- "${BASH_SOURCE[0]}" --clean-shell "$@"
+    echo "prune_merged_worktrees: nothing was removed. Start it as \`bash <file>\`." >&2
+    exit 1
+  fi
+  shift
+fi
 set -euo pipefail
 # These could send a relative `cd`, or Git itself, to another repository, folder or config.
 unset CDPATH GIT_CONFIG GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE
@@ -694,7 +705,7 @@ for ((i = 1; i < ${#WORKTREES[@]} - 1; i++)); do # not the primary checkout, whi
     continue
   fi
   if [[ "$MIN_AGE_HOURS" -gt 0 ]]; then
-    if ! wt_mtime=$(newest_activity_mtime "$wt" "$wt_git_dir"); then
+    if ! wt_mtime=$(newest_activity_mtime "$wt" "$wt_git_dir") || [[ ! "$wt_mtime" =~ ^[0-9]+$ ]]; then
       echo "KEEP:  $wt (branch $wt_branch) — could not read activity mtime, refusing to remove" >&2
       KEPT=$((KEPT + 1))
       continue
