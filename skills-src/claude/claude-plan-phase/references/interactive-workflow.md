@@ -105,8 +105,8 @@ verbatim under `## Panel charter` and the roadmap or plan under
 `## Planning artifact` in the same `REVIEW_BUNDLE`, then run:
 
 ```bash
-REVIEW_OUT=$(mktemp "${ARTIFACT_PATH}_reviews.json.XXXXXXXXXX") && echo "$REVIEW_OUT" &&
-  phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json > "$REVIEW_OUT"
+REVIEW_OUT=$(mktemp -- "${ARTIFACT_PATH}_reviews.json.XXXXXXXXXX") && printf '%s\n' "$REVIEW_OUT" &&
+  phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json >| "$REVIEW_OUT"
 ```
 
 `mktemp` creates a new file with a random name, so an earlier review is never replaced. Use the

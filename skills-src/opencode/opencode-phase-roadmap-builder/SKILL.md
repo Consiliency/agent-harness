@@ -157,8 +157,8 @@ Stage this skill's `assets/review_prompt.md` verbatim as `## Panel charter` in a
 single bundle alongside the roadmap or plan, then run:
 
 ```bash
-REVIEW_OUT=$(mktemp "${ARTIFACT_PATH}_reviews.json.XXXXXXXXXX") && echo "$REVIEW_OUT" &&
-  phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json > "$REVIEW_OUT"
+REVIEW_OUT=$(mktemp -- "${ARTIFACT_PATH}_reviews.json.XXXXXXXXXX") && printf '%s\n' "$REVIEW_OUT" &&
+  phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json >| "$REVIEW_OUT"
 ```
 
 `mktemp` creates a new file with a random name, so an earlier review is never replaced. Use the
