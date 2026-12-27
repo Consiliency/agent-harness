@@ -89,6 +89,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Fix a row window (`seat-window qualify`) ending in an `AttributeError` when `grok`
+  is installed outside the managed releases. It could also stop another vendor's
+  window with a ready Grok beside it. The window now ends in its typed refusal
+  unless a live-qualification grant applies.
 - Claude W0 records can be verified on any host and after a later jail change. `claude_bakeoff
   validate` reads the jail digest of each W0 head from a reviewed table beside the records, with
   the system paths of the host that ran it. `claude_bakeoff tui-digests` prints that table
