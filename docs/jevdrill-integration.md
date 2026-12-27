@@ -76,7 +76,8 @@ agent-harness#2071. Behaviour that differs from the draft, or that `main` added:
 ### Installed JEV Drill tests
 
 Tests that need an installed JEV Drill carry the per-test marker
-`jevdrill_installed`. It is separate from `dotfiles_integration`.
+`jevdrill_installed`. It is separate from `dotfiles_integration`. Paths in this
+document that start with `tests/` or `scripts/` are relative to `phase-loop-runtime/`.
 
 - A marked test skips **only** when neither `JEVDRILL_TEST_CLI` nor
   `JEVDRILL_TEST_PYTHON` is set, with the fixed reason
@@ -97,8 +98,9 @@ Tests that need an installed JEV Drill carry the per-test marker
 
 `.github/workflows/jevdrill-companion.yml` is a non-required workflow. On every
 push to `main` and every matching pull request it runs a separate
-`host gaps (linux, py3.12)` job over `tests/test_jevdrill_host_gaps.py`, and two
-Linux legs over the twelve JEV Drill test files:
+`host gaps (linux, py3.12)` job over `tests/test_jevdrill_host_gaps.py` (also on
+macOS and Windows when dispatched), and two Linux legs over the twelve JEV Drill
+test files:
 
 - `receipt (linux, py3.12)`: neither variable set. `scripts/jevdrill_receipt.py`
   reads the junit and fails on any failure, error, skip outside its four-reason

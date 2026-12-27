@@ -145,7 +145,8 @@ Python interpreters (agent-harness#862).
   mutation credential, vendor API key, or endpoint escape reaches it.
 - **Time and process group.** `execute` and `repair` actions stop at the request's
   `timeout_seconds` (at most 3600). A `review` action has no wall-clock deadline: its
-  value is validated but not enforced. The child runs in its own session. Every exit,
+  value is validated but not enforced. A `review` also runs in a filtered network
+  namespace with the review-seat profile. The child runs in its own session. Every exit,
   including an interruption, attempts to kill its owned group before reaping
   the leader. Cleanup closes the selector and pipes without draining and limits the leader wait
   to one second. A completed leader's already readable output is consumed
@@ -322,7 +323,8 @@ directory, the command and the settings ship in this release.
   The user `advisor-boards.toml`, then an explicitly supplied repository's
   `.agent-harness/advisor-boards.toml`, may override `[sandbox.driver]` keys
   `admit_wait_s`, `transfer_allowance_s`, `max_live_workers`, `local_min_memory_bytes`,
-  `local_max_load_per_cpu_percent`, `local_max_live_sandboxes` and `capacity_max_age_s`. The two duration aliases
+  `local_max_load_per_cpu_percent`, `local_max_live_sandboxes` and `capacity_max_age_s`.
+  All except the two durations must be positive integers. The two duration aliases
   above take final precedence. Blank overrides inherit; malformed values now refuse with
   `sandbox_config_invalid` instead of silently defaulting. Negative durations clamp to zero;
   positive magnitudes saturate at half the platform thread timeout maximum. No worker

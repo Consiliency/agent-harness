@@ -378,7 +378,8 @@ verb does not paper over the difference:
 
 - **Validation refusals** — an unreadable, wrong-schema, or ceremony-directory
   attestation, an undisposed blocked key, an unknown disposition, digests that
-  do not match, a predecessor that is not `epoch_blocked`, or another cutover
+  do not match, a predecessor whose evidence log holds no `outcome_ambiguous_blocked`
+  key or whose receipt is itself ambiguous, or another cutover
   id already in progress — happen before the ceremony's first journal row.
   They leave **no durable rotation state**: no journal, no inventory, no
   successor directory; the writer latch is untouched.
@@ -547,8 +548,8 @@ without a settlement, either field refuses. The dispositions:
   (see "Owner section refusals and liveness" above, agent-harness#1314).
 
 A blocked key the attestation leaves undisposed, a disposition it does not know,
-digests that do not match the predecessor's bytes, or a predecessor that is not
-`epoch_blocked` are all typed `PartitionRotationRefused` refusals before any
+digests that do not match the predecessor's bytes, a predecessor whose evidence log holds
+no `outcome_ambiguous_blocked` key, or one whose receipt is itself ambiguous are all typed `PartitionRotationRefused` refusals before any
 durable write. A key whose latest predecessor row is `no_effect_terminal_proven`
 is not carried either (the successor publishes it afresh).
 

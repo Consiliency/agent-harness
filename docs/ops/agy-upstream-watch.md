@@ -179,9 +179,9 @@ Issue fields and the dispatch input reach steps only as environment variables.
 the issue's `json` block into `plans/evidence/agy-<version>-linux-x64-qualification.json`
 (the shape the job writes: sorted keys, two-space indent), edit
 `phase-loop-runtime/src/phase_loop_runtime/data/agy_catalog.json` by hand, and open a pull
-request. It needs the passing `agy catalog provenance` check and a writer's merge; no signature
-is asked for. **While the newest-version guard freezes the catalog (see Status), a pull request
-that adds a version also fails the required `suite gate`.**
+request. It needs passing `agy catalog provenance` and `agy catalog contract` checks and a
+writer's merge; no signature is asked for. **While the newest-version guard freezes the catalog
+(see Status), a pull request that adds a version also fails the required `suite gate`.**
 
 **Reconcile** acts on the oldest item that needs work, one per run, in this order:
 

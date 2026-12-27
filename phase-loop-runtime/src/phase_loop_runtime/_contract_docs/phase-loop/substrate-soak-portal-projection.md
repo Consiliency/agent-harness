@@ -20,7 +20,11 @@ Allowed display metadata:
 
 The BAML source at
 `phase-loop-runtime/src/phase_loop_runtime/baml_src/emit_phase_closeout.baml` remains the schema
-authority. This document cites schema-adjacent field names only so the Portal
+authority for the closeout that a child executor returns. The
+artifact, evidence, source-bundle and advisory fields above belong to the
+`phase_loop_closeout.v1` envelope. They are defined by
+`phase_loop_runtime.models.PhaseLoopCloseout` and its generated
+`phase-loop-runtime/src/phase_loop_runtime/schemas/phase_loop_closeout.schema.json`. This document cites schema-adjacent field names only so the Portal
 projection can stay aligned with Governed Pipeline ingest without creating a
 second schema.
 

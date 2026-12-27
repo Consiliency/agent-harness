@@ -2,8 +2,9 @@
 
 > Location note: the `phase-loop-pi/` package, `pi-config/` and the `pi-agent-watch`
 > command are not part of the `Consiliency/agent-harness` repository or the
-> `phase-loop-runtime` wheel. They must be supplied separately, and `executor=pi`
-> needs `pi-agent-watch` on `PATH`. `granular-execution-policy.md`, cited below under
+> `phase-loop-runtime` wheel. They must be supplied separately. `executor=pi`
+> launches `pi-agent-watch` from `PATH`, except on the configured OpenShell routes.
+> `granular-execution-policy.md`, cited below under
 > `docs/phase-loop/`, ships next to this file. The DFPROMPTSYNC contract map and the
 > DFPARSOAK receipt and runbook stayed in the original dotfiles repository and are
 > not published here.
@@ -26,7 +27,7 @@ worktree allocator, or merge reducer. Governed runs (`--governed`) refuse
 or `gemini` there.
 
 Granular execution policy lives at
-`docs/phase-loop/granular-execution-policy.md`. PI should preserve the runner's high -> medium -> high posture: high planning, medium lane execution and repair, and high reducer/review/verify work.
+`docs/phase-loop/granular-execution-policy.md`. PI should preserve the runner's shipped effort policy. Planning and review request `max` effort, lowered to `high` on Gemini and Pi. Lane execution and repair use `medium` on Codex and Claude Code, and `high` on Gemini, Grok, OpenCode and Pi.
 
 ## Install Or Load
 
@@ -211,7 +212,8 @@ supervisor can call `phase_loop_run` with deterministic loop depth and closeout
 policy instead of relying on prompt prose.
 
 For `executor=pi` lane launches, the phase-loop launcher writes a context-file
-prompt from repo-local `phase-loop-pi/**` and `pi-config/**` sources. That
+prompt that names repo-local `phase-loop-pi/**` and `pi-config/**` as the source
+authority; it does not copy their contents into the prompt. That
 prompt must carry the explicit system prompt, tool policy, allowed writes,
 read-only refs, forbidden refs, output roots, verification intent, Greenfield
 authority citations when present, governed-pipeline assignment fields

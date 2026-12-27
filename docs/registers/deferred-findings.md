@@ -70,7 +70,8 @@ row's source issue satisfies that text, because the source issue is that residua
 Each row's `finding` holds, verbatim in fenced blocks, the issue's body and the comments captured when the
 row was written; read the issue for later comments. Rows R-001..R-005 hold only their table line from
 Consiliency/agent-harness#361. Field lines and
-row markers count only outside fences. A row does not record the issue's GitHub state; GitHub does.
+row markers count only outside fences. A row does not track the issue's GitHub state; GitHub does. A dated
+`status` line, as in R-022, is a snapshot.
 Ruling quotes are verbatim, with line wrapping collapsed.
 
 ## Rows
@@ -1696,7 +1697,7 @@ Disposition: PARKED (deferred, non-blocking), under `docs/registers/deferred-fin
 - **original ruling:** "**Disposition:** PARKED" — Consiliency/agent-harness#1452 (from the board and president record of agent-harness#1432, merged as 45661c80, finding I-4)
 - **bound criteria:** none
 - **current-main check:** 14cb5bc13: the publication-mode clauses remain present across the execute-phase skill references (`skills-src/claude/claude-execute-phase/references/interactive-path.md`, `skills-src/codex/codex-execute-phase/references/interactive-path.md`, `skills-src/gemini/gemini-execute-phase/references/interactive-path.md`, `skills-src/opencode/opencode-execute-phase/references/interactive-publication.md`, and their corresponding `skills_bundle` copies), and no text-pin test asserts those clauses in `phase-loop-runtime/tests/test_publication_mode_1392.py`
-- **safety floor:** not floor-class — test-only prose-pinning hardening; the execute-phase skill references are present on main and instruct the agent to run `phase-loop publication-mode` and obey the `PUBLICATION_ACTION` line it resolves and prints, so the missing text-pin test itself introduces no authority, credential, or verification defect (the separate replace-ref authority defect in `publication_mode.py` is tracked open in Consiliency/agent-harness#1455)
+- **safety floor:** not floor-class — test-only prose-pinning hardening; the execute-phase skill references are present on main and instruct the agent to run `phase-loop publication-mode` and obey the `PUBLICATION_ACTION` line it resolves and prints, so the missing text-pin test itself introduces no authority, credential, or verification defect (the separate replace-ref authority defect in `publication_mode.py`, Consiliency/agent-harness#1455, was fixed on main by Consiliency/agent-harness#2328, `c13cb482`, first released in v0.7.49)
 - **disposition:** PARKED — Deferred non-blocking test-pin hardening for execute-phase skill publication-mode prose.
 - **promotion:** none
 - **finding:**
