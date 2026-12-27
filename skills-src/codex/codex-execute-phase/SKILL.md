@@ -55,7 +55,7 @@ If no plan path is explicit, read [references/interactive-path.md](references/in
 1. Resolve repo root and plan path.
 2. Run `git status --short` and `git branch --show-current`. Merge-target safety gate: in a
    direct session on `main` or a protected branch, STOP before any lane work. Create a new
-   feature branch from the current `HEAD` with `git switch -c <name>`, or take explicit
+   feature branch from the current `HEAD` with `git switch --no-track -c <name>`, or take explicit
    instruction. Do not switch to an existing branch without asking, because that can
    overwrite files that Git ignores.
 3. Run `git status --short -- <plan_path>` and classify the plan as tracked, modified, or untracked. If untracked, warn before editing or executing: `This execution input is untracked and can be deleted by git clean -fd.`

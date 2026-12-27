@@ -64,7 +64,7 @@ If no roadmap path is explicit, first check the current repo and branch handoff 
 7. Add verification:
    - lane-specific commands;
    - whole-phase regression commands;
-   - acceptance criteria: when the roadmap phase declares `EC-<ALIAS>-<N>` goal IDs, REFERENCE each by ID and name the command that proves it (`- [ ] EC-<ALIAS>-<N> — proven by <cmd>, falsified by <assertion / negative control>`) — do NOT restate the goal text (the roadmap exit-criterion is the single source of truth). If the phase declares no EC-IDs (legacy), author testable assertions. Plan-internal done-conditions (no EC-ref) stay allowed. Every item, including those two kinds, must contain `falsified by <…>`: without a falsifier the runner refuses to execute the plan. An item whose falsifier is a negative claim must also say `path-entered`. Check that by hand, because the runner recognises a negative claim only by phrases such as `does not` or `never`.
+   - acceptance criteria: when the roadmap phase declares `EC-<ALIAS>-<N>` goal IDs, REFERENCE each by ID and name the command that proves it (`- [ ] EC-<ALIAS>-<N> — proven by <cmd>, falsified by <assertion / negative control>`) — do NOT restate the goal text (the roadmap exit-criterion is the single source of truth). If the phase declares no EC-IDs (legacy), author testable assertions. Plan-internal done-conditions (no EC-ref) stay allowed. Every item, including those two kinds, must be a `- [ ]` line that contains `falsified by <…>` with an actual assertion in it. An item whose falsifier is a negative claim must also say `path-entered`. Check both by hand, because the runner's own check only looks for certain words.
 
 ## Plan Document Contract
 
