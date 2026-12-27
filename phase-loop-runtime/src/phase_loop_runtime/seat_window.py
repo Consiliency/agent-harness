@@ -2595,9 +2595,9 @@ def _resolve_grok_version_key() -> str | None:
         return None
     if subject.binary_sha256:
         return f"grok:{subject.binary_sha256}"
-    if subject.executable is not None:
+    if subject.subject_path is not None:
         try:
-            return f"grok:{grok_jail_surface.root_owned_digest(str(subject.executable))}"
+            return f"grok:{grok_jail_surface.root_owned_digest(str(subject.subject_path))}"
         except Exception:  # noqa: BLE001
             return None
     return None
