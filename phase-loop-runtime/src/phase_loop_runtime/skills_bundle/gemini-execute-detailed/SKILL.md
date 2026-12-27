@@ -209,6 +209,7 @@ and then performs the complete agent-harness#28 flow through the broker-only pri
    `git ls-remote --heads origin`, which must succeed; the adapter does not check the name.
    The branch name must be free or already belong to this run. No other branch may be one of its
    parent paths or lie below it: with `docs` on the remote, Git refuses `docs/x`, and the reverse.
+   If any of this does not hold, STOP before the call and report it.
    A rejected push (divergent / non-fast-forward /
    branch protection) returns `publication_blocked` with
    `terminal_state: "outcome_ambiguous_blocked"`. That blocks publishing for this repository

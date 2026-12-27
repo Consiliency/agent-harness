@@ -278,14 +278,10 @@ After approval, invoke `/<harness>-plan-phase <output-path> <ALIAS>` per phase; 
 After `ExitPlanMode` is approved (or, when not in plan mode, after the roadmap file is written), before exiting:
 
 1. Run `git status --short -- <output-path>`.
-2. If the user explicitly forbade staging, stage nothing and leave `specs/roadmap-status.json` unchanged: an entry for an untracked roadmap makes the runner refuse every roadmap in the repo. Otherwise, if the roadmap is untracked or modified, stage it:
+2. If the user explicitly forbade staging, stage nothing. Otherwise, if the roadmap is untracked or modified, stage it:
 
    - **The repo has no `specs/roadmap-status.json`:** run `git add <output-path>`, and also stage the `_reviews.md` sibling if one was produced.
-   - **The repo has `specs/roadmap-status.json`:** never stage the `_reviews.md` sibling, because once tracked it counts as an unlisted roadmap and the runner refuses every roadmap. Leave it in place and report its path. If the roadmap is already listed there, or is not a `specs/phase-plans-*.md` file, run `git add <output-path>`. A new `specs/phase-plans-*.md` file also needs an entry there and a matching lifecycle banner on line 3 (line 1 is the H1, line 2 is blank):
-     1. Before you edit `specs/roadmap-status.json`, or the old roadmap if you replace the active one, run `git status --short` on it. If it already has uncommitted changes, ask the user first, because staging the file includes them. If they decline, change neither file, leave the new roadmap unstaged and report that.
-     2. Register the new roadmap as `advisory` with the banner `> # ADVISORY — not runner-selected (YYYY-MM-DD)` unless the user wants it to replace the active roadmap; the runner never selects or dispatches an advisory roadmap. To replace the active one, use status `active` and the banner `> **Status (YYYY-MM-DD): ACTIVE — created this date, nothing executed yet.**`, update `selected_roadmap`, and change the old roadmap's entry and banner too, for example to `superseded` with ``> # SUPERSEDED — ABSORBED INTO `specs/phase-plans-v<N>.md` (YYYY-MM-DD)``: exactly one entry may be `active`.
-     3. Stage the roadmap and every file you changed for it with one `git add`. If the roadmap is staged without its entry, or listed without being staged, the runner refuses every roadmap in the repo, including the active one.
-     4. Rerun `phase-loop validate-roadmap <output-path>`.
+   - **The repo has `specs/roadmap-status.json`:** never stage the `_reviews.md` sibling, because once tracked it counts as an unlisted roadmap and the runner refuses every roadmap. Leave it in place and report its path. If the roadmap is already listed there, or is not a `specs/phase-plans-*.md` file, run `git add <output-path>`. Otherwise leave it untracked and do not edit `specs/roadmap-status.json`: tracked without an entry, or listed without being tracked, it makes the runner refuse every roadmap in the repo, including the active one. Report that it is not registered yet, and that the user decides whether to register it as `advisory` or as the new active roadmap. Registering needs an entry there and a matching banner on line 3 of the roadmap; `_BANNER_PATTERNS` in `phase_loop_runtime/roadmap_lint.py` lists the accepted banners.
 3. Rerun `git status --short -- <output-path>` and report `Artifact state: staged|tracked|modified|unstaged|untracked|blocked`.
 4. Do not commit unless the user explicitly asked for a commit.
 
@@ -293,7 +289,7 @@ Before final response and handoff, choose the next phase to plan from the roadma
 
 ## Close-out — Reflection + Handoff
 
-Stage the roadmap/plan artifacts before writing either close-out file so the deliverable is preserved in the index unless the user explicitly forbade staging. Then write BOTH files directly via the Write tool (the primary path):
+Finish the staging step above before writing either close-out file, so that a roadmap it stages is preserved in the index. Then write BOTH files directly via the Write tool (the primary path):
 
 - FILE 1, a repo-agnostic reflection to `$(phase-loop skill-paths reflection-root --harness=<harness> --skill <harness>-phase-roadmap-builder)/<repo_hash>/<branch_slug>/<run_id>.md`, with `## Run context`, `## What worked`, `## What didn't` and `## Improvements to SKILL.md`. Outside `## Run context`, it must not name this project, codebase, filenames or domain.
 - FILE 2, the repo-specific handoff in the per-repo `latest.md` slot for this skill (`phase-loop skill-paths handoff-root --repo .`, backed by `phase_loop_runtime.skill_paths`). It opens with frontmatter that carries `from`, `timestamp`, the repo, branch, commit and run fields, `artifact`, `artifact_state`, `next_skill`, `next_command` and `next_phase`; the consumer-validation comment follows it.
