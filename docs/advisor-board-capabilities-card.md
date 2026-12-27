@@ -327,8 +327,9 @@ raised a typed refusal of ours (a `seat_jail.NOTICES` key such as `agy_image_unq
 that table's text and fix), otherwise `board_seat_cli_not_on_path`, `board_seat_probe_failed`,
 `board_seat_probe_timed_out`, `board_seat_scratch_unavailable`, `board_seat_not_logged_in` or
 `board_seat_unauthenticated`. `board_seat_cli_needs_companion_files` means the `grok` on `PATH`
-is npm's launcher script: the isolated probe holds only that one file, so put the directory of
-the self-contained `grok` binary first on `PATH`.
+is a launcher script, such as npm's: the isolated probe holds only that one file, so put the
+directory of the self-contained `grok` binary first on `PATH`. npm usually installs that binary
+in `~/.grok/bin`.
 
 With `--landing-tier`, the tier's policy is checked on the composed board at composition. A
 `plan` or `production_code` board needs one seat of each of the four vendors, so a board with
