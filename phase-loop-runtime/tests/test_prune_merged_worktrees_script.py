@@ -624,7 +624,7 @@ def test_tip_comparison_reads_the_whole_commit_id():
 
 @pytest.mark.parametrize("case", [
     "other_inside", "other_above", "other_inherited", "other_dir_unreadable", "other_config_unreadable",
-    "other_hidden", "other_hidden_twice", "primary_inside", "primary_above", "itself_elsewhere",
+    "other_hidden", "other_hidden_twice", "other_newline", "primary_inside", "primary_above", "itself_elsewhere",
 ])
 def test_prune_keeps_everything_when_core_worktree_is_used(worktree_layout, tmp_path: Path, case: str):
     """`core.worktree` can put one checkout's files in another's folder, with no .git or HEAD there."""
@@ -661,6 +661,10 @@ def test_prune_keeps_everything_when_core_worktree_is_used(worktree_layout, tmp_
     if case.startswith("other_hidden"):  # old Git versions could make such names
         git_dir = git_dir.rename(git_dir.with_name("..other" if case.endswith("twice") else ".other"))
         (other / ".git").write_text(f"gitdir: {git_dir}\n")
+        assert _git(other, "rev-parse", "--show-toplevel").strip() == str(files)
+    if case == "other_newline":  # the shared Git folder's own name ends in a newline
+        (primary / ".git").rename(tmp_path / "common\n")
+        (primary / ".git").symlink_to(tmp_path / "common\n", target_is_directory=True)
         assert _git(other, "rev-parse", "--show-toplevel").strip() == str(files)
     locked = {"other_dir_unreadable": git_dir, "other_config_unreadable": git_dir / "config.worktree"}.get(case)
     if locked:
@@ -800,6 +804,7 @@ def test_prune_reads_this_repository_whatever_is_exported(worktree_layout, tmp_p
     )
     assert res.returncode == 0, res.stderr
     assert linked.exists(), res.stdout + res.stderr
+    assert "core.worktree" in res.stderr
 
 
 def test_prune_keeps_submodule_repositories(worktree_layout, tmp_path: Path):

@@ -26,8 +26,8 @@
 # KEEP       = unmerged, reused branch tip, dirty, locked/pinned, live cwd, or recent, or
 #              another `.git` entry or a file named HEAD is inside it (a worktree, clone or
 #              submodule), or a submodule's files or repository are left in it.
-#              Every worktree is kept if `core.worktree` is set for any checkout of this
-#              repository, or if that cannot be read: it can put one checkout's files in
+#              Every worktree is kept if the script finds `core.worktree` set for a checkout
+#              of this repository, or cannot read it: it can put one checkout's files in
 #              another's folder. The repository of a submodule usually sets it.
 #
 # SAFETY (three independent guards — a linked-worktree invocation must NEVER remove
@@ -258,26 +258,28 @@ submodule_folders_empty() {
 # core_worktree_setting — `core.worktree` can put a checkout's files in any other folder,
 # without a `.git` or HEAD there, so one worktree could hold another's files. Prints the Git
 # folder of the first checkout of this repository for which Git finds a value, with that
-# value, and returns 0. Returns 1 if there is none, and 2 if it cannot look. Any error or warning from Git counts as a
-# value, and so does one in the user's own config, which Git ignores. This cannot see a
-# checkout of another repository that is redirected into this one's.
-core_worktree_setting() {
-  local common git_dir out rc
-  common=$(git rev-parse --git-common-dir 2>/dev/null) || return 2
-  common=$(cd -P -- "$common" && pwd -P) || return 2 # Git's answer can be a physical `../`
-  [[ ! -e "$common/worktrees" || ( -r "$common/worktrees" && -x "$common/worktrees" ) ]] || return 2
-  for git_dir in "$common" "$common"/worktrees/{*,.[!.]*,..?*}; do # hidden names too
+# value, and returns 0. Returns 1 if there is none, and 2 if it cannot look. Any error or
+# warning from Git counts as a value, and so does one in the user's own config, which Git
+# ignores. This cannot see a checkout of another repository that is redirected into this
+# one's. The body is a subshell, so its `cd` does not move the script.
+core_worktree_setting() (
+  common=$(git rev-parse --git-common-dir 2>/dev/null && printf x) || return 2
+  common="${common%x}" # the `x` keeps a newline at the end of the folder's own name
+  # Git's answer can be a physical `../`. Relative names below need no path from `pwd`.
+  cd -P -- "${common%$'\n'}" || return 2
+  [[ ! -e worktrees || ( -r worktrees && -x worktrees ) ]] || return 2
+  for git_dir in . worktrees/{*,.[!.]*,..?*}; do # hidden names too
     [[ -d "$git_dir" ]] || continue
     if out=$(git --git-dir="$git_dir" rev-parse --git-dir 2>&1 >/dev/null) && [[ -z "$out" ]]; then
       rc=0
       out=$(git --git-dir="$git_dir" config --get core.worktree 2>&1) || rc=$?
       [[ "$rc" -eq 1 && -z "$out" ]] && continue # "not set", and nothing went wrong
     fi
-    printf '%s%s' "$git_dir" "${out:+: ${out%%$'\n'*}}"
+    printf '%s/%s%s' "$PWD" "$git_dir" "${out:+: ${out%%$'\n'*}}"
     return 0
   done
   return 1
-}
+)
 
 # remote_main_oid — prints the commit origin's refs/heads/main points to right now, if
 # that commit is available locally. Fails otherwise, so a failed fetch, a fetch that did
