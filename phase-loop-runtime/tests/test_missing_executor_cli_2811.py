@@ -237,7 +237,7 @@ def test_the_next_action_names_the_way_on_after_an_install(host, stage, monkeypa
     assert snapshot.current_phase == "ONE"
     way_on = (
         'or select another executor. Then run `phase-loop reopen --phase ONE --reason "<why>"` and '
-        "`phase-loop run --reset-capability`.")
+        "`phase-loop run --reset-capability` with the same options as before.")
     for summary in (snapshot.terminal_summary, blocked[-1]["metadata"]["terminal_summary"]):
         assert summary["next_action"].startswith("Install the Codex CLI" if stage == "preflight" else "Codex CLI is not")
         assert summary["next_action"].endswith(way_on)

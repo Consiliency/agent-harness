@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import time
 from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
@@ -204,9 +205,30 @@ def test_a_dirty_tree_refuses_the_second_push(tmp_path, made):
     _go(tmp_path, made)
     hook.unlink()
     (repo / "src" / "a.py").write_text("changed later\n", encoding="utf-8")
+    time.sleep(1.1)  # The log keeps whole seconds: a second event within one second counts as a repeat.
     launched, snapshot = _go(tmp_path, made)
     assert launched == [] and snapshot.phases["A"] == "blocked"
     assert _closeouts(repo)[-1][1]["push_failure"]["refusal_reason"] == "post_commit_dirty_worktree"
+    assert snapshot.required_human_inputs[0].startswith("Commit, move or ignore the uncommitted files")
+    _git(repo, "checkout", "--", "src/a.py")
+    launched, snapshot = _go(tmp_path, made)
+    assert "A" not in launched and snapshot.phases["A"] == "complete"
+
+
+def test_a_branch_without_an_upstream_refuses_the_second_push_and_says_so(tmp_path, made):
+    repo = made[0]
+    hook = _reject(tmp_path)
+    _go(tmp_path, made)
+    hook.unlink()
+    upstream = _git(repo, "rev-parse", "--abbrev-ref", "@{upstream}")
+    _git(repo, "branch", "--unset-upstream")
+    time.sleep(1.1)  # The log keeps whole seconds: a second event within one second counts as a repeat.
+    launched, snapshot = _go(tmp_path, made)
+    assert launched == [] and snapshot.phases["A"] == "blocked"
+    assert snapshot.required_human_inputs[0].startswith("Set an upstream for the branch")
+    _git(repo, "branch", f"--set-upstream-to={upstream}")
+    launched, snapshot = _go(tmp_path, made)
+    assert "A" not in launched and snapshot.phases["A"] == "complete"
 
 
 def test_a_reopened_phase_is_not_pushed_as_the_old_closeout(tmp_path, made):

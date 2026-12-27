@@ -14415,7 +14415,7 @@ def _way_on_after_an_install(phase: str) -> str:
     """The blocker stays until a person clears it, and dispatch skips the executor for a while."""
     return (
         f"Then run `phase-loop reopen --phase {phase} --reason \"<why>\"` and "
-        "`phase-loop run --reset-capability`."
+        "`phase-loop run --reset-capability` with the same options as before."
     )
 
 
@@ -16508,6 +16508,12 @@ def _push_failed_blocker(phase: str, closeout: dict[str, object]) -> dict[str, o
             "Run the push by hand to see the cause. If the remote branch has moved, fetch it and merge or rebase onto it.",
             f"Then run `phase-loop run` again: it pushes the branch and finishes {phase}.",
         )
+    first = {
+        "post_commit_dirty_worktree": "Commit, move or ignore the uncommitted files, then run `phase-loop run` again.",
+        "missing_push_target": "Set an upstream for the branch, then run `phase-loop run` again.",
+    }.get(str(failure.get("refusal_reason")))
+    if first:
+        inputs = (first, *inputs)
     return {
         "human_required": True,
         "blocker_class": PUSH_FAILED_BLOCKER_CLASS,
