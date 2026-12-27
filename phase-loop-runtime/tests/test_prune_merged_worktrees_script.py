@@ -1256,7 +1256,8 @@ def test_prune_handles_a_submodule_that_was_never_initialised(
 
 
 @pytest.mark.parametrize("variable", [
-    "CDPATH", "GIT_CONFIG", "GIT_DIR", "SHELLOPTS", "BASHOPTS", "PWD",
+    "CDPATH", "GIT_CONFIG", "GIT_DIR", "SHELLOPTS", "BASHOPTS", "PWD", "GLOBIGNORE",
+    "BASH_ENV", "BASH_FUNC_git%%",
 ])
 def test_prune_reads_this_repository_whatever_is_exported(worktree_layout, tmp_path: Path, variable: str):
     """An exported variable must not send the checks elsewhere or blind them. PWD stands for a
@@ -1272,7 +1273,10 @@ def test_prune_reads_this_repository_whatever_is_exported(worktree_layout, tmp_p
     start = primary / "src" if variable == "PWD" else primary
     start.mkdir(exist_ok=True)
     (decoy / "link").symlink_to(start, target_is_directory=True)
+    (tmp_path / "startup").write_text("set +B; shopt -s nullglob; GLOBIGNORE='worktrees/*'\n")
     exported = {
+        "GLOBIGNORE": "worktrees/*", "BASH_ENV": str(tmp_path / "startup"),
+        "BASH_FUNC_git%%": '() { [[ "$*" != *core.worktree* ]] || return 1; command git "$@"; }',
         "CDPATH": str(decoy), "GIT_CONFIG": str(primary / ".git" / "config"), "GIT_DIR": str(decoy / ".git"),
         "SHELLOPTS": "noglob", "BASHOPTS": "failglob", "PWD": str(decoy / "link"),
     }[variable]
@@ -1285,6 +1289,47 @@ def test_prune_reads_this_repository_whatever_is_exported(worktree_layout, tmp_p
     assert res.returncode == 0, res.stderr
     assert linked.exists(), res.stdout + res.stderr
     assert "core.worktree" in res.stderr
+
+
+def test_branch_in_use_check_reads_every_record_whatever_the_shell_options(worktree_layout, tmp_path: Path):
+    """A bisect in another checkout needs the branch, also after the first worktree is gone."""
+    primary, linked, peer = worktree_layout["primary"], worktree_layout["linked"], tmp_path / "peer"
+    for i in range(2):
+        _git(linked, "commit", "-q", "--allow-empty", "-m", str(i))
+    _git(linked, "push", "-q", "origin", "HEAD:main")
+    _git(primary, "worktree", "add", "-q", "--force", str(peer), "feat/merged")
+    _git(peer, "bisect", "start", "HEAD", "HEAD~2")
+    (tmp_path / "startup").write_text("set +B\n")
+    _age_wt(linked)
+    res = subprocess.run(
+        ["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True,
+        env={**_sweep_env(worktree_layout, tmp_path), "BASH_ENV": str(tmp_path / "startup")},
+    )
+    assert res.returncode == 0 and not linked.exists(), res.stdout + res.stderr
+    assert _git(primary, "branch", "--list", "feat/merged").strip(), res.stdout + res.stderr
+
+
+@pytest.mark.parametrize("match", [
+    '"$*" == "worktree list --porcelain -z"',
+    '"$*" == *"symbolic-ref -q HEAD"',
+    '"$*" == *"rev-parse HEAD"',
+    '"$*" == "rev-parse --verify refs/heads/"*',
+    '"$*" == "config --get remote.origin.url"',
+    '"$*" == "ls-remote origin "*',
+])
+def test_prune_does_not_trust_output_of_a_git_command_that_failed(worktree_layout, tmp_path: Path, match: str):
+    primary, linked = worktree_layout["primary"], worktree_layout["linked"]
+    env = _sweep_env(worktree_layout, tmp_path)
+    bin_dir = tmp_path / "failing-bin"
+    bin_dir.mkdir()
+    git = bin_dir / "git"
+    git.write_text(f'#!/bin/bash\n"{shutil.which("git")}" "$@" || exit\n[[ ! ( {match} ) ]] || exit 9\n')
+    git.chmod(0o755)
+    _age_wt(linked)
+    res = subprocess.run(["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True,
+                         env={**env, "PATH": f"{bin_dir}:{env['PATH']}"})
+    assert linked.exists(), res.stdout + res.stderr
+    assert _git(primary, "branch", "--list", "feat/merged").strip()
 
 
 def test_prune_keeps_submodule_repositories(worktree_layout, tmp_path: Path):

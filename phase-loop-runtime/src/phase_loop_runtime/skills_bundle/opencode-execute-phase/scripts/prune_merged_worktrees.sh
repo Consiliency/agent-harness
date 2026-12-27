@@ -57,6 +57,9 @@
 # Idempotent: re-running after a clean sweep is a no-op. Exit 0 on success; 1 if the
 # worktrees cannot be listed; 2 on invalid arguments; Git's own status outside a working tree.
 
+# Start again with `-p`, which ignores BASH_ENV, SHELLOPTS, BASHOPTS, GLOBIGNORE and exported
+# functions. Any of them could make a check below skip something. Not when this file is sourced.
+[[ $- == *p* || "${BASH_SOURCE[0]:-}" != "$0" ]] || exec "$BASH" -p -- "$0" "$@"
 set -euo pipefail
 # These could send a relative `cd`, or Git itself, to another repository, folder or config.
 unset CDPATH GIT_CONFIG GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE
@@ -65,8 +68,9 @@ unset CDPATH GIT_CONFIG GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE
 # command. This is the variable that `git -c` sets, so it also reaches Git's child processes.
 # An old Git that cannot list worktrees here reads this form too, so it gets to its own message.
 export GIT_CONFIG_PARAMETERS="${GIT_CONFIG_PARAMETERS:+$GIT_CONFIG_PARAMETERS }'maintenance.auto=false'"
-# An exported SHELLOPTS or BASHOPTS could change what the patterns below match.
+# The same for a caller that sources this file: these change what the patterns below match.
 set +f
+unset GLOBIGNORE
 shopt -u failglob nocasematch
 
 # real_history_git — Git that reads real history only: a local `git replace` or grafts file
@@ -160,12 +164,13 @@ branch_not_in_use_anywhere() (
   common="${common%x}" # the `x` keeps a newline at the end of the folder's own name
   cd -P -- "${common%$'\n'}" || return 1
   [[ ! -e worktrees || ( -r worktrees && -x worktrees ) ]] || return 1
-  for git_dir in . worktrees/{*,.[!.]*,..?*}; do # hidden names too
+  for git_dir in . worktrees/* worktrees/.[!.]* worktrees/..?*; do # hidden names too
     [[ -d "$git_dir" ]] || continue
-    for folder in "$git_dir" "$git_dir"/rebase-{merge,apply}; do
+    for folder in "$git_dir" "$git_dir/rebase-merge" "$git_dir/rebase-apply"; do
       [[ ! -e "$folder" || ( -r "$folder" && -x "$folder" ) ]] || return 1
     done
-    for marker in HEAD BISECT_START rebase-{merge,apply}/{head-name,update-refs} rebase-merge/git-rebase-todo; do
+    for marker in HEAD BISECT_START rebase-merge/head-name rebase-merge/update-refs \
+      rebase-merge/git-rebase-todo rebase-apply/head-name rebase-apply/update-refs; do
       marker="$git_dir/$marker"
       [[ ! -L "$marker" ]] || return 1 # an old form of HEAD, which `cat` would read as a commit
       [[ -e "$marker" ]] || continue
@@ -173,9 +178,9 @@ branch_not_in_use_anywhere() (
       while IFS= LC_ALL=C read -r line; do
         line="${line%$'\r'}"
         [[ "$line" != "ref: $ref" && "$line" != "$ref" && "$line" != "$branch" ]] || return 1
-        LC_ALL=C read -r command target _ <<<"$line" || true
+        LC_ALL=C read -r command target _ <<<"$line" || return 1
         [[ "$command" != u && "$command" != update-ref || "$target" != "$ref" ]] || return 1
-      done <<<"$content"
+      done <<<"$content" || return 1 # Bash can need a temporary file for this, and fail
     done
   done
 )
@@ -227,7 +232,7 @@ core_worktree_setting() (
   # Git's answer can be a physical `../`. Relative names below need no path from `pwd`.
   cd -P -- "${common%$'\n'}" || return 2
   [[ ! -e worktrees || ( -r worktrees && -x worktrees ) ]] || return 2
-  for git_dir in . worktrees/{*,.[!.]*,..?*}; do # hidden names too
+  for git_dir in . worktrees/* worktrees/.[!.]* worktrees/..?*; do # hidden names too
     [[ -d "$git_dir" ]] || continue
     if out=$(git --git-dir="$git_dir" rev-parse --git-dir 2>&1 >/dev/null) && [[ -z "$out" ]]; then
       rc=0
@@ -246,9 +251,9 @@ core_worktree_setting() (
 # Without a configured URL, Git would read `origin` as a local directory name.
 remote_main_oid() {
   local oid
-  [[ -n "$(git config --get remote.origin.url 2>/dev/null)" ]] || return 1
+  oid=$(git config --get remote.origin.url 2>/dev/null) && [[ -n "$oid" ]] || return 1
   oid=$(git ls-remote origin refs/heads/main 2>/dev/null) || return 1
-  oid=$(awk '$2 == "refs/heads/main" {print $1; exit}' <<<"$oid")
+  oid=$(awk '$2 == "refs/heads/main" {print $1; exit}' <<<"$oid") || return 1
   [[ "$oid" =~ ^[0-9a-fA-F]{40}$ ]] || return 1
   real_history_git cat-file -e "$oid^{commit}" 2>/dev/null || return 1
   printf '%s' "$oid"
@@ -299,7 +304,9 @@ delete_branch_if_safe() {
   esac
   branch_not_in_use_anywhere "$branch" || return 1
   # A branch can be a symbolic ref to another one. Never delete that other branch.
-  ! git symbolic-ref -q "refs/heads/$branch" >/dev/null 2>&1 || return 1
+  local rc=0
+  git symbolic-ref -q "refs/heads/$branch" >/dev/null 2>&1 || rc=$?
+  [[ "$rc" -eq 1 ]] || return 1 # 1 means "not symbolic"
   git update-ref --no-deref -d "refs/heads/$branch" "$expected_tip" 2>/dev/null
 }
 
@@ -352,7 +359,13 @@ fi
 SELF_WT=$(git rev-parse --show-toplevel && printf x) # the worktree this invocation runs in
 SELF_WT="${SELF_WT%$'\n'x}"
 SELF_WT_REAL=$(physical_dir "$SELF_WT") || SELF_WT_REAL="$SELF_WT/"
-if ! PRIMARY_WT=$(primary_worktree 2>/dev/null && printf x); then # NEVER remove this
+# The last entry shows that the list is complete. No path can be equal to it, because they are absolute.
+WORKTREES=()
+while IFS= LC_ALL=C read -r -d '' wt; do
+  WORKTREES+=("$wt")
+done < <(list_worktrees 2>/dev/null && printf 'complete\0')
+if ! PRIMARY_WT=$(primary_worktree 2>/dev/null && printf x) || # NEVER remove this
+   [[ "${#WORKTREES[@]}" -lt 2 || "${WORKTREES[${#WORKTREES[@]} - 1]}" != complete ]]; then
   echo "prune_merged_worktrees: could not list the worktrees, so nothing was removed. Check that Git is 2.36 or later (\`git worktree list -z\`)." >&2
   exit 1
 fi
@@ -520,7 +533,7 @@ if isinstance(data, dict):
     head = data.get("headRefOid") or ""
     if isinstance(state, str) and isinstance(head, str):
         print(f"{state}\t{head}")
-' <<<"$pr_json" 2>/dev/null || true)
+' <<<"$pr_json" 2>/dev/null) || parsed=""
         IFS=$'\t' read -r pr_state pr_head <<<"$parsed"
       fi
     else
@@ -588,12 +601,8 @@ remove_worktree() {
   [[ ! -e "$path" ]]
 }
 
-PRIMARY_SEEN=0
-while IFS= LC_ALL=C read -r -d '' wt; do
-  if [[ "$PRIMARY_SEEN" -eq 0 ]]; then # Git lists the primary checkout first
-    PRIMARY_SEEN=1
-    continue
-  fi
+for ((i = 1; i < ${#WORKTREES[@]} - 1; i++)); do # not the primary checkout, which Git lists first, nor `complete`
+  wt="${WORKTREES[i]}"
   [[ -n "$wt" ]] || continue
   wt_real=$(physical_dir "$wt") || wt_real="$wt/"
   [[ "$wt_real" == "$PRIMARY_WT_REAL" ]] && continue        # (a) never touch the primary checkout
@@ -617,8 +626,8 @@ while IFS= LC_ALL=C read -r -d '' wt; do
     continue
   fi
 
-  local_tip=$(git rev-parse --verify "refs/heads/$wt_branch" 2>/dev/null || true)
-  wt_head=$(git -C "$wt" rev-parse HEAD 2>/dev/null || true)
+  local_tip=$(git rev-parse --verify "refs/heads/$wt_branch" 2>/dev/null) || local_tip=""
+  wt_head=$(git -C "$wt" rev-parse HEAD 2>/dev/null) || wt_head=""
   if [[ -z "$local_tip" || -z "$wt_head" || "$local_tip" != "$wt_head" ]]; then
     echo "KEEP:  $wt (branch $wt_branch) — could not verify local branch tip" >&2
     KEPT=$((KEPT + 1))
@@ -699,8 +708,8 @@ while IFS= LC_ALL=C read -r -d '' wt; do
   fi
   # Read again, because the checks above take time: Git would remove a clean tree with a new
   # commit on a detached HEAD, and that commit with it.
-  if [[ "$(git -C "$wt" symbolic-ref -q HEAD 2>/dev/null)" != "refs/heads/$wt_branch" ||
-        "$(git -C "$wt" rev-parse HEAD 2>/dev/null)" != "$local_tip" ]]; then
+  if ! wt_ref=$(git -C "$wt" symbolic-ref -q HEAD 2>/dev/null) || [[ "$wt_ref" != "refs/heads/$wt_branch" ]] ||
+     ! wt_head=$(git -C "$wt" rev-parse HEAD 2>/dev/null) || [[ "$wt_head" != "$local_tip" ]]; then
     echo "KEEP:  $wt (branch $wt_branch) — its branch or commit changed during the sweep, or could not be read again" >&2
     KEPT=$((KEPT + 1))
     continue
@@ -718,6 +727,6 @@ while IFS= LC_ALL=C read -r -d '' wt; do
       KEPT=$((KEPT + 1))
     fi
   fi
-done < <(list_worktrees)
+done
 
 echo "prune-merged-worktrees: pruned=$PRUNED kept=$KEPT dry_run=$DRY_RUN min_age_hours=$MIN_AGE_HOURS base=$WORKTREES_BASE"
