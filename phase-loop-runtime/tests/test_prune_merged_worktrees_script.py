@@ -624,7 +624,7 @@ def test_tip_comparison_reads_the_whole_commit_id():
 
 @pytest.mark.parametrize("case", [
     "other_inside", "other_above", "other_inherited", "other_dir_unreadable", "other_config_unreadable",
-    "primary_inside", "primary_above", "itself_elsewhere",
+    "other_hidden", "other_hidden_twice", "primary_inside", "primary_above", "itself_elsewhere",
 ])
 def test_prune_keeps_everything_when_core_worktree_is_used(worktree_layout, tmp_path: Path, case: str):
     """`core.worktree` can put one checkout's files in another's folder, with no .git or HEAD there."""
@@ -658,6 +658,10 @@ def test_prune_keeps_everything_when_core_worktree_is_used(worktree_layout, tmp_
 
     env = _sweep_env(worktree_layout, tmp_path)
     git_dir = Path(_git(redirected, "rev-parse", "--absolute-git-dir").strip())
+    if case.startswith("other_hidden"):  # old Git versions could make such names
+        git_dir = git_dir.rename(git_dir.with_name("..other" if case.endswith("twice") else ".other"))
+        (other / ".git").write_text(f"gitdir: {git_dir}\n")
+        assert _git(other, "rev-parse", "--show-toplevel").strip() == str(files)
     locked = {"other_dir_unreadable": git_dir, "other_config_unreadable": git_dir / "config.worktree"}.get(case)
     if locked:
         if os.geteuid() == 0:
@@ -767,8 +771,9 @@ def test_prune_handles_a_submodule_that_was_never_initialised(
     assert linked.exists() is filled, res.stdout + res.stderr
 
 
-def test_prune_reads_this_repository_even_with_cdpath_set(worktree_layout, tmp_path: Path):
-    """An exported CDPATH must not send the checks to another repository's `.git`."""
+@pytest.mark.parametrize("variable", ["CDPATH", "GIT_CONFIG", "GIT_DIR"])
+def test_prune_reads_this_repository_whatever_is_exported(worktree_layout, tmp_path: Path, variable: str):
+    """An exported variable must not send the checks to another repository or config file."""
     primary, linked = worktree_layout["primary"], worktree_layout["linked"]
     other = tmp_path / "other"
     _git(primary, "worktree", "add", "-q", "-b", "feat/other", str(other), "main")
@@ -777,11 +782,14 @@ def test_prune_reads_this_repository_even_with_cdpath_set(worktree_layout, tmp_p
     decoy = tmp_path / "decoy"
     decoy.mkdir()
     _git(decoy, "init", "-q")
+    exported = {
+        "CDPATH": str(decoy), "GIT_CONFIG": str(primary / ".git" / "config"), "GIT_DIR": str(decoy / ".git"),
+    }[variable]
     _age_wt(linked)
 
     res = subprocess.run(
         ["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True,
-        env={**_sweep_env(worktree_layout, tmp_path), "CDPATH": str(decoy)},
+        env={**_sweep_env(worktree_layout, tmp_path), variable: exported},
     )
     assert res.returncode == 0, res.stderr
     assert linked.exists(), res.stdout + res.stderr
