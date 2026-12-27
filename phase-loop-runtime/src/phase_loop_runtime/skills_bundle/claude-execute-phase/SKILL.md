@@ -191,7 +191,7 @@ driving), print to the user:
 > Phase `<alias>` complete. `<N>` lanes merged; final verification `<pass|fail>`.
 > Reflection saved to `<REFLECTION_PATH>`.
 > Handoff written to `<REPO_LOCAL_HANDOFF>`.
-> Artifact state: `<staged|tracked|modified|unstaged|blocked>`.
+> Artifact state: `<staged|tracked|modified|unstaged|untracked|blocked>`.
 >
 > Next phase: `<next alias - status|none - reason>`.
 > Next command: `<exact command or none - reason>`.

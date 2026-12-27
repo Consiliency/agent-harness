@@ -168,7 +168,7 @@ git add <plan-path>
 git commit -m "chore(plan): detailed plan for <short task summary>"
 ```
 
-`git status` must be clean. On dirty outside the skill's artifacts, surface via `AskUserQuestion` with `[commit as chore, stash, abort]`.
+`git status` must be clean. On dirty outside the skill's artifacts, surface via `AskUserQuestion` with `[commit as chore, stash, abort]`. Do not commit a file that matches `specs/phase-plans-*.md` (`*` also matches `/`) in a repo that has the registry `specs/roadmap-status.json`, unless the registry lists it: once tracked, it makes the runner refuse every roadmap in the repo.
 
 ### Step 8 — Close-out: Reflection + Handoff
 

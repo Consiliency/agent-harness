@@ -62,7 +62,7 @@ On current models `TaskCreate`, `TaskUpdate` and `TaskList` may be absent; start
 - **Never trust a branch name.** Resolve work by `commit_sha` from the reply envelope.
 - **Never `--no-ff` merge without the destructiveness check.**
 - **Never resume a STOPped teammate with no commits.** Kill + respawn.
-- **Never override the dirty-tree preflight.** `verify_harness.sh` is the gate. Only paths forward: (a) commit as `chore:`, (b) `git stash push -u` and restore post-phase, (c) abort.
+- **Never override the dirty-tree preflight.** `verify_harness.sh` is the gate. Only paths forward: (a) commit as `chore:`, (b) `git stash push -u` and restore post-phase, (c) abort. Do not commit a file that matches `specs/phase-plans-*.md` (`*` also matches `/`) in a repo that has the registry `specs/roadmap-status.json`, unless the registry lists it: once tracked, it makes the runner refuse every roadmap in the repo.
 - **Never rely on implicit shell CWD.** Every orchestrator git/script invocation MUST either wrap as `bash -c 'cd "$(git rev-parse --show-toplevel)" && <cmd>'` or pass `git -C <repo-root>`. `git worktree remove` on the shell's current CWD bricks subsequent Bash calls.
 
 ## Step 0 — Read predecessor handoff (if present)
