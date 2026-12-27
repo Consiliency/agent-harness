@@ -42,9 +42,9 @@ it does not replace the gating plan-landing review.
 
 ## Close-out — Reflection + Handoff templates
 
-Stage the roadmap/plan artifacts before writing either close-out file so the deliverable is preserved in the index unless the user explicitly forbade staging.
+Finish the staging step in the "Close-out — Stage artifact" section of `SKILL.md` before writing either close-out file. It says when a new roadmap stays untracked.
 
-After artifacts are staged or confirmed tracked, resolve paths:
+Then resolve paths:
 
 Resolve `REPO_HASH` and `BRANCH_SLUG` from `phase_loop_runtime.discovery.repo_identity(repo_root)` (`repo_hash` and `branch_slug`). Use the active runner's `RUN_ID`, or allocate one unique ID for this manual run; `repo_identity` does not generate run IDs.
 
