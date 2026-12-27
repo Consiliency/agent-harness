@@ -33,7 +33,7 @@
 # SAFETY (three independent guards — a linked-worktree invocation must NEVER remove
 # the PRIMARY checkout, which would destroy the shared object store):
 #   (a) The PRIMARY worktree (first `worktree ` record of `git worktree list
-#       --porcelain`) and the CURRENT worktree are always skipped, never classified.
+#       --porcelain -z`) and the CURRENT worktree are always skipped, never classified.
 #   (b) The `sudo rm -rf` fallback is CONFINED: it runs only for a path strictly
 #       under the approved worktrees base ($PHASE_LOOP_WORKTREES_BASE, else the
 #       parent of the current worktree). A path outside the base is never sudo-rm'd.
@@ -53,8 +53,9 @@
 #                                     Defaults to the parent of the current worktree.
 #   PHASE_LOOP_WORKTREE_MIN_AGE_HOURS Default for --min-age-hours (24).
 #
-# Idempotent: re-running after a clean sweep is a no-op. Exit 0 on success; 2 on
-# invalid arguments.
+# Needs Git 2.36 or later, and removes nothing with an older one.
+# Idempotent: re-running after a clean sweep is a no-op. Exit 0 on success; 1 if the
+# worktrees cannot be listed; 2 on invalid arguments.
 
 set -euo pipefail
 # These could send a relative `cd`, or Git itself, to another repository, folder or config.
@@ -78,7 +79,11 @@ real_history_git() {
 # option, and BusyBox prints the path but still fails.
 physical_dir() {
   [[ -n "$1" && "$1" != - ]] || return 1 # `cd` would not fail: it could go to another folder
-  (cd -P -- "$1" 2>/dev/null && printf '%s/' "$PWD")
+  (
+    cd -P -- "$1" 2>/dev/null || exit 1
+    [[ "$PWD" != //* ]] || PWD="${PWD#/}" # Bash keeps a leading `//`, which the kernel does not
+    printf '%s/' "$PWD"
+  )
 }
 
 # path_under_base <path> <base> — true iff <path> is strictly under <base>, using a
@@ -95,7 +100,7 @@ path_under_base() {
 }
 
 # list_worktrees — every worktree path, each followed by a NUL, because a path can contain a
-# newline. This needs Git 2.36 or later. An older Git ends the sweep before it removes anything.
+# newline. `-z` needs Git 2.36 or later.
 list_worktrees() {
   local record
   git worktree list --porcelain -z | while IFS= read -r -d '' record; do
@@ -380,9 +385,15 @@ if [[ "${#MIN_AGE_HOURS}" -gt 5 || "$MIN_AGE_HOURS" -gt 87600 ]]; then
   exit 2
 fi
 
-SELF_WT=$(git rev-parse --show-toplevel)          # the worktree this invocation runs in
+# The character added after each name keeps a newline at its end.
+SELF_WT=$(git rev-parse --show-toplevel && printf x) # the worktree this invocation runs in
+SELF_WT="${SELF_WT%$'\n'x}"
 SELF_WT_REAL=$(physical_dir "$SELF_WT") || SELF_WT_REAL="$SELF_WT/"
-PRIMARY_WT=$(primary_worktree)                     # NEVER remove this
+if ! PRIMARY_WT=$(primary_worktree 2>/dev/null && printf x); then # NEVER remove this
+  echo "prune_merged_worktrees: could not list the worktrees, so nothing was removed. This needs Git 2.36 or later (\`git worktree list -z\`)." >&2
+  exit 1
+fi
+PRIMARY_WT="${PRIMARY_WT%x}"
 PRIMARY_WT_REAL=$(physical_dir "$PRIMARY_WT") || PRIMARY_WT_REAL="$PRIMARY_WT/"
 # Approved base for the sudo fallback. Explicit override wins; else the parent of
 # the current worktree (the sibling worktrees live alongside it).
@@ -601,8 +612,10 @@ remove_worktree() {
     return 0
   fi
 
-  # Escalate ONLY on a genuine permission lock (foreign-uid build output).
-  if ! grep -qiE '^error: failed to delete .*: permission denied$' <<<"$err"; then
+  # Escalate ONLY on a genuine permission lock (foreign-uid build output): Git's own line for
+  # exactly this path. Git also prints the path when it refuses, so a path with a newline could
+  # look like that line, and never escalates.
+  if [[ "$path" == *$'\n'* ]] || ! grep -Fxq -- "error: failed to delete '$path': Permission denied" <<<"$err"; then
     echo "WARN:  $path — git worktree remove failed (not a permission lock): ${err%%$'\n'*}; skipping" >&2
     return 1
   fi

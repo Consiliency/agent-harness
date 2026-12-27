@@ -77,7 +77,7 @@ def test_no_blanket_sudo_rm_only_confined_permission_path():
     assert len(sudo_cmds) == 1, f"exactly one sudo command expected, got {sudo_cmds}"
     assert "sudo -n rm -rf -- \"$path\"" in text, "sudo rm must be -n and -- guarded"
     # It must be reachable only after both the permission-error and base checks.
-    assert "grep -qiE '^error: failed to delete .*: permission denied$'" in text
+    assert "grep -Fxq -- \"error: failed to delete '$path': Permission denied\"" in text
     assert "path_under_base" in text
 
 
@@ -666,6 +666,52 @@ def test_prune_reads_worktree_names_with_newlines(worktree_layout, tmp_path: Pat
         live.wait()
 
 
+@pytest.mark.parametrize("who", ["primary", "current"])
+def test_prune_does_not_confuse_a_name_with_the_same_name_and_a_newline(
+    worktree_layout, tmp_path: Path, who: str,
+):
+    """`linked` is prunable. The primary, or the current worktree, is `linked` and a newline."""
+    primary, linked = worktree_layout["primary"], worktree_layout["linked"]
+    twin = linked.with_name("linked\n")
+    if who == "primary":
+        primary = primary.rename(twin)
+        _git(primary, "worktree", "repair", str(linked))
+    else:
+        _git(primary, "worktree", "add", "-q", "-b", "feat/twin", str(twin), "main")
+    _age_wt(linked)
+    res = subprocess.run(["bash", str(_SCRIPT)], cwd=twin, capture_output=True, text=True,
+                         env=_sweep_env(worktree_layout, tmp_path))
+    assert res.returncode == 0, res.stderr
+    assert twin.exists() and not linked.exists(), res.stdout + res.stderr
+    assert "KEEP" not in res.stderr
+
+
+def test_prune_says_so_when_git_is_too_old_to_list_worktrees(worktree_layout, tmp_path: Path):
+    """Git gained `git worktree list -z` in 2.36."""
+    primary, linked = worktree_layout["primary"], worktree_layout["linked"]
+    env = _sweep_env(worktree_layout, tmp_path)
+    stub = tmp_path / "fake-bin" / "git"
+    stub.write_text(
+        f"#!/bin/sh\ncase \" $* \" in *' worktree list '*' -z '*) exit 129;; esac\nexec {shutil.which('git')} \"$@\"\n",
+        encoding="utf-8")
+    stub.chmod(0o755)
+    _age_wt(linked)
+    res = subprocess.run(["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True, env=env)
+    assert res.returncode == 1 and "Git 2.36 or later" in res.stderr, res.stdout + res.stderr
+    assert linked.exists()
+
+
+def test_physical_dir_reads_a_path_as_the_kernel_does(tmp_path: Path):
+    here = tmp_path.resolve()
+    (here / "real\n").mkdir()
+    (here / "alias").symlink_to(here / "real\n", target_is_directory=True)
+    res = _source_and_eval(
+        f"physical_dir '/{here}'; echo; physical_dir '{here}/alias'; echo\n"
+        "for p in '' - /no/such/folder; do physical_dir \"$p\" || echo refused; done\n"
+    )
+    assert res.stdout == f"{here}/\n{here}/real\n/\n" + "refused\n" * 3, res.stdout + res.stderr
+
+
 def test_tip_comparison_reads_the_whole_commit_id():
     """IDs that only share a prefix differ, even if a tool such as `tr` is broken."""
     ids = f'"{"a" * 40}" "a{"b" * 39}"'
@@ -787,6 +833,26 @@ def test_prune_uses_sudo_only_after_a_failed_delete(worktree_layout, tmp_path: P
     assert linked.exists() is dirty, res.stderr
     if dirty:
         assert (linked / "f").read_text() == "uncommitted\n"
+
+
+def test_prune_never_uses_sudo_because_of_the_text_in_a_name(worktree_layout, tmp_path: Path):
+    """Git prints the path when it refuses a dirty tree. A name must not pass for its error."""
+    primary = worktree_layout["primary"]
+    linked = worktree_layout["linked"].with_name("a\nerror: failed to delete 'b': Permission denied\nc")
+    _git(primary, "worktree", "move", str(worktree_layout["linked"]), str(linked))
+    _age_wt(linked)
+    env = _sweep_env(worktree_layout, tmp_path)
+    for name, body in {
+        "find": f'echo uncommitted > "{linked}/f"',  # an edit after the script's own check
+        "sudo": f'touch "{tmp_path}/sudo-ran"; exit 1',
+    }.items():
+        stub = tmp_path / "fake-bin" / name
+        stub.write_text(f"#!/usr/bin/env bash\n{body}\n", encoding="utf-8")
+        stub.chmod(0o755)
+    res = subprocess.run(["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True, env=env)
+    assert res.returncode == 0, res.stderr
+    assert (linked / "f").read_text() == "uncommitted\n"
+    assert not (tmp_path / "sudo-ran").exists(), res.stderr
 
 
 def test_prune_keeps_the_worktree_when_the_process_check_fails(worktree_layout, tmp_path: Path):
