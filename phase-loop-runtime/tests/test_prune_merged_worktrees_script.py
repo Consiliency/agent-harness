@@ -771,9 +771,12 @@ def test_prune_handles_a_submodule_that_was_never_initialised(
     assert linked.exists() is filled, res.stdout + res.stderr
 
 
-@pytest.mark.parametrize("variable", ["CDPATH", "GIT_CONFIG", "GIT_DIR"])
+@pytest.mark.parametrize("variable", [
+    "CDPATH", "GIT_CONFIG", "GIT_DIR", "SHELLOPTS", "BASHOPTS", "PWD",
+])
 def test_prune_reads_this_repository_whatever_is_exported(worktree_layout, tmp_path: Path, variable: str):
-    """An exported variable must not send the checks to another repository or config file."""
+    """An exported variable must not send the checks elsewhere or blind them. PWD stands for a
+    start through a symlink in another repository: Bash trusts it for a relative `cd`."""
     primary, linked = worktree_layout["primary"], worktree_layout["linked"]
     other = tmp_path / "other"
     _git(primary, "worktree", "add", "-q", "-b", "feat/other", str(other), "main")
@@ -782,13 +785,17 @@ def test_prune_reads_this_repository_whatever_is_exported(worktree_layout, tmp_p
     decoy = tmp_path / "decoy"
     decoy.mkdir()
     _git(decoy, "init", "-q")
+    start = primary / "src" if variable == "PWD" else primary
+    start.mkdir(exist_ok=True)
+    (decoy / "link").symlink_to(start, target_is_directory=True)
     exported = {
         "CDPATH": str(decoy), "GIT_CONFIG": str(primary / ".git" / "config"), "GIT_DIR": str(decoy / ".git"),
+        "SHELLOPTS": "noglob", "BASHOPTS": "failglob", "PWD": str(decoy / "link"),
     }[variable]
     _age_wt(linked)
 
     res = subprocess.run(
-        ["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True,
+        ["bash", str(_SCRIPT)], cwd=start, capture_output=True, text=True,
         env={**_sweep_env(worktree_layout, tmp_path), variable: exported},
     )
     assert res.returncode == 0, res.stderr

@@ -59,6 +59,9 @@
 set -euo pipefail
 # These could send a relative `cd`, or Git itself, to another repository, folder or config.
 unset CDPATH GIT_CONFIG GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE
+# An exported SHELLOPTS or BASHOPTS could change what the patterns below match.
+set +f
+shopt -u failglob nocasematch
 
 # real_history_git — Git that reads real history only: a local `git replace` or grafts file
 # could otherwise make an unmerged commit look like an ancestor of main
@@ -255,13 +258,14 @@ submodule_folders_empty() {
 # core_worktree_setting — `core.worktree` can put a checkout's files in any other folder,
 # without a `.git` or HEAD there, so one worktree could hold another's files. Prints the Git
 # folder of the first checkout of this repository for which Git finds a value, with that
-# value, and returns 0. Returns 1 if there is none. Any error or warning from Git counts as a
+# value, and returns 0. Returns 1 if there is none, and 2 if it cannot look. Any error or warning from Git counts as a
 # value, and so does one in the user's own config, which Git ignores. This cannot see a
 # checkout of another repository that is redirected into this one's.
 core_worktree_setting() {
   local common git_dir out rc
   common=$(git rev-parse --git-common-dir 2>/dev/null) || return 2
-  common=$(cd -- "$common" && pwd -P) || return 2
+  common=$(cd -P -- "$common" && pwd -P) || return 2 # Git's answer can be a physical `../`
+  [[ ! -e "$common/worktrees" || ( -r "$common/worktrees" && -x "$common/worktrees" ) ]] || return 2
   for git_dir in "$common" "$common"/worktrees/{*,.[!.]*,..?*}; do # hidden names too
     [[ -d "$git_dir" ]] || continue
     if out=$(git --git-dir="$git_dir" rev-parse --git-dir 2>&1 >/dev/null) && [[ -z "$out" ]]; then
@@ -269,7 +273,7 @@ core_worktree_setting() {
       out=$(git --git-dir="$git_dir" config --get core.worktree 2>&1) || rc=$?
       [[ "$rc" -eq 1 && -z "$out" ]] && continue # "not set", and nothing went wrong
     fi
-    printf '%s: %s' "$git_dir" "${out%%$'\n'*}"
+    printf '%s%s' "$git_dir" "${out:+: ${out%%$'\n'*}}"
     return 0
   done
   return 1
