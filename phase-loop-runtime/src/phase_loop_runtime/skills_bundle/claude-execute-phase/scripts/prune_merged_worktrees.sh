@@ -55,15 +55,15 @@
 #
 # Needs Git 2.36 or later, and removes nothing with an older one.
 # Idempotent: re-running after a clean sweep is a no-op. Exit 0 on success; 1 if the
-# worktrees cannot be listed; 2 on invalid arguments; Git's own status outside a working tree.
+# worktrees cannot be listed or the script was not started from a file; 2 on invalid arguments; Git's own status outside a working tree.
 
-# Start again with `bash -p`, which ignores BASH_ENV, SHELLOPTS, BASHOPTS, GLOBIGNORE and exported
-# functions. Any of them could make a check below skip something. `--clean-shell` is for this
-# restart only: neither `$-` nor `$0` can show that the shell is clean. In POSIX mode `return`,
-# `exec`, `exit` and `shift` are the builtins, not functions. A file that is sourced stays in the
-# caller's shell. This is no defence against a start-up file that is made to get past it.
+# A precaution: start again with `bash -p`, which ignores BASH_ENV, SHELLOPTS, BASHOPTS, GLOBIGNORE
+# and exported functions, because these could change what a check below reads. The restart adds
+# `--clean-shell`. A shell that has functions here did not start clean, so that argument alone does
+# not stop the restart. In POSIX mode `return`, `exec`, `exit` and `shift` are the builtins. A file
+# that is sourced stays in the caller's shell, and the environment can still affect other programs.
 if ! (POSIXLY_CORRECT=1; return 0 2>/dev/null); then
-  if [[ "${1:-}" != --clean-shell ]]; then
+  if [[ "${1:-}" != --clean-shell || $- != *p* || -n "$(declare -F)" ]]; then
     POSIXLY_CORRECT=1
     [[ -z "${BASH_SOURCE[0]:-}" ]] || exec "$BASH" -p -- "${BASH_SOURCE[0]}" --clean-shell "$@"
     echo "prune_merged_worktrees: nothing was removed. Start it as \`bash <file>\`." >&2
@@ -451,7 +451,8 @@ has_live_cwd_in_worktree() {
   wt_real=$(physical_dir "$wt") || return 0
   if [[ -d /proc ]]; then
     if command -v python3 >/dev/null 2>&1; then
-      python3 -c '
+      local scan
+      scan=$(python3 -c '
 import os, sys
 target = os.path.realpath(sys.argv[1])
 prefix = target.rstrip("/") + "/"
@@ -465,10 +466,10 @@ for name in os.listdir("/proc"):
         continue
     seen = True
     if cwd == target or cwd.startswith(prefix):
-        sys.exit(0)
-sys.exit(3 if seen else 1)
-' "$wt_real" || rc=$?
-      [[ "$rc" -ne 3 ]] # 3 means "none"; if the check itself fails, assume a live process
+        sys.exit(1)
+print("none" if seen else "unknown")
+' "$wt_real") || return 0 # a live process, or the check failed
+      [[ "$scan" != none ]]
       return $?
     fi
     local pid_dir
@@ -487,7 +488,7 @@ sys.exit(3 if seen else 1)
     # `lsof` escapes some characters, so ask how it writes this folder and compare that.
     # A complete list has this script's own process in it.
     local listed
-    wt_real=$(cd -P -- "$wt" && sh -c 'lsof -a -p $$ -d cwd -Fn && :' 2>/dev/null | sed -n 's/^n//p') || return 0
+    wt_real=$(cd -P -- "$wt" && "$BASH" -p -c 'lsof -a -p $$ -d cwd -Fn && :' 2>/dev/null | sed -n 's/^n//p') || return 0
     [[ "$wt_real" == /* ]] || return 0
     wt_real+=/
     listed=$(lsof -a -d cwd -Fpn 2>/dev/null) || return 0

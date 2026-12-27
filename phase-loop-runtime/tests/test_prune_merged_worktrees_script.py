@@ -1292,7 +1292,7 @@ def test_prune_reads_this_repository_whatever_is_exported(worktree_layout, tmp_p
 
 
 @pytest.mark.parametrize("start", [
-    "file", "found_through_path", "standard_input", "command_string", "privileged_caller",
+    "file", "found_through_path", "standard_input", "command_string", "privileged_caller", "restart_argument",
 ])
 @pytest.mark.parametrize("exported", [
     {}, {"SHELLOPTS": "privileged"}, {"SHELLOPTS": "physical", "BASHOPTS": "nocasematch"},
@@ -1315,6 +1315,7 @@ def test_prune_restarts_in_a_clean_shell_however_it_is_started(
     env["PATH"] = f"{script.parent}:{env['PATH']}"
     command = {
         "file": ["bash", str(script)],
+        "restart_argument": ["bash", str(script), "--clean-shell"],
         "found_through_path": ["bash", script.name],
         "standard_input": ["bash", "-s"],
         "command_string": ["bash", "-c", script.read_text(encoding="utf-8")],
@@ -1325,8 +1326,71 @@ def test_prune_restarts_in_a_clean_shell_however_it_is_started(
     assert (linked / "build" / ".git").exists(), res.stdout + res.stderr
     if start in ("standard_input", "command_string"):
         assert res.returncode == 1 and "Start it as" in res.stderr, res.stdout + res.stderr
+    elif start == "restart_argument":
+        assert res.returncode == 2 and "unknown argument: --clean-shell" in res.stderr, res.stdout + res.stderr
     else:
         assert res.returncode == 0 and "contains another Git checkout" in res.stderr, res.stdout + res.stderr
+
+
+def test_prune_reads_lsof_paths_the_same_way_twice_whatever_is_exported(worktree_layout, tmp_path: Path):
+    """As on macOS: no /proc, and `sh` is Bash, which would import an exported `lsof` function."""
+    primary, linked = worktree_layout["primary"], worktree_layout["linked"]
+    env = _sweep_env(worktree_layout, tmp_path)
+    bin_dir = tmp_path / "lsof-bin"
+    bin_dir.mkdir()
+    (bin_dir / "sh").symlink_to(shutil.which("bash"))
+    lsof = bin_dir / "lsof"
+    lsof.write_text(
+        "#!/usr/bin/env python3\nimport os, sys\n"
+        "one = sys.argv[sys.argv.index('-p') + 1] if '-p' in sys.argv else None\n"
+        "for pid in [one] if one else filter(str.isdigit, os.listdir('/proc')):\n"
+        "    try:\n        print(f\"p{pid}\\nfcwd\\nn{os.readlink(f'/proc/{pid}/cwd')}\")\n"
+        "    except OSError:\n        pass\n"
+    )
+    lsof.chmod(0o755)
+    script = tmp_path / "prune.sh"
+    script.write_text(_SCRIPT.read_text(encoding="utf-8").replace("/proc", "/no-proc"), encoding="utf-8")
+    env.update({"PATH": f"{bin_dir}:{env['PATH']}",
+                "BASH_FUNC_lsof%%": '() { command lsof "$@" | sed "s#/wtbase/#/elsewhere/#"; }'})
+    _age_wt(linked)
+    live = subprocess.Popen(["sleep", "60"], cwd=linked)
+    try:
+        res = subprocess.run(["bash", str(script)], cwd=primary, capture_output=True, text=True, env=env)
+    finally:
+        live.kill()
+        live.wait()
+    assert linked.exists() and "active process cwd" in res.stderr, res.stdout + res.stderr
+
+
+@pytest.mark.parametrize("stub", ["exit 3", "exit 0", "exit 1", "echo none; exit 3"])
+def test_prune_does_not_take_a_failed_python_for_no_live_process(worktree_layout, tmp_path: Path, stub: str):
+    primary, linked = worktree_layout["primary"], worktree_layout["linked"]
+    env = _sweep_env(worktree_layout, tmp_path)
+    python = tmp_path / "failing-bin" / "python3"
+    python.parent.mkdir()
+    python.write_text(f"#!/bin/sh\n{stub}\n")
+    python.chmod(0o755)
+    env["PATH"] = f"{python.parent}:{env['PATH']}"
+    live = subprocess.Popen(["sleep", "60"], cwd=linked)
+    try:
+        res = subprocess.run(["bash", str(_SCRIPT), "--min-age-hours", "0"], cwd=primary,
+                             capture_output=True, text=True, env=env)
+    finally:
+        live.kill()
+        live.wait()
+    assert linked.exists() and "the check could not run" in res.stderr, res.stdout + res.stderr
+
+
+def test_prune_keeps_a_worktree_whose_activity_time_is_not_a_number(worktree_layout, tmp_path: Path):
+    primary, linked = worktree_layout["primary"], worktree_layout["linked"]
+    env = _sweep_env(worktree_layout, tmp_path)
+    _age_wt(linked)
+    script = tmp_path / "prune.sh"
+    text = _SCRIPT.read_text(encoding="utf-8")
+    assert text.count("print(max(mtimes))") == 1
+    script.write_text(text.replace("print(max(mtimes))", "pass"), encoding="utf-8")
+    res = subprocess.run(["bash", str(script)], cwd=primary, capture_output=True, text=True, env=env)
+    assert linked.exists() and "could not read activity mtime" in res.stderr, res.stdout + res.stderr
 
 
 def test_branch_in_use_check_reads_every_record_whatever_the_shell_options(worktree_layout, tmp_path: Path):
