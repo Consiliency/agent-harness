@@ -53,9 +53,9 @@ Verdicts (emitted on stdout; details on stderr):
 - **`UNRELATED_DIRTY_TREE`** (dirty files outside the lane's globs) → STOP. Ask via `AskUserQuestion` whether to stash, commit, or abort. The script has no allowlist, so it also returns this for `.claude/worktrees/` and `.claude/claude-execute-phase-state.json` when Git does not ignore them. If those are the only entries, say so. This verdict hides a wrong branch: if the user lets you continue, first confirm that `git branch --show-current` prints the merge target. If it does not, STOP.
 - **`PARENT_ON_WRONG_BRANCH`** (tree clean but parent on a non-merge-target branch — `EnterWorktree` fell back to in-place branch creation):
   1. STOP. Do not merge, switch branches or clean up. A merge now would merge the lane into its own branch and leave the target unchanged, and a switch or a merge in the parent can overwrite files that Git ignores.
-  2. Report the parent's current branch, the lane's `commit_sha` and the merge target, and ask via `AskUserQuestion` how to continue. Keep the lane's worktree and branch until `git merge-base --is-ancestor <lane-sha> <merge-target>` succeeds.
+  2. Report the parent's current branch, the lane's `commit_sha` and the merge target, and ask via `AskUserQuestion` how to continue. Keep the lane's worktree and branch until `git merge-base --is-ancestor <lane-sha> refs/heads/<merge-target>` succeeds, and do not use Step 7's `CONFLICT` salvage for this lane without asking again.
   3. Record the parent-fallback note in state.
-- **`PARENT_ON_MERGE_TARGET`** (alias `LANE_BYPASSED_ISOLATION`) — the script never prints this one; check it yourself after `CLEAN`, after you clean up `LEAKAGE_DETECTED`, and after the user lets you continue from `UNRELATED_DIRTY_TREE`. Resolve the reply envelope's `commit_sha`; if `git merge-base --is-ancestor <sha> <merge-target>` is already true before any merge step, the commit landed directly on the target via an `EnterWorktree` fallback:
+- **`PARENT_ON_MERGE_TARGET`** (alias `LANE_BYPASSED_ISOLATION`) — the script never prints this one; check it yourself after `CLEAN`, after you clean up `LEAKAGE_DETECTED`, and after the user lets you continue from `UNRELATED_DIRTY_TREE`. Resolve the reply envelope's `commit_sha`; if `git merge-base --is-ancestor <sha> refs/heads/<merge-target>` is already true before any merge step (keep `refs/heads/`, because a tag with the same name would otherwise be used), the commit landed directly on the target via an `EnterWorktree` fallback:
   1. Skip the merge (already merged).
   2. Clean up the worktree and branch per Step 7's post-merge cleanup.
   3. Record the fallback in `.claude/claude-execute-phase-state.json` and note it in the close-out.
@@ -77,7 +77,7 @@ unknown lane is an error, not a verdict.
 
 Verdicts:
 
-- **`CLEAN`** → every file in the lane's **last commit** is within this lane's `Owned files` globs. Earlier commits and the old path of a rename are not checked, so also run `git diff --no-renames --name-only "$(git merge-base <merge-target> <lane-sha>)" <lane-sha>`. If that command fails, STOP; treat a path this lane does not own as `PEER_INTRUSION` or `ORPHAN_FILES`. Otherwise proceed.
+- **`CLEAN`** → every file in the lane's **last commit** is within this lane's `Owned files` globs. Earlier commits and the old path of a rename are not checked, so also run `git diff --no-renames --name-only "$(git merge-base refs/heads/<merge-target> <lane-sha>)" <lane-sha>`. If that command fails, STOP; treat a path this lane does not own as `PEER_INTRUSION` or `ORPHAN_FILES`. Otherwise proceed.
 - **`PEER_INTRUSION`** → the lane touched files owned by another lane. Stderr lists peer + files. Pause on `AskUserQuestion`: merge anyway, bounce the lane, or ask the teammate to revert the peer edits.
 - **`ORPHAN_FILES`** → the lane touched files outside every lane's globs. Surface to user — likely plan or impl bug.
 
@@ -95,7 +95,7 @@ Validate both Git refs and the merge base before invoking the deletion helper;
 its verdict alone is not proof that a three-way merge is safe.
 
 The helper does not list a file that the lane renamed away. Before you act on `SAFE` or
-`STALE_BASE_DETECTED`, run `git diff --no-renames --diff-filter=D --name-only "$(git merge-base <merge-target> <lane-sha>)" <lane-sha>`. If it fails, or lists a path that the plan does not remove or rename, STOP and ask the user; do not use the `CONFLICT` salvage for it.
+`STALE_BASE_DETECTED`, run `git diff --no-renames --diff-filter=D --name-only "$(git merge-base refs/heads/<merge-target> <lane-sha>)" <lane-sha>`. If it fails, or lists a path that the plan does not remove or rename, STOP and ask the user; do not use the `CONFLICT` salvage for it.
 
 Verdicts:
 
@@ -133,7 +133,7 @@ fi
 
 On non-zero exit, diagnose the import failure against the merge and base. Preserve the failed state and report it; do not reset away work. Repair within the active lane or follow explicitly authorized recovery, then re-run the same check. A second failure halts the phase.
 
-**Post-merge cleanup.** First, `cd "$(git rev-parse --show-toplevel)"` so subsequent Bash calls survive. Then check each worktree the lane used, because the parent's status does not show uncommitted work inside one: `git worktree list` must show no other worktree inside it; `git -C <path> rev-parse HEAD` and the tip of the lane's branch must each be the lane's `commit_sha` that you merged or salvaged, or a commit already on the merge target; and `git -C <path> status --porcelain --untracked-files=normal --ignore-submodules=none` must succeed and print nothing. If any check fails, keep that worktree and its branch, STOP and report what is in it. Otherwise run `git worktree remove --force <path>` and then `git branch -D` (not `-d`) every lane branch — salvaged work leaves branches unreachable from the merge target. If Step 6.5 returned `PARENT_ON_WRONG_BRANCH`, do this only after the check in its step 2 has confirmed that the lane's work is on the merge target.
+**Post-merge cleanup.** First, `cd "$(git rev-parse --show-toplevel)"` so subsequent Bash calls survive. Then check each worktree the lane used, because the parent's status does not show uncommitted work inside one: `git worktree list` must show no other worktree inside it; `git -C <path> rev-parse HEAD` and `git rev-parse refs/heads/<lane-branch>` must each print the lane's `commit_sha` that you merged or salvaged, or a commit already on `refs/heads/<merge-target>`; and `git -C <path> status --porcelain --untracked-files=normal --ignore-submodules=none` must succeed and print nothing. If any check fails, keep that worktree and its branch, STOP and report what is in it. Otherwise run `git worktree remove --force <path>` and then `git branch -D` (not `-d`) every lane branch — salvaged work leaves branches unreachable from the merge target. If Step 6.5 returned `PARENT_ON_WRONG_BRANCH`, do this only after the check in its step 2 has confirmed that the lane's work is on the merge target.
 
 ## Step 8 — Retry-once, then halt
 
