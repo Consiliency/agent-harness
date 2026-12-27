@@ -623,45 +623,54 @@ def test_tip_comparison_reads_the_whole_commit_id():
 
 
 @pytest.mark.parametrize("case", [
-    "other_inside", "other_above", "other_unreadable", "primary_inside", "itself_elsewhere",
+    "other_inside", "other_above", "other_inherited", "other_dir_unreadable", "other_config_unreadable",
+    "primary_inside", "primary_above", "itself_elsewhere",
 ])
-def test_prune_follows_core_worktree(worktree_layout, tmp_path: Path, case: str):
-    """A worktree's config can put its files in another folder, with no .git or HEAD there."""
+def test_prune_keeps_everything_when_core_worktree_is_used(worktree_layout, tmp_path: Path, case: str):
+    """`core.worktree` can put one checkout's files in another's folder, with no .git or HEAD there."""
     primary, linked = worktree_layout["primary"], worktree_layout["linked"]
     (primary / ".git" / "info").mkdir(exist_ok=True)
-    (primary / ".git" / "info" / "exclude").write_text("build/\n")
+    (primary / ".git" / "info" / "exclude").write_text("build/\nsecret\n")
     other, files = tmp_path / "other", linked / "build"
-    if case == "itself_elsewhere":
-        redirected, files = linked, tmp_path / "files"
-        (linked / "f").write_text("uncommitted\n")
-    elif case == "primary_inside":
-        redirected = primary
-    else:
+    if case.startswith("other"):
         _git(primary, "worktree", "add", "-q", "-b", "feat/other", str(other), "main")
         redirected = other
-        if case == "other_above":
-            files = linked.parent
+    else:
+        redirected = linked if case == "itself_elsewhere" else primary
+    if case == "itself_elsewhere":
+        files = tmp_path / "files"
+        (linked / "f").write_text("uncommitted\n")
+    elif case.endswith("_above"):
+        files = linked.parent
+    elif case == "other_inherited":
+        files = linked
     files.mkdir(exist_ok=True)
     _git(primary, "config", "extensions.worktreeConfig", "true")
-    _git(redirected, "config", "--worktree", "core.worktree", str(files))
+    if case == "other_inherited":  # from the shared config, which the primary overrides
+        _git(primary, "config", "core.worktree", str(files))
+        _git(primary, "config", "--worktree", "core.worktree", str(primary))
+    else:
+        _git(redirected, "config", "--worktree", "core.worktree", str(files))
     assert _git(redirected, "rev-parse", "--show-toplevel").strip() == str(files)
     _git(redirected, "checkout-index", "-af")
-    if case == "itself_elsewhere":
-        assert not _git(linked, "status", "--porcelain").strip()
+    (linked / "secret").write_text("ignored\n")
     _age_wt(linked)
 
     env = _sweep_env(worktree_layout, tmp_path)
     git_dir = Path(_git(redirected, "rev-parse", "--absolute-git-dir").strip())
-    if case == "other_unreadable":
+    locked = {"other_dir_unreadable": git_dir, "other_config_unreadable": git_dir / "config.worktree"}.get(case)
+    if locked:
         if os.geteuid() == 0:
-            pytest.skip("root ignores folder permissions")
-        git_dir.chmod(0)
+            pytest.skip("root ignores permissions")
+        mode = locked.stat().st_mode
+        locked.chmod(0)
     try:
         res = subprocess.run(["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True, env=env)
     finally:
-        git_dir.chmod(0o755)
+        if locked:
+            locked.chmod(mode)
     assert res.returncode == 0, res.stderr
-    assert linked.exists(), res.stdout + res.stderr
+    assert (linked / "secret").exists(), res.stdout + res.stderr
     assert "core.worktree" in res.stderr
 
 

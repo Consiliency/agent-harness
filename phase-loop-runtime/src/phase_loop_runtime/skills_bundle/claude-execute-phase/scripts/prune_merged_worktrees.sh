@@ -25,8 +25,10 @@
 #              at least `--min-age-hours` old (default 24; 0 disables the age check).
 # KEEP       = unmerged, reused branch tip, dirty, locked/pinned, live cwd, or recent, or
 #              a `.git` entry or a file named HEAD is inside it (another worktree, clone or
-#              submodule), or a submodule's files or repository are left in it, or
-#              `core.worktree` makes it unclear whose files it holds.
+#              submodule), or a submodule's files or repository are left in it.
+#              Every worktree is kept if `core.worktree` is set for any checkout of this
+#              repository, or if that cannot be read: it can put one checkout's files in
+#              another's folder. The repository of a submodule usually sets it.
 #
 # SAFETY (three independent guards — a linked-worktree invocation must NEVER remove
 # the PRIMARY checkout, which would destroy the shared object store):
@@ -55,7 +57,8 @@
 # invalid arguments.
 
 set -euo pipefail
-unset CDPATH # it could send a relative `cd` to another repository
+# These could send a relative `cd`, or Git itself, to another repository or folder.
+unset CDPATH GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE
 
 # real_history_git — Git that reads real history only: a local `git replace` or grafts file
 # could otherwise make an unmerged commit look like an ancestor of main
@@ -244,62 +247,29 @@ submodule_folders_empty() {
   git -C "$path" ls-files --stage -z | while IFS= read -r -d '' entry; do
     [[ "$entry" == 160000\ * ]] || continue
     entry="$path/${entry#*$'\t'}"
-    [[ ! -e "$entry" || -z "$(ls -A -- "$entry" 2>&1)" ]] || exit 1
+    [[ ! -e "$entry" || -z "$(ls -Aq -- "$entry" 2>&1)" ]] || exit 1
   done
 }
 
-# common_git_dir — the absolute Git folder that all worktrees of this repository share.
-common_git_dir() {
-  local common
-  common=$(git rev-parse --git-common-dir 2>/dev/null) || return 1
-  [[ -n "$common" ]] && cd -- "$common" && pwd -P
-}
-
-# redirecting_config — `core.worktree` can put a worktree's files in another folder, without
-# a `.git` or HEAD there. Prints the first linked worktree's config that sets it and returns
-# 0. Returns 1 if none does. One that cannot be read counts as setting it.
-redirecting_config() {
-  local common admin config rc
-  common=$(common_git_dir) || return 2
-  for admin in "$common"/worktrees/*; do
-    [[ -d "$admin" ]] || continue
-    config="$admin/config.worktree"
-    if [[ ! -x "$admin" ]]; then # nothing in it can be seen, not even that it is missing
-      printf '%s' "$config"
-      return 0
+# core_worktree_setting — `core.worktree` can put a checkout's files in any other folder,
+# without a `.git` or HEAD there, so one worktree could hold another's files. Prints the Git
+# folder of the first checkout of this repository that uses the setting, from any config
+# file, and returns 0. Returns 1 if none does. Any error or warning from Git counts as using
+# it. This cannot see a checkout of another repository that is redirected into this one's.
+core_worktree_setting() {
+  local common git_dir out rc
+  common=$(git rev-parse --git-common-dir 2>/dev/null) || return 2
+  common=$(cd -- "$common" && pwd -P) || return 2
+  for git_dir in "$common" "$common"/worktrees/* "$common"/worktrees/.[!.]*; do
+    [[ -d "$git_dir" ]] || continue
+    if out=$(git --git-dir="$git_dir" rev-parse --git-dir 2>&1 >/dev/null) && [[ -z "$out" ]]; then
+      rc=0
+      out=$(git --git-dir="$git_dir" config --get core.worktree 2>&1) || rc=$?
+      [[ "$rc" -eq 1 && -z "$out" ]] && continue # "not set", and nothing went wrong
     fi
-    [[ -e "$config" || -L "$config" ]] || continue
-    rc=0
-    git config --includes --file "$config" --get core.worktree >/dev/null 2>&1 || rc=$?
-    [[ "$rc" -eq 1 ]] && continue # 1 means "not set"
-    printf '%s' "$config"
+    printf '%s' "$git_dir"
     return 0
   done
-  return 1
-}
-
-# redirected_checkout <path> — prints the reason and returns 0 if `core.worktree` puts
-# <path>'s own files elsewhere, or the primary's files inside <path>. Returns 1 if neither
-# is true. Anything that cannot be read counts as unknown, and <path> is kept. This cannot
-# see a checkout of another repository that is redirected into <path>.
-redirected_checkout() {
-  local path="$1" real common top rc=0
-  if ! real=$(cd -P -- "$path" && pwd -P) || ! common=$(common_git_dir) ||
-    ! top=$(git -C "$path" rev-parse --show-toplevel 2>/dev/null); then
-    printf 'could not be checked'
-    return 0
-  fi
-  if [[ "$top" != "$real" ]]; then
-    printf 'its files are in %s' "$top"
-    return 0
-  fi
-  git --git-dir="$common" config --get core.worktree >/dev/null 2>&1 || rc=$?
-  [[ "$rc" -eq 1 ]] && return 1
-  if [[ "$rc" -ne 0 ]] || ! top=$(git --git-dir="$common" rev-parse --show-toplevel 2>/dev/null) ||
-    [[ "$top/" == "$real"/* ]]; then
-    printf 'the primary checkout may be inside it'
-    return 0
-  fi
   return 1
 }
 
@@ -406,10 +376,8 @@ if ! MAIN_OID=$(remote_main_oid); then
   echo "WARN:  could not confirm main on origin; only merged-PR evidence will be used" >&2
 fi
 
-# A linked worktree that sets `core.worktree` can claim files in any other worktree, so this
-# keeps them all.
-REDIRECT_RC=0
-REDIRECT_CONFIG=$(redirecting_config) || REDIRECT_RC=$?
+CORE_WORKTREE_RC=0
+CORE_WORKTREE_DIR=$(core_worktree_setting) || CORE_WORKTREE_RC=$?
 
 resolve_worktree_git_dir() {
   local wt="$1" gd
@@ -703,15 +671,8 @@ while IFS= read -r wt; do
     continue
   fi
 
-  if [[ "$REDIRECT_RC" -ne 1 ]]; then
-    echo "KEEP:  $wt (branch $wt_branch) — may hold another worktree's files, set by core.worktree in ${REDIRECT_CONFIG:-an unreadable config}" >&2
-    KEPT=$((KEPT + 1))
-    continue
-  fi
-  redirected_rc=0
-  wt_redirected=$(redirected_checkout "$wt") || redirected_rc=$?
-  if [[ "$redirected_rc" -ne 1 ]]; then
-    echo "KEEP:  $wt (branch $wt_branch) — core.worktree: ${wt_redirected:-could not be checked}" >&2
+  if [[ "$CORE_WORKTREE_RC" -ne 1 ]]; then
+    echo "KEEP:  $wt (branch $wt_branch) — may hold another checkout's files: core.worktree is set or unreadable for ${CORE_WORKTREE_DIR:-this repository}" >&2
     KEPT=$((KEPT + 1))
     continue
   fi
