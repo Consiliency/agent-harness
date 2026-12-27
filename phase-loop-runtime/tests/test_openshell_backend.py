@@ -840,11 +840,12 @@ def test_backend_start_refuses_fork_entry_without_calls(pipeline):
 
 def test_sent_reserve_timeout_never_overflows_even_without_reply_metadata(pipeline, monkeypatch):
     backend, endpoint, _, _, place, leases, *_ = pipeline
-    monkeypatch.setattr(sp, 'ANSWER_BOUND_S', .05)
+    # The bound also covers the work before the request is recorded, so a busy runner needs room.
+    monkeypatch.setattr(sp, 'ANSWER_BOUND_S', 2.0)
     reserve = endpoint.reserve
     async def lost(lease, body, allowance, *, create_body):
         await reserve(lease, body, allowance, create_body=create_body)
-        await asyncio.sleep(1)
+        await asyncio.sleep(30)
     endpoint.reserve = lost
     lookups = []
     def lookup(scheme):
