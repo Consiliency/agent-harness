@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 from .discovery import execution_policy_for_action, find_plan_artifact, parse_execution_policy
+from .git_ops import shown_paths
 from .git_topology import attach_git_topology
 from .models import StateSnapshot
 
@@ -79,16 +80,16 @@ def render_status(
             lines.append(f"Blocker: {requested_blocker['blocker_summary']}")
     lines.extend(_live_git_topology_lines(snapshot.git_topology))
     if snapshot.dirty_paths:
-        lines.append(f"Dirty paths: {', '.join(snapshot.dirty_paths)}")
+        lines.append(f"Dirty paths: {shown_paths(snapshot.dirty_paths)}")
         lines.append(f"Phase-owned dirty: {'yes' if snapshot.phase_owned_dirty else 'no'}")
         if snapshot.phase_owned_dirty_paths:
-            lines.append(f"Phase-owned paths: {', '.join(snapshot.phase_owned_dirty_paths)}")
+            lines.append(f"Phase-owned paths: {shown_paths(snapshot.phase_owned_dirty_paths)}")
         if snapshot.previous_phase_owned_paths:
-            lines.append(f"Previous phase-owned paths: {', '.join(snapshot.previous_phase_owned_paths)}")
+            lines.append(f"Previous phase-owned paths: {shown_paths(snapshot.previous_phase_owned_paths)}")
         if snapshot.unowned_dirty_paths:
-            lines.append(f"Unowned paths: {', '.join(snapshot.unowned_dirty_paths)}")
+            lines.append(f"Unowned paths: {shown_paths(snapshot.unowned_dirty_paths)}")
         if snapshot.pre_existing_dirty_paths:
-            lines.append(f"Pre-existing paths: {', '.join(snapshot.pre_existing_dirty_paths)}")
+            lines.append(f"Pre-existing paths: {shown_paths(snapshot.pre_existing_dirty_paths)}")
     if snapshot.closeout_summary:
         lines.extend(_closeout_summary_lines(snapshot.closeout_summary))
     if snapshot.blocker_class and not snapshot.human_required:
@@ -142,16 +143,16 @@ def render_state_inspection(summary: dict[str, object], as_json: bool = False) -
     if summary.get("metrics_summary"):
         lines.extend(_metrics_summary_lines(summary["metrics_summary"]))
     if summary.get("dirty_paths"):
-        lines.append(f"Dirty paths: {', '.join(summary['dirty_paths'])}")
+        lines.append(f"Dirty paths: {shown_paths(summary['dirty_paths'])}")
         lines.append(f"Phase-owned dirty: {summary.get('phase_owned_dirty', False)}")
         if summary.get("phase_owned_dirty_paths"):
-            lines.append(f"Phase-owned paths: {', '.join(summary['phase_owned_dirty_paths'])}")
+            lines.append(f"Phase-owned paths: {shown_paths(summary['phase_owned_dirty_paths'])}")
         if summary.get("previous_phase_owned_paths"):
-            lines.append(f"Previous phase-owned paths: {', '.join(summary['previous_phase_owned_paths'])}")
+            lines.append(f"Previous phase-owned paths: {shown_paths(summary['previous_phase_owned_paths'])}")
         if summary.get("unowned_dirty_paths"):
-            lines.append(f"Unowned paths: {', '.join(summary['unowned_dirty_paths'])}")
+            lines.append(f"Unowned paths: {shown_paths(summary['unowned_dirty_paths'])}")
         if summary.get("pre_existing_dirty_paths"):
-            lines.append(f"Pre-existing paths: {', '.join(summary['pre_existing_dirty_paths'])}")
+            lines.append(f"Pre-existing paths: {shown_paths(summary['pre_existing_dirty_paths'])}")
     if summary.get("closeout_summary"):
         lines.extend(_closeout_summary_lines(summary["closeout_summary"]))
     return "\n".join(lines)
@@ -270,7 +271,7 @@ def _terminal_summary_lines(summary: dict[str, object]) -> list[str]:
             lines.append(f"Terminal blocker summary: {blocker['blocker_summary']}")
     dirty_paths = summary.get("dirty_paths")
     if dirty_paths:
-        lines.append(f"Terminal dirty paths: {', '.join(dirty_paths)}")
+        lines.append(f"Terminal dirty paths: {shown_paths(dirty_paths)}")
     return lines
 
 

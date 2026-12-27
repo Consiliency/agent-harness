@@ -179,11 +179,11 @@ def _normalized_path_tuple(value: object) -> tuple[str, ...]:
     for item in value:
         if not isinstance(item, str):
             continue
-        path = item.strip()
-        if not path or path in seen:
+        # Not stripped: a file name can begin or end with a space.
+        if not item.strip() or item in seen:
             continue
-        paths.append(path)
-        seen.add(path)
+        paths.append(item)
+        seen.add(item)
     return tuple(paths)
 
 

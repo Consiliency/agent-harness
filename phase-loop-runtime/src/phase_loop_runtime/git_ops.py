@@ -2,9 +2,10 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from fnmatch import fnmatchcase
+import os
 import subprocess
 from pathlib import Path
-from typing import TYPE_CHECKING, Sequence
+from typing import TYPE_CHECKING, Iterable, NamedTuple, Sequence
 
 if TYPE_CHECKING:
     from .discovery import PlanOwnership
@@ -56,45 +57,98 @@ def _dir_member_paths(repo: Path, dir_path: str) -> list[str]:
     if not spec:
         return []
     try:
-        output = subprocess.check_output(
-            ["git", "-C", str(repo), "status", "--porcelain", "--untracked-files=all", "--", spec],
-            text=True,
-            stderr=subprocess.DEVNULL,
-        )
-    except Exception:
+        return both_sides(read_git_status(repo, spec))
+    except (OSError, subprocess.SubprocessError):
         return []
-    members: list[str] = []
-    for line in output.splitlines():
-        if len(line) < 4:
+
+
+class GitStatusEntry(NamedTuple):
+    """One line of ``git status``: ``xy`` is its status, ``path`` the file's name now. ``origin``
+    is the other name of a staged rename or copy, else ``None``."""
+
+    xy: str
+    path: str
+    origin: str | None
+
+
+def read_git_status(repo: Path, *pathspecs: str) -> list[GitStatusEntry]:
+    """Every dirty or untracked file under ``pathspecs``, or in the repository. Raises if Git fails.
+
+    A reader of ``git status`` without ``-z`` gets names that Git quoted and escaped, and cannot
+    tell a rename from a name that contains `` -> ``. A caller chooses the names it wants with
+    :func:`both_sides` or, for the new names only, ``entry.path``."""
+    command = ["git", "-C", str(repo), "status", "--porcelain=v1", "-z", "--untracked-files=all"]
+    if pathspecs:
+        command += ["--", *pathspecs]
+    output = subprocess.run(command, check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+    records = iter(output.split(b"\0"))
+    entries = []
+    for record in records:
+        if len(record) < 4:
             continue
-        member = line[3:]
-        if " -> " in member:
-            member = member.split(" -> ", 1)[1]
-        member = member.strip().strip('"')
-        if member and member not in members:
-            members.append(member)
-    return members
+        xy = record[:2].decode("ascii")
+        origin = _status_name(next(records, b"")) if "R" in xy or "C" in xy else None
+        entries.append(GitStatusEntry(xy, _status_name(record[3:]), origin))
+    return entries
+
+
+def both_sides(entries: Sequence[GitStatusEntry]) -> list[str]:
+    """The names whose content differs from HEAD: also the old name of a rename, which is deleted,
+    but not the file that a copy was made from."""
+    names = []
+    for entry in entries:
+        names.append(entry.path)
+        if entry.origin is not None and "R" in entry.xy:
+            names.append(entry.origin)
+    return list(dict.fromkeys(names))
+
+
+def _status_name(raw: bytes) -> str:
+    # A name that is not valid text would fail when an event or a report is written. It keeps the
+    # escaped spelling, as in Git's own output, so its phase stops and names it.
+    try:
+        name = os.fsdecode(raw)
+        name.encode("utf-8")
+    except UnicodeError:
+        return escaped_path_name(raw)
+    return name
+
+
+_NAMED_ESCAPES = {7: "\\a", 8: "\\b", 9: "\\t", 10: "\\n", 11: "\\v", 12: "\\f", 13: "\\r", 34: '\\"', 92: "\\\\"}
+
+
+def escaped_path_name(name: str | bytes) -> str:
+    """``name`` with the escapes that Git uses in a quoted name, without the quotes."""
+    raw = name if isinstance(name, bytes) else os.fsencode(name)
+    return "".join(_NAMED_ESCAPES.get(byte) or (chr(byte) if 32 <= byte < 127 else f"\\{byte:03o}") for byte in raw)
+
+
+def live_path_names(paths: Iterable[str]) -> dict[str, str]:
+    """The real name of each of ``paths``, by every spelling that a recorded event can hold.
+
+    Before agent-harness#2834 an event held the escaped spelling of a name with a quote, a control
+    character or a letter outside ASCII. A child that copies Git's output keeps the quotes too."""
+    paths = tuple(paths)
+    names = {f'"{escaped_path_name(path)}"': path for path in paths}
+    names |= {escaped.strip('"'): path for escaped, path in names.items()}
+    return names | {path: path for path in paths}
+
+
+def shown_paths(paths: Iterable[object]) -> str:
+    """``paths`` as one line of text for a person. A name with a line break or another character
+    that does not print is shown escaped and in quotes."""
+    return ", ".join(
+        text if text.isprintable() else f'"{escaped_path_name(text)}"' for text in map(str, paths)
+    )
 
 
 def snapshot_git_dirty_paths(repo: Path) -> tuple[str, ...]:
+    """The dirty files by the name they have now; not the old name of a rename."""
     try:
-        output = subprocess.check_output(
-            ["git", "-C", str(repo), "status", "--porcelain", "--untracked-files=all"],
-            text=True,
-            stderr=subprocess.DEVNULL,
-        )
-    except Exception:
+        entries = read_git_status(repo)
+    except (OSError, subprocess.SubprocessError):
         return ()
-    paths: list[str] = []
-    for line in output.splitlines():
-        if len(line) < 4:
-            continue
-        path = line[3:]
-        if " -> " in path:
-            path = path.split(" -> ", 1)[1]
-        if path and path not in paths:
-            paths.append(path)
-    return tuple(paths)
+    return tuple(dict.fromkeys(entry.path for entry in entries))
 
 
 @dataclass(frozen=True)

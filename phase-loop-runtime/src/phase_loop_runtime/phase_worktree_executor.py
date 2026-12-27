@@ -815,6 +815,12 @@ def transfer_phase_worktree_dirty(
     # Stage only inspected dirty paths (including untracked files), never a broad
     # ``git add -A`` that could carry an unowned child write into the parent.
     if dirty_paths:
+        # The old name of a staged rename is in neither the index nor the worktree, and ``git add``
+        # refuses such a path. Unstage first; the change is then a deletion and a new file.
+        _git(worktree, "reset", "--quiet", "HEAD", "--", *dirty_paths, check=False)
+        unstaged = _worktree_change_paths(worktree, base_sha=handle.base_sha, temp_branch=handle.temp_branch)
+        dirty_paths = tuple(path for path in unstaged[0] if path in dirty_paths) if unstaged else dirty_paths
+    if dirty_paths:
         staged = _git(worktree, "add", "--", *dirty_paths, check=False)
         if staged.returncode != 0:
             return WorktreeTransferResult(

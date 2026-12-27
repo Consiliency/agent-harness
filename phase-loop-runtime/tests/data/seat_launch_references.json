@@ -4670,16 +4670,9 @@
   },
   {
     "count": 1,
-    "function": "_dir_member_paths",
+    "function": "read_git_status",
     "module": "git_ops",
-    "primitive": "subprocess.check_output",
-    "role": "operator-out-of-scope"
-  },
-  {
-    "count": 1,
-    "function": "snapshot_git_dirty_paths",
-    "module": "git_ops",
-    "primitive": "subprocess.check_output",
+    "primitive": "subprocess.run",
     "role": "operator-out-of-scope"
   },
   {
@@ -8486,13 +8479,6 @@
   },
   {
     "count": 1,
-    "function": "_dirty_release_affecting_paths",
-    "module": "release_guard",
-    "primitive": "subprocess.check_output",
-    "role": "operator-out-of-scope"
-  },
-  {
-    "count": 1,
     "function": "_git",
     "module": "release_guard",
     "primitive": "subprocess.check_output",
@@ -9274,20 +9260,6 @@
     "module": "runner",
     "primitive": "io.read_text",
     "role": "host-io"
-  },
-  {
-    "count": 3,
-    "function": "_detect_dirty_renames",
-    "module": "runner",
-    "primitive": "subprocess.check_output",
-    "role": "operator-out-of-scope"
-  },
-  {
-    "count": 1,
-    "function": "_dirty_paths",
-    "module": "runner",
-    "primitive": "subprocess.check_output",
-    "role": "operator-out-of-scope"
   },
   {
     "count": 1,
