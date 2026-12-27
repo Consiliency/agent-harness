@@ -725,6 +725,37 @@ def test_prune_says_so_when_git_is_too_old_to_list_worktrees(worktree_layout, tm
     assert linked.exists()
 
 
+def test_prune_does_not_start_git_maintenance(worktree_layout, tmp_path: Path):
+    """After a fetch it can delete the old record of a worktree that was moved."""
+    trace = tmp_path / "trace"
+    env = {**_sweep_env(worktree_layout, tmp_path), "GIT_TRACE": str(trace)}
+    _age_wt(worktree_layout["linked"])
+    res = subprocess.run(["bash", str(_SCRIPT)], cwd=worktree_layout["primary"], capture_output=True, text=True, env=env)
+    assert res.returncode == 0 and not worktree_layout["linked"].exists(), res.stdout + res.stderr
+    log = trace.read_text(errors="replace")
+    assert "fetch" in log
+    assert "maintenance run" not in log and "gc --auto" not in log
+
+
+def test_git_in_the_script_never_starts_maintenance(tmp_path: Path):
+    """In a partial clone, any command can fetch a missing file and then start maintenance."""
+    origin, clone, trace = tmp_path / "origin", tmp_path / "clone", tmp_path / "trace"
+    origin.mkdir()
+    _git(origin, "init", "-q", "-b", "main")
+    _git(origin, "config", "uploadpack.allowFilter", "true")
+    (origin / "f").write_text("text\n")
+    _git(origin, "add", "f")
+    _git(origin, "commit", "-q", "-m", "init")
+    _git(tmp_path, "clone", "-q", "--no-checkout", "--filter=blob:none", origin.as_uri(), str(clone))
+    res = subprocess.run(
+        ["bash", "-c", f'PRUNE_MERGED_WORKTREES_LIB=1 source "{_SCRIPT}"\ngit cat-file -p main:f'],
+        cwd=clone, capture_output=True, text=True, env={**os.environ, "GIT_TRACE": str(trace)},
+    )
+    assert res.stdout == "text\n", res.stderr
+    log = trace.read_text(errors="replace")
+    assert "--filter=blob:none" in log and "maintenance run" not in log
+
+
 def test_prune_reads_a_name_that_ends_in_part_of_a_character(worktree_layout, tmp_path: Path):
     """In a UTF-8 locale Bash can take the NUL after such a name as part of the character."""
     primary, linked = worktree_layout["primary"], worktree_layout["linked"]

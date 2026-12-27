@@ -64,6 +64,11 @@ unset CDPATH GIT_CONFIG GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE
 set +f
 shopt -u failglob nocasematch
 
+# git — Git without automatic maintenance, which can start after any fetch, also in a dry run, and
+# deletes old records of other worktrees, with their submodule commits. A partial clone can fetch
+# in any command.
+git() { command git -c maintenance.auto=false "$@"; }
+
 # real_history_git — Git that reads real history only: a local `git replace` or grafts file
 # could otherwise make an unmerged commit look like an ancestor of main
 # (Consiliency/agent-harness#2827). Use it for merge proofs only. `git status` must see what
@@ -223,7 +228,7 @@ branch_not_in_use_anywhere() {
         fi
         while IFS= LC_ALL=C read -r todo_line; do
           todo_line="${todo_line%$'\r'}"
-          read -r todo_cmd todo_ref _ <<<"$todo_line" || true
+          LC_ALL=C read -r todo_cmd todo_ref _ <<<"$todo_line" || true
           if [[ ( "$todo_cmd" == "u" || "$todo_cmd" == "update-ref" ) && "$todo_ref" == "$full_ref" ]]; then
             rc=1
             break 2
@@ -604,7 +609,7 @@ remove_worktree() {
   [[ -n "$path" ]] || { echo "WARN:  refusing removal of empty path" >&2; return 1; }
 
   local err rc=0
-  err=$(LC_ALL=C git -c status.showUntrackedFiles=normal worktree remove "$path" 2>&1) || rc=$?
+  err=$(LC_ALL=C git -c status.showUntrackedFiles=normal worktree remove -- "$path" 2>&1) || rc=$?
   if [[ "$rc" -eq 0 ]]; then
     return 0
   fi
@@ -615,9 +620,10 @@ remove_worktree() {
     echo "WARN:  $path — git worktree remove failed (not recognised as a permission lock): ${err%%$'\n'*}; skipping" >&2
     return 1
   fi
+  # From here on Git no longer lists the folder, so a later sweep will not see it.
   # Confine the sudo path: must be strictly under the approved worktrees base.
   if ! path_under_base "$path" "$WORKTREES_BASE"; then
-    echo "WARN:  $path — permission-locked but not confirmed to be inside the approved base ($WORKTREES_BASE); refusing sudo rm" >&2
+    echo "WARN:  $path — permission-locked but not confirmed to be inside the approved base ($WORKTREES_BASE); refusing sudo rm. The folder stays, but Git no longer lists it" >&2
     return 1
   fi
 
@@ -625,7 +631,7 @@ remove_worktree() {
   local src=0
   sudo -n rm -rf -- "$path" || src=$?
   if [[ "$src" -ne 0 ]]; then
-    echo "WARN:  $path — 'sudo -n rm -rf' failed (rc=$src; no non-interactive sudo?); skipping" >&2
+    echo "WARN:  $path — 'sudo -n rm -rf' failed (rc=$src; no non-interactive sudo?). The folder stays, but Git no longer lists it" >&2
     return 1
   fi
   # Git deletes this worktree's own record even if it cannot delete the folder. `git worktree prune`
