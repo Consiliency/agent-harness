@@ -752,7 +752,69 @@ def test_prune_asks_origin_again_before_it_deletes(worktree_layout, tmp_path: Pa
     kept = change == "rolled_back"
     assert later.exists() is kept, res.stdout + res.stderr
     assert (tip in _git(primary, "for-each-ref", "refs/heads/feat/merged")) is kept
-    assert ("main on origin changed during the sweep" in res.stderr) is kept
+    assert (f"KEEP:  {later} (branch feat/merged) — unmerged" in res.stderr) is kept
+
+
+@pytest.mark.parametrize("case", ["lock", "checkout", "mirror"])
+def test_prune_checks_the_local_state_after_it_asks_origin(worktree_layout, tmp_path: Path, case: str):
+    """The answer can take a while. What changes locally in that time must still count."""
+    primary, linked = worktree_layout["primary"], worktree_layout["linked"]
+    bare = tmp_path / "origin.git"
+    _git(linked, "commit", "-q", "--allow-empty", "-m", "feature")
+    tip = _git(linked, "rev-parse", "HEAD").strip()
+    _git(linked, "push", "-q", "origin", "HEAD:main")
+    new = _git(primary, "commit-tree", "main^{tree}", "-m", "replacement").strip()
+    _git(primary, "push", "-q", "origin", f"{new}:refs/heads/spare")
+    _age_wt(linked)
+    when, action = {
+        # The third question is the one just before the local checks.
+        "lock": ("[ $(wc -l < calls) -eq 3 ]", f'touch "{primary}/.git/worktrees/linked/index.lock"'),
+        "checkout": (f'[ ! -d "{linked}" ]', f'git -C "{primary}" checkout -q feat/merged'),
+        "mirror": ("[ $(wc -l < calls) -eq 3 ]", f'git -C "{bare}" update-ref refs/heads/main {new}'),
+    }[case]
+    if case == "mirror":  # Git does not update a branch that is checked out
+        _git(primary, "checkout", "-q", "-b", "driver")
+        _git(primary, "config", "remote.origin.fetch", "+refs/heads/*:refs/heads/*")
+        _git(primary, "config", "remote.origin.tagOpt", "--tags")
+        _git(bare, "update-ref", "refs/tags/remote-tag", new)
+    refs = _git(primary, "for-each-ref")
+    serve = tmp_path / "serve"
+    serve.write_text(f'#!/usr/bin/env bash\ncd "{tmp_path}"\necho call >> calls\n'
+                     f'if {when} && [ ! -f ran ]; then\n{action}\ntouch ran\nfi\nexec git upload-pack "$@"\n')
+    serve.chmod(0o755)
+    _git(primary, "config", "remote.origin.uploadpack", str(serve))
+    res = subprocess.run(["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True,
+                         env=_sweep_env(worktree_layout, tmp_path))
+    assert res.returncode == 0 and (tmp_path / "ran").exists(), res.stdout + res.stderr
+    assert _git(primary, "rev-parse", "refs/heads/feat/merged").strip() == tip, res.stdout + res.stderr
+    assert _git(primary, "for-each-ref") == refs, "the fetch changed a ref"
+    assert linked.exists() is (case != "checkout"), res.stdout + res.stderr
+
+
+@pytest.mark.parametrize("change", ["detached_commit", "branch_commit", "core_worktree"])
+def test_prune_reads_the_worktree_again_before_it_deletes(worktree_layout, tmp_path: Path, change: str):
+    """A clean tree is not enough: `git worktree remove` would drop a commit on a detached HEAD."""
+    primary, linked = worktree_layout["primary"], worktree_layout["linked"]
+    other = tmp_path / "other"
+    _git(primary, "worktree", "add", "-q", "-b", "other", str(other), "main")
+    _git(primary, "config", "extensions.worktreeConfig", "true")
+    _age_wt(linked)
+    env = _sweep_env(worktree_layout, tmp_path)
+    env.update(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+    # `find` runs after the script's first look at the worktree.
+    stub = tmp_path / "fake-bin" / "find"
+    stub.write_text("#!/usr/bin/env bash\n" + {
+        "detached_commit": f'git -C "{linked}" checkout -q --detach; git -C "{linked}" commit -q --allow-empty -m new\n',
+        "branch_commit": f'git -C "{linked}" commit -q --allow-empty -m new\n',
+        "core_worktree": f'git -C "{other}" config --worktree core.worktree "{linked}/build"\n',
+    }[change])
+    stub.chmod(0o755)
+    res = subprocess.run(["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True, env=env)
+    assert res.returncode == 0, res.stderr
+    assert linked.exists(), res.stdout + res.stderr
+    assert ("core.worktree is set" if change == "core_worktree" else "changed during the sweep") in res.stderr
+    if change != "core_worktree":
+        assert _git(linked, "log", "-1", "--format=%s").strip() == "new"
 
 
 def test_delete_branch_if_safe_asks_origin_again(worktree_layout, tmp_path: Path):

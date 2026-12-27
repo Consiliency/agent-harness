@@ -63,7 +63,7 @@ unset CDPATH GIT_CONFIG GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE
 # No automatic maintenance. It can start after any fetch, also in a dry run, and deletes old stale
 # records of other worktrees, with their submodule commits. A partial clone can fetch in any
 # command. This is the variable that `git -c` sets, so it also reaches Git's child processes.
-export GIT_CONFIG_PARAMETERS="${GIT_CONFIG_PARAMETERS:+$GIT_CONFIG_PARAMETERS }'maintenance.auto=false'"
+export GIT_CONFIG_PARAMETERS="${GIT_CONFIG_PARAMETERS:+$GIT_CONFIG_PARAMETERS }'maintenance.auto'='false'"
 # An exported SHELLOPTS or BASHOPTS could change what the patterns below match.
 set +f
 shopt -u failglob nocasematch
@@ -326,13 +326,16 @@ remote_main_oid() {
 }
 
 # fetch_main — best-effort fetch of main's objects. Non-fatal: only the commit origin itself
-# reports is used as proof.
+# reports is used as proof. The empty refmap and `--no-tags` keep the fetch from updating any
+# branch, tag or tracking ref, whatever the settings of `origin` say.
 fetch_main() {
-  git fetch --quiet --no-recurse-submodules origin refs/heads/main 2>/dev/null || true
+  [[ -n "$(git config --get remote.origin.url 2>/dev/null)" ]] || return 0
+  git fetch --quiet --no-recurse-submodules --no-tags --refmap= origin refs/heads/main 2>/dev/null || true
 }
 
 # still_in_main <tip> — asks origin again whether its main contains <tip>. Main can be rewritten
-# while the sweep runs, so this runs just before each deletion that relies on it.
+# while the sweep runs, so an answer from the start is not enough. This can take a while, so the
+# checks of the local state come after it.
 still_in_main() {
   local oid
   if ! oid=$(remote_main_oid); then
@@ -350,7 +353,6 @@ still_in_main() {
 # new commits (Consiliency/agent-harness#1354).
 delete_branch_if_safe() {
   local branch="$1" expected_tip="$2" proof_kind="$3" proof_oid="${4:-}"
-  branch_not_in_use_anywhere "$branch" || return 1
   [[ "$expected_tip" =~ ^[0-9a-fA-F]{40}$ ]] || return 1
   case "$proof_kind" in
     ancestor_main)
@@ -365,6 +367,7 @@ delete_branch_if_safe() {
       return 1
       ;;
   esac
+  branch_not_in_use_anywhere "$branch" || return 1
   git update-ref -d "refs/heads/$branch" "$expected_tip" 2>/dev/null
 }
 
@@ -436,9 +439,6 @@ if ! MAIN_OID=$(remote_main_oid); then
   MAIN_OID=""
   echo "WARN:  could not confirm main on origin; only merged-PR evidence will be used" >&2
 fi
-
-CORE_WORKTREE_RC=0
-CORE_WORKTREE_DIR=$(core_worktree_setting) || CORE_WORKTREE_RC=$?
 
 file_mtime_epoch() {
   local path="$1"
@@ -561,7 +561,8 @@ check_merged_proof() {
   UNMERGED_REASON=""
 
   # (1) branch tip is an ancestor of origin's main → its PR merged (or fast-forwarded).
-  if [[ -n "$MAIN_OID" ]] && real_history_git merge-base --is-ancestor "$local_tip" "$MAIN_OID" 2>/dev/null; then
+  if [[ -n "$MAIN_OID" ]] && real_history_git merge-base --is-ancestor "$local_tip" "$MAIN_OID" 2>/dev/null &&
+     still_in_main "$local_tip"; then
     MERGED_PROOF_KIND="ancestor_main"
     MERGED_PROOF_OID="$MAIN_OID"
     return 0
@@ -611,7 +612,7 @@ if isinstance(data, dict):
     fi
   fi
 
-  UNMERGED_REASON="unmerged (not on origin/main, no merged PR)"
+  UNMERGED_REASON="unmerged (not confirmed on main at origin, no merged PR)"
   return 1
 }
 
@@ -746,11 +747,6 @@ while IFS= LC_ALL=C read -r -d '' wt; do
     continue
   fi
 
-  if [[ "$CORE_WORKTREE_RC" -ne 1 ]]; then
-    echo "KEEP:  $wt (branch $wt_branch) — may hold another checkout's files: core.worktree is set or unreadable for ${CORE_WORKTREE_DIR:-this repository}" >&2
-    KEPT=$((KEPT + 1))
-    continue
-  fi
   if ! submodule_folders_empty "$wt"; then
     echo "KEEP:  $wt (branch $wt_branch) — a submodule folder holds files" >&2
     KEPT=$((KEPT + 1))
@@ -762,8 +758,18 @@ while IFS= LC_ALL=C read -r -d '' wt; do
     continue
   fi
 
-  if [[ "$MERGED_PROOF_KIND" == ancestor_main ]] && ! still_in_main "$local_tip"; then
-    echo "KEEP:  $wt (branch $wt_branch) — main on origin changed during the sweep, or could not be confirmed again" >&2
+  core_rc=0
+  core_dir=$(core_worktree_setting) || core_rc=$?
+  if [[ "$core_rc" -ne 1 ]]; then
+    echo "KEEP:  $wt (branch $wt_branch) — may hold another checkout's files: core.worktree is set or unreadable for ${core_dir:-this repository}" >&2
+    KEPT=$((KEPT + 1))
+    continue
+  fi
+  # Read again, because the checks above take time: Git would remove a clean tree with a new
+  # commit on a detached HEAD, and that commit with it.
+  if [[ "$(git -C "$wt" symbolic-ref -q HEAD 2>/dev/null)" != "refs/heads/$wt_branch" ||
+        "$(git -C "$wt" rev-parse HEAD 2>/dev/null)" != "$local_tip" ]]; then
+    echo "KEEP:  $wt (branch $wt_branch) — its branch or commit changed during the sweep" >&2
     KEPT=$((KEPT + 1))
     continue
   fi
