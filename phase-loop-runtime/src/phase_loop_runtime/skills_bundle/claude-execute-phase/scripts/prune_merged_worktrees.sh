@@ -60,14 +60,13 @@
 set -euo pipefail
 # These could send a relative `cd`, or Git itself, to another repository, folder or config.
 unset CDPATH GIT_CONFIG GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE
+# No automatic maintenance. It can start after any fetch, also in a dry run, and deletes old stale
+# records of other worktrees, with their submodule commits. A partial clone can fetch in any
+# command. This is the variable that `git -c` sets, so it also reaches Git's child processes.
+export GIT_CONFIG_PARAMETERS="${GIT_CONFIG_PARAMETERS:+$GIT_CONFIG_PARAMETERS }'maintenance.auto=false'"
 # An exported SHELLOPTS or BASHOPTS could change what the patterns below match.
 set +f
 shopt -u failglob nocasematch
-
-# git — Git without automatic maintenance, which can start after any fetch, also in a dry run, and
-# deletes old records of other worktrees, with their submodule commits. A partial clone can fetch
-# in any command.
-git() { command git -c maintenance.auto=false "$@"; }
 
 # real_history_git — Git that reads real history only: a local `git replace` or grafts file
 # could otherwise make an unmerged commit look like an ancestor of main
@@ -326,6 +325,23 @@ remote_main_oid() {
   printf '%s' "$oid"
 }
 
+# fetch_main — best-effort fetch of main's objects. Non-fatal: only the commit origin itself
+# reports is used as proof.
+fetch_main() {
+  git fetch --quiet --no-recurse-submodules origin refs/heads/main 2>/dev/null || true
+}
+
+# still_in_main <tip> — asks origin again whether its main contains <tip>. Main can be rewritten
+# while the sweep runs, so this runs just before each deletion that relies on it.
+still_in_main() {
+  local oid
+  if ! oid=$(remote_main_oid); then
+    fetch_main # main can have moved on to a commit that is not here yet
+    oid=$(remote_main_oid) || return 1
+  fi
+  real_history_git merge-base --is-ancestor "$1" "$oid" 2>/dev/null
+}
+
 # delete_branch_if_safe <branch> <expected_tip> <proof_kind> <proof_oid> — verifies
 # the branch is not in use by any worktree (including detached rebase/bisect) and
 # <expected_tip> satisfies the merge proof, then atomically deletes
@@ -340,6 +356,7 @@ delete_branch_if_safe() {
     ancestor_main)
       [[ "$proof_oid" =~ ^[0-9a-fA-F]{40}$ ]] || return 1
       real_history_git merge-base --is-ancestor "$expected_tip" "$proof_oid" 2>/dev/null || return 1
+      still_in_main "$expected_tip" || return 1
       ;;
     pr_head)
       tip_incorporated_in_head "$expected_tip" "$proof_oid" || return 1
@@ -413,9 +430,8 @@ NOW_EPOCH=$(date +%s)
 PRUNED=0
 KEPT=0
 
-# Best-effort fetch of main's objects. Non-fatal: only the commit origin itself reports
-# is used as proof, and without it the sweep relies on merged-PR evidence alone.
-git fetch --quiet origin refs/heads/main 2>/dev/null || true
+# Without main's commit from origin the sweep relies on merged-PR evidence alone.
+fetch_main
 if ! MAIN_OID=$(remote_main_oid); then
   MAIN_OID=""
   echo "WARN:  could not confirm main on origin; only merged-PR evidence will be used" >&2
@@ -617,7 +633,7 @@ remove_worktree() {
   # Escalate ONLY on a genuine permission lock (foreign-uid build output): this must be all that
   # Git printed. A refusal can have the same text in a line, from a name or a lock reason.
   if [[ "$err" != "error: failed to delete '$path': Permission denied" ]]; then
-    echo "WARN:  $path — git worktree remove failed (not recognised as a permission lock): ${err%%$'\n'*}; skipping" >&2
+    echo "WARN:  $path — git worktree remove failed (not recognised as a permission lock): ${err%%$'\n'*}; skipping. If the folder is still there, check that \`git worktree list\` shows it" >&2
     return 1
   fi
   # From here on Git no longer lists the folder, so a later sweep will not see it.
@@ -746,11 +762,17 @@ while IFS= LC_ALL=C read -r -d '' wt; do
     continue
   fi
 
+  if [[ "$MERGED_PROOF_KIND" == ancestor_main ]] && ! still_in_main "$local_tip"; then
+    echo "KEEP:  $wt (branch $wt_branch) — main on origin changed during the sweep, or could not be confirmed again" >&2
+    KEPT=$((KEPT + 1))
+    continue
+  fi
+
   echo "PRUNE: $wt (branch $wt_branch) — MERGED and CLEAN"
   if [[ "$DRY_RUN" -eq 0 ]]; then
     if remove_worktree "$wt"; then
       if ! delete_branch_if_safe "$wt_branch" "$local_tip" "$MERGED_PROOF_KIND" "$MERGED_PROOF_OID"; then
-        echo "WARN:  $wt — branch $wt_branch could not be safely deleted (tip changed or checked out elsewhere); leaving branch intact" >&2
+        echo "WARN:  $wt — branch $wt_branch could not be safely deleted (tip changed, checked out elsewhere, or merge not confirmed again); leaving branch intact" >&2
       fi
       PRUNED=$((PRUNED + 1))
     else

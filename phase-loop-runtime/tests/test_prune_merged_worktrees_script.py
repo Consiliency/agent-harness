@@ -725,12 +725,60 @@ def test_prune_says_so_when_git_is_too_old_to_list_worktrees(worktree_layout, tm
     assert linked.exists()
 
 
-def test_prune_does_not_start_git_maintenance(worktree_layout, tmp_path: Path):
+@pytest.mark.parametrize("change", ["rolled_back", "moved_on"])
+def test_prune_asks_origin_again_before_it_deletes(worktree_layout, tmp_path: Path, change: str):
+    """Main can be rewritten, or move on, after the sweep first asked for its commit."""
+    primary, later, bare = worktree_layout["primary"], worktree_layout["linked"], tmp_path / "origin.git"
+    first, other = tmp_path / "a", tmp_path / "other"
+    _git(primary, "worktree", "add", "-q", "-b", "first", str(first), "main")
+    _git(first, "commit", "-q", "--allow-empty", "-m", "pending")
+    (later / "f").write_text("feature\n")
+    _git(later, "commit", "-q", "-a", "-m", "feature")
+    tip = _git(later, "rev-parse", "HEAD").strip()
+    _git(later, "push", "-q", "origin", "HEAD:main")
+    _git(tmp_path, "clone", "-q", str(bare), str(other))
+    _git(other, "commit", "-q", "--allow-empty", "-m", "newer")
+    _age_wt(first)
+    _age_wt(later)
+    env = _sweep_env(worktree_layout, tmp_path)
+    old = _git(primary, "rev-parse", "main").strip()
+    # The lookup for the first worktree is the moment at which main changes.
+    (tmp_path / "fake-bin" / "gh").write_text("#!/usr/bin/env bash\nset -e\n" + {
+        "rolled_back": f'git -C "{bare}" update-ref refs/heads/main {old}\n',
+        "moved_on": f'git -C "{other}" push -q origin HEAD:main\n',
+    }[change] + 'echo "{}"\n')
+    res = subprocess.run(["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True, env=env)
+    assert res.returncode == 0 and first.exists(), res.stderr
+    kept = change == "rolled_back"
+    assert later.exists() is kept, res.stdout + res.stderr
+    assert (tip in _git(primary, "for-each-ref", "refs/heads/feat/merged")) is kept
+    assert ("main on origin changed during the sweep" in res.stderr) is kept
+
+
+def test_delete_branch_if_safe_asks_origin_again(worktree_layout, tmp_path: Path):
+    """An old answer about main does not prove that the branch is still merged."""
+    primary, linked = worktree_layout["primary"], worktree_layout["linked"]
+    _git(linked, "commit", "-q", "--allow-empty", "-m", "feature")
+    tip = _git(linked, "rev-parse", "HEAD").strip()
+    _git(linked, "checkout", "-q", "--detach")
+    call = f'PRUNE_MERGED_WORKTREES_LIB=1 source "{_SCRIPT}"\ndelete_branch_if_safe feat/merged {tip} ancestor_main {tip} && echo DEL || echo REFUSED'
+    for expected in ("REFUSED", "DEL"):
+        res = subprocess.run(["bash", "-c", call], cwd=primary, capture_output=True, text=True)
+        assert res.stdout.strip() == expected, res.stderr
+        _git(linked, "push", "-q", "origin", "HEAD:main")
+
+
+@pytest.mark.parametrize("flags,extra", [
+    ([], {}),
+    (["-x"], {}),
+    ([], {"GIT_CONFIG_PARAMETERS": "'maintenance.auto'='true' 'user.name'='it'\\''s'"}),
+], ids=["plain", "xtrace", "caller_config"])
+def test_prune_does_not_start_git_maintenance(worktree_layout, tmp_path: Path, flags, extra):
     """After a fetch it can delete the old record of a worktree that was moved."""
     trace = tmp_path / "trace"
-    env = {**_sweep_env(worktree_layout, tmp_path), "GIT_TRACE": str(trace)}
+    env = {**_sweep_env(worktree_layout, tmp_path), "GIT_TRACE": str(trace), **extra}
     _age_wt(worktree_layout["linked"])
-    res = subprocess.run(["bash", str(_SCRIPT)], cwd=worktree_layout["primary"], capture_output=True, text=True, env=env)
+    res = subprocess.run(["bash", *flags, str(_SCRIPT)], cwd=worktree_layout["primary"], capture_output=True, text=True, env=env)
     assert res.returncode == 0 and not worktree_layout["linked"].exists(), res.stdout + res.stderr
     log = trace.read_text(errors="replace")
     assert "fetch" in log
