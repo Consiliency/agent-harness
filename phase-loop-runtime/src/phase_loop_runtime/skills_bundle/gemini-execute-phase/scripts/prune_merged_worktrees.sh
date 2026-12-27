@@ -20,8 +20,8 @@
 #                 AND local tip equals headRefOid or is an ancestor of headRefOid.
 #   CLEAN    = `git -C <path> status --porcelain --untracked-files=normal` is empty.
 #              `git worktree remove` checks this again just before it deletes anything.
-#   INACTIVE = no git worktree/index/HEAD lock, no `.keep` pin, no live process with
-#              cwd inside the worktree, and activity mtime (HEAD, index, root dir) is
+#   INACTIVE = no git worktree/index/HEAD lock, no `.keep` pin, no live process found
+#              with cwd inside the worktree, and activity mtime (HEAD, index, root dir) is
 #              at least `--min-age-hours` old (default 24; 0 disables the age check).
 # KEEP       = unmerged, reused branch tip, dirty, locked/pinned, live cwd, or recent, or
 #              another `.git` entry or a file named HEAD is inside it (a worktree, clone or
@@ -73,11 +73,12 @@ real_history_git() {
 
 # --- pure predicates (extracted so the self-test can exercise them directly) ---
 
-# physical_dir <path> — the folder's real path, read as Git reads it. Not `realpath -m`: some
-# systems do not have that option, and BusyBox prints the path but still fails.
+# physical_dir <path> — the folder's real path and a final `/`, read as Git reads it. The `/`
+# keeps a newline at the end of the name. Not `realpath -m`: some systems do not have that
+# option, and BusyBox prints the path but still fails.
 physical_dir() {
-  [[ -n "$1" && "$1" != - ]] || return 1 # `cd` would go to another folder
-  (cd -P -- "$1" 2>/dev/null && pwd -P)
+  [[ -n "$1" && "$1" != - ]] || return 1 # `cd` would not fail: it could go to another folder
+  (cd -P -- "$1" 2>/dev/null && printf '%s/' "$PWD")
 }
 
 # path_under_base <path> <base> — true iff <path> is strictly under <base>, using a
@@ -93,17 +94,23 @@ path_under_base() {
   [[ "$rp" == "$rb"/* ]]
 }
 
-# primary_worktree — the PRIMARY (main) checkout: the FIRST `worktree ` record of
-# `git worktree list --porcelain`. Git always lists the main tree first. The whole list is
-# read, because Git fails with a broken pipe if the reader stops early.
-primary_worktree() {
-  git worktree list --porcelain | awk '/^worktree / && !n++ {sub(/^worktree /,""); print}'
+# list_worktrees — every worktree path, each followed by a NUL, because a path can contain a
+# newline. This needs Git 2.36 or later. An older Git ends the sweep before it removes anything.
+list_worktrees() {
+  local record
+  git worktree list --porcelain -z | while IFS= read -r -d '' record; do
+    [[ "$record" != worktree\ * ]] || printf '%s\0' "${record#worktree }"
+  done
 }
 
-# list_worktrees — every worktree path, one per line, tolerant of spaces in paths
-# (parses the porcelain `worktree ` record instead of splitting on whitespace).
-list_worktrees() {
-  git worktree list --porcelain | awk '/^worktree /{sub(/^worktree /,""); print}'
+# primary_worktree — the PRIMARY (main) checkout. Git always lists the main tree first. The
+# whole list is read, because Git fails with a broken pipe if the reader stops early.
+primary_worktree() {
+  list_worktrees | {
+    IFS= read -r -d '' first
+    printf '%s' "$first"
+    cat >/dev/null
+  }
 }
 
 # tip_incorporated_in_head <local_tip> <head_ref_oid> — true iff <local_tip> equals
@@ -374,9 +381,9 @@ if [[ "${#MIN_AGE_HOURS}" -gt 5 || "$MIN_AGE_HOURS" -gt 87600 ]]; then
 fi
 
 SELF_WT=$(git rev-parse --show-toplevel)          # the worktree this invocation runs in
-SELF_WT_REAL=$(physical_dir "$SELF_WT") || SELF_WT_REAL="$SELF_WT"
+SELF_WT_REAL=$(physical_dir "$SELF_WT") || SELF_WT_REAL="$SELF_WT/"
 PRIMARY_WT=$(primary_worktree)                     # NEVER remove this
-PRIMARY_WT_REAL=$(physical_dir "$PRIMARY_WT") || PRIMARY_WT_REAL="$PRIMARY_WT"
+PRIMARY_WT_REAL=$(physical_dir "$PRIMARY_WT") || PRIMARY_WT_REAL="$PRIMARY_WT/"
 # Approved base for the sudo fallback. Explicit override wins; else the parent of
 # the current worktree (the sibling worktrees live alongside it).
 WORKTREES_BASE="${PHASE_LOOP_WORKTREES_BASE:-$(dirname -- "$SELF_WT")}"
@@ -450,8 +457,10 @@ print(max(mtimes))
   printf '%s' "$newest"
 }
 
-# has_live_cwd_in_worktree <path> — returns 1 only if no process has its working folder in
-# <path>. A check that cannot run, is cut short, or sees no process at all returns 0. A process of another user whose working folder cannot be read is not seen.
+# has_live_cwd_in_worktree <path> — returns 1 if it finds no process with its working folder in
+# <path>. A check that cannot run, is cut short, or sees no process at all returns 0. It does not
+# find a process whose working folder cannot be read, such as another user's, or one that has
+# <path> under another name, as in a container that mounts it elsewhere.
 has_live_cwd_in_worktree() {
   local wt="$1" wt_real rc=0 seen=0 cwd_real
   wt_real=$(physical_dir "$wt") || return 0
@@ -480,9 +489,12 @@ sys.exit(3 if seen else 1)
     local pid_dir
     for pid_dir in /proc/[0-9]*; do
       [[ -L "$pid_dir/cwd" ]] || continue
-      cwd_real=$(readlink -- "$pid_dir/cwd" 2>/dev/null) || continue # already the real path
+      rc=0
+      cwd_real=$(readlink -n -- "$pid_dir/cwd" 2>/dev/null && printf /) || rc=$? # the real path
+      [[ "$rc" -le 125 ]] || return 0 # `readlink` did not run or was killed
+      [[ "$rc" -eq 0 ]] || continue
       seen=1
-      if [[ "$cwd_real" == "$wt_real" || "$cwd_real" == "$wt_real"/* ]]; then
+      if [[ "$cwd_real" == "$wt_real"* ]]; then
         return 0
       fi
     done
@@ -490,14 +502,15 @@ sys.exit(3 if seen else 1)
     # `lsof` escapes some characters, so ask how it writes this folder and compare that.
     # A complete list has this script's own process in it.
     local listed
-    wt_real=$(cd -P -- "$wt" && sh -c 'lsof -a -p $$ -d cwd -Fn; :' 2>/dev/null | sed -n 's/^n//p') || return 0
+    wt_real=$(cd -P -- "$wt" && sh -c 'lsof -a -p $$ -d cwd -Fn && :' 2>/dev/null | sed -n 's/^n//p') || return 0
     [[ "$wt_real" == /* ]] || return 0
+    wt_real+=/
     listed=$(lsof -a -d cwd -Fpn 2>/dev/null) || return 0
     while IFS= read -r cwd_real; do
       [[ "$cwd_real" == "p$$" ]] && seen=1
       [[ "$cwd_real" == n* ]] || continue
-      cwd_real="${cwd_real#n}"
-      if [[ "$cwd_real" == "$wt_real" || "$cwd_real" == "$wt_real"/* ]]; then
+      cwd_real="${cwd_real#n}/"
+      if [[ "$cwd_real" == "$wt_real"* ]]; then
         return 0
       fi
     done <<<"$listed"
@@ -610,9 +623,14 @@ remove_worktree() {
   [[ ! -e "$path" ]]
 }
 
-while IFS= read -r wt; do
+PRIMARY_SEEN=0
+while IFS= read -r -d '' wt; do
+  if [[ "$PRIMARY_SEEN" -eq 0 ]]; then # Git lists the primary checkout first
+    PRIMARY_SEEN=1
+    continue
+  fi
   [[ -n "$wt" ]] || continue
-  wt_real=$(physical_dir "$wt") || wt_real="$wt"
+  wt_real=$(physical_dir "$wt") || wt_real="$wt/"
   [[ "$wt_real" == "$PRIMARY_WT_REAL" ]] && continue        # (a) never touch the primary checkout
   [[ "$wt_real" == "$SELF_WT_REAL" ]] && continue           #     never touch the current worktree
 

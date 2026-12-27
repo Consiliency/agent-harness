@@ -12,6 +12,7 @@ transcript alone never reaches the removal path, so it cannot prove confinement)
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -626,10 +627,43 @@ def test_prune_reads_replaced_objects_when_it_checks_for_untracked_files(
 def test_primary_worktree_reads_the_whole_list():
     """Stopping early breaks Git's pipe, and `pipefail` then ends the script with status 141."""
     res = _source_and_eval(
-        "git() { printf 'worktree /first one\\n'; for i in {1..20000}; do printf 'worktree /%s\\n' $i; done; }\n"
-        "primary_worktree; echo rc=$?\n"
+        "git() { printf 'worktree /first\\nworktree /one\\0'; for i in {1..20000}; do printf 'worktree /%s\\0' $i; done; }\n"
+        "primary_worktree; echo \" rc=$?\"\n"
+        "git() { return 129; }\nprimary_worktree || echo failed\n"  # an older Git has no `-z`
     )
-    assert res.stdout == "/first one\nrc=0\n", res.stdout + res.stderr
+    assert res.stdout == "/first\nworktree /one rc=0\nfailed\n", res.stdout + res.stderr
+
+
+def test_prune_reads_worktree_names_with_newlines(worktree_layout, tmp_path: Path):
+    """One name must not read as two worktrees, or as a name without its last newline."""
+    primary, linked = worktree_layout["primary"], worktree_layout["linked"]
+    (primary / ".git" / "info").mkdir(exist_ok=True)
+    (primary / ".git" / "info" / "exclude").write_text("linked/\nbuild/\n")
+    # As text, this record also names `linked`, which Git reads as the end of another path.
+    _git(primary, "worktree", "add", "-q", "-b", "feat/other", str(tmp_path / "other\nworktree linked"), "main")
+    (primary / "linked").mkdir()
+    _age_wt(primary / "linked")
+    _git(primary, "clone", "-q", str(tmp_path / "origin.git"), str(linked / "build"))
+    (linked / "build" / "notes.txt").write_text("uncommitted\n")
+    live_wt, idle_wt = tmp_path / "live\n", tmp_path / "idle\n"
+    for name, path in (("feat/live", live_wt), ("feat/idle", idle_wt)):
+        _git(primary, "worktree", "add", "-q", "-b", name, str(path), "main")
+    (live_wt / "build").mkdir()
+    for path in (linked, live_wt, idle_wt):
+        _age_wt(path)
+
+    script, env = tmp_path / "prune.sh", _sweep_env(worktree_layout, tmp_path)
+    live = subprocess.Popen(["sleep", "60"], cwd=live_wt / "build")
+    try:
+        for tool in ("python3", "missing-python3"):
+            script.write_text(_SCRIPT.read_text(encoding="utf-8").replace("python3", tool), encoding="utf-8")
+            res = subprocess.run(["bash", str(script)], cwd=primary, capture_output=True, text=True, env=env)
+            assert res.returncode == 0, res.stderr
+            assert (linked / "build" / "notes.txt").exists(), res.stdout + res.stderr
+            assert live_wt.exists() and not idle_wt.exists(), res.stdout + res.stderr
+    finally:
+        live.kill()
+        live.wait()
 
 
 def test_tip_comparison_reads_the_whole_commit_id():
@@ -773,7 +807,7 @@ def test_prune_keeps_the_worktree_when_the_process_check_fails(worktree_layout, 
 @pytest.mark.parametrize("case", [
     "busybox", "busybox_idle", "busybox_self_through_symlink", "no_python3", "no_python3_idle",
     "no_python3_or_readlink", "empty_proc", "empty_proc_no_python3", "lsof", "lsof_idle", "lsof_silent",
-    "lsof_fails_late", "lsof_without_this_process", "no_lsof",
+    "lsof_fails_late", "lsof_without_this_process", "lsof_name_cut_short", "no_python3_readlink_killed", "no_lsof",
 ])
 def test_prune_never_misses_a_process_because_a_tool_differs(worktree_layout, tmp_path: Path, case: str):
     """If the check cannot work or is cut short, the worktree counts as in use."""
@@ -788,6 +822,9 @@ def test_prune_never_misses_a_process_because_a_tool_differs(worktree_layout, tm
         text = text.replace("python3", "missing-python3")
     if case == "no_python3_or_readlink":
         stubs["readlink"] = "exit 127\n"
+    elif case == "no_python3_readlink_killed":
+        real = shutil.which("readlink")
+        stubs["readlink"] = f"r=$({real} \"$@\") || exit\n[ \"$r\" != '{linked}' ] || kill -9 $$\necho \"$r\"\n"
     elif case.startswith("empty_proc"):
         (tmp_path / "proc").mkdir()
         text = text.replace("/proc", str(tmp_path / "proc"))
@@ -803,8 +840,10 @@ def test_prune_never_misses_a_process_because_a_tool_differs(worktree_layout, tm
         stubs["lsof"] = f"case \"$*\" in *-p*) printf 'p1\\nfcwd\\nn%s\\n' \"$(pwd -P)\" | {escape}; exit;; esac\n" + {
             "lsof": everyone + inside, "lsof_idle": everyone, "lsof_silent": "exit 1\n",
             "lsof_fails_late": everyone + "exit 1\n", "lsof_without_this_process": "printf 'p1\\nfcwd\\nn/\\n'\n",
-            "no_lsof": "",
+            "lsof_name_cut_short": everyone + inside, "no_lsof": "",
         }[case]
+        if case == "lsof_name_cut_short":
+            stubs["lsof"] = "case \"$*\" in *-p*) printf 'p1\\nn/cut\\n'; kill -9 $$;; esac\n" + stubs["lsof"]
         if case == "no_lsof":
             text = text.replace("lsof", "missing-lsof")
     for name, body in stubs.items():
@@ -819,7 +858,8 @@ def test_prune_never_misses_a_process_because_a_tool_differs(worktree_layout, tm
         start = linked
     _age_wt(linked)
 
-    live = subprocess.Popen(["sleep", "60"], cwd=linked) if case in ("busybox", "no_python3") else None
+    live = subprocess.Popen(["sleep", "60"], cwd=linked) if case in (
+        "busybox", "no_python3", "no_python3_readlink_killed") else None
     try:
         res = subprocess.run(["bash", str(script)], cwd=start, capture_output=True, text=True, env=env)
     finally:

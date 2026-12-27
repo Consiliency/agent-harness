@@ -128,7 +128,7 @@ bash "$SKILL_DIR/scripts/sweep_stale_worktrees.sh" --min-age-hours 24
 ```
 
 The helper removes only clean incorporated worktrees that have no lock, no `.keep`
-file, no live process inside and no activity for 24 hours. Do not add `unlock` or double-force removal after the helper: a lock or
+file, no live process found inside and no activity for 24 hours. Do not add `unlock` or double-force removal after the helper: a lock or
 failed removal is a reason to keep the tree and report it. It deletes only the
 auto-named branch patterns encoded by the helper; human-named branches remain.
 
