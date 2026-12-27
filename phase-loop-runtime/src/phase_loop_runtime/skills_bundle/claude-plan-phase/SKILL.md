@@ -313,7 +313,7 @@ Call `ExitPlanMode`. The plan doc is the approval surface. After approval, execu
 ## Plan document template
 Copy the template in [references/plan-document-template.md](references/plan-document-template.md): its frontmatter, headings, lane task tables, ID conventions and task-type rules. The phase-loop runner trusts the frontmatter before the body. The four fields below are required. Add an optional field only when it applies: `phase_loop_mutation: release_dispatch` (and `release_base_ref`, default `origin/main`) for a phase that dispatches an external release workflow; `source_bundle`, `source_bundle_sha256`, `pipeline_phase_id` and `pipeline_mode`, copied exactly from a supplied Pipeline source bundle and never guessed; or an `automation:` mapping.
 
-A `release_dispatch` plan must not also edit release files: the runner refuses to dispatch unless those files are clean and `HEAD` matches the base ref, so put the edits in an earlier prepare phase. The plan also needs a lane that depends on the dispatch lane and back-fills the post-dispatch evidence (commit SHA and workflow result). The docs lane stays last and depends on that lane too. Confirm by hand that the back-fill lane is there and depends on the dispatch lane: `validate_plan_doc.py` only searches the lanes for words such as `back-fill`.
+A `release_dispatch` plan must not also edit release files. Put those edits in an earlier prepare phase: the runner blocks the dispatch when Git reports uncommitted changes to files such as `VERSION`, `pyproject.toml` or `CHANGELOG.md`. Its list of release files is fixed and leaves out, for example, `package.json`, so confirm by hand that every release file is committed. The plan also needs a lane that depends on the dispatch lane and back-fills the post-dispatch evidence (commit SHA and workflow result). The docs lane stays last and depends on that lane too. Confirm by hand that the back-fill lane is there and depends on the dispatch lane: `validate_plan_doc.py` only searches the lanes for words such as `back-fill`.
 
 ```markdown
 ---
@@ -332,7 +332,7 @@ Then `# <PHASE_ID>: <Phase Name>` and these headings in order: `## Context`, `##
 
 ## Lane validation checklist
 
-Walk the full checklist in [references/lane-validation-checklist.md](references/lane-validation-checklist.md) before writing the plan doc, and again by hand when `validate_plan_doc.py` is absent. The most common checks stay here. The validator also errors on, among others, a missing falsifier or required heading, `Owned files` without concrete backticked paths, an `impl` without a preceding `test`, a consumed interface whose producer is not a direct dependency, and commit pins:
+Walk the full checklist in [references/lane-validation-checklist.md](references/lane-validation-checklist.md) before writing the plan doc, and again by hand when `validate_plan_doc.py` is absent. The most common checks stay here. The validator also errors on, among others, a missing falsifier or required heading, `Owned files` entries that are not in backticks, an `impl` without a preceding `test`, a consumed interface whose producer is not a direct dependency, and commit pins:
 
 - [ ] **Disjoint file ownership** — no two lanes' `Owned files` globs intersect. For generated files, call out shared-generated status in Execution Notes.
 - [ ] **DAG has no cycles** — a topological sort of `Depends on:` succeeds.

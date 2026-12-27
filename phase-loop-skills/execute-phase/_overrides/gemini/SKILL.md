@@ -55,8 +55,10 @@ Interactive only: before execution read [references/interactive-path.md](referen
 
 1. Resolve repo root and plan path.
 2. Run `git status --short` and `git branch --show-current`. Merge-target safety gate: in a
-   direct session on `main` or a protected branch, STOP before any lane work; switch to a
-   feature branch or take explicit instruction.
+   direct session on `main` or a protected branch, STOP before any lane work. Create a new
+   feature branch from the current `HEAD` with `git switch -c <name>`, or take explicit
+   instruction. Do not switch to an existing branch without asking, because that can
+   overwrite files that Git ignores.
 3. Run `git status --short -- <plan_path>` and warn if the plan is untracked.
 4. If the tree has unrelated dirty files, leave them alone and scope edits around them.
 5. Parse:

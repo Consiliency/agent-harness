@@ -73,7 +73,7 @@ roadmap-amendment rules for downstream replanning.
 7. Add verification:
    - lane-specific commands;
    - whole-phase regression commands;
-   - acceptance criteria: when the roadmap phase declares `EC-<ALIAS>-<N>` goal IDs, REFERENCE each by ID and name the command that proves it (`- [ ] EC-<ALIAS>-<N> — proven by <cmd>, falsified by <assertion / negative control>`) — do NOT restate the goal text (the roadmap exit-criterion is the single source of truth). If the phase declares no EC-IDs (legacy), author testable assertions. Plan-internal done-conditions (no EC-ref) stay allowed. Every item, including those two kinds, must contain `falsified by <…>`, and an item whose falsifier is a negative claim must also say `path-entered`; otherwise the runner refuses to execute the plan.
+   - acceptance criteria: when the roadmap phase declares `EC-<ALIAS>-<N>` goal IDs, REFERENCE each by ID and name the command that proves it (`- [ ] EC-<ALIAS>-<N> — proven by <cmd>, falsified by <assertion / negative control>`) — do NOT restate the goal text (the roadmap exit-criterion is the single source of truth). If the phase declares no EC-IDs (legacy), author testable assertions. Plan-internal done-conditions (no EC-ref) stay allowed. Every item, including those two kinds, must contain `falsified by <…>`: without a falsifier the runner refuses to execute the plan. An item whose falsifier is a negative claim must also say `path-entered`. Check that by hand, because the runner recognises a negative claim only by phrases such as `does not` or `never`.
 
 ## Plan Document Contract
 
@@ -96,11 +96,15 @@ Add an optional field from the protocol only when it applies:
 copied exactly from a supplied Pipeline source bundle and never guessed; or an
 `automation:` mapping.
 
-A `release_dispatch` plan must not also edit release files: the runner refuses to
-dispatch unless those files are clean and `HEAD` matches the base ref, so put the
-edits in an earlier prepare phase. The plan also needs a lane that
-depends on the dispatch lane and back-fills the post-dispatch evidence (commit
-SHA and workflow result). The docs lane stays last and depends on that lane too.
+A `release_dispatch` plan must not also edit release files. Put those edits in an
+earlier prepare phase: the runner blocks the dispatch when Git reports uncommitted
+changes to files such as `VERSION`, `pyproject.toml` or `CHANGELOG.md`. Its list of
+release files is fixed and leaves out, for example, `package.json`, so confirm by hand
+that every release file is committed.
+
+The plan also needs a lane that depends on the dispatch lane and back-fills the
+post-dispatch evidence (commit SHA and workflow result). The docs lane stays last and
+depends on that lane too.
 Confirm by hand that the back-fill lane is there and depends on the dispatch lane:
 `validate_plan_doc.py` only searches the lanes for words such as `back-fill`.
 

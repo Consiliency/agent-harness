@@ -206,8 +206,8 @@ and then performs the complete agent-harness#28 flow through the broker-only pri
    never on `main`/a protected branch, and never imply a PR exists.
 2. **Stage + audit.** Stages only owned paths (`git add -- <paths>`, never `git add -A`),
    audits the staged set (rejects a path outside `owned_paths`, and a file whose
-   name marks it as private, secret, credential, `.key` or `.env` unless it is source code that
-   passes a secret scan; runs `git diff --cached --check`; an untracked ignored path already fails at
+   name contains `private`, `secret`, `credential` or `.key`, or starts with `.env`, except
+   some Python and TypeScript source that passes a secret scan; runs `git diff --cached --check`; an untracked ignored path already fails at
    `git add`), and fails closed on any violation. It checks file names only, not directory
    names, and does not recognise raw-data or evidence files, so leave such files out of
    `owned_paths` yourself — path-scoping
