@@ -46,8 +46,12 @@ bundle.write_bytes(
     + artifact.read_bytes()
 )
 PYBUNDLE
-phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json > "${ARTIFACT_PATH}_reviews.md"
+REVIEW_OUT="${ARTIFACT_PATH}_reviews.json"
+(set -C; phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json > "$REVIEW_OUT")
 ```
+
+`set -C` refuses to overwrite an earlier review. If `REVIEW_OUT` already exists, keep that file and
+set another name, such as `${ARTIFACT_PATH}_reviews-2.json`.
 
 Both inputs must be UTF-8 documents. The result file contains the CLI's JSON
 response. Report failed or unavailable legs as incomplete advisory evidence.

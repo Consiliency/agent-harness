@@ -317,8 +317,12 @@ Stage this skill's `assets/review_prompt.md` verbatim as `## Panel charter` in a
 single bundle alongside the roadmap or plan, then run:
 
 ```bash
-phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json > "${ARTIFACT_PATH}_reviews.md"
+REVIEW_OUT="${ARTIFACT_PATH}_reviews.json"
+(set -C; phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json > "$REVIEW_OUT")
 ```
+
+`set -C` refuses to overwrite an earlier review. If `REVIEW_OUT` already exists, keep that file and
+set another name, such as `${ARTIFACT_PATH}_reviews-2.json`.
 
 This is non-gating pre-implementation advice. Do not combine it with
 `--landing-tier` or use it to satisfy the separate gating plan-landing review.
@@ -337,7 +341,7 @@ In Default mode, validate the complete draft by piping it to
 when validating a scratch file; backed by `validate_plan_dispatch_hints`), write
 the plan with `apply_patch` only when there are no findings, then run `git status --short -- <plan_path>`. If the
 plan is untracked or modified and the user did not explicitly forbid staging,
-run `git add <plan_path>` and include the `_reviews.md` sibling if one was
+run `git add <plan_path>` and include the `_reviews.json` sibling if one was
 produced. Rerun `git status --short -- <plan_path>` and report `Artifact state:
 staged|tracked|modified|unstaged|blocked`. Do not commit unless requested.
 
