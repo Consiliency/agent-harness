@@ -1,5 +1,7 @@
+import os
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
 from phase_loop_runtime.capability_registry import DEFAULT_EXECUTOR_POLICY
@@ -236,7 +238,7 @@ class PhaseLoopExecutionPolicyTest(unittest.TestCase):
         """
         with self.assertRaises(ValueError) as caught:
             _resolve_policy_model(
-                "gemini", "lane_execute", "phase-loop-execute-mediumX", None,
+                "gemini", "execute", "phase-loop-execute-mediumX", None,
                 "inherit_default", operator_pinned=True,
             )
         self.assertIn("internal phase-loop alias", str(caught.exception))
@@ -244,7 +246,7 @@ class PhaseLoopExecutionPolicyTest(unittest.TestCase):
         # A recognised alias still passes: operators may define it locally.
         self.assertEqual(
             _resolve_policy_model(
-                "gemini", "lane_execute", "phase-loop-execute-medium", None,
+                "gemini", "execute", "phase-loop-execute-medium", None,
                 "inherit_default", operator_pinned=True,
             ),
             "phase-loop-execute-medium",
@@ -364,21 +366,24 @@ class PhaseLoopExecutionPolicyTest(unittest.TestCase):
         )
         self.assertNotEqual(resolved.model_source, "CLI/operator override")
 
-    def test_policy_derived_gemini_model_still_inherits_the_default(self):
-        """The fix must NOT disable inheritance generally -- only stop it
-        outranking an operator pin. Without an operator model the policy path is
-        unchanged.
-
-        Mutation that must kill this: make `_resolve_policy_model` return the
-        model unconditionally, which would "fix" ah#671 by deleting the feature.
+    def test_only_an_unknown_internal_name_inherits_the_gemini_default(self):
+        """agent-harness#2812: a real policy or default model is kept, as agent-harness#671 already
+        did for an operator pin. Inheritance still replaces an unknown internal name,
+        with the shipped default model instead of an internal alias.
         """
-        self.assertEqual(
-            _resolve_policy_model(
-                "gemini", "lane_execute", "gemini-3.6-flash", None,
-                "inherit_default", operator_pinned=False,
-            ),
-            "phase-loop-execute-medium",
-        )
+        for model, expected in (
+            ("gemini-3.6-flash", "gemini-3.6-flash"),
+            ("phase-loop-unknown", "gemini-4-neon"),
+        ):
+            with self.subTest(model=model), patch.dict("os.environ"):
+                os.environ.pop("PHASE_LOOP_GEMINI_MODEL", None)
+                self.assertEqual(
+                    _resolve_policy_model(
+                        "gemini", "execute", model, None,
+                        "inherit_default", operator_pinned=False,
+                    ),
+                    expected,
+                )
 
     def test_invalid_gemini_alias_fails_closed_without_explicit_fallback(self):
         policy = ExecutionPolicyRule(
@@ -429,16 +434,18 @@ class PhaseLoopExecutionPolicyTest(unittest.TestCase):
             model_selection=ModelSelection(profile="execute", model="phase-loop-execute-medium", effort="medium"),
             plan_policy=fallback_policy,
         )
-        inherited = resolve_execution_policy(
-            action="execute",
-            executor="gemini",
-            model_selection=ModelSelection(profile="execute", model="phase-loop-execute-medium", effort="medium"),
-            roadmap_policy=inherited_policy,
-        )
+        with patch.dict("os.environ"):
+            os.environ.pop("PHASE_LOOP_GEMINI_MODEL", None)
+            inherited = resolve_execution_policy(
+                action="execute",
+                executor="gemini",
+                model_selection=ModelSelection(profile="execute", model="phase-loop-execute-medium", effort="medium"),
+                roadmap_policy=inherited_policy,
+            )
 
         self.assertEqual(fallback.model, "phase-loop-execute-medium")
         self.assertEqual(fallback.fallback, "phase-loop-execute-medium")
-        self.assertEqual(inherited.model, "phase-loop-execute-medium")
+        self.assertEqual(inherited.model, "gemini-4-neon")
         self.assertEqual(inherited.effort, "medium")
         self.assertTrue(inherited.fallback_applied)
 
