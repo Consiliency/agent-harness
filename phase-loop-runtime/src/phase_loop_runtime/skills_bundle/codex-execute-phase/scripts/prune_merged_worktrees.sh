@@ -24,7 +24,7 @@
 #              cwd inside the worktree, and activity mtime (HEAD, index, root dir) is
 #              at least `--min-age-hours` old (default 24; 0 disables the age check).
 # KEEP       = unmerged, reused branch tip, dirty, locked/pinned, live cwd, or recent, or
-#              a `.git` entry or a file named HEAD is inside it (another worktree, clone or
+#              another `.git` entry or a file named HEAD is inside it (a worktree, clone or
 #              submodule), or a submodule's files or repository are left in it.
 #              Every worktree is kept if `core.worktree` is set for any checkout of this
 #              repository, or if that cannot be read: it can put one checkout's files in
@@ -243,11 +243,12 @@ nested_checkout() {
 # empty. `git status` says nothing about files in the folder of a submodule that was never
 # initialised, and removing <path> would delete them.
 submodule_folders_empty() {
-  local path="$1" entry
+  local path="$1" entry files
   git -C "$path" ls-files --stage -z | while IFS= read -r -d '' entry; do
     [[ "$entry" == 160000\ * ]] || continue
     entry="$path/${entry#*$'\t'}"
-    [[ ! -e "$entry" || -z "$(ls -Aq -- "$entry" 2>&1)" ]] || exit 1
+    [[ -e "$entry" ]] || continue
+    files=$(ls -Aq -- "$entry" 2>&1) && [[ -z "$files" ]] || exit 1
   done
 }
 
