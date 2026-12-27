@@ -155,7 +155,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 - A `pi-runner` launch on OpenShell whose egress grant does not match its reservation now
   returns the documented refusal, `sandbox_launch_admission_refused` with diagnostic
   `launch_input_unbound`, and exits 10. It exited 70 with `response_invalid`. Nothing was
-  launched in either case (agent-harness#2816).
+  launched in either case. Shipped defaults refuse earlier, with
+  `sandbox_launch_route_disabled` (agent-harness#2816).
 - OpenShell namespace verification works on Python builds without `os.PIDFD_NONBLOCK`
   (agent-harness#2740).
 - OpenShell no longer occasionally refuses a valid time limit with `worker_mapping_invalid`
