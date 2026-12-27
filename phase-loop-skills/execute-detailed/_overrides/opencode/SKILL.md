@@ -163,19 +163,20 @@ draft/ready intent. `owned_paths` must name every file the branch changes relati
 `origin/<base-branch>`, already committed or not: the plan's changes, recorded permitted
 deviations, a committed plan file, and `plans/manifest.json` if a lifecycle update changed it.
 Give exact repo-relative file paths, including the old path of a deleted or renamed file.
-`git add` fails on an old path that is no longer in Git's index, so for each of those:
-- if the removal is staged but not committed and the file is no longer on disk, run
-  `git restore --staged -- <old-path>` first;
-- if the removal is staged and the file is still on disk (as after `git rm --cached`), STOP with
-  `publication blocked`. A restore would track the file again and could publish its content;
+Do not stage a removal yourself with `git rm` or `git mv`. Delete or rename the file in the
+working tree only, after you check that this loses no edits and overwrites no file, and let the
+adapter stage it. Its `git add` fails, or tracks the file again, on a path that has already left
+Git's index:
+- if the removal is staged but not committed, STOP with `publication blocked`. Do not unstage it:
+  that could lose other staged work, or publish a file that is still on disk;
 - if the removal is already committed, list the nearest parent directory that still has a tracked
   file, in place of the old path, and still list every other changed file. Do this only if the
-  plan owns every branch change in that directory. If it does not, or only the repository root is
-  left, STOP with `publication blocked`.
+  plan owns every change in that directory, committed or not. If it does not, or only the
+  repository root is left, STOP with `publication blocked`.
 
-On a first call, if every change is already committed, the adapter returns `nothing_staged`;
-STOP with `publication blocked`. Finish all edits before the call; the adapter refuses if any
-other unstaged or untracked file remains that Git does not ignore.
+If none of the listed files has an uncommitted change, a new publication returns
+`nothing_staged`; STOP with `publication blocked`. Finish all edits before the call; the adapter
+refuses if any other unstaged or untracked file remains that Git does not ignore.
 Set the intent:
 - `draft=True` when dependencies remain or verification was partial/skipped;
 - `draft=False` only when verification is complete and passed. The adapter does not enforce
