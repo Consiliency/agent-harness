@@ -37,8 +37,8 @@
 #     - Working tree is CLEAN but the parent checkout is on a branch
 #       OTHER than <merge-target>. Symptom of EnterWorktree silently
 #       falling back to in-place branch creation (a name collision is
-#       the typical cause). The lane's commit is usually fine — run
-#       `git checkout <merge-target>` in the parent, then merge by SHA.
+#       the typical cause). The lane's commit is usually fine, but
+#       ask the user before switching the parent and merging it.
 #
 # Implementation notes:
 #   - Runs from the parent checkout (the cwd of the orchestrator's git

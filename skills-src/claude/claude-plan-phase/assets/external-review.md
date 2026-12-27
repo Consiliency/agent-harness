@@ -46,15 +46,13 @@ bundle.write_bytes(
     + artifact.read_bytes()
 )
 PYBUNDLE
-REVIEW_OUT="${ARTIFACT_PATH}_reviews-$(date -u +%Y%m%dT%H%M%SZ).json"
-echo "$REVIEW_OUT"
-(set -C; [ -z "$(git ls-files -- "$REVIEW_OUT" 2>/dev/null)" ] &&
-  phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json > "$REVIEW_OUT")
+REVIEW_OUT=$(mktemp "${ARTIFACT_PATH}_reviews.json.XXXXXXXXXX") && echo "$REVIEW_OUT" &&
+  phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json > "$REVIEW_OUT"
 ```
 
-Each review gets its own file. The command stops if that name is already on disk or in Git's index;
-run it again for a new name. Use the printed path wherever these instructions name the
-`_reviews-<time>.json` file.
+`mktemp` creates a new file with a random name, so an earlier review is never replaced. Use the
+printed path wherever these instructions name the `_reviews.json.<random>` file. If the command
+fails, do not stage that file.
 
 Both inputs must be UTF-8 documents. The result file contains the CLI's JSON
 response. Report failed or unavailable legs as incomplete advisory evidence.

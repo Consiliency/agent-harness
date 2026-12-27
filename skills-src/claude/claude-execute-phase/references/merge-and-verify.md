@@ -50,10 +50,10 @@ Verdicts (emitted on stdout; details on stderr):
   2. Clean the parent: `git checkout -- <modified>` for tracked changes; `rm <untracked>` for new files. Do NOT `git stash`.
   3. Record in `.claude/claude-execute-phase-state.json` under the lane's `notes`.
   4. If `git status --porcelain` still prints anything, follow `UNRELATED_DIRTY_TREE`. Otherwise confirm that `git branch --show-current` prints the merge target, because this verdict hides a wrong branch. If it does, proceed to Step 7; otherwise follow `PARENT_ON_WRONG_BRANCH`.
-- **`UNRELATED_DIRTY_TREE`** (dirty files outside the lane's globs) → STOP. Ask via `AskUserQuestion` whether to stash, commit, or abort. The script has no allowlist, so it also returns this for `.claude/worktrees/` and `.claude/claude-execute-phase-state.json` when Git does not ignore them. If those are the only entries, say so. This verdict hides a wrong branch: if the user lets you continue, first confirm that `git branch --show-current` prints the merge target.
+- **`UNRELATED_DIRTY_TREE`** (dirty files outside the lane's globs) → STOP. Ask via `AskUserQuestion` whether to stash, commit, or abort. The script has no allowlist, so it also returns this for `.claude/worktrees/` and `.claude/claude-execute-phase-state.json` when Git does not ignore them. If those are the only entries, say so. This verdict hides a wrong branch: if the user lets you continue, first confirm that `git branch --show-current` prints the merge target. If it does not, STOP.
 - **`PARENT_ON_WRONG_BRANCH`** (tree clean but parent on a non-merge-target branch — `EnterWorktree` fell back to in-place branch creation):
-  1. Run `git checkout <merge-target>` in the parent and confirm that `git branch --show-current` prints the merge target. If either fails, STOP. Merging before this would merge the lane into its own branch and leave the target unchanged.
-  2. Merge by SHA per Step 7. If its destructiveness check returns `CONFLICT`, STOP and ask the user; do not salvage here, because that can revert newer work on the merge target.
+  1. STOP. Do not merge, switch branches or clean up yet: a merge now would merge the lane into its own branch and leave the target unchanged. Ask via `AskUserQuestion` whether to switch the parent with `git checkout --no-overwrite-ignore <merge-target>`, which refuses to overwrite an ignored file, and merge the lane there.
+  2. If the user agrees, switch and confirm that `git branch --show-current` prints the merge target; if either fails, STOP. Then merge by SHA per Step 7. If its destructiveness check returns `CONFLICT`, STOP and ask again; do not salvage here, because that can revert newer work on the merge target. If the merge itself conflicts, run `git merge --abort`, then STOP and ask.
   3. Before Step 7's cleanup, confirm that the lane's work is on the merge target: `git merge-base --is-ancestor <lane-sha> <merge-target>` succeeds. If not, keep the worktree and the branch and STOP.
   4. Record parent-fallback note in state.
 - **`PARENT_ON_MERGE_TARGET`** (alias `LANE_BYPASSED_ISOLATION`) — the script never prints this one; check it yourself after `CLEAN`, after you clean up `LEAKAGE_DETECTED`, and after the user lets you continue from `UNRELATED_DIRTY_TREE`. Resolve the reply envelope's `commit_sha`; if `git merge-base --is-ancestor <sha> <merge-target>` is already true before any merge step, the commit landed directly on the target via an `EnterWorktree` fallback:
@@ -108,7 +108,7 @@ Verdicts:
   git commit --no-edit
   ```
   Do NOT salvage — salvage loses commit lineage.
-- **`CONFLICT`** — lane actively removed files. DO NOT `--no-ff` merge. Salvage:
+- **`CONFLICT`** — lane actively removed files. DO NOT `--no-ff` merge. After `PARENT_ON_WRONG_BRANCH`, STOP as Step 6.5 says. Otherwise salvage:
   ```bash
   git checkout <lane-sha> -- <lane's owned paths from the plan doc>
   git commit -m "feat(<phase>,<sl-id>): <subject>
