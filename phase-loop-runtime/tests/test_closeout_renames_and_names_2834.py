@@ -198,6 +198,16 @@ def test_an_exact_move_to_an_owned_name_takes_the_old_name_along(made, run, chan
 CHANGED = "other/theirs.py\ntwo\nthree\nfour\nmore\n"
 
 
+@pytest.mark.parametrize("move", (_mv, _move))
+def test_an_exact_move_to_a_name_that_the_plan_does_not_own_takes_nothing_along(made, move):
+    repo, roadmap, _plans = made
+    move(repo, "other/theirs.py", "other/moved.py")
+    plan = repo / "plans" / "phase-plan-v1-A.md"
+    summary = R._classify_dirty_paths(repo, roadmap, plan, [], R._dirty_paths(repo), current_phase="A")
+    assert summary["rename_sources_promoted"] == [] and summary["phase_owned_dirty_paths"] == []
+    assert sorted(summary["unowned_dirty_paths"]) == ["other/moved.py", "other/theirs.py"]
+
+
 def _then_edited(move, *, stage=False):
     def change(repo):
         move(repo, "other/theirs.py", "src/new.py")
@@ -390,14 +400,19 @@ def test_a_name_with_a_wildcard_stands_for_that_file_only(made, name):
 
 def test_a_name_that_starts_like_an_option_of_a_pattern_is_transferred(tmp_path, made):
     repo = made[0]
+    _write(repo, ":b.py", "another file\n")
+    _git(repo, "add", "--all")
+    _git(repo, "commit", "-q", "-m", "a file")
+    assert R._tracked_paths(repo, [":b.py", "b.py"]) == {":b.py"}
     handle = create_phase_worktree(
         repo, phase="a", target_branch=_git(repo, "branch", "--show-current").strip(), base_sha=resolve_base_sha(repo),
         workspace_mount=tmp_path / "worktrees")
     _write(handle.worktree_path, ":a.py")
     _mv(handle.worktree_path, "src/old.py", ":new.py")
+    _mv(handle.worktree_path, ":b.py", "src/b.py")
     result = transfer_phase_worktree_dirty(repo, handle, owns_path=lambda _path: True)
     assert result.applied, result.reason
-    assert R._dirty_paths(repo) == [":a.py", ":new.py", "src/old.py"]
+    assert R._dirty_paths(repo) == [":a.py", ":b.py", ":new.py", "src/b.py", "src/old.py"]
     status, event = _closeout(made, R._dirty_paths(repo), recorded=R._dirty_paths(repo))
     assert status == "complete" and _git(repo, "status", "--porcelain") == "", event.blocker
 
