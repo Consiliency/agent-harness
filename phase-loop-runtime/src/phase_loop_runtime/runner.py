@@ -4281,7 +4281,8 @@ def run_loop(
                         terminal_status="blocked",
                         terminal_blocker=event_blocker,
                         verification_status="blocked",
-                        next_action=getattr(preflight, "next_action", None) or (
+                        next_action=f"{preflight.next_action} {_way_on_after_an_install(alias)}"
+                        if getattr(preflight, "next_action", None) else (
                             f"Restore {_executor_display_name(spec.executor)} CLI auth or subscription readiness before retrying live execution."
                         ),
                         artifact_paths={key: str(value) for key, value in artifacts.items()} if artifacts else {},
@@ -4560,7 +4561,10 @@ def run_loop(
                             terminal_status="blocked",
                             terminal_blocker=launch_blocker,
                             verification_status="blocked",
-                            next_action=launch_blocker["blocker_summary"],
+                            next_action=(
+                                f"{result.output} Install it or select another executor. {_way_on_after_an_install(alias)}"
+                                if result.unavailable_reason == EXECUTOR_CLI_MISSING else launch_blocker["blocker_summary"]
+                            ),
                             artifact_paths={key: str(value) for key, value in artifacts.items()} if artifacts else {},
                             run_tmp_cleanup=failure_cleanup,
                         ),
@@ -8762,7 +8766,14 @@ def launch_harness_lane_work_unit(
             # Keep persisted state `running` for reconciliation; post-handoff summary/metrics
             # errors must NEVER overwrite `running` to `blocked`.
             pi_result = outcome.launch_result
-            if outcome.status == "uncertain":
+            missing_cli = _missing_cli_blocker(pi_result) if pi_result is not None else None
+            if missing_cli:
+                # Nothing was started, so nothing can close this lane later.
+                state = _settle_blocked(EXECUTOR_CLI_MISSING)
+                wu_succeeded = False
+                next_action_text = str(missing_cli["blocker_summary"])
+                term_status = verif_status = "blocked"
+            elif outcome.status == "uncertain":
                 wu_succeeded = False
                 next_action_text = "Reconcile uncertain LaneExec lane launch before retrying."
                 term_status = "executing"
@@ -8801,7 +8812,7 @@ def launch_harness_lane_work_unit(
             work_unit_scratch_finalized = True
             terminal_summary = build_terminal_summary(
                 terminal_status=term_status,
-                terminal_blocker=None,
+                terminal_blocker=missing_cli,
                 verification_status=verif_status,
                 next_action=next_action_text,
                 artifact_paths=artifacts_str,
@@ -14397,6 +14408,14 @@ def _reopen_without_a_plan(repo: Path, roadmap: Path, phase: str) -> str:
         f"{phase} has no plan, so another run cannot repair it. To plan it again, run "
         f"`phase-loop reopen --roadmap {roadmap_arg} --phase {phase} --reason \"<why>\"`, then run the "
         "phase. If the working tree is dirty, commit or stash those files first, or add `--allow-dirty`."
+    )
+
+
+def _way_on_after_an_install(phase: str) -> str:
+    """The blocker stays until a person clears it, and dispatch skips the executor for a while."""
+    return (
+        f"Then run `phase-loop reopen --phase {phase} --reason \"<why>\"` and "
+        "`phase-loop run --reset-capability`."
     )
 
 

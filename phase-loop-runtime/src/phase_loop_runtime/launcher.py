@@ -663,11 +663,12 @@ def missing_cli_summary(
     link or without the execute bit, is not "not installed"."""
     if not isinstance(failure, FileNotFoundError) and str(failure) not in _PROGRAM_NOT_FOUND_CODES:
         return None
-    label = _CLI_LABELS.get(executor, executor)
+    # Pi is checked as `pi` and launched through a wrapper, which is installed separately.
+    label = "Pi launch wrapper" if program == "pi-agent-watch" else f"{_CLI_LABELS.get(executor, executor)} CLI"
     if os.path.dirname(program):
         if os.path.lexists(os.path.join(cwd or os.getcwd(), program)):
             return None
-        return f"{label} CLI is not installed: `{program}` does not exist."
+        return f"{label} is not installed: `{program}` does not exist."
     from .panel_invoker import _PROVIDER_SEARCH_PATH
 
     search_path = _PROVIDER_SEARCH_PATH or os.environ.get("PATH", os.defpath)
@@ -675,7 +676,7 @@ def missing_cli_summary(
         os.path.lexists(os.path.join(entry or os.curdir, program)) for entry in search_path.split(os.pathsep)
     ):
         return None
-    return f"{label} CLI is not installed: `{program}` was not found on PATH."
+    return f"{label} is not installed: `{program}` was not found on PATH."
 
 
 # Codex CLI reasoning-effort ceiling is 'xhigh'. The internal 'max' tier (codex's
@@ -2237,15 +2238,15 @@ def run_auth_preflight(spec: LaunchSpec) -> AuthPreflightResult:
                     ok=False,
                     blocker_class="account_or_billing_setup",
                     blocker_summary=missing_cli or (
-                        f"{label} CLI could not be started for `{probe}`: `{program}` is there, "
-                        "but a file that it needs is missing."
+                        f"{label} CLI could not be started for `{probe}`: `{program}` is there. "
+                        "Check that it is executable, that its PATH entry is absolute, and that its interpreter exists."
                     ),
                     metadata=metadata,
                     suggested_ttl_seconds=300,
                     demoted_to="proof_gated",
                     next_action=(
-                        f"Install the {label} CLI or select another executor before retrying live execution."
-                        if missing_cli else f"Repair the {label} CLI installation before retrying live execution."
+                        f"Install the {label} CLI or select another executor."
+                        if missing_cli else f"Repair the {label} CLI installation or select another executor."
                     ),
                 )
         stdout = completed.stdout.strip()

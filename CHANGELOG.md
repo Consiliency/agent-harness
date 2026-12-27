@@ -92,8 +92,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 - Block the phase when the executor's CLI is not installed, instead of ending `phase-loop run`
   with a traceback. The blocker names the missing program and is handled like a failed sign-in,
   also for a repair, a review, a delegated child and a lane, and when the program disappears
-  between the check and the launch. If the program is there but a file it needs is missing, the
-  check says that instead (agent-harness#2811).
+  between the check and the launch. The next action names the commands that clear the block after
+  an install. If the program is there but could not be started, the check says that instead
+  (agent-harness#2811).
 - Record a `git push` that fails in the closeout as `push_refused` with the reason `push_failed`,
   instead of ending the run with a traceback and no closeout event. The commit is kept and the
   phase is blocked for a person. After the remote branch is integrated, the next run in `push`
