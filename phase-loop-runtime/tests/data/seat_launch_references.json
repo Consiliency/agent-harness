@@ -4152,6 +4152,13 @@
   },
   {
     "count": 1,
+    "function": "_needs_companion_files",
+    "module": "executor_availability",
+    "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
     "function": "_run_probe",
     "module": "executor_availability",
     "primitive": "run_provider",
