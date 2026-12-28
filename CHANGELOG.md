@@ -169,6 +169,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   longer relaunches a blocked phase that needs a person. Independent phases can run while
   another phase waits for a person, one at a time if their files overlap
   (agent-harness#2737).
+- The runner's own check decides a phase's closeout. If the verification command failed on the
+  newest launch, the phase is committed and marked complete once it passes: then `phase-loop
+  run` finishes the phase. The write boundary is checked again as well, also in a later run and
+  after a repair. A repair finishes the files that the phase's own launches left; an owned file
+  that was there before, or was changed since, needs a person.
 - With `--phase-scheduler concurrent`, a run that finds every unfinished phase blocked now
   tries to repair them in roadmap order, each at most once, until one stays blocked. Before,
   it started nothing. A phase that needs a person is still not relaunched

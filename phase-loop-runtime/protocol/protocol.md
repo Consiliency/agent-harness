@@ -861,6 +861,26 @@ that hard-requires runner verification (RG / `IF-0-RG-1`). The recorded
 evidence: tracked_closeout_artifact)`) so consumers can distinguish a recovery
 from a runner pass.
 
+When a phase's own verification command failed on its newest launch, the runner
+does not close the phase out, also when the executor reported its checks as
+passed. Once the command passes, start `phase-loop run` again: the phase is
+repaired, the command runs again, and a completed repair is closed out, also
+when it reports that it left the files uncommitted.
+
+Such a report closes out only files that the plan owns and that the phase's own
+launches left. If an owned file was there before the first launch, or was changed
+by somebody after the last one, the phase stops with `dirty_worktree_conflict`
+and needs a person. The same holds for files that an earlier release left, and
+after a launch that ended with an error the runner does not recognize: the next
+run then executes the phase again instead of repairing it. After a launch that
+was killed, timed out or went silent, the files still count as the phase's own.
+
+After two repairs that failed in the same way, a run starts no further repair;
+a later run can start one again. Then, after a stop for a person, or if the work
+needs no other launch, commit it by hand. Either record it with the completion
+reconcile above, or `reopen` the phase and run it, which runs the command once
+more.
+
 Blocked-state recovery:
 
 `phase-loop reconcile --phase <ALIAS> --to-status planned --reason <text>`
