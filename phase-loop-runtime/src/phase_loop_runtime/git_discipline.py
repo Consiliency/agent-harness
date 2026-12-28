@@ -44,6 +44,8 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from .git_ops import read_git_status
+
 REF_CLASS_REGISTRY = "pipeline_ref_classes"
 GIT_DISCIPLINE_SCHEMA = "git_discipline_protocol"
 
@@ -324,14 +326,11 @@ def gather_repo_ref_facts(repo: Path) -> dict[str, Any]:
         branches = [line.strip() for line in listed.stdout.splitlines() if line.strip()]
 
     dirty_paths: list[str] = []
-    status = _git(repo, "status", "--porcelain", "--untracked-files=all")
-    if status.returncode == 0:
-        for line in status.stdout.splitlines():
-            entry = line[3:].strip() if len(line) > 3 else ""
-            if " -> " in entry:  # renames: "old -> new"
-                entry = entry.split(" -> ", 1)[1]
-            if entry:
-                dirty_paths.append(entry)
+    try:
+        # The new name of a rename only.
+        dirty_paths = [entry.path for entry in read_git_status(repo)]
+    except (OSError, subprocess.SubprocessError):
+        pass
 
     return {
         "current_branch": current_branch,

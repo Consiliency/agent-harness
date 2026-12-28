@@ -1131,6 +1131,7 @@ def execute_lane_waves(
                 )
                 if not transfer.applied:
                     record["status"] = "blocked"
+                    record["transport"] = transfer.to_json()
                     if on_lane_settled is not None:
                         for rem_lane in lanes:
                             if rem_lane.lane_id not in transferred:

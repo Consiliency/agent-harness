@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .discovery import manifest_plan_artifact, roadmap_fingerprint, roadmap_repo_relative_path
 from .generated_outputs import ALIAS_PLACEHOLDER
+from .git_ops import shown_paths
 from .injection import build_lane_prompt_bundle, build_prompt_bundle
 from .models import DelegationRequest, HarnessLaneAssignment, ParentChildRunMetadata, PhaseSourceBundle, PromptBundle
 
@@ -189,12 +190,12 @@ def _build_prompt_route(
                 f"- terminal_status={terminal_summary.get('terminal_status', 'unknown')}\n"
                 f"- verification_status={terminal_summary.get('verification_status', 'unknown')}\n"
                 f"- next_action={terminal_summary.get('next_action', 'unknown')}\n"
-                f"- dirty_paths={', '.join(dirty_paths) if dirty_paths else 'none'}\n"
+                f"- dirty_paths={shown_paths(dirty_paths) or 'none'}\n"
                 f"- phase_owned_dirty={phase_owned_dirty}\n"
-                f"- phase_owned_dirty_paths={', '.join(phase_owned_dirty_paths) if phase_owned_dirty_paths else 'none'}\n"
-                f"- previous_phase_owned_paths={', '.join(previous_phase_owned_paths) if previous_phase_owned_paths else 'none'}\n"
-                f"- unowned_dirty_paths={', '.join(unowned_dirty_paths) if unowned_dirty_paths else 'none'}\n"
-                f"- pre_existing_dirty_paths={', '.join(pre_existing_dirty_paths) if pre_existing_dirty_paths else 'none'}\n"
+                f"- phase_owned_dirty_paths={shown_paths(phase_owned_dirty_paths) or 'none'}\n"
+                f"- previous_phase_owned_paths={shown_paths(previous_phase_owned_paths) or 'none'}\n"
+                f"- unowned_dirty_paths={shown_paths(unowned_dirty_paths) or 'none'}\n"
+                f"- pre_existing_dirty_paths={shown_paths(pre_existing_dirty_paths) or 'none'}\n"
                 f"- closeout_mode={closeout_summary.get('closeout_mode', 'none')}\n"
                 f"- closeout_action={closeout_summary.get('closeout_action', 'none')}\n"
                 f"- closeout_verification={closeout_summary.get('verification_status', 'none')}\n"

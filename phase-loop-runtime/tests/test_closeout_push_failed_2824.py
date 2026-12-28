@@ -215,18 +215,22 @@ def test_a_dirty_tree_refuses_the_second_push(tmp_path, made):
     assert "A" not in launched and snapshot.phases["A"] == "complete"
 
 
-def test_a_branch_without_an_upstream_refuses_the_second_push_and_says_so(tmp_path, made):
+@pytest.mark.parametrize("cause", ("no upstream", "detached HEAD"))
+def test_without_a_push_target_the_second_push_is_refused_and_the_text_leads_out(tmp_path, made, cause):
     repo = made[0]
     hook = _reject(tmp_path)
     _go(tmp_path, made)
     hook.unlink()
-    upstream = _git(repo, "rev-parse", "--abbrev-ref", "@{upstream}")
-    _git(repo, "branch", "--unset-upstream")
+    branch = _git(repo, "symbolic-ref", "--short", "HEAD")
+    _git(repo, *(("branch", "--unset-upstream") if cause == "no upstream" else ("checkout", "-q", "--detach")))
     time.sleep(1.1)  # The log keeps whole seconds: a second event within one second counts as a repeat.
     launched, snapshot = _go(tmp_path, made)
     assert launched == [] and snapshot.phases["A"] == "blocked"
-    assert snapshot.required_human_inputs[0].startswith("Set an upstream for the branch")
-    _git(repo, "branch", f"--set-upstream-to={upstream}")
+    assert _closeouts(repo)[-1][1]["push_failure"]["refusal_reason"] == "missing_push_target"
+    assert snapshot.required_human_inputs[0] == (
+        "Check out the phase's branch if HEAD is detached. If the branch has no upstream, push it with "
+        "`git push -u <remote> <branch>`. Then run `phase-loop run` again.")
+    _git(repo, *(("push", "-q", "-u", "origin", branch) if cause == "no upstream" else ("checkout", "-q", branch)))
     launched, snapshot = _go(tmp_path, made)
     assert "A" not in launched and snapshot.phases["A"] == "complete"
 

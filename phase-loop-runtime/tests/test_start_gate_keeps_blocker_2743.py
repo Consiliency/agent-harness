@@ -303,7 +303,7 @@ def test_invalid_rotation_options_keep_the_blocker(loop):
     assert loop.needs("ONE") == (True, "admin_approval")
 
 
-def lanes(monkeypatch, status: str, reason: str, change=None) -> None:
+def lanes(monkeypatch, status: str, reason: str, change=None, metadata=None) -> None:
     """ONE's lanes end with this result. Other phases launch as a whole."""
 
     def execute(*, phase, **_kwargs):
@@ -311,7 +311,7 @@ def lanes(monkeypatch, status: str, reason: str, change=None) -> None:
             return lane_wave_executor.LaneExecutionResult("serial", "off", {})
         if change:
             change()
-        return lane_wave_executor.LaneExecutionResult(status, reason, {})
+        return lane_wave_executor.LaneExecutionResult(status, reason, metadata or {})
 
     monkeypatch.setattr(lane_wave_executor, "execute_lane_waves", execute)
     monkeypatch.setattr(
@@ -336,6 +336,16 @@ def test_failed_lanes_keep_the_dirty_file(loop, monkeypatch, reason):
 
     assert (loop.run("TWO"), loop.refused()) == ([], ("TWO", "ONE", [OWNED["ONE"]]))
     assert loop.needs("ONE") == (False, "contract_bug")
+
+
+def test_a_refused_lane_is_named_with_the_place_of_its_work(loop, monkeypatch):
+    lanes(monkeypatch, "blocked", "lane_transport_refused", metadata={"lanes": {
+        "SL-0": {"status": "complete", "worktree": "/trees/0"},
+        "SL-1": {"status": "blocked", "worktree": "/trees/1", "transport": {"reason": "Git ignores src/x.log"}},
+    }})
+    assert loop.run("ONE") == []
+    assert read_events(loop.repo)[-1]["blocker"]["blocker_summary"] == (
+        "lane_transport_refused: Git ignores src/x.log. The work is kept in /trees/1")
 
 
 def test_finished_lanes_keep_the_dirty_file(loop, monkeypatch):

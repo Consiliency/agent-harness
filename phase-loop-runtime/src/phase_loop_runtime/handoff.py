@@ -70,6 +70,7 @@ from .discovery import (
     repo_identity,
 )
 from .events import event_path, read_events
+from .git_ops import shown_paths
 from .git_topology import attach_git_topology
 from .models import StateSnapshot
 from .observability import (
@@ -186,15 +187,15 @@ def render_tui_handoff(
     if snapshot.dirty_paths:
         lines.extend(["", "## Dirty Path Classification", ""])
         lines.append(f"- phase-owned dirty: `{str(snapshot.phase_owned_dirty).lower()}`")
-        lines.append(f"- dirty paths: `{', '.join(snapshot.dirty_paths)}`")
+        lines.append(f"- dirty paths: `{shown_paths(snapshot.dirty_paths)}`")
         if snapshot.phase_owned_dirty_paths:
-            lines.append(f"- phase-owned paths: `{', '.join(snapshot.phase_owned_dirty_paths)}`")
+            lines.append(f"- phase-owned paths: `{shown_paths(snapshot.phase_owned_dirty_paths)}`")
         if snapshot.previous_phase_owned_paths:
-            lines.append(f"- previous phase-owned paths: `{', '.join(snapshot.previous_phase_owned_paths)}`")
+            lines.append(f"- previous phase-owned paths: `{shown_paths(snapshot.previous_phase_owned_paths)}`")
         if snapshot.unowned_dirty_paths:
-            lines.append(f"- unowned paths: `{', '.join(snapshot.unowned_dirty_paths)}`")
+            lines.append(f"- unowned paths: `{shown_paths(snapshot.unowned_dirty_paths)}`")
         if snapshot.pre_existing_dirty_paths:
-            lines.append(f"- pre-existing paths: `{', '.join(snapshot.pre_existing_dirty_paths)}`")
+            lines.append(f"- pre-existing paths: `{shown_paths(snapshot.pre_existing_dirty_paths)}`")
 
     terminal_summary = _current_terminal_summary(snapshot)
     if terminal_summary:
@@ -770,7 +771,7 @@ def _terminal_summary_lines(summary: dict[str, Any]) -> list[str]:
             lines.append(f"- blocker summary: {blocker['blocker_summary']}")
     dirty_paths = summary.get("dirty_paths") or ()
     if dirty_paths:
-        lines.append(f"- dirty paths: `{', '.join(dirty_paths)}`")
+        lines.append(f"- dirty paths: `{shown_paths(dirty_paths)}`")
     return lines
 
 
