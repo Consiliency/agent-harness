@@ -93,8 +93,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   quotes, line breaks or letters outside ASCII. A staged move without a change of content now
   follows the documented rule for moves, like an unstaged one. If a side of another rename that
   Git recognizes is outside the plan, the closeout commits nothing and asks a person. A phase
-  that runs in its own worktree can now hand over a staged rename. A name with `*`, `?` or `[`
-  stands for that file only. Events that hold the old spelling of a name still work
+  that runs in its own worktree can now hand over a staged rename; if it has new files that Git
+  ignores, it hands over nothing, and the blocker names them and the place of the work. The other
+  side of a rename is added only for an exact move, a staged rename or files that the phase
+  reported. A deletion or rename that a person committed after a manual closeout finishes the
+  phase. The blockers for files outside the plan name the steps that lead on. A name with `*`,
+  `?` or `[` stands for that file only. Events that hold the old spelling of a name still work
   (agent-harness#2834).
 - Block the phase when the executor's CLI is not installed, instead of ending `phase-loop run`
   with a traceback. The blocker names the missing program and is handled like a failed sign-in,

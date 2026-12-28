@@ -9242,6 +9242,20 @@
   },
   {
     "count": 1,
+    "function": "_closeout_nothing_staged",
+    "module": "runner",
+    "primitive": "subprocess.run",
+    "role": "operator-out-of-scope"
+  },
+  {
+    "count": 1,
+    "function": "_complete_renames",
+    "module": "runner",
+    "primitive": "io.stat",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
     "function": "_current_branch",
     "module": "runner",
     "primitive": "subprocess.check_output",
@@ -9263,17 +9277,17 @@
   },
   {
     "count": 1,
-    "function": "_detect_dirty_renames.blob",
-    "module": "runner",
-    "primitive": "subprocess.check_output",
-    "role": "operator-out-of-scope"
-  },
-  {
-    "count": 1,
     "function": "_dispatch_hold_blocker",
     "module": "runner",
     "primitive": "io.read_text",
     "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_exact_moves.git",
+    "module": "runner",
+    "primitive": "subprocess.run",
+    "role": "operator-out-of-scope"
   },
   {
     "count": 1,
@@ -9624,6 +9638,13 @@
     "module": "runner",
     "primitive": "io.read_bytes",
     "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_similar_renames.git",
+    "module": "runner",
+    "primitive": "subprocess.run",
+    "role": "operator-out-of-scope"
   },
   {
     "count": 1,

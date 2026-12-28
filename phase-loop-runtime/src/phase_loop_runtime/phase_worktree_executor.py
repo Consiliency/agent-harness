@@ -93,8 +93,9 @@ def _loads_strict(raw: bytes | str) -> object:
     )
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterable
 
+from .git_ops import shown_paths
 from .runtime_paths import lane_worktree_path
 from .file_lock import open_generation_lease
 
@@ -199,6 +200,7 @@ class WorktreeTransferResult:
     conflict: bool = False
     reason: str | None = None
     unowned_paths: tuple[str, ...] = field(default_factory=tuple)
+    ignored_paths: tuple[str, ...] = field(default_factory=tuple)
 
     def to_json(self) -> dict[str, object]:
         return {
@@ -209,6 +211,7 @@ class WorktreeTransferResult:
             "conflict": self.conflict,
             "reason": self.reason,
             "unowned_paths": list(self.unowned_paths),
+            "ignored_paths": list(self.ignored_paths),
         }
 
 
@@ -758,6 +761,27 @@ def _worktree_change_paths(
     return tuple(sorted(dirty_paths)), tuple(sorted(total_paths))
 
 
+def _index_names(worktree: Path) -> frozenset[str]:
+    return _nul_names(_git_bytes(worktree, "ls-files", "-z"))
+
+
+def _nul_names(result: subprocess.CompletedProcess[bytes]) -> frozenset[str]:
+    result.check_returncode()
+    return frozenset(os.fsdecode(name) for name in result.stdout.split(b"\0") if name)
+
+
+def _new_ignored_paths(worktree: Path, base_sha: str, present: Iterable[str]) -> tuple[str, ...]:
+    """Files of the child that the base does not have and that Git ignores. The parent's status
+    would not show them, so its closeout would commit the rest without them."""
+    base = _nul_names(_git_bytes(worktree, "ls-tree", "-r", "-z", "--name-only", "--full-tree", base_sha))
+    new = [path for path in present if path not in base]
+    if not new:
+        return ()
+    ignored = _git_bytes(
+        worktree, "check-ignore", "--no-index", "-z", "--stdin", input_bytes=b"\0".join(map(os.fsencode, new)))
+    return () if ignored.returncode == 1 else tuple(sorted(_nul_names(ignored)))
+
+
 def transfer_phase_worktree_dirty(
     repo: Path,
     handle: PhaseWorktreeHandle,
@@ -814,14 +838,37 @@ def transfer_phase_worktree_dirty(
 
     # Stage only inspected dirty paths (including untracked files), never a broad
     # ``git add -A`` that could carry an unowned child write into the parent.
+    # The old name of a staged rename is in neither the index nor the worktree. ``git add`` refuses
+    # such a path, and its deletion is staged already.
+    try:
+        in_index = _index_names(worktree)
+        present = {path for path in total_paths if path in in_index or os.path.lexists(worktree / path)}
+        ignored_paths = _new_ignored_paths(worktree, handle.base_sha, sorted(present))
+    except (OSError, subprocess.SubprocessError) as error:
+        return WorktreeTransferResult(
+            phase=handle.phase,
+            temp_branch=handle.temp_branch,
+            had_changes=True,
+            applied=False,
+            conflict=True,
+            reason=f"could not compare the worktree with its base: {error}",
+        )
+    if ignored_paths:
+        return WorktreeTransferResult(
+            phase=handle.phase,
+            temp_branch=handle.temp_branch,
+            had_changes=True,
+            applied=False,
+            conflict=True,
+            reason=f"Git ignores new files of the worktree: {shown_paths(ignored_paths)}",
+            ignored_paths=ignored_paths,
+        )
+    dirty_paths = tuple(path for path in dirty_paths if path in present)
     if dirty_paths:
-        # The old name of a staged rename is in neither the index nor the worktree, and ``git add``
-        # refuses such a path. Unstage first; the change is then a deletion and a new file.
-        _git(worktree, "--literal-pathspecs", "reset", "--quiet", "HEAD", "--", *dirty_paths, check=False)
-        unstaged = _worktree_change_paths(worktree, base_sha=handle.base_sha, temp_branch=handle.temp_branch)
-        dirty_paths = tuple(path for path in unstaged[0] if path in dirty_paths) if unstaged else dirty_paths
-    if dirty_paths:
-        staged = _git(worktree, "--literal-pathspecs", "add", "--", *dirty_paths, check=False)
+        staged = _git_bytes(
+            worktree, "--literal-pathspecs", "add", "--pathspec-from-file=-", "--pathspec-file-nul",
+            input_bytes=b"\0".join(map(os.fsencode, dirty_paths)),
+        )
         if staged.returncode != 0:
             return WorktreeTransferResult(
                 phase=handle.phase,
@@ -831,7 +878,7 @@ def transfer_phase_worktree_dirty(
                 conflict=True,
                 reason=(
                     "failed to stage ownership-gated worktree changes for transport: "
-                    f"{staged.stderr.strip() or staged.stdout.strip()}"
+                    f"{(staged.stderr.strip() or staged.stdout.strip()).decode('utf-8', 'replace')}"
                 ),
             )
     has_staged = _git(worktree, "diff", "--cached", "--quiet", check=False).returncode != 0

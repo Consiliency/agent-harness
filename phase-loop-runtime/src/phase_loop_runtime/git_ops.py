@@ -77,7 +77,9 @@ def read_git_status(repo: Path, *names: str) -> list[GitStatusEntry]:
     A reader of ``git status`` without ``-z`` gets names that Git quoted and escaped, and cannot
     tell a rename from a name that contains `` -> ``. A caller chooses the names it wants with
     :func:`both_sides` or, for the new names only, ``entry.path``."""
-    command = ["git", "-C", str(repo), "--literal-pathspecs", "status", "--porcelain=v1", "-z", "--untracked-files=all"]
+    # Without ``--find-renames`` a person's Git settings can turn the pairs off.
+    command = ["git", "-C", str(repo), "--literal-pathspecs", "status", "--porcelain=v1", "-z",
+               "--untracked-files=all", "--find-renames"]
     if names:
         command += ["--", *names]
     output = subprocess.run(command, check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout

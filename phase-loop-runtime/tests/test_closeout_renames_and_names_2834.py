@@ -293,7 +293,6 @@ def test_an_unrecorded_old_name_of_an_exact_move_is_added(made, run):
 
 @pytest.mark.parametrize("recorded, change, unowned", (
     ("src/new.py", _then_edited(_mv), "other/theirs.py"),
-    ("src/new.py", _then_edited(_move), "other/theirs.py"),
     ("src/old.py", lambda repo: _mv(repo, "src/old.py", "other/new.py"), "other/new.py"),
     ("src/old.py", lambda repo: _move(repo, "src/old.py", "other/new.py"), "other/new.py"),
 ))
@@ -362,7 +361,7 @@ def test_a_refused_closeout_leaves_the_index_as_it_was(made):
     repo = made[0]
     _then_edited(_move)(repo)
     before = _git(repo, "status", "--porcelain")
-    assert _closeout(made, ["src/new.py"], recorded=["src/new.py"])[0] == "blocked"
+    assert _closeout(made, R._dirty_paths(repo), recorded=["src/new.py"])[0] == "blocked"
     assert _git(repo, "status", "--porcelain") == before
 
 
@@ -377,6 +376,7 @@ def test_break_glass_does_not_commit_a_rename_of_a_secret(made):
     status, event = _closeout(made, R._dirty_paths(repo), reason="approved")
     assert (status, event.blocker["blocker_class"]) == ("blocked", "closeout_scope_violation")
     assert _git(repo, "rev-parse", "HEAD") == before
+    assert "--closeout-allow-unowned" not in str(event.blocker["required_human_inputs"])
 
 
 # A name is a name, not a pattern.
@@ -390,7 +390,7 @@ def test_a_name_with_a_wildcard_stands_for_that_file_only(made, name):
     _git(repo, "add", "--all")
     _git(repo, "commit", "-q", "-m", "a file")
     _write(repo, name, "two\n")
-    for other in ("src/ab.py", "src/ac.py", "src/dir/ax.py"):  # ab.py is ignored
+    for other in ("src/ab.py", "src/ac.py", "src/dir/ax.py"):
         _write(repo, other, "mine\n")
     assert R._tracked_paths(repo, [name]) == {name}
     status, event = _closeout(made, [name], recorded=[name])
