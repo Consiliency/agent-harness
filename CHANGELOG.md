@@ -89,17 +89,6 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
-- Commit both sides of a rename in the closeout, and files whose names Git quotes: names with
-  quotes, line breaks or letters outside ASCII. A staged move without a change of content now
-  follows the documented rule for moves, like an unstaged one. If a side of another rename that
-  Git recognizes is outside the plan, the closeout commits nothing and asks a person. A phase
-  that runs in its own worktree can now hand over a staged rename; if it has new files that Git
-  ignores, it hands over nothing, and the blocker names them and the place of the work. The other
-  side of a rename is added only for an exact move, a staged rename or files that the phase
-  reported. A deletion or rename that a person committed after a manual closeout finishes the
-  phase. The blockers for files outside the plan name the steps that lead on. A name with `*`,
-  `?` or `[` stands for that file only. Events that hold the old spelling of a name still work.
-  The closeout now needs Git 2.25 or later (agent-harness#2834).
 - Block the phase when the executor's CLI is not installed, instead of ending `phase-loop run`
   with a traceback. The blocker names the missing program and is handled like a failed sign-in,
   also for a repair, a review, a delegated child and a lane, and when the program disappears
@@ -133,6 +122,17 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `run --phase X` and `dry-run --phase X` now report and exit by X's own state: exit 1 if a
   launch failed, otherwise 5 if X is blocked, but not because another phase is. `run --phase X` can also repair X while an
   earlier phase is blocked, and closes X out with X's own files (agent-harness#2744).
+- Commit both sides of a rename in the closeout, and files whose names Git quotes: names with
+  quotes, line breaks or letters outside ASCII. A staged move without a change of content now
+  follows the documented rule for moves, like an unstaged one. If a side of another rename that
+  Git recognizes is outside the plan, the closeout commits nothing and asks a person. A phase
+  that runs in its own worktree can now hand over a staged rename; if it has new files that Git
+  ignores, it hands over nothing, and the blocker names them and the place of the work. The other
+  side of a rename is added only for an exact move, a staged rename or files that the phase
+  reported. A deletion or rename that a person committed after a manual closeout finishes the
+  phase. The blockers for files outside the plan name the steps that lead on. A name with `*`,
+  `?` or `[` stands for that file only. Events that hold the old spelling of a name still work.
+  The closeout now needs Git 2.25 or later (agent-harness#2834).
 - When a stale blocker is cleared and another phase becomes current, that phase keeps its
   recorded files and summaries, so its closeout no longer stops with
   `missing_phase_owned_dirty_paths`.
