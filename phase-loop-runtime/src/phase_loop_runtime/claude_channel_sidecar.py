@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
+import re
 import sys
 import threading
 import time
@@ -12,6 +14,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from socketserver import TCPServer
 from typing import Any
 from urllib import error, request
@@ -745,6 +748,12 @@ def is_loopback_host(host: str) -> bool:
         return False
 
 
+def _is_loopback_host_header(value: str) -> bool:
+    """``Host`` is a loopback name or address, with any port: a forward may listen on another one."""
+    match = re.fullmatch(r"(?:\[([^\[\]]*:[^\[\]]*)\]|([^\[\]:]*))(?::[0-9]{1,5})?", value)
+    return match is not None and is_loopback_host(match[1] or match[2] or "")
+
+
 def is_loopback_http_url(url: str) -> bool:
     """True iff `url` is an http URL bound to a loopback host.
 
@@ -763,6 +772,22 @@ def make_handler(sidecar: ChannelSidecar) -> type[BaseHTTPRequestHandler]:
     class ChannelSidecarHandler(BaseHTTPRequestHandler):
         server_version = "PhaseLoopChannelSidecar/0.1"
 
+        def parse_request(self) -> bool:
+            """Answer local clients only: checked once, before any method or route."""
+            if not super().parse_request():
+                return False
+            hosts = self.headers.get_all("Host") or []
+            if self.headers.get_all("Origin") is not None:
+                reason = "requests with an Origin header are refused"
+            elif len(hosts) != 1 or not _is_loopback_host_header(hosts[0]):
+                reason = "Host must be a loopback address: call the sidecar as http://127.0.0.1:<port>"
+            else:
+                return True
+            with contextlib.suppress(ValueError, _PayloadTooLargeError):
+                self._read_json()  # a body left unread can reset the connection before the answer arrives
+            self._write_json({"error": reason}, HTTPStatus.FORBIDDEN)
+            return False
+
         def do_POST(self) -> None:  # noqa: N802
             try:
                 self._handle_post()
@@ -776,6 +801,8 @@ def make_handler(sidecar: ChannelSidecar) -> type[BaseHTTPRequestHandler]:
                 self._write_json({"error": str(exc)}, HTTPStatus.FORBIDDEN)
 
         def do_GET(self) -> None:  # noqa: N802
+            if not self._authorized():
+                return
             if self._path_parts()[:1] != ["sessions"]:
                 self._write_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
                 return
@@ -827,6 +854,8 @@ def make_handler(sidecar: ChannelSidecar) -> type[BaseHTTPRequestHandler]:
                 self._write_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
                 return
             payload = self._read_json()
+            if not self._authorized():
+                return
             session_id = parts[1]
             if parts[2] == "register":
                 payload.setdefault("session_id", session_id)
@@ -839,9 +868,6 @@ def make_handler(sidecar: ChannelSidecar) -> type[BaseHTTPRequestHandler]:
                 self._write_json(sidecar.record_hook_event(session_id, payload), HTTPStatus.CREATED)
                 return
             if parts[2] == "message":
-                if auth_status := sidecar.authenticate(self.headers.get("Authorization")):
-                    self._write_json({"error": "authentication required"}, auth_status)
-                    return
                 envelope = sidecar.create_message(
                     session_id,
                     sender=payload.get("sender", ""),
@@ -855,21 +881,22 @@ def make_handler(sidecar: ChannelSidecar) -> type[BaseHTTPRequestHandler]:
                 self._write_json(request_payload.to_json(), HTTPStatus.CREATED)
                 return
             if len(parts) == 4 and parts[2] == "permission" and parts[3] == "verdict":
-                if auth_status := sidecar.authenticate(self.headers.get("Authorization")):
-                    self._write_json({"error": "authentication required"}, auth_status)
-                    return
                 audit_entry = sidecar.record_permission_verdict(session_id, payload)
                 self._write_json(audit_entry, HTTPStatus.CREATED)
                 return
             if parts[2] in {"reply", "status"}:
-                if auth_status := sidecar.authenticate(self.headers.get("Authorization")):
-                    self._write_json({"error": "authentication required"}, auth_status)
-                    return
                 payload.setdefault("event_id", payload.get("eventId"))
                 state = sidecar.record_reply(payload) if parts[2] == "reply" else sidecar.record_status(payload)
                 self._write_json(state)
                 return
             self._write_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
+
+        def _authorized(self) -> bool:
+            """One check for every route."""
+            auth_status = sidecar.authenticate(self.headers.get("Authorization"))
+            if auth_status is not None:
+                self._write_json({"error": "authentication required"}, auth_status)
+            return auth_status is None
 
         def _path_parts(self) -> list[str]:
             return [part for part in urlparse(self.path).path.split("/") if part]
@@ -942,8 +969,20 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run the local phase-loop Claude Channel sidecar.")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument(
+        "--bearer-token-file",
+        help="File with a token that every request must then send as 'Authorization: Bearer <token>'.",
+    )
     args = parser.parse_args(argv)
-    server = build_server(args.host, args.port)
+    bearer_token = None
+    if args.bearer_token_file is not None:
+        try:
+            bearer_token = Path(args.bearer_token_file).read_text(encoding="ascii").strip()
+        except (OSError, UnicodeDecodeError):
+            parser.error("--bearer-token-file cannot be read as ASCII text")
+        if not bearer_token.isprintable() or not bearer_token:
+            parser.error("--bearer-token-file must hold one line with a token")
+    server = build_server(args.host, args.port, bearer_token=bearer_token)
     sys.stderr.write(f"phase-loop channel sidecar listening on http://{args.host}:{args.port}\n")
     try:
         server.serve_forever()

@@ -267,9 +267,12 @@ and permission verdicts as
 `{request_id, verdict, actor, reason, decided_at}` with `verdict` limited to
 `allow` or `deny`. The sidecar accepts only non-secret `input_preview` metadata
 and rejects raw tool input payload fields. When a local bearer token is
-configured, harness message writes and permission verdict writes require
+configured, every request, reads and hook events included, requires
 `Authorization: Bearer <token>`; missing auth fails with 401 and wrong tokens
-fail with 403. Sender allowlists fail closed before a message can be enqueued.
+fail with 403. Start the sidecar with `--bearer-token-file <path>` to configure
+one, and give the same token to every client: the runtime reads
+`PHASE_LOOP_CLAUDE_CHANNEL_BEARER_TOKEN`. A Channel plugin that polls without the
+header receives no messages. Sender allowlists fail closed before a message can be enqueued.
 Verdict audit entries preserve
 `{request_id, session_id, event_id, verdict, actor, reason, audit_ref, decided_at}`
 and never serialize raw tool inputs or bearer tokens. The Channel plugin
@@ -323,7 +326,11 @@ such as `node_modules` remain install output, not package contract files.
 
 `IF-0-HARDEN-2` keeps the sidecar local-only. The server binds loopback hosts only
 and the client accepts loopback `http` URLs only; no token or allowlist setting
-enables remote use. Permission audit entries are
+enables remote use. With and without a token, the server answers 403 to every request
+that has an `Origin` header, or whose `Host` is not `localhost`, `127.0.0.0/8` or `[::1]`
+(any port), or is missing or repeated. To call it from a container or another computer,
+forward a port to it and let the client use a loopback address, for example
+`ssh -L 8765:127.0.0.1:8765 <host>` and `http://127.0.0.1:8765`. Permission audit entries are
 `{request_id, session_id, event_id, verdict, actor, reason, audit_ref, decided_at}`; redaction tests
 cover bearer tokens, local env values, raw tool input, OAuth/keychain payloads,
 terminal transcripts, and provider payload fields.
