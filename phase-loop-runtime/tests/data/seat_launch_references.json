@@ -12099,9 +12099,44 @@
   },
   {
     "count": 1,
+    "function": "_file_hashes",
+    "module": "skill_install",
+    "primitive": "io.read_bytes",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_file_hashes",
+    "module": "skill_install",
+    "primitive": "io.rglob",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_install_lock",
+    "module": "skill_install",
+    "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_is_edited",
+    "module": "skill_install",
+    "primitive": "io.read_text",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
     "function": "_rewrite_skill_name",
     "module": "skill_install",
     "primitive": "io.read_text",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_staging_folder",
+    "module": "skill_install",
+    "primitive": "io.glob",
     "role": "host-io"
   },
   {

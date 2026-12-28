@@ -71,7 +71,7 @@ class AliasInstallResolvesTests(unittest.TestCase):
 
     def test_stale_alias_dir_is_replaced_not_left_drifting(self) -> None:
         with tempfile.TemporaryDirectory() as d:
-            dest = Path(d)
+            dest = Path(d) / "skills"  # the backup of the replaced folder lands beside it
             stale = dest / "claude-advisor-panel"
             stale.mkdir(parents=True)
             (stale / "SKILL.md").write_text("---\nname: claude-advisor-panel\n---\nSTALE PRE-RENAME BODY\n", encoding="utf-8")

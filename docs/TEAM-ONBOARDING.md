@@ -347,11 +347,19 @@ how a committed `.phase-loop-publication.toml` stops it on the interactive path
   such as `uv tool install "git+…@<TAG>#subdirectory=phase-loop-runtime"`, which
   `phase-loop-runtime/README.md` documents. To advance a pinned install, re-install at the
   new ref or re-run the installer — see the two bullets above.
+- **What a skill upgrade keeps:** each installed skill's `reflections/`, `plans/` and
+  `applied-plans.log` stay where they are. If you edited another file, the installer first
+  copies the whole folder to `<skill root>-backup/` (for example `~/.claude/skills-backup/`)
+  and prints the path. Skills installed by a release that kept no record of its files are
+  copied there once too, because an edit cannot be ruled out. Delete the copies when you
+  no longer need them. A linked skill becomes a folder with a copy of those notes; the
+  folder it linked to is not changed.
 - **Pin a version:** `--ref vX.Y.Z` (everyone on the same release).
 - **Uninstall:** `uv tool uninstall phase-loop-runtime` removes a uv-installed
   engine. For interactive skills, inspect the `--copy --dry-run --json` action list
   above using the same harness, source and destination as your install. Back up
-  customizations and remove only those enumerated managed destinations. These are
+  customizations and each skill's `reflections/` and `plans/`, then remove only those
+  enumerated managed destinations. These are
   directories, not symlinks; a `*-phase-*` glob also misses several skills. Preserve
   unrelated skills and user configuration. Automated uninstall/migration remains
   part of agent-harness#927.
