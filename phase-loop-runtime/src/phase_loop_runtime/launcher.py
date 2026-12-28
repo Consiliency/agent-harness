@@ -2648,7 +2648,9 @@ def _launch_with_spec_impl(
         assignment = spec.harness_lane_assignment
         if (spec.executor == "pi" and action == "execute"
                 and assignment is not None and assignment.work_unit_kind == "lane_execute"
-                and "PI_SANDBOX_PLACEMENT" not in child_env):
+                # A caller that places the lane itself skips this route. A variable of the runner's
+                # own environment does not: run_lane answers that one.
+                and "PI_SANDBOX_PLACEMENT" not in (extra_env or {})):
             from . import thin_openshell_runner
 
             if thin_openshell_runner.enabled_for(spec.executor, dry_run=dry_run):

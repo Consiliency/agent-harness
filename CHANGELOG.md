@@ -241,6 +241,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   launched in either case. Shipped defaults refuse earlier, with
   `sandbox_launch_image_refused`, or with `sandbox_launch_route_disabled` once the image is
   allowlisted (agent-harness#2816).
+- Autonomous Pi lanes with `PHASE_LOOP_THIN_OPENSHELL_CONFIG` set are refused while the
+  runner's environment also sets `PI_SANDBOX_PLACEMENT`. The refusal names both variables, and
+  no lane starts. Unset the one you do not want; an empty `PI_SANDBOX_PLACEMENT` counts as unset.
 - OpenShell namespace verification works on Python builds without `os.PIDFD_NONBLOCK`
   (agent-harness#2740).
 - OpenShell no longer occasionally refuses a valid time limit with `worker_mapping_invalid`

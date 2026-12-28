@@ -6164,6 +6164,7 @@ def run_loop(
                 prep.run_scratch if isinstance(prep.run_scratch, RunScratchHandle) else None
             )
             scratch_finalized = False
+            placement_conflict = False
             try:
                 if prep.launch_action == "execute" and prep.plan is not None:
                     def lane_event(lane_id, metadata):
@@ -6256,6 +6257,12 @@ def run_loop(
                                 "blocked",
                                 "placement_config_invalid",
                                 {"route": "refused"},
+                            )
+                        elif thin_openshell_wave and thin_openshell_runner.inherited_placement():
+                            # Before any lane starts, so there is nothing to recover afterwards.
+                            placement_conflict = True
+                            lane_status, lane_reason, lane_metadata = (
+                                "blocked", thin_openshell_runner.PLACEMENT_CONFLICT, {"route": "openshell"},
                             )
                         elif thin_openshell_wave and capacity.effective < 1:
                             lane_status, lane_reason, lane_metadata = (
@@ -6616,6 +6623,13 @@ def run_loop(
                                 if transport := lane.get("transport"):
                                     blocker["blocker_summary"] += (
                                         f": {transport['reason']}. The work is kept in {lane['worktree']}")
+                        if placement_conflict:
+                            # Only a person can choose. A repair would start Pi with the same variables.
+                            roadmap_arg = shlex.quote(roadmap_repo_relative_path(repo, roadmap))
+                            blocker = {**blocker, "human_required": True, "blocker_summary": (
+                                f"{lane_reason}. Then run `phase-loop reopen --roadmap {roadmap_arg} "
+                                f"--phase {alias} --reason \"<why>\"` and the phase again."
+                            ), "required_human_inputs": ("Unset one of the two variables, then reopen the phase.",)}
                         if lane_reason == "integrated_verification_failed":
                             blocker = {"human_required": False, "blocker_class": "repeated_verification_failure",
                                        "blocker_summary": verification.get("blocker_summary") or lane_reason,

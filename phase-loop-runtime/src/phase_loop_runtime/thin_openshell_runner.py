@@ -44,6 +44,10 @@ if TYPE_CHECKING:
 
 
 CONFIG_ENV = "PHASE_LOOP_THIN_OPENSHELL_CONFIG"
+PLACEMENT_CONFLICT = (
+    f"PI_SANDBOX_PLACEMENT and {CONFIG_ENV} are both set. Unset PI_SANDBOX_PLACEMENT to run Pi lanes "
+    f"in OpenShell, or unset {CONFIG_ENV} to run them on this host"
+)
 _PROBE_TIMEOUT = 10
 _SLOT_RETRY_SECONDS = 1
 _PROVISION_TIMEOUT = 60
@@ -177,6 +181,11 @@ def _profile_slots(profile: str) -> _ProfileSlots:
 def enabled_for(executor: str, *, dry_run: bool) -> bool:
     return (os.name == "posix" and not dry_run and executor == "pi" and active_run_mode() == "autonomous"
             and bool(os.environ.get(CONFIG_ENV)))
+
+
+def inherited_placement() -> bool:
+    """Whether the runner's own environment already places Pi. Empty means unset, as in Pi."""
+    return bool(os.environ.get("PI_SANDBOX_PLACEMENT"))
 
 
 def _gateways(config_path: Path) -> Iterator[_Gateway]:
@@ -684,6 +693,8 @@ def run_lane(spec: LaunchSpec, *, cancel_event, run_tmp_dir: Path | None) -> Lau
 
     if not enabled_for(spec.executor, dry_run=False):
         return LaunchResult(spec.command, 1, "OpenShell Pi OAuth requires autonomous opt-in")
+    if inherited_placement():
+        return LaunchResult(spec.command, 1, PLACEMENT_CONFLICT)
     repo = Path(spec.wrapped_cwd).resolve()
 
     def cancelled() -> bool:
