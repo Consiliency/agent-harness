@@ -89,6 +89,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- `phase-loop install --apply` keeps each skill's top-level `reflections/` and rejects
+  source bundles containing runtime notes in that location. `sync-skills --apply` still
+  replaces the `<harness>-phase-loop` skill with its notes (Consiliency/agent-harness#2685).
 - Block the phase when the executor's CLI is not installed, instead of ending `phase-loop run`
   with a traceback. The blocker names the missing program and is handled like a failed sign-in,
   also for a repair, a review, a delegated child and a lane, and when the program disappears
