@@ -152,6 +152,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `author_provider_unknown`; a person then reviews and commits the work and records the
   phase with `phase-loop reconcile --phase <alias> --verification-status passed`. Lane
   launch records now carry the launched model.
+- Governed review reads the author vendor of a Gemini phase from its recorded model in the
+  same way. Gemini's own models, short names, the runtime's policy aliases and a missing
+  model stay Gemini; a model of another vendor counts as that vendor, and an unknown name
+  holds. A reviewer seat on OpenCode or Gemini counts as independent when its model names a
+  recognised vendor other than the authors'.
 - With `--phase-scheduler concurrent`, a blocked phase is repaired at most once per run, also
   while other phases wait for it. If its repair corrects only the plan, the phase is executed
   in the same run only when another phase waits for it. A blocker that only a person can

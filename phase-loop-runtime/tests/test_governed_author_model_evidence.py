@@ -1,21 +1,26 @@
-"""OpenCode runs models of any vendor: its author vendor comes from the recorded model.
+"""OpenCode and Gemini run models of several vendors: the recorded model names the vendor.
 
-The governed gates exclude every author vendor from the reviewers and hold when an
-OpenCode dispatch records no model of a recognised vendor. Executors that run their own
-vendor's models keep their vendor.
+The governed gates exclude every author vendor from the reviewers and hold when a recorded
+model names no recognised vendor (for OpenCode also when none is recorded). A reviewer seat
+on such an executor is independent only when its model names another vendor. Executors that
+run their own vendor's models keep their vendor.
 """
 from __future__ import annotations
 
 import contextlib
 import io
+from pathlib import Path
 
 import pytest
+from phase_loop_test_utils import commit_fixture_paths
 from test_host_integration_runner import _closeout, _phase, _result
 from test_review_independence_unknown_provider_2051 import _agree_invoke, _delta_review_with, _never_invoke
 
 import phase_loop_runtime.governed_review as gr
 import phase_loop_runtime.runner as runner
-from phase_loop_runtime import lane_launch
+from phase_loop_runtime import agy_integrity, lane_launch
+from phase_loop_runtime.advisor_board.schema import Board, Seat
+from phase_loop_runtime.capability_registry import provider_policy_capabilities
 from phase_loop_runtime.events import append_event, read_events
 from phase_loop_runtime.governed_premerge import run_governed_premerge_loop
 from phase_loop_runtime.models import HarnessLaneAssignment, LoopEvent
@@ -107,12 +112,147 @@ def test_every_dispatch_of_the_phase_counts():
 
 
 @pytest.mark.parametrize("executor,vendor", [
-    ("codex", "codex"), ("claude", "claude"), ("gemini", "gemini"), ("grok", "grok"), ("command", "command"),
+    ("codex", "codex"), ("claude", "claude"), ("grok", "grok"), ("command", "command"),
 ])
 @pytest.mark.parametrize("model", [None, "auto", "unknown", "anthropic/claude-opus-5-6"])
 def test_other_executors_keep_their_vendor_whatever_the_model(executor, vendor, model):
     assert _authors(_event(executor, model)) == _vendors(vendor)
     assert gr.coerce_author_vendors({vendor}) == _vendors(vendor)
+
+
+# --- the Gemini executor --------------------------------------------------------------
+
+GEMINI_HELD = gr.AuthorVendors(vendors=frozenset({"gemini"}), unresolved_lanes=frozenset({"gemini"}))
+
+
+@pytest.mark.parametrize("model", [
+    "gemini-4-neon", "gemini-4-neon-high", "gemini-3.8-flash", "gemini-3.1-pro-preview", "gemini-3.5-flash-lite",
+    "Gemini 4 Argon (High)", "Gemini 3.5 Flash (High)", "google/gemini-4-neon",
+    "auto", "pro", "flash", "flash-lite", "", "  ", None,
+])
+def test_every_shipped_or_missing_gemini_model_is_gemini(model):
+    assert _authors(_event("gemini", model)) == _vendors("gemini")
+
+
+@pytest.mark.parametrize("action", ["roadmap", "plan", "execute", "repair", "review"])
+def test_the_shipped_gemini_default_is_not_held(action):
+    model = resolve_profile_for_executor(action=action, executor="gemini").model
+    assert _authors(_event("gemini", model)) == _vendors("gemini")
+
+
+GEMINI_ALIASES = {"phase-loop-plan-high", "phase-loop-execute-medium", "phase-loop-review-high"}
+
+
+@pytest.mark.parametrize("alias", sorted(GEMINI_ALIASES))
+def test_a_registered_gemini_policy_alias_is_gemini(alias):
+    assert GEMINI_ALIASES == set(provider_policy_capabilities()["gemini"].model_aliases.values())
+    assert _authors(_event("gemini", alias)) == _vendors("gemini")
+    assert _authors(_event("opencode", alias)) == HELD
+
+
+def test_a_gemini_run_with_the_documented_policy_is_not_held(tmp_path, monkeypatch):
+    """The runner itself may put its alias in place of the model for this policy."""
+    repo, roadmap, plan = _phase(tmp_path, monkeypatch)
+    policy = (
+        "- work-unit defaults: work-unit=`lane_execute`, effort=`medium`, "
+        "unsupported=`inherit_default`, inherit-default=`true`"
+    )
+    assert policy in Path(gr.__file__).with_name("_contract_docs").joinpath("phase-loop/protocol.md").read_text()
+    plan.write_text(f"{plan.read_text().rstrip()}\n\n## Execution Policy\n{policy}\n")
+    commit_fixture_paths(repo, "policy", plan)
+    monkeypatch.setattr(agy_integrity, "trusted_command", lambda argv, *_a, **_k: argv)
+    launched: list = []
+
+    def launch(spec, **_kwargs):
+        launched.append(spec.command[spec.command.index("--model") + 1])
+        return _result(spec, output=_closeout("complete", plan))
+
+    monkeypatch.setattr(runner, "launch_with_spec", launch)
+    runner.run_loop(repo, roadmap, phase="RUNNER", executor="gemini")
+    assert len(launched) == 1
+    assert runner._phase_author_vendors(repo, "RUNNER") == _vendors("gemini")
+
+
+@pytest.mark.parametrize("model,vendor", [
+    ("claude-opus-5-6", "claude"), ("Claude Opus 5.6 (High)", "claude"), ("gpt-oss-240b", "codex"),
+    ("anthropic/claude-sonnet-5.6", "claude"), ("openrouter/openai/gpt-6.3-astra", "codex"),
+])
+def test_another_vendors_model_on_gemini_names_the_author(model, vendor):
+    authors = _authors(_event("gemini", model))
+    assert authors == _vendors(vendor)
+    seen: list = []
+    assert _gate(authors, _agree_invoke(seen)).promoted
+    assert seen == [tuple(leg for leg in LEGS if leg != vendor)]
+
+
+@pytest.mark.parametrize("model", ["mystery-1", "local/model-x", 7])
+def test_an_unknown_model_on_gemini_holds(model):
+    authors = _authors(_event("gemini", model))
+    assert authors == GEMINI_HELD
+    gate = _gate(authors)
+    assert not gate.promoted and gate.reason == UNKNOWN and "'gemini'" in gate.findings[0].reason
+
+
+def test_a_gemini_work_unit_is_gemini_unless_its_launched_model_says_otherwise():
+    event = {
+        "event_kind": "work_unit", "event_type": "launch", "source": "work_unit_ledger", "phase": "RUNNER",
+        "selected_executor": "gemini", "work_unit": {"launch_metadata": {"policy": {"executor": "gemini"}}},
+    }
+    policy = event["work_unit"]["launch_metadata"]["policy"]
+    assert _authors(event) == _vendors("gemini")
+    policy["model"] = "gpt-6.3-astra"                      # the phase's selection, not this launch
+    assert _authors(event) == _vendors("gemini")
+    policy["launched_model"] = "claude-opus-5-6"
+    assert _authors(event) == _vendors("claude")
+
+
+def test_a_rotated_gemini_work_unit_stays_gemini(tmp_path):
+    """The phase event beside the launch names the run's own default model, not Gemini's."""
+    from test_review_independence_unknown_provider_2051 import _lane_repo
+
+    repo, roadmap, _plan = _lane_repo(tmp_path)
+    runner.run_loop(repo, roadmap, phase="RUNNER", work_unit_mode=True,
+                    rotate_executors="gemini", rotation_mode="work_unit")
+    (event,) = [e for e in read_events(repo) if (e.get("metadata") or {}).get("work_unit_mode")]
+    assert event["selected_executor"] == "gemini" and event["model"].startswith("gpt-")
+    assert runner._phase_author_vendors(repo, "RUNNER") == _vendors("gemini")
+
+
+# --- a reviewer seat ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("harness,model,families", [
+    ("opencode", "openai/gpt-5.6-sol", {"codex"}),
+    ("opencode", "anthropic/claude-opus-5-6", {"claude"}),
+    ("OpenCode", "mystery-1", set()),
+    ("opencode", "", set()),
+    ("gemini", "gemini-4-neon", {"gemini"}),
+    ("gemini", "", {"gemini"}),
+    ("gemini", "claude-opus-5-6", {"claude"}),
+    ("gemini", "mystery-1", set()),
+    # The older projection of the lane still counts beside a recognised model.
+    ("opencode", "deepseek/deepseek-v4", {"deepseek", "codex"}),
+    ("codex", "mystery-1", {"codex"}),
+    ("claude", "mystery-1", {"claude"}),
+    ("grok", "mystery-1", {"grok"}),
+])
+def test_the_vendor_of_a_reviewer_seat(harness, model, families):
+    assert gr.reviewer_vendor_families(harness, model) == families
+
+
+@pytest.mark.parametrize("harness", ["opencode", "gemini"])
+def test_a_reviewer_seat_with_an_unknown_model_is_not_independent(harness):
+    seats = tuple(Seat(model=model, effort="high", harness=lane) for model, lane in (
+        ("mystery-1", harness), ("claude-opus-5-6", "claude"), ("grok-4.7", "grok"), ("gpt-6.3-astra", "codex")))
+    composed = gr.compose_governed_board(
+        _vendors("codex"), lambda: Board(name="seats", purpose="code-review", seats=seats))
+    assert [seat.harness for seat in composed.board.seats] == ["claude", "grok"]
+    assert composed.hold is not None and composed.hold.reason == "below_reviewer_floor"
+
+
+def test_the_name_of_an_opencode_leg_is_not_a_known_vendor():
+    assert gr.select_reviewer_pool("claude", ("opencode",)) == ((), gr.REVIEWER_PROVIDER_UNKNOWN)
+    assert gr.select_reviewer_pool("claude", ("opencode", "gemini")) == (("gemini",), None)
 
 
 # --- the name alone, at every gate ----------------------------------------------------
