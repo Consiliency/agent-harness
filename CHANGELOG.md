@@ -172,6 +172,27 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   longer relaunches a blocked phase that needs a person. Independent phases can run while
   another phase waits for a person, one at a time if their files overlap
   (agent-harness#2737).
+- The runner's own check decides a phase's closeout. If the verification command failed on the
+  newest launch, the phase is committed and marked complete once it passes: then `phase-loop
+  run` finishes the phase. The write boundary is checked again as well, also in a later run and
+  after a repair. A repair finishes the files that the phase's own launches left; an owned file
+  that was there before, or was changed since, needs a person.
+- A repair, and the closeout of the files that a phase left, use the write limits of the source
+  bundle that the phase was executed with, also in a later run that is given another bundle or
+  none. If a phase starts with a repair, the bundle of that repair counts. A phase whose start
+  was refused for its bundle is not repaired by a run whose own bundle gives no limits for it,
+  such as another phase's or an unreadable one. A run without any bundle repairs it, without
+  limits. For new limits, change the bundle, commit it, run `phase-loop reopen` and run the
+  phase again. A file outside the limits stops the phase with the write-boundary blocker, which
+  now says what to do. If the file was already changed before the launch, the stop asks for a
+  person.
+- The closeout gate for files that the phase does not own knows more names. The class `secrets`,
+  which a closeout never commits, also with `--closeout-allow-unowned`, covers `.npmrc`,
+  `.pypirc`, `.netrc`, `.git-credentials`, `pip.conf`, `pip.ini`, every `.env*` and `*.env` file,
+  `credentials` and `secrets` data files, SSH private keys and `*.kdbx`. List such a file in the
+  plan's owned files, or commit it by hand and reconcile. Env templates such as `.env.example`
+  need a reason in every directory. Of the `.ini` and `.cfg` files, the settings of common
+  development tools, such as `tox.ini`, join a closeout without one.
 - With `--phase-scheduler concurrent`, a run that finds every unfinished phase blocked now
   tries to repair them in roadmap order, each at most once, until one stays blocked. Before,
   it started nothing. A phase that needs a person is still not relaunched

@@ -456,6 +456,16 @@ with matching SHA-256 hashes.
 
 Governed Pipeline owns adoption, source-bundle emission, canonical refresh,
 replan, closeout ingest, Greenfield reduction, and Portal projection.
+
+An execution records the source bundle that it was checked with. So does a repair of a phase that has
+no such record, for example because its execution was refused. Later repairs of the phase and the
+closeout of the files that it left keep the write limits of that record, in every later run and
+whatever that run is given, until the phase is complete or reopened. Only a phase without a record
+takes them from the bundle of the run. If its start was refused for its bundle, a run whose own
+bundle gives no limits for it, such as another phase's or an unreadable one, launches no repair:
+give the run the source bundle of that phase. A run without any bundle repairs it, without limits.
+For new limits, change the bundle, commit it, run `phase-loop reopen` and run the phase again.
+
 Governed-pipeline owns canonical source-truth refresh, source-bundle emission,
 protected-source freshness, scheduling, closeout ingest, Greenfield reduction,
 and Portal projection. Dotfiles consumes those inputs and emits redacted
@@ -860,6 +870,26 @@ that hard-requires runner verification (RG / `IF-0-RG-1`). The recorded
 `phase-loop status` surfaces it (`Closeout verification: passed (recovery
 evidence: tracked_closeout_artifact)`) so consumers can distinguish a recovery
 from a runner pass.
+
+When a phase's own verification command failed on its newest launch, the runner
+does not close the phase out, also when the executor reported its checks as
+passed. Once the command passes, start `phase-loop run` again: the phase is
+repaired, the command runs again, and a completed repair is closed out, also
+when it reports that it left the files uncommitted.
+
+Such a report closes out only files that the plan owns and that the phase's own
+launches left. If an owned file was there before the first launch, or was changed
+by somebody after the last one, the phase stops with `dirty_worktree_conflict`
+and needs a person. The same holds for files that an earlier release left, and
+after a launch that ended with an error the runner does not recognize: the next
+run then executes the phase again instead of repairing it. After a launch that
+was killed, timed out or went silent, the files still count as the phase's own.
+
+After two repairs that failed in the same way, a run starts no further repair;
+a later run can start one again. Then, after a stop for a person, or if the work
+needs no other launch, commit it by hand. Either record it with the completion
+reconcile above, or `reopen` the phase and run it, which runs the command once
+more.
 
 Blocked-state recovery:
 
@@ -2873,8 +2903,10 @@ count. `soft` and `break_glass` exceptions share the tally, distinguished by
 Classifier precedence is load-bearing: UNSAFE-specific patterns (`secrets`,
 `lockfile`, `ci`) are matched before any broad SAFE rule, then `tests` → `source`
 (UNSAFE), then the narrow SAFE rules, then deny-by-default → `source`.
-`config_nonsource` is a filename allowlist plus every `.cfg` and `.ini` file (there is
-no `.toml`/`.yaml`/`.json` suffix rule), and a bare `.txt` is docs only under `docs/`.
+`config_nonsource` is a tight filename allowlist, without a suffix rule:
+`.gitignore`, `.gitattributes`, `.editorconfig`, `.dockerignore`, `.prettierrc`,
+`setup.cfg`, `tox.ini`, `pytest.ini`, `.pytest.ini`, `mypy.ini`, `.mypy.ini`,
+`.isort.cfg` and `.bumpversion.cfg`. A bare `.txt` is docs only under `docs/`.
 
 **`tests` are UNSAFE.** The taxonomy has no `tests` class; test paths only earn
 owned status via structural sibling matching upstream (`_runtime_relaxation_evidence`,
@@ -2894,10 +2926,27 @@ the UNSAFE remainder is folded into the same closeout commit as `break_glass`
 post-commit scope block does not fire. No amend, no second commit.
 
 - **`secrets` are NEVER break-glassable.** A path whose `classify_unowned_path`
-  class is `secrets` (`.env*`, `*.pem`, `secrets/**`) is held back regardless of
-  the reason and still blocks with `closeout_scope_violation` — a one-line reason
-  must not commit a secret into history (irreversible). Break-glass folds only
-  `source`/`ci`/`lockfile`.
+  class is `secrets` is held back regardless of the reason and still blocks with
+  `closeout_scope_violation` — a one-line reason must not commit a secret into
+  history (irreversible). Break-glass folds only `source`/`ci`/`lockfile`. The
+  class covers, in any directory and letter case, also with a backup ending
+  such as `.bak`: `.env*` and `*.env` except templates, whose name ends in
+  `example`, `sample`, `template`, `dist`, `schema` or `defaults`, such as
+  `.env.example`, and `example.env` (class `source`); `.npmrc`, `.pypirc`,
+  `.netrc`, `_netrc`, `.git-credentials`, `pip.conf`, `pip.ini`; data files named
+  `credentials` or `secrets`, and `secrets/**`; SSH private keys (`id_rsa`,
+  `id_ed25519`, …); `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.kdbx`, `*.crt`,
+  `*.keystore`, `*.jks`.
+- **A file with such a name.** Only names are checked, and only for files the
+  phase does not own: a file that matches the plan's owned files joins the
+  closeout whatever its name. If the file holds a secret, remove it or add it to
+  `.gitignore`, and commit that change. If it holds none, such as an `.npmrc`
+  without a token, list it in the plan's **Owned files** before the run, or commit
+  it by hand after the refusal. After a refusal, record the phase from a clean
+  working tree with `phase-loop reconcile --phase <ALIAS> --verification-status
+  passed`, with `--verification-log <path>` where the phase requires runner
+  verification. Changing the plan alone is not enough then: rerun with the
+  changed plan and a `--closeout-allow-unowned` reason.
 - **Empty reason.** The CLI rejects a blank reason before `run_loop`. For
   programmatic callers, an explicitly-empty reason reaching closeout emits the
   `operator_override_missing_reason` blocker and does NOT commit the unsafe paths.

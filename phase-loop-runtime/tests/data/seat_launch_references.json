@@ -9263,6 +9263,13 @@
   },
   {
     "count": 1,
+    "function": "_content_id",
+    "module": "runner",
+    "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
     "function": "_current_branch",
     "module": "runner",
     "primitive": "subprocess.check_output",
