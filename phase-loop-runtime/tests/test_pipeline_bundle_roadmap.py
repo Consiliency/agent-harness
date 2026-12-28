@@ -387,14 +387,14 @@ def _right_bundle(loop):
 
 
 def _follow(loop, actions, advice, roadmap=None, *, way="force", **options):
-    """Type the commands that the advice prints, then run the phase if it prints no run.
+    """Type the commands that the advice prints, then run the phase if it prints no run or a plain one.
 
     ``way``: which of the two printed runs, with a new bundle or without one."""
     commands = [shlex.split(item) for item in re.findall(r"`phase-loop ((?:reopen|run) [^`]+)`", advice)]
     place = ["--roadmap", (roadmap or loop.roadmap).relative_to(loop.repo).as_posix(), "--phase", "ONE"]
     assert commands[0][:5] == ["reopen", *place], advice
     assert main(["reopen", "--repo", str(loop.repo), *commands[0][1:]]) == 0
-    if not commands[1:]:
+    if commands[1:] in ([], [["run", *place]]):
         return _run(loop, actions, roadmap, **options)
     assert commands[1:] == [["run", *place, "--source-bundle", "<file>"], ["run", *place, "--force-replan"]]
     return _run(loop, actions, roadmap, **options, **(_right_bundle(loop) if way == "bundle" else {"force_replan": True}))

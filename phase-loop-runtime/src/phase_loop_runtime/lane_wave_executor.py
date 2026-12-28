@@ -858,8 +858,15 @@ def execute_lane_waves(
     caller_run_id: str | None = None, keep_run_tmp: bool = False,
     place_lane_worker: Callable | None = None,
     on_lane_settled: Callable[[str, str], None] | None = None,
+    keep_single_lanes: bool = False,
+    reopened_attempts: frozenset[str] = frozenset(),
 ) -> LaneExecutionResult:
     """Prepare a whole wave, drain it, then journal and transport each lane.
+
+    ``keep_single_lanes``: also run a lane that has nothing to run beside, instead of leaving the
+    phase to a launch of its own.
+    ``reopened_attempts``: attempts from before the phase was opened again. If all lanes of one
+    finished without a change, it is not taken up again, so the lanes really run.
 
     ``prepare`` receives an actual creator-returned assignment and returns an
     already resolved launch spec. It must not launch a provider.
@@ -896,6 +903,10 @@ def execute_lane_waves(
         previous = _loads_strict_json(path.read_text(encoding="utf-8"))
         if not isinstance(previous, dict):
             raise ValueError(f"lane journal {path} must be a JSON object")
+        if previous.get("attempt") in reopened_attempts and len(previous["lanes"]) == len(ir.lanes) and all(
+            record["status"] == "complete" and not record.get("paths") for record in previous["lanes"].values()
+        ):
+            continue
         if (previous.get("phase"), previous.get("plan_identity"), previous.get("head")) == (phase, plan_identity, head):
             journal, journal_path = previous, path
             attempt = journal["attempt"]
@@ -909,7 +920,7 @@ def execute_lane_waves(
     if len(completed) != len(ir.lanes):
         if first.status != "ready" or first.ready_wave is None:
             return LaneExecutionResult("serial", "ownership_ambiguous", {"decision": first.to_json()})
-        if place_lane_worker is None and (
+        if place_lane_worker is None and not keep_single_lanes and (
             max_workers == 1 or (not completed and len(first.ready_wave.lane_ids) < 2)
         ):
             return LaneExecutionResult("serial", "serial_selection", {})

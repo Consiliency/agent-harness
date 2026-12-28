@@ -2258,12 +2258,18 @@ def run_loop(
             ))
             return _DispatchOutcome("break", None)
 
-        def _prepare_phase_launch() -> "tuple[_DispatchOutcome | None, _DispatchPrep | None]":
+        def _prepare_phase_launch(
+            *, start_lanes: bool = False,
+        ) -> "tuple[_DispatchOutcome | None, _DispatchPrep | None]":
+            """``start_lanes``: treat a blocked phase as planned, because its lanes have yet to run."""
             nonlocal blocker, current, executor, phase_aliases, selection, snapshot, wave_index
             from .lane_wave_executor import lane_recovery_blocker
             if recovery_details := lane_recovery_blocker(repo, alias):
                 recovery = {"human_required": False, "blocker_class": "contract_bug",
                             "blocker_summary": "lane_recovery_required", "required_human_inputs": ()}
+                if _pi_lanes_go_to_openshell():
+                    recovery["blocker_summary"] = _lane_recovery_text(
+                        repo, roadmap, alias, "lane_recovery_required", recovery_details)
                 classifications[alias] = "blocked"
                 append_event(repo, LoopEvent(
                     timestamp=utc_now(), repo=str(repo), roadmap=str(roadmap), phase=alias,
@@ -2500,6 +2506,8 @@ def run_loop(
                         start_gate=start_gate,
                     ),
                 )
+            if start_lanes:
+                classifications[alias] = "planned"
             status = classifications.get(alias, "unknown")
             plan = find_plan_artifact(repo, alias, roadmap=roadmap)
             stale_pipeline_plan = _stale_pipeline_plan_candidate(repo, roadmap, alias) if plan is None else None
@@ -3058,10 +3066,11 @@ def run_loop(
                                         "Inspect `.phase-loop/tui-handoff.md`, run `phase-loop handoff`, "
                                         "then verify `phase-loop status --json` before retrying repair."
                                         + (
-                                            "" if plan is not None
-                                            else f" {_after_a_plan_bundle_stop(repo, roadmap, alias, *stale_pipeline_plan)}"
-                                            if stale_pipeline_plan is not None
-                                            else f" {_reopen_without_a_plan(repo, roadmap, alias)}"
+                                            f" {_after_a_plan_bundle_stop(repo, roadmap, alias, *stale_pipeline_plan)}"
+                                            if plan is None and stale_pipeline_plan is not None
+                                            else f" {_reopen_without_a_plan(repo, roadmap, alias)}" if plan is None
+                                            else f" {_reopen_after_a_commit(repo, roadmap, alias)}"
+                                            if _pi_lanes_go_to_openshell() else ""
                                         )
                                     ),
                                     "required_human_inputs": (),
@@ -3955,6 +3964,16 @@ def run_loop(
                     ),
                 )
                 return (_DispatchOutcome("break", None), None)
+            if (
+                launch_action == "repair"
+                and resolved_executor == "pi"
+                and explicit_product_action in {None, "execute"}
+                and _pi_lanes_go_to_openshell()
+                and _where_the_phase_ran(repo, roadmap, alias) == "nowhere"
+            ):
+                # Nothing has run that a repair could mend, and a repair would start Pi on this host.
+                repaired_this_run.discard(alias)
+                return _prepare_phase_launch(start_lanes=True)
             # agent-harness#2051: governed preflight finishes before any launch construction.
             # The serialized scheduler's ready wave and lane executors are resolved here, so a
             # refused lane leaves no phase request, spec or launch.json; the same decision is
@@ -4537,8 +4556,9 @@ def run_loop(
             own_earlier_files = (
                 _own_earlier_files(repo, roadmap, alias) if launch_action == "repair" and not dry_run else frozenset()
             )
-            if launch_action == "repair" and not dry_run:
-                # A repair may write no more than the execution it finishes.
+            if (launch_action == "repair" or start_lanes) and not dry_run:
+                # A repair, and lanes that go on after a pause, may write no more than the execution they finish.
+                # Unknown limits have stopped both above: ``start_lanes`` begins as a repair.
                 execution_source_bundle_context, _ = _bundle_of_a_started_phase(alias, plan)
             failed_launch_closeout_override: dict[str, object] | None = None
             if coordinator_wave is not None:
@@ -4557,6 +4577,24 @@ def run_loop(
                         "summary_path": str(worker_summary_path(repo, roadmap, alias)),
                     },
                 )
+            if (
+                launch_action in {"execute", "repair"}
+                and (lane_scheduler_mode != "concurrent" or max_parallel_lanes < 2)
+                # There "serialized" only records the next lanes and launches nothing.
+                and not (
+                    lane_scheduler_mode == "serialized" and launch_action == "execute" and plan is not None
+                    and concurrent_exec_repo is None
+                )
+            ):
+                from .thin_openshell_runner import CONFIG_ENV, enabled_for
+
+                if enabled_for(request.executor, dry_run=dry_run) and _lane_placement() != "enabled":
+                    print(
+                        f"phase-loop: {alias} runs as one Pi launch on this host, not in OpenShell, although {CONFIG_ENV} "
+                        "is set: its lanes run there only with `--lane-scheduler concurrent` and at least "
+                        "`--max-parallel-lanes 2`.",
+                        file=sys.stderr,
+                    )
             return (None, _DispatchPrep(
                 artifacts=artifacts,
                 dispatch_decision=dispatch_decision,
@@ -6153,19 +6191,48 @@ def run_loop(
                     )
             return _DispatchOutcome("fall", status_after_closeout)
 
+        def _lane_placement() -> str:
+            from .lane_launch import lane_placement_mode
+            from .sandbox_policy import PlacementConfigError
+
+            try:
+                return lane_placement_mode()
+            except PlacementConfigError:
+                return "invalid"
+
+        def _pi_lanes_go_to_openshell() -> bool:
+            """Also with placement settings that cannot be read: then no Pi starts at all."""
+            from .thin_openshell_runner import enabled_for
+
+            return (
+                lane_scheduler_mode == "concurrent" and max_parallel_lanes > 1 and jevdrill_adapter is None
+                and enabled_for("pi", dry_run=dry_run) and _lane_placement() != "enabled"
+            )
+
         def _dispatch_phase() -> "_DispatchOutcome":
             outcome, prep = _prepare_phase_launch()
             if outcome is not None:
                 return outcome
             from .lane_wave_executor import execute_lane_waves, lane_recovery_blocker
             from .lane_capacity import LaneCapacity, memory_capacity
+            from . import thin_openshell_runner
 
             prep_scratch: RunScratchHandle | None = (
                 prep.run_scratch if isinstance(prep.run_scratch, RunScratchHandle) else None
             )
             scratch_finalized = False
+            openshell_stop = False
+            openshell_phase = prep.request.executor == "pi" and _pi_lanes_go_to_openshell()
+            host_stop = None  # why one launch for the phase may not start, which would put Pi on this host
+            no_plan = prep.launch_action == "execute" and prep.plan is None
+            if openshell_phase and (no_plan or prep.launch_action == "repair"):
+                host_stop = (
+                    thin_openshell_runner.PLACEMENT_INVALID if _lane_placement() == "invalid"
+                    else thin_openshell_runner.NO_PLAN if no_plan
+                    else thin_openshell_runner.REPAIR_STOPS.get(_where_the_phase_ran(repo, roadmap, alias))
+                )
             try:
-                if prep.launch_action == "execute" and prep.plan is not None:
+                if (prep.launch_action == "execute" and prep.plan is not None) or host_stop is not None:
                     def lane_event(lane_id, metadata):
                         append_event(repo, LoopEvent(
                             timestamp=utc_now(), repo=str(repo), roadmap=str(roadmap),
@@ -6177,7 +6244,10 @@ def run_loop(
                             **event_provenance(roadmap, alias),
                         ))
 
-                    if jevdrill_adapter is not None:
+                    if host_stop is not None:
+                        openshell_stop = True
+                        lane_status, lane_reason, lane_metadata = "blocked", host_stop, {"route": "openshell"}
+                    elif jevdrill_adapter is not None:
                         # JEVHOST S4: lane workers build their own launch requests and
                         # would bypass the adapter, so an adapter run always takes the
                         # whole-phase path through launch_jevdrill, and says so.
@@ -6232,14 +6302,8 @@ def run_loop(
                             return lane_spec
 
                         from . import lane_launch as _lane_launch
-                        from .sandbox_policy import PlacementConfigError as _PlacementConfigError
 
-                        try:
-                            _placement_mode = _lane_launch.lane_placement_mode()
-                        except _PlacementConfigError:
-                            _placement_mode = "invalid"
-                        from . import thin_openshell_runner
-
+                        _placement_mode = _lane_placement()
                         thin_openshell_wave = _placement_mode == "disabled" and thin_openshell_runner.enabled_for(
                             prep.request.executor, dry_run=dry_run,
                         )
@@ -6252,14 +6316,22 @@ def run_loop(
                         else:
                             capacity = memory_capacity(max_parallel_lanes, lane_memory_budget_bytes)
                         if _placement_mode == "invalid":
+                            openshell_stop = openshell_phase
                             lane_status, lane_reason, lane_metadata = (
                                 "blocked",
-                                "placement_config_invalid",
+                                thin_openshell_runner.PLACEMENT_INVALID,
                                 {"route": "refused"},
                             )
-                        elif thin_openshell_wave and capacity.effective < 1:
+                        elif thin_openshell_wave and thin_openshell_runner.inherited_placement():
+                            # Before any lane starts, so there is nothing to recover afterwards.
+                            openshell_stop = True
                             lane_status, lane_reason, lane_metadata = (
-                                "blocked", "OpenShell OAuth route unavailable", {"route": "openshell"},
+                                "blocked", thin_openshell_runner.PLACEMENT_CONFLICT, {"route": "openshell"},
+                            )
+                        elif thin_openshell_wave and capacity.effective < 1:
+                            openshell_stop = True
+                            lane_status, lane_reason, lane_metadata = (
+                                "blocked", thin_openshell_runner.NO_CAPACITY, {"route": "openshell"},
                             )
                         elif _placement_mode == "enabled" and capacity.effective < 1:
                             lane_status, lane_reason, lane_metadata = (
@@ -6581,12 +6653,23 @@ def run_loop(
                                         ),
                                         dry_run=dry_run, caller_run_id=caller_run_id,
                                         keep_run_tmp=effective_keep_run_tmp,
+                                        keep_single_lanes=thin_openshell_wave,
+                                        reopened_attempts=(
+                                            _lane_attempts_before_a_reopen(repo, roadmap, alias)
+                                            if thin_openshell_wave else frozenset()
+                                        ),
                                     )
                                 except GovernedExecutorRefused as exc:
                                     # agent-harness#2051: as above, for the unplaced lane route.
                                     return _governed_refusal_outcome(exc.refusal)
                                 lane_status, lane_reason = lane_result.status, lane_result.reason
                                 lane_metadata = {**lane_result.metadata, "route": "interim_local"}
+                                if (
+                                    thin_openshell_wave and lane_status == "serial"
+                                    and lane_reason in thin_openshell_runner.STOPS
+                                ):
+                                    # No lane can start, and one launch for the phase would put Pi on this host.
+                                    lane_status, openshell_stop = "blocked", True
                         lane_metadata = {**lane_metadata, "capacity": capacity.to_json()}
                     else:
                         lane_status, lane_reason, lane_metadata = "serial", "off", {}
@@ -6611,11 +6694,32 @@ def run_loop(
                         blocker = ({"human_required": False, "blocker_class": "contract_bug",
                                     "blocker_summary": lane_reason, "required_human_inputs": ()}
                                    if status == "blocked" else None)
+                        if openshell_phase and blocker is not None:
+                            if recovery_details := lane_recovery_blocker(repo, alias):
+                                blocker["blocker_summary"] = _lane_recovery_text(
+                                    repo, roadmap, alias, lane_reason, recovery_details)
+                            elif lane_reason in thin_openshell_runner.PAUSES:
+                                blocker["blocker_summary"] = thin_openshell_runner.PAUSES[lane_reason]
                         if lane_reason == "lane_transport_refused":
                             for lane in lane_metadata.get("lanes", {}).values():
                                 if transport := lane.get("transport"):
+                                    after = "" if blocker["blocker_summary"].endswith(".") else ":"
                                     blocker["blocker_summary"] += (
-                                        f": {transport['reason']}. The work is kept in {lane['worktree']}")
+                                        f"{after} {transport['reason']}. The work is kept in {lane['worktree']}")
+                        if openshell_stop:
+                            # Only a person can go on: a repair would start Pi on this host.
+                            before = (
+                                f" It was blocked by: {snapshot.blocker_summary}"
+                                if host_stop is not None and snapshot.blocker_summary else ""
+                            )
+                            way_on = _reopen_after_a_commit(repo, roadmap, alias, plan_first=no_plan)
+                            blocker = {**blocker, "human_required": True, "blocker_summary": (
+                                f"{thin_openshell_runner.stop_text(lane_reason, way_on)}{before}"
+                            ), "required_human_inputs": (
+                                "Unset one of the two variables, then reopen the phase."
+                                if lane_reason == thin_openshell_runner.PLACEMENT_CONFLICT
+                                else "Correct the cause that the blocker names, then reopen the phase.",
+                            )}
                         if lane_reason == "integrated_verification_failed":
                             blocker = {"human_required": False, "blocker_class": "repeated_verification_failure",
                                        "blocker_summary": verification.get("blocker_summary") or lane_reason,
@@ -7226,6 +7330,9 @@ def run_loop(
                 and phase is None
                 and not coordinator_waves
                 and not dry_run
+                # Phases that run side by side are whole launches on this host, without their lanes.
+                # An executor from the plan or a fallback can still be Pi, so this holds for all of them.
+                and not _pi_lanes_go_to_openshell()
             ):
                 if blocked_at_start is None:
                     blocked_at_start = frozenset(
@@ -13601,6 +13708,138 @@ def _planned_repair_closeout(automation: dict[str, object]) -> bool:
     return True
 
 
+def _phase_events_newest_first(repo: Path, roadmap: Path, phase: str) -> Iterable[dict]:
+    for event in reversed(read_events(repo)):
+        if (
+            str(event.get("phase", "")).upper() == phase.upper()
+            and roadmap_paths_match(event.get("repo"), event.get("roadmap"), repo, roadmap)[0]
+        ):
+            yield event
+
+
+def _a_lane_started(lanes: Mapping[str, object], not_started: set) -> bool:
+    """Whether a lane event tells of a lane that really started. Asked newest first: the end of a wave
+    says which of its lanes, reported before it, never did."""
+    attempt, records = lanes.get("attempt"), lanes.get("lanes")
+    if isinstance(records, dict):  # the end of a wave
+        if all(record.get("status") in {"prepared", "cancelled_before_launch"} for record in records.values()):
+            not_started.add(attempt)
+            return False
+        return True
+    return bool(lanes.get("lane_id")) and attempt not in not_started
+
+
+def _where_the_phase_ran(repo: Path, roadmap: Path, phase: str) -> str:
+    """Where the newest execution of the phase ran, from real launches only: ``openshell`` (or
+    another sandbox) or ``host`` for Pi, ``other`` for another executor. ``nowhere`` if a repair
+    has nothing to mend: no execution since the phase was last opened, or lanes that only paused."""
+    from .thin_openshell_runner import PAUSES
+
+    not_started: set = set()
+    for event in _phase_events_newest_first(repo, roadmap, phase):
+        if event.get("action") in {"phase_reopen", "manual_recovery"}:
+            return "nowhere"
+        metadata = event.get("metadata")
+        if not isinstance(metadata, dict) or metadata.get("dry_run_only"):
+            continue
+        lanes, request = metadata.get("lane_scheduler"), metadata.get("launch_request")
+        if isinstance(lanes, dict):
+            if lanes.get("reason") in PAUSES:
+                return "nowhere"
+            if not _a_lane_started(lanes, not_started):
+                continue
+            if (lanes.get("executor") or event.get("selected_executor")) != "pi":
+                return "other"
+            capacity = lanes.get("capacity")
+            in_openshell = isinstance(capacity, dict) and capacity.get("reason") == "openshell"
+            return "openshell" if in_openshell or lanes.get("route") == "lane_placement" else "host"
+        if "launch" in metadata and isinstance(request, dict) and request.get("action") == "execute":
+            return "host" if request.get("executor") == "pi" else "other"
+    return "nowhere"
+
+
+def _openshell_lanes_changed_nothing(repo: Path, roadmap: Path, phase: str) -> bool:
+    """Whether all lanes of the phase finished in OpenShell without a change to the present commit,
+    and its check passed on that. A lane that failed, or that changed a file, says no."""
+    for event in _phase_events_newest_first(repo, roadmap, phase):
+        metadata = event.get("metadata")
+        metadata = metadata if isinstance(metadata, dict) else {}
+        lanes, check = metadata.get("lane_scheduler"), metadata.get("runner_verification")
+        records = lanes.get("lanes") if isinstance(lanes, dict) else None
+        if not isinstance(records, dict) or not records:
+            if event.get("status") == "awaiting_phase_closeout":
+                continue
+            return False
+        return (
+            event.get("status") == "awaiting_phase_closeout"
+            and lanes.get("reason") == "accepted"
+            and (lanes.get("capacity") or {}).get("reason") == "openshell"
+            and lanes.get("head") == _git_output(repo, "rev-parse", "HEAD")
+            and all(record.get("status") == "complete" and not record.get("paths") for record in records.values())
+            and isinstance(check, dict)
+            and check.get("ok") is True
+        )
+    return False
+
+
+def _reopened_after_its_lanes_ran(repo: Path, roadmap: Path, phase: str) -> bool:
+    """Whether a person opened the phase again after lanes of it had run, and it has not been completed
+    since. Only then can its work already be in a commit."""
+    reopened, not_started = False, set()
+    for event in _phase_events_newest_first(repo, roadmap, phase):
+        if event.get("action") in {"phase_reopen", "manual_recovery"}:
+            reopened = True
+        elif not reopened:
+            if event.get("status") == "complete":
+                return False
+        else:
+            metadata = event.get("metadata")
+            lanes = metadata.get("lane_scheduler") if isinstance(metadata, dict) else None
+            if isinstance(lanes, dict) and _a_lane_started(lanes, not_started):
+                return True
+    return False
+
+
+def _lane_attempts_before_a_reopen(repo: Path, roadmap: Path, phase: str) -> frozenset[str]:
+    """The lane attempts from before a person last opened the phase again."""
+    events = iter(_phase_events_newest_first(repo, roadmap, phase))
+    for event in events:
+        if event.get("action") in {"phase_reopen", "manual_recovery"}:
+            break
+    found = [(event.get("metadata") or {}).get("lane_scheduler") for event in events]
+    return frozenset(lanes["attempt"] for lanes in found if isinstance(lanes, dict) and lanes.get("attempt"))
+
+
+def _reopen_command(repo: Path, roadmap: Path, phase: str) -> str:
+    roadmap_arg = shlex.quote(roadmap_repo_relative_path(repo, roadmap))
+    return f"`phase-loop reopen --roadmap {roadmap_arg} --phase {phase} --reason \"<why>\"`"
+
+
+def _run_command(repo: Path, roadmap: Path, phase: str) -> str:
+    roadmap_arg = shlex.quote(roadmap_repo_relative_path(repo, roadmap))
+    return f"`phase-loop run --roadmap {roadmap_arg} --phase {phase}`"
+
+
+def _reopen_after_a_commit(repo: Path, roadmap: Path, phase: str, *, plan_first: bool = False) -> str:
+    """``reopen`` refuses uncommitted work, and lanes start from the last commit."""
+    plans = f", then {_run_command(repo, roadmap, phase)}, which plans it," if plan_first else ""
+    return (
+        f"Commit everything that is not committed yet. Then run {_reopen_command(repo, roadmap, phase)}{plans} "
+        "and the phase again."
+    )
+
+
+def _lane_recovery_text(repo: Path, roadmap: Path, phase: str, reason: str, details: Mapping[str, object]) -> str:
+    records = [_repo_relative(repo, Path(str(path))) for path in details.get("journal_paths") or ()]
+    records += [str(unit) for unit in details.get("work_unit_ids") or ()]
+    return (
+        f"A lane of this phase failed or was interrupted ({reason}), and nothing starts again before a person has "
+        f"settled it. The record is {', '.join(records)}. Settle it as \"Deliberate recovery\" in "
+        "docs/phase-loop/lane-scheduler.md of agent-harness says: look at the lane's log and worktree, keep or discard "
+        f"its output, and move the record out of `lane-attempts`. {_reopen_after_a_commit(repo, roadmap, phase)}"
+    )
+
+
 def _latest_planned_repair_child_automation(repo: Path, phase: str) -> dict[str, object] | None:
     # #59: clear ONLY when the most recent DECISIVE event for the phase is a valid
     # planned repair closeout. A later blocked / blocker event — even one that carries
@@ -14913,8 +15152,7 @@ def _reopen_without_a_plan(repo: Path, roadmap: Path, phase: str) -> str:
     """
     return (
         f"{phase} has no plan, so another run cannot repair it. To plan it again, run "
-        f"`{_reopen_command_text(repo, roadmap, phase)}`, then run the "
-        f"phase. {_IF_DIRTY}"
+        f"{_reopen_command(repo, roadmap, phase)}, then {_run_command(repo, roadmap, phase)}. {_IF_DIRTY}"
     )
 
 
@@ -16029,6 +16267,28 @@ def _perform_phase_closeout_impl(
                 }
             )
             return status, _closeout_event()
+        lanes_changed_nothing = (
+            _worktree_clean_probe(repo) is True and _openshell_lanes_changed_nothing(repo, roadmap, phase)
+        )
+        if lanes_changed_nothing and _reopened_after_its_lanes_ran(repo, roadmap, phase):
+            # The work was already in the commit that the lanes started from, for example after a
+            # person corrected what a red check found.
+            status = "complete"
+            metadata["closeout"].update(
+                {
+                    "verification_status": "passed",
+                    "closeout_action": "noop_lanes_unchanged",
+                    "closeout_commit": _git_output(repo, "rev-parse", "HEAD"),
+                }
+            )
+            if closeout_mode == "push" and (failure := _push_closeout_head(repo, metadata["closeout"])) is not None:
+                metadata["closeout"].update({
+                    "closeout_action": "push_refused", "closeout_push_ref": failure["push_ref"],
+                    "closeout_refusal_reason": PUSH_FAILED_REASON,
+                    "push_failure": {**failure, "status_after_push": status},
+                })
+                status, blocker = "blocked", _push_failed_blocker(phase, metadata["closeout"])
+            return status, _closeout_event()
         status = "blocked"
         # OWNFIX #17: an invalid Lane IR is the real reason classification failed and
         # the fallback could not fire — surface that contract_bug (naming the lane /
@@ -16101,7 +16361,13 @@ def _perform_phase_closeout_impl(
             blocker = {
                 "human_required": False,
                 "blocker_class": "dirty_worktree_conflict",
-                "blocker_summary": "Trusted phase-owned dirty paths are missing for closeout.",
+                "blocker_summary": "Trusted phase-owned dirty paths are missing for closeout." + (
+                    " The lanes finished in OpenShell, but no changed file came back. If the work was not done, find out "
+                    "why first; a file that Git ignores never comes back. Then, or if the work is already in a commit, "
+                    f"run {_reopen_command(repo, roadmap, phase)} and the phase again. All lanes then run once more, "
+                    "and if they change nothing, the phase closes without a commit of its own."
+                    if lanes_changed_nothing else ""
+                ),
                 "required_human_inputs": ("Inspect dirty path classification before rerunning closeout.",),
                 "access_attempts": (),
             }
@@ -16580,27 +16846,7 @@ def _perform_phase_closeout_impl(
                         )
             else:
                 # Non-FAB path — byte-for-byte unchanged: resolve fresh, push HEAD.
-                decision = resolve_closeout_push_target(repo, collect_git_topology(repo))
-                if decision.get("allowed"):
-                    returncode = _push_closeout(repo, decision["remote"], "HEAD", decision["push_ref"])
-                    if returncode:
-                        push_failure = {"remote": decision["remote"], "push_ref": decision["push_ref"],
-                                        "source": "head", "returncode": returncode}
-                    else:
-                        metadata["closeout"].update(
-                            {
-                                "closeout_action": "push",
-                                "closeout_push_ref": f"{decision['remote']} {decision['push_ref']}",
-                            }
-                        )
-                else:
-                    metadata["closeout"].update(
-                        {
-                            "closeout_action": "push_refused",
-                            "closeout_push_ref": decision.get("push_ref"),
-                            "closeout_refusal_reason": decision.get("refusal_reason"),
-                        }
-                    )
+                push_failure = _push_closeout_head(repo, metadata["closeout"])
     if push_failure is not None:
         metadata["closeout"]["push_failure"] = push_failure
         if metadata["closeout"].get("closeout_commit"):
@@ -16790,6 +17036,30 @@ def _check_closeout_git_identity(repo: Path):
         return proc.returncode, proc.stdout or "", proc.stderr or ""
 
     return check_git_commit_identity(_run)
+
+
+def _push_closeout_head(repo: Path, closeout: dict[str, object]) -> dict[str, object] | None:
+    """Push HEAD to the resolved target. Returns the record of a push that Git refused."""
+    decision = resolve_closeout_push_target(repo, collect_git_topology(repo))
+    if not decision.get("allowed"):
+        closeout.update(
+            {
+                "closeout_action": "push_refused",
+                "closeout_push_ref": decision.get("push_ref"),
+                "closeout_refusal_reason": decision.get("refusal_reason"),
+            }
+        )
+    elif returncode := _push_closeout(repo, decision["remote"], "HEAD", decision["push_ref"]):
+        return {"remote": decision["remote"], "push_ref": decision["push_ref"],
+                "source": "head", "returncode": returncode}
+    else:
+        closeout.update(
+            {
+                "closeout_action": "push",
+                "closeout_push_ref": f"{decision['remote']} {decision['push_ref']}",
+            }
+        )
+    return None
 
 
 def _closeout_nothing_staged(repo: Path, paths: tuple[str, ...] = ()) -> bool:
