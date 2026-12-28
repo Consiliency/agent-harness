@@ -1191,7 +1191,44 @@ def build_notification_payload(
         "sample_size": metrics_summary.get("sample_size"),
         "threshold": metrics_summary.get("threshold"),
     }
-    return {field: payload[field] for field in NOTIFICATION_PAYLOAD_FIELDS}
+    return {field: _notification_value(payload[field], field) for field in NOTIFICATION_PAYLOAD_FIELDS}
+
+
+def _notification_value(value: Any, field: str) -> Any:
+    """``value`` with each credential-shaped run replaced. Paths stay whole."""
+    if field in {"repo", "roadmap"} or field.endswith(("path", "paths")):
+        return value
+    if isinstance(value, dict):
+        return {key: _notification_value(item, str(key)) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_notification_value(item, field) for item in value]
+    if not isinstance(value, str):
+        return value
+    from .credential_redaction import PLACEHOLDER, credential_spans
+
+    out, cursor = [], 0
+    for start, end in sorted(credential_spans(value)):
+        if end <= cursor or _reads_as_a_word(value[start:end]):
+            continue
+        out += [value[cursor:start], PLACEHOLDER if start >= cursor else ""]
+        cursor = end
+    return "".join(out) + value[cursor:]
+
+
+# A complete token of an issuer whose tokens may hold no digit.
+_ISSUED_TOKEN = re.compile(r"(?:gh[pousr]_|glpat-|hf_|AKIA|AIza|sk_live_)(?=[\w-]{0,19}[A-Z])[\w-]{16}")
+# The name of a variable (`PROVIDER_API_KEY_V2`), or the word "digest" and the digest.
+_NAME_OR_DIGEST = re.compile(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|(?i:digest)\s+[0-9a-f]+")
+
+
+def _reads_as_a_word(run: str) -> bool:
+    """A run without a digit, or shorter than 12 characters, is nearly always a word or a name
+    (`basic authentication`, `missing secret: NPM_TOKEN`)."""
+    if "PRIVATE KEY" in run or _ISSUED_TOKEN.search(run):
+        return False
+    if len(run) < 12 or not re.search(r"\d", run):
+        return True
+    return _NAME_OR_DIGEST.fullmatch(run.strip(".,;:!?()'\"`")) is not None
 
 
 def run_notification_command(command: str | None, payload: dict[str, Any]) -> dict[str, Any] | None:

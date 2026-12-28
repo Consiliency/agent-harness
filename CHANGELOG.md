@@ -134,6 +134,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   those files are committed or the gate is bypassed. Repeated refusals no longer make it
   forget which phase owns a file. A blocker recorded as needing a person also survives a
   stale Pipeline plan and an active maintenance loop (agent-harness#2760).
+- The JSON that `phase-loop monitor --notify-command` sends to its command shows `<redacted>` in
+  its text in place of tokens of several known issuers, private keys and other values in the form
+  of a credential. Matching is by pattern and is no guarantee. Fields and the values of path
+  fields are unchanged.
 - A failed launch is reported as an account or billing problem only when its output shows a
   login, quota or billing failure. A child killed by a signal is reported by that signal. If
   the phase has no plan yet, it stays blocked and the message names the `phase-loop reopen`
