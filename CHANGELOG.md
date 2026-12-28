@@ -266,6 +266,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   (agent-harness#2740).
 - OpenShell no longer occasionally refuses a valid time limit with `worker_mapping_invalid`
   because of rounding (agent-harness#2735).
+- The guides to outside-agent submissions, lane execution and Pi in OpenShell describe the
+  present exit codes, stops and host runs.
 - A plan or roadmap policy with `unsupported=inherit_default` no longer starts the Gemini
   executor with an internal name such as `phase-loop-execute-medium`, which `agy` rejects.
   The policy's own model, or the default model (`PHASE_LOOP_GEMINI_MODEL` if set), is kept,
