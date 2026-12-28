@@ -326,7 +326,11 @@ such as `node_modules` remain install output, not package contract files.
 
 `IF-0-HARDEN-2` keeps the sidecar local-only. The server binds loopback hosts only
 and the client accepts loopback `http` URLs only; no token or allowlist setting
-enables remote use. Permission audit entries are
+enables remote use. With and without a token, the server answers 403 to every request
+that has an `Origin` header, or whose `Host` is not `localhost`, `127.0.0.0/8` or `[::1]`
+(any port), or is missing or repeated. To call it from a container or another computer,
+forward a port to it and let the client use a loopback address, for example
+`ssh -L 8765:127.0.0.1:8765 <host>` and `http://127.0.0.1:8765`. Permission audit entries are
 `{request_id, session_id, event_id, verdict, actor, reason, audit_ref, decided_at}`; redaction tests
 cover bearer tokens, local env values, raw tool input, OAuth/keychain payloads,
 terminal transcripts, and provider payload fields.

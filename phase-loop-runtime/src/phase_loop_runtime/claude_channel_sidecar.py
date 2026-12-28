@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
+import re
 import sys
 import threading
 import time
@@ -746,6 +748,12 @@ def is_loopback_host(host: str) -> bool:
         return False
 
 
+def _is_loopback_host_header(value: str) -> bool:
+    """``Host`` is a loopback name or address, with any port: a forward may listen on another one."""
+    match = re.fullmatch(r"(?:\[([^\[\]]*:[^\[\]]*)\]|([^\[\]:]*))(?::[0-9]{1,5})?", value)
+    return match is not None and is_loopback_host(match[1] or match[2] or "")
+
+
 def is_loopback_http_url(url: str) -> bool:
     """True iff `url` is an http URL bound to a loopback host.
 
@@ -763,6 +771,22 @@ def is_loopback_http_url(url: str) -> bool:
 def make_handler(sidecar: ChannelSidecar) -> type[BaseHTTPRequestHandler]:
     class ChannelSidecarHandler(BaseHTTPRequestHandler):
         server_version = "PhaseLoopChannelSidecar/0.1"
+
+        def parse_request(self) -> bool:
+            """Answer local clients only: checked once, before any method or route."""
+            if not super().parse_request():
+                return False
+            hosts = self.headers.get_all("Host") or []
+            if self.headers.get_all("Origin") is not None:
+                reason = "requests with an Origin header are refused"
+            elif len(hosts) != 1 or not _is_loopback_host_header(hosts[0]):
+                reason = "Host must be a loopback address: call the sidecar as http://127.0.0.1:<port>"
+            else:
+                return True
+            with contextlib.suppress(ValueError, _PayloadTooLargeError):
+                self._read_json()  # a body left unread can reset the connection before the answer arrives
+            self._write_json({"error": reason}, HTTPStatus.FORBIDDEN)
+            return False
 
         def do_POST(self) -> None:  # noqa: N802
             try:

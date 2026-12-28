@@ -116,6 +116,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   the package's `bin` directory. It refused to start there with "the Claude CLI version cannot
   be observed". A manifest counts only when it names a Claude Code package that ships the image
   (agent-harness#1820).
+- The Claude Channel sidecar answers local clients only: `Host` must be `localhost`, an address
+  in `127.0.0.0/8` or `[::1]`, with any port, and there must be no `Origin` header. Other requests
+  get 403. A client that calls it by another name, such as `host.docker.internal`, needs a port
+  forward to a loopback address on its own side.
 - `python -m phase_loop_runtime.claude_channel_sidecar` can take a bearer token with
   `--bearer-token-file`. With a token configured, the Claude Channel sidecar asks for it on
   every request, reads and hook events included. Every client must then send it: a Channel

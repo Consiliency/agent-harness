@@ -36,7 +36,7 @@ def _served(token):
     ids = {"EVENT": sidecar.create_message("s1", sender="phase-loop", content="hello").event_id,
            "REQUEST": sidecar.create_permission_request("s1", PERMISSION).request_id}
     server = build_server("127.0.0.1", 0, sidecar)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
 
     def call(method, path, authorization=None, **headers):
         for name, value in ids.items():
