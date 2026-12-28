@@ -902,7 +902,8 @@ When a phase's own verification command failed on its newest launch, the runner
 does not close the phase out, also when the executor reported its checks as
 passed. Once the command passes, start `phase-loop run` again: the phase is
 repaired, the command runs again, and a completed repair is closed out, also
-when it reports that it left the files uncommitted.
+when it reports that it left the files uncommitted. A Pi phase whose lanes ran in
+OpenShell is not repaired by a run: it stops and asks a person.
 
 Such a report closes out only files that the plan owns and that the phase's own
 launches left. If an owned file was there before the first launch, or was changed

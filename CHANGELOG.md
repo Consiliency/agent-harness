@@ -245,9 +245,22 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   runner's environment also sets `PI_SANDBOX_PLACEMENT`. The refusal names both variables, and
   no lane starts. Unset the one you do not want; an empty `PI_SANDBOX_PLACEMENT` counts as unset.
 - With `PHASE_LOOP_THIN_OPENSHELL_CONFIG` set, all lanes of an autonomous Pi phase run in
-  OpenShell. With one sandbox they run one after another. If the lanes cannot start, or a repair
-  would follow them, the phase stops and asks a person. Phases are not started side by side
-  while this route is on.
+  OpenShell. With one sandbox they run one after another.
+  - If the lanes cannot start, the phase stops and asks a person. That includes a plan without
+    usable lanes, `phase-loop execute` without a current plan, and placement settings that
+    cannot be read.
+  - A repair of a phase whose lanes ran in OpenShell, or that another executor ran, stops too.
+    Correct the problem, commit it, and run the `phase-loop reopen` command that the blocker
+    shows. If the lanes have yet to run, the next run starts them instead of a repair.
+  - After such a `reopen`, the lanes run again. If they all finish without a change, the check
+    passes and nothing is uncommitted, the phase closes without a commit of its own. Without a
+    `reopen` it is refused, as before.
+  - `--phase-scheduler concurrent` runs all phases one after another while this route is on,
+    also those of other executors. A blocked phase then holds back the later ones.
+  - The blocker of a failed or interrupted lane names its record and how to settle it. After a
+    halt between two lanes the next run goes on with the lanes that are left.
+  - `--max-parallel-lanes 1` and `--lane-scheduler off` run the whole phase on the host, and the
+    run prints a line that says so.
 - OpenShell namespace verification works on Python builds without `os.PIDFD_NONBLOCK`
   (agent-harness#2740).
 - OpenShell no longer occasionally refuses a valid time limit with `worker_mapping_invalid`

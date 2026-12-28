@@ -13051,6 +13051,13 @@
   },
   {
     "count": 1,
+    "function": "_placement_fault",
+    "module": "thin_openshell_runner",
+    "primitive": "io.lstat",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
     "function": "_plan_return",
     "module": "thin_openshell_runner",
     "primitive": "io.open",

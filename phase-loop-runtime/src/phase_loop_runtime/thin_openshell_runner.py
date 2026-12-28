@@ -37,29 +37,49 @@ from .pi_plan_publication import MAX_PLAN_BYTES as _MAX_PLAN_BYTES, Publication,
 from .review_stage import host_git, host_git_env, trusted_host_executable
 from .run_scratch import active_run_tmp_dir, apply_run_tmp_env
 from .sandbox_policy import CHILD_SCRATCH_RELOCATE, candidate_roots, child_scratch_env
-from . import thin_pi_oauth
+from . import sandbox_policy, thin_pi_oauth
 
 if TYPE_CHECKING:
     from .launcher import AuthPreflightResult, LaunchResult, LaunchSpec
 
 
 CONFIG_ENV = "PHASE_LOOP_THIN_OPENSHELL_CONFIG"
-PLACEMENT_CONFLICT = (
+PLACEMENT_CONFLICT = "placement_conflict"
+PLACEMENT_INVALID = "placement_config_invalid"
+_CONFLICT_TEXT = (
     f"PI_SANDBOX_PLACEMENT and {CONFIG_ENV} are both set. Unset PI_SANDBOX_PLACEMENT to run Pi lanes "
     f"in OpenShell, or unset {CONFIG_ENV} to run them on this host"
 )
 NO_CAPACITY = "OpenShell OAuth route unavailable"
-REPAIR = "openshell_repair"
+NO_PLAN = "no_current_plan"
 # Why a phase that belongs in OpenShell stops, by the reason that the lane wave gives.
 STOPS = {
-    PLACEMENT_CONFLICT: PLACEMENT_CONFLICT,
+    PLACEMENT_CONFLICT: _CONFLICT_TEXT,
     NO_CAPACITY: f"{NO_CAPACITY}: no usable gateway is configured. Check the file in {CONFIG_ENV} and the openshell:// "
                  "sandbox roots",
     "worktree_unavailable": "The worktrees for the Pi lanes could not be made. Check the free space and WORKTREE_ROOT",
+    "no_verified_lanes": "The plan has no lanes that can be used, or a mistake in them. Correct its lanes",
+    NO_PLAN: "The phase has no plan for the present roadmap, so it has no lanes, and one launch for the whole phase would "
+             "start Pi on this host",
     "ownership_ambiguous": "The plan does not say clearly which lane owns which file. Correct its owned files",
     "executor_pin_conflict": "The plan gives a lane to another executor than Pi. Correct the plan or choose that executor",
-    REPAIR: "This phase ran in OpenShell, and a repair of the whole phase would start Pi on this host. Correct the "
-            "problem by hand and commit it together with what the lanes left; the lanes then run again on top of it",
+    "openshell_repair": "This phase ran in OpenShell, and a repair of the whole phase would start Pi on this host. "
+                        "Correct the problem by hand and commit it together with what the lanes left; the lanes then run "
+                        "again on top of it",
+    "other_executor_repair": "Another executor ran this phase on this host, and a repair by Pi would start Pi here. Choose "
+                             "that executor again, or correct the problem by hand; the lanes then run in OpenShell",
+    "nothing_to_repair": "The lanes of this phase have not run since it was last opened, so there is nothing to repair, and "
+                         "a repair would start Pi on this host",
+}
+# Why Pi does not repair a phase here, by where its newest execution ran.
+REPAIR_STOPS = {"openshell": "openshell_repair", "other": "other_executor_repair", "nowhere": "nothing_to_repair"}
+# Lanes that stopped without a failed one: the next run keeps the finished ones and starts the others.
+PAUSES = {
+    "operator_halt": "The run was halted before all lanes had run. Run the phase again before you commit anything: "
+                     "finished lanes are kept, and the others start",
+    "worktree_unavailable": "The worktrees for the next lanes could not be made. Check the free space and WORKTREE_ROOT, "
+                            "then run the phase again before you commit anything: finished lanes are kept, and the others "
+                            "start",
 }
 _PROBE_TIMEOUT = 10
 _SLOT_RETRY_SECONDS = 1
@@ -201,11 +221,42 @@ def inherited_placement() -> bool:
     return bool(os.environ.get("PI_SANDBOX_PLACEMENT"))
 
 
-def stop_text(reason: str) -> str:
-    text = STOPS[reason]
-    if reason != PLACEMENT_CONFLICT:  # which says it itself
-        text += f". Or unset {CONFIG_ENV} to run the phase on this host"
-    return text
+def _placement_fault() -> str:
+    """Which placement file cannot be used, and why. The error itself does not say it."""
+    for name in ("host.json", "agent-harness.json"):
+        path, shown = sandbox_policy.placement_config_root() / name, f"~/.config/agent-harness/placement/{name}"
+        try:
+            raw = sandbox_policy._read_operator_file(path)
+        except sandbox_policy.PlacementConfigError:
+            try:
+                info = path.lstat()
+            except OSError:
+                return f"{shown} cannot be read, because its folder cannot be used"
+            if not stat.S_ISREG(info.st_mode):
+                return f"{shown} is not a regular file"
+            if info.st_mode & 0o022:
+                return f"other users may change {shown}. Take that right away with `chmod go-w`"
+            return f"{shown} cannot be read, is too large or belongs to another user"
+        if raw is None:
+            continue
+        try:
+            settings = sandbox_policy._strict_config_object(raw)
+        except sandbox_policy.PlacementConfigError:
+            return f"{shown} is not a valid JSON object"
+        try:
+            if name == "host.json":
+                sandbox_policy._effective_headroom(settings)
+        except sandbox_policy.PlacementConfigError:
+            return f"{shown} has a name or value that this version does not know"
+    return f"{shown}, or a file that it names, has a name or value that this version does not know"
+
+
+def stop_text(reason: str, way_on: str) -> str:
+    if reason == PLACEMENT_INVALID:  # where unsetting the variable would only move Pi to this host
+        return f"The placement settings cannot be used, so no Pi starts: {_placement_fault()}. {way_on}"
+    if reason == PLACEMENT_CONFLICT:  # which names both ways itself
+        return f"{STOPS[reason]}. {way_on}"
+    return f"{STOPS[reason]}. {way_on} If you unset {CONFIG_ENV} first, the phase runs on this host instead."
 
 
 def _gateways(config_path: Path) -> Iterator[_Gateway]:
@@ -714,7 +765,7 @@ def run_lane(spec: LaunchSpec, *, cancel_event, run_tmp_dir: Path | None) -> Lau
     if not enabled_for(spec.executor, dry_run=False):
         return LaunchResult(spec.command, 1, "OpenShell Pi OAuth requires autonomous opt-in")
     if inherited_placement():
-        return LaunchResult(spec.command, 1, PLACEMENT_CONFLICT)
+        return LaunchResult(spec.command, 1, _CONFLICT_TEXT)
     repo = Path(spec.wrapped_cwd).resolve()
 
     def cancelled() -> bool:

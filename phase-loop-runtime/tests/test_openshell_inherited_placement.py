@@ -60,8 +60,9 @@ def wave(lane, tmp_path, monkeypatch):  # noqa: F811
     monkeypatch.setattr(launcher, "launch", on_host)
 
     def run(**kwargs):
-        return runner.run_loop(repo, roadmap, phase="RUNNER", executor="pi", run_mode="autonomous",
-                               lane_scheduler_mode="concurrent", max_parallel_lanes=3, **kwargs)
+        return runner.run_loop(repo, roadmap, **{
+            "phase": "RUNNER", "executor": "pi", "run_mode": "autonomous", "lane_scheduler_mode": "concurrent",
+            "max_parallel_lanes": 3, **kwargs})
 
     def lane_events():
         return [event for event in read_events(repo) if (event.get("metadata") or {}).get("lane_scheduler")]
@@ -123,7 +124,9 @@ def test_wave_is_blocked_before_any_lane_starts(wave, monkeypatch, value):
     event = wave.events()[-1]
     assert event["status"] == "blocked"
     assert event["metadata"]["lane_scheduler"]["route"] == "openshell"
+    assert event["metadata"]["lane_scheduler"]["reason"] == "placement_conflict"
     assert VAR in event["blocker"]["blocker_summary"] and thin.CONFIG_ENV in event["blocker"]["blocker_summary"]
+    assert event["blocker"]["blocker_summary"].count(f"nset {thin.CONFIG_ENV}") == 1, "it names both ways itself"
     # Nothing to recover: no worktree and no lane journal.
     assert not wave.worktrees.exists() or not any(wave.worktrees.iterdir())
     assert not list(wave.repo.glob(".phase-loop/lane-attempts/*.json"))
