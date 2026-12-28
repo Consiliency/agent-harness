@@ -3,7 +3,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from .discovery import execution_policy_for_action, find_plan_artifact, parse_execution_policy
+from .discovery import (
+    execution_policy_for_action, find_plan_artifact, parse_execution_policy, roadmap_repo_relative_path,
+)
+from .events import read_events
 from .git_ops import shown_paths
 from .git_topology import attach_git_topology
 from .models import StateSnapshot
@@ -50,6 +53,8 @@ def render_status(
                 {"phase": phase, "status": snap, "manifest": man}
                 for phase, snap, man in disagreements
             ]
+        if replanned := _replan_notes(snapshot):
+            payload["replanned_for_source_bundle"] = replanned
         if ledger_debug:
             payload["rejected_events"] = [_ledger_debug_record(warning) for warning in snapshot.ledger_warnings]
             payload["duplicates_skipped"] = [
@@ -61,6 +66,7 @@ def render_status(
         marker = "*" if phase == snapshot.current_phase else " "
         lines.append(f"{marker} {phase}: {status}")
     lines.extend(_manifest_disagreement_lines(snapshot))
+    lines.extend(_replan_notes(snapshot))
     if snapshot.current_phase is None and snapshot.phases and all(status == "complete" for status in snapshot.phases.values()):
         lines.append("Roadmap complete: all phases are complete")
     terminal_summary = _current_terminal_summary(snapshot)
@@ -478,6 +484,29 @@ _INCOMPLETE_NOTE = (
     "INCOMPLETE — a phase may disagree without being listed, and a listed row may be "
     "unconfirmed rather than stale."
 )
+
+
+def _replan_notes(snapshot: StateSnapshot) -> list[str]:
+    """Phases whose newest planning launch replaced a plan with an unusable source bundle."""
+    try:
+        roadmap = roadmap_repo_relative_path(Path(snapshot.repo), Path(snapshot.roadmap))
+        events = read_events(Path(snapshot.repo))
+    except Exception:  # never let a note break `status`
+        return []
+    notes: dict[str, object] = {}
+    for event in events:
+        phase, metadata = event.get("phase"), event.get("metadata")
+        if phase not in snapshot.phases or not isinstance(metadata, dict):
+            continue
+        request, launch = metadata.get("launch_request"), metadata.get("launch")
+        if (
+            not isinstance(request, dict) or request.get("action") != "plan"
+            or (isinstance(launch, dict) and launch.get("dry_run"))
+            or roadmap_repo_relative_path(Path(snapshot.repo), Path(str(event.get("roadmap")))) != roadmap
+        ):
+            continue
+        notes[phase] = metadata.get("replanned_for_source_bundle")
+    return [str(note) for phase, note in notes.items() if note and snapshot.phases[phase] != "complete"]
 
 
 def _manifest_disagreements(snapshot: StateSnapshot) -> list[tuple[str, str, str]]:

@@ -2184,12 +2184,18 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
             pipeline_mode=effective_pipeline_mode,
         )
         if bundle_diagnostic is not None:
+            from .runner import _after_a_bundle_stop
+
             return _direct_invocation_blocker(
                 repo=repo,
                 args=args,
                 phase=phase,
                 output_path=Path(output_path),
-                blocker_summary=f"Pipeline source bundle validation failed: {bundle_diagnostic.kind}",
+                blocker_summary=(
+                    f"Pipeline source bundle validation failed: {bundle_diagnostic.kind}. {bundle_diagnostic.message}"
+                ),
+                # This stop leaves no summary to repair from, so the phase must be reopened.
+                next_action=_after_a_bundle_stop(repo, execute_roadmap, phase, bundle_diagnostic, reopen=True),
                 diagnostic_kind=bundle_diagnostic.kind,
                 as_json=as_json,
             )
@@ -6790,8 +6796,11 @@ def _direct_invocation_blocker(
     blocker_summary: str,
     diagnostic_kind: str,
     as_json: bool,
+    next_action: str = "",
 ) -> int:
     roadmap = select_roadmap(repo, args.roadmap)
+    if next_action:
+        blocker_summary = f"{blocker_summary}. {next_action}"
     blocker = {
         "human_required": False,
         "blocker_class": "contract_bug",

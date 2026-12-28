@@ -9480,6 +9480,13 @@
   },
   {
     "count": 1,
+    "function": "_overwritten_bundle_sha256",
+    "module": "runner",
+    "primitive": "io.read_bytes",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
     "function": "_parsed_artifact_automation",
     "module": "runner",
     "primitive": "io.read_text",

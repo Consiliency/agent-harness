@@ -579,3 +579,28 @@ def test_every_report_of_a_repair_is_held_to_the_limits(tmp_path, monkeypatch, s
     for replies in (["uncommitted"], [reply], [reply]):
         _one_run(tmp_path, made, scheduler, replies=replies)
         assert _head(repo) == before
+
+
+# --- together with the comparison of the roadmap ----------------------------------------------
+
+
+@SCHEDULERS
+@pytest.mark.parametrize("record", ["of the execution", "none"])
+def test_the_limits_stay_after_the_roadmap_was_amended(tmp_path, monkeypatch, scheduler, record):
+    """A person brought the plan up to date, but not the bundle. ``none``: no execution is on record, so the
+    limits come from that file."""
+    made = repo, roadmap, plans = _with_bundle(tmp_path, monkeypatch, "execution")
+    monkeypatch.setenv("PHASE_LOOP_PIPELINE_MODE", "pipeline_required")
+    if record == "of the execution":
+        assert _one_run(tmp_path, made, scheduler)[0] == ["ONE"]
+    old = hashlib.sha256(roadmap.read_bytes()).hexdigest()
+    roadmap.write_text(roadmap.read_text(encoding="utf-8") + "\nAmended.\n", encoding="utf-8")
+    plan = plans["ONE"].read_text(encoding="utf-8")
+    assert old in plan
+    plans["ONE"].write_text(plan.replace(old, hashlib.sha256(roadmap.read_bytes()).hexdigest()), encoding="utf-8")
+    commit_fixture_paths(repo, "amend the roadmap", roadmap, plans["ONE"])
+    if record == "none":
+        _verified_and_left(repo, roadmap, launch_request={})  # no execute launch on record
+    for _run in range(3):
+        _one_run(tmp_path, made, scheduler)
+        assert _git(repo, "log", "--format=%s", "--", PROTECTED).splitlines() == ["add a source bundle"]

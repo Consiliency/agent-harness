@@ -1779,7 +1779,7 @@ def plan_artifact_diagnostic(repo: Path, plan: Path, roadmap: Path, phase: str |
             return "mismatched_roadmap_sha256"
     except OSError:
         return "roadmap_unreadable"
-    pipeline_diagnostic = pipeline_plan_metadata_diagnostic(repo, plan)
+    pipeline_diagnostic = pipeline_plan_metadata_diagnostic(repo, plan, roadmap=roadmap)
     if pipeline_diagnostic is not None:
         return f"pipeline_metadata:{pipeline_diagnostic.kind}"
     return None
@@ -1800,6 +1800,7 @@ def pipeline_plan_metadata_diagnostic(
     plan: Path,
     *,
     pipeline_required: bool = False,
+    roadmap: Path | None = None,
 ) -> PipelineMetadataDiagnostic | None:
     try:
         metadata = parse_pipeline_plan_metadata(plan)
@@ -1843,6 +1844,7 @@ def pipeline_plan_metadata_diagnostic(
     bundle_diagnostic = phase_source_bundle_diagnostic(
         repo,
         source_bundle,
+        roadmap=roadmap,
         pipeline_mode=metadata.pipeline_mode,
     )
     if bundle_diagnostic is not None:
@@ -1856,7 +1858,10 @@ def pipeline_execution_plan_diagnostic(
     *,
     phase: str | None = None,
     roadmap: Path | None = None,
+    pipeline_mode: str | None = None,
 ) -> PipelineMetadataDiagnostic | None:
+    """``pipeline_mode`` is the run's own mode. A ``pipeline_required`` run holds the bundle
+    that the plan names to that mode, whatever mode the plan records."""
     try:
         metadata = parse_pipeline_plan_metadata(plan)
     except ValueError as exc:
@@ -1885,6 +1890,15 @@ def pipeline_execution_plan_diagnostic(
             metadata=metadata,
             expected_sha256=metadata.source_bundle_sha256,
         )
+    bundle_diagnostic = phase_source_bundle_diagnostic(
+        repo,
+        source_bundle,
+        phase=phase,
+        roadmap=roadmap,
+        pipeline_mode=pipeline_mode if pipeline_mode == "pipeline_required" else metadata.pipeline_mode,
+    )
+    if bundle_diagnostic is not None and bundle_diagnostic.kind == "mismatched_roadmap_sha256":
+        return bundle_diagnostic  # also if the file is no longer the one the plan recorded
     actual_sha256 = hashlib.sha256(source_bundle.read_bytes()).hexdigest()
     if actual_sha256 != metadata.source_bundle_sha256:
         return PipelineMetadataDiagnostic(
@@ -1894,20 +1908,14 @@ def pipeline_execution_plan_diagnostic(
             expected_sha256=metadata.source_bundle_sha256,
             actual_sha256=actual_sha256,
         )
-    return phase_source_bundle_diagnostic(
-        repo,
-        source_bundle,
-        phase=phase,
-        roadmap=roadmap,
-        pipeline_mode=metadata.pipeline_mode,
-    )
+    return bundle_diagnostic
 
 
 def pipeline_execution_blocker(diagnostic: PipelineMetadataDiagnostic) -> dict[str, object]:
     return {
         "human_required": diagnostic.human_required,
         "blocker_class": diagnostic.blocker_class,
-        "blocker_summary": f"Pipeline execution freshness validation failed: {diagnostic.kind}",
+        "blocker_summary": f"Pipeline execution freshness validation failed: {diagnostic.kind}. {diagnostic.message}",
         "required_human_inputs": (),
         "access_attempts": (),
     }
@@ -1973,6 +1981,16 @@ def phase_source_bundle_diagnostic(
         pipeline_mode=pipeline_mode,
     )
     return diagnostic
+
+
+def _path_for_a_message(repo: Path, value: object) -> object:
+    """Without this computer's folders: a closeout with an absolute path is refused."""
+    if not isinstance(value, str) or not Path(value).is_absolute():
+        return value
+    try:
+        return Path(value).resolve().relative_to(repo.resolve()).as_posix()
+    except (OSError, ValueError):
+        return f".../{Path(value).name}"
 
 
 def _read_phase_source_bundle(
@@ -2062,6 +2080,22 @@ def _read_phase_source_bundle(
             metadata=metadata,
             actual_sha256=actual_sha256,
         )
+
+    if metadata.required and roadmap is not None and protected_files:
+        # First, so that no other problem of the bundle hides this one from a repair or a work unit.
+        # By content: a renamed or moved roadmap keeps its bundle, an amended one needs a new bundle.
+        selected_sha256 = roadmap_fingerprint(roadmap) if roadmap.is_file() else None
+        if roadmap_data["sha256"] != selected_sha256:
+            return None, PipelineMetadataDiagnostic(
+                kind="mismatched_roadmap_sha256",
+                message=(
+                    "Pipeline source bundle was made for another roadmap, or for another version of the selected "
+                    f"one. It names {_path_for_a_message(repo, roadmap_data['path'])!r} with sha256 {roadmap_data['sha256']!r}; the selected "
+                    f"roadmap has {selected_sha256}"
+                ),
+                metadata=metadata,
+                actual_sha256=actual_sha256,
+            )
 
     freshness = data.get("freshness") if isinstance(data.get("freshness"), dict) else {}
     expected_bundle_hash = freshness.get("source_bundle_hash")
@@ -2213,7 +2247,7 @@ def _protected_source_file_diagnostic(
     if not source_path.exists():
         return PipelineMetadataDiagnostic(
             kind="missing_protected_source_file",
-            message=f"Pipeline protected source does not exist: {source.path}",
+            message=f"Pipeline protected source does not exist: {_path_for_a_message(repo, source.path)}",
             metadata=metadata,
             actual_sha256=bundle_sha256,
         )
@@ -2222,11 +2256,18 @@ def _protected_source_file_diagnostic(
         if actual != source.sha256:
             return PipelineMetadataDiagnostic(
                 kind="mismatched_protected_source_sha256",
-                message=f"Pipeline protected source sha256 does not match: {source.path}",
+                message=f"Pipeline protected source sha256 does not match: {_path_for_a_message(repo, source.path)}",
                 metadata=metadata,
                 expected_sha256=source.sha256,
                 actual_sha256=actual,
             )
+    elif metadata.required and source_path.is_file():
+        return PipelineMetadataDiagnostic(
+            kind="malformed_source_bundle",
+            message=f"Pipeline protected source needs a bare SHA-256 digest (64 hexadecimal digits): {_path_for_a_message(repo, source.path)}",
+            metadata=metadata,
+            actual_sha256=bundle_sha256,
+        )
     return None
 
 

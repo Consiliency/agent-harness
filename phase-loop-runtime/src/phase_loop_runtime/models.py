@@ -246,6 +246,7 @@ PIPELINE_METADATA_DIAGNOSTIC_KINDS = (
     "mismatched_source_bundle_sha256",
     "malformed_source_bundle",
     "unknown_phase_id",
+    "mismatched_roadmap_sha256",
     "missing_protected_source_entries",
     "missing_protected_source_file",
     "mismatched_protected_source_sha256",
