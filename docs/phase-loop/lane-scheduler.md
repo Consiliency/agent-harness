@@ -37,7 +37,11 @@ operator's `agent-harness.json`, ambiguous ownership, a conflicting executor pin
 unavailable worktrees or specs, and capacity below one block the phase instead. With lane
 placement disabled and `PHASE_LOOP_THIN_OPENSHELL_CONFIG` set, autonomous Pi waves take
 their capacity from the configured gateways' `max_sandboxes`, not from host memory, and
-block when it is zero. A plan without verified lanes still runs as one serial phase.
+block when it is zero. On that route, a Pi phase whose lanes cannot start stops and asks a
+person. That includes a plan without usable lanes, `phase-loop execute` without a current
+plan, unclear file ownership, a lane for another executor, worktrees that cannot be made for
+the first lanes, and placement settings that cannot be read. On the other routes, a plan
+without verified lanes runs as one serial phase.
 In a governed run, a built lane launch spec for any executor other than the phase's
 selected one also blocks.
 

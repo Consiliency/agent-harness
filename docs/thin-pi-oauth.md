@@ -75,6 +75,31 @@ delay when the provider gives one. A toolkit
 hash mismatch is reported before guest upload. Configurations using the old
 gateway `provider` field must be migrated.
 
+By default, all lanes of an autonomous Pi phase run in OpenShell. With `max_sandboxes: 1`
+they run one after another. While this route is on, phases do not run side by side, also
+with `--phase-scheduler concurrent` and for other executors, and a blocked phase holds
+back the later ones. Do not set `PI_SANDBOX_PLACEMENT` in the runner's environment as
+well: lanes are refused while both are set.
+
+If no lane can start, the phase stops and asks a person. A phase whose lanes ran in
+OpenShell stops too instead of being repaired, because a repair would start Pi on the
+host. Correct the cause, commit everything that is not committed yet, and run the
+`phase-loop reopen` command that the blocker shows. If a lane failed or was interrupted,
+first settle its record as "Deliberate recovery" in `docs/phase-loop/lane-scheduler.md`
+says. The lanes then run. If lanes of the phase had already run before the `reopen`,
+and now all finish without a change, the check passes and nothing is uncommitted, the
+phase closes without a commit of its own.
+
+After a halt between two lanes, or if the worktrees for later lanes cannot be made, run
+the phase again before you commit anything: finished lanes are kept.
+
+`--max-parallel-lanes 1` and `--lane-scheduler off` run the whole phase as one Pi
+launch on the host, and the run prints a line that says so. `--lane-scheduler serialized`
+starts no lanes, but a repair, or `phase-loop execute` without a current plan, runs on the
+host and prints the same line. With any of these settings, `--phase-scheduler concurrent`
+runs phases side by side on the host. If Pi last ran the phase on the host, a repair runs
+there too.
+
 The live gateway smoke and xAI OAuth through the loopback model URL still
 require owner-approved qualification.
 
