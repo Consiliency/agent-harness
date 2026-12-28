@@ -183,6 +183,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   phase again. A file outside the limits stops the phase with the write-boundary blocker, which
   now says what to do. If the file was already changed before the launch, the stop asks for a
   person.
+- The closeout gate for files that the phase does not own knows more names. The class `secrets`,
+  which a closeout never commits, also with `--closeout-allow-unowned`, covers `.npmrc`,
+  `.pypirc`, `.netrc`, `.git-credentials`, `pip.conf`, `pip.ini`, every `.env*` and `*.env` file,
+  `credentials` and `secrets` data files, SSH private keys and `*.kdbx`. List such a file in the
+  plan's owned files, or commit it by hand and reconcile. Env templates such as `.env.example`
+  need a reason in every directory. Of the `.ini` and `.cfg` files, the settings of common
+  development tools, such as `tox.ini`, join a closeout without one.
 - With `--phase-scheduler concurrent`, a run that finds every unfinished phase blocked now
   tries to repair them in roadmap order, each at most once, until one stays blocked. Before,
   it started nothing. A phase that needs a person is still not relaunched

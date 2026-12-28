@@ -2903,8 +2903,10 @@ count. `soft` and `break_glass` exceptions share the tally, distinguished by
 Classifier precedence is load-bearing: UNSAFE-specific patterns (`secrets`,
 `lockfile`, `ci`) are matched before any broad SAFE rule, then `tests` → `source`
 (UNSAFE), then the narrow SAFE rules, then deny-by-default → `source`.
-`config_nonsource` is a filename allowlist plus every `.cfg` and `.ini` file (there is
-no `.toml`/`.yaml`/`.json` suffix rule), and a bare `.txt` is docs only under `docs/`.
+`config_nonsource` is a tight filename allowlist, without a suffix rule:
+`.gitignore`, `.gitattributes`, `.editorconfig`, `.dockerignore`, `.prettierrc`,
+`setup.cfg`, `tox.ini`, `pytest.ini`, `.pytest.ini`, `mypy.ini`, `.mypy.ini`,
+`.isort.cfg` and `.bumpversion.cfg`. A bare `.txt` is docs only under `docs/`.
 
 **`tests` are UNSAFE.** The taxonomy has no `tests` class; test paths only earn
 owned status via structural sibling matching upstream (`_runtime_relaxation_evidence`,
@@ -2924,10 +2926,27 @@ the UNSAFE remainder is folded into the same closeout commit as `break_glass`
 post-commit scope block does not fire. No amend, no second commit.
 
 - **`secrets` are NEVER break-glassable.** A path whose `classify_unowned_path`
-  class is `secrets` (`.env*`, `*.pem`, `secrets/**`) is held back regardless of
-  the reason and still blocks with `closeout_scope_violation` — a one-line reason
-  must not commit a secret into history (irreversible). Break-glass folds only
-  `source`/`ci`/`lockfile`.
+  class is `secrets` is held back regardless of the reason and still blocks with
+  `closeout_scope_violation` — a one-line reason must not commit a secret into
+  history (irreversible). Break-glass folds only `source`/`ci`/`lockfile`. The
+  class covers, in any directory and letter case, also with a backup ending
+  such as `.bak`: `.env*` and `*.env` except templates, whose name ends in
+  `example`, `sample`, `template`, `dist`, `schema` or `defaults`, such as
+  `.env.example`, and `example.env` (class `source`); `.npmrc`, `.pypirc`,
+  `.netrc`, `_netrc`, `.git-credentials`, `pip.conf`, `pip.ini`; data files named
+  `credentials` or `secrets`, and `secrets/**`; SSH private keys (`id_rsa`,
+  `id_ed25519`, …); `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.kdbx`, `*.crt`,
+  `*.keystore`, `*.jks`.
+- **A file with such a name.** Only names are checked, and only for files the
+  phase does not own: a file that matches the plan's owned files joins the
+  closeout whatever its name. If the file holds a secret, remove it or add it to
+  `.gitignore`, and commit that change. If it holds none, such as an `.npmrc`
+  without a token, list it in the plan's **Owned files** before the run, or commit
+  it by hand after the refusal. After a refusal, record the phase from a clean
+  working tree with `phase-loop reconcile --phase <ALIAS> --verification-status
+  passed`, with `--verification-log <path>` where the phase requires runner
+  verification. Changing the plan alone is not enough then: rerun with the
+  changed plan and a `--closeout-allow-unowned` reason.
 - **Empty reason.** The CLI rejects a blank reason before `run_loop`. For
   programmatic callers, an explicitly-empty reason reaching closeout emits the
   `operator_override_missing_reason` blocker and does NOT commit the unsafe paths.

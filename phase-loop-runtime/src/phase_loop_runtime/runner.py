@@ -15935,9 +15935,7 @@ def _perform_phase_closeout_impl(
                         f"owned files and need an ownership declaration or break-glass: "
                         f"{shown_paths(unowned_remainder)}"
                     ),
-                    "required_human_inputs": (
-                        "Declare the path(s) in the phase plan's owned files, or rerun closeout with break-glass.",
-                    ),
+                    "required_human_inputs": _unowned_remainder_inputs(phase, unowned_remainder),
                     "access_attempts": (),
                 }
                 metadata["closeout"].update(
@@ -16500,9 +16498,7 @@ def _perform_phase_closeout_impl(
                     f"owned files and need an ownership declaration or break-glass: "
                     f"{shown_paths(unowned_remainder)}"
                 ),
-                "required_human_inputs": (
-                    "Declare the path(s) in the phase plan's owned files, or rerun closeout with break-glass.",
-                ),
+                "required_human_inputs": _unowned_remainder_inputs(phase, unowned_remainder),
                 "access_attempts": (),
             }
             metadata["closeout"].update(
@@ -16515,6 +16511,22 @@ def _perform_phase_closeout_impl(
         push_failure["status_after_push"] = status
         status, blocker = "blocked", _push_failed_blocker(phase, metadata["closeout"])
     return status, _closeout_event()
+
+
+def _unowned_remainder_inputs(phase: str, paths: tuple[str, ...]) -> tuple[str, ...]:
+    """What a person can do about files that the closeout held back. Break-glass never commits the
+    `secrets` class, so for those files it is not offered."""
+    secrets = [path for path in paths if classify_unowned_path(path).sensitivity_class == "secrets"]
+    inputs = []
+    if len(secrets) < len(paths):
+        inputs.append("Declare the path(s) in the phase plan's owned files, or rerun closeout with break-glass.")
+    if secrets:
+        inputs.append(
+            f"Break-glass does not commit files with the name of a credential file: {', '.join(secrets)}. If such a "
+            "file holds a secret, remove it or add it to .gitignore. If it holds none, commit it by hand. When the "
+            f"working tree is clean, record the phase: phase-loop reconcile --phase {phase} --verification-status passed"
+        )
+    return tuple(inputs)
 
 
 def _closeout_commit_action(action: str, terminal_status: str) -> str:
