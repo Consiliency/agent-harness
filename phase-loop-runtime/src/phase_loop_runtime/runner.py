@@ -4556,8 +4556,9 @@ def run_loop(
             own_earlier_files = (
                 _own_earlier_files(repo, roadmap, alias) if launch_action == "repair" and not dry_run else frozenset()
             )
-            if launch_action == "repair" and not dry_run:
-                # A repair may write no more than the execution it finishes.
+            if (launch_action == "repair" or start_lanes) and not dry_run:
+                # A repair, and lanes that go on after a pause, may write no more than the execution they finish.
+                # Unknown limits have stopped both above: ``start_lanes`` begins as a repair.
                 execution_source_bundle_context, _ = _bundle_of_a_started_phase(alias, plan)
             failed_launch_closeout_override: dict[str, object] | None = None
             if coordinator_wave is not None:
@@ -6702,8 +6703,9 @@ def run_loop(
                         if lane_reason == "lane_transport_refused":
                             for lane in lane_metadata.get("lanes", {}).values():
                                 if transport := lane.get("transport"):
+                                    after = "" if blocker["blocker_summary"].endswith(".") else ":"
                                     blocker["blocker_summary"] += (
-                                        f": {transport['reason']}. The work is kept in {lane['worktree']}")
+                                        f"{after} {transport['reason']}. The work is kept in {lane['worktree']}")
                         if openshell_stop:
                             # Only a person can go on: a repair would start Pi on this host.
                             before = (

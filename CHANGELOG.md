@@ -258,7 +258,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   - `--phase-scheduler concurrent` runs all phases one after another while this route is on,
     also those of other executors. A blocked phase then holds back the later ones.
   - The blocker of a failed or interrupted lane names its record and how to settle it. After a
-    halt between two lanes the next run goes on with the lanes that are left.
+    halt between two lanes the next run goes on with the lanes that are left, within the write
+    limits of the first run.
   - `--max-parallel-lanes 1` and `--lane-scheduler off` run the whole phase on the host, and the
     run prints a line that says so.
 - OpenShell namespace verification works on Python builds without `os.PIDFD_NONBLOCK`

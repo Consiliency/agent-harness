@@ -23,6 +23,7 @@ from phase_loop_test_utils import (
     build_fake_automation_output, commit_fixture_paths, provenanced_event, write_named_roadmap, write_phase_plan,
 )
 from test_openshell_inherited_placement import wave  # noqa: F401 - pytest fixture
+from test_repair_write_limits import BUNDLE, PROTECTED, _forget, _write_bundle
 from test_thin_openshell_runner import lane  # noqa: F401 - pytest fixture
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="OpenShell runner uses Unix process groups")
@@ -888,6 +889,135 @@ def test_a_halt_before_the_first_lane_leaves_nothing_to_repair(route, monkeypatc
     assert not route.remote
     route.run()
     assert len(route.remote) == 3 and not route.host
+
+
+# --- the write limits of lanes that go on after a pause -----------------------------------------
+
+
+@pytest.fixture
+def limits(route, bare, monkeypatch):
+    """The second lane owns a file that the source bundle protects. ``give`` sets the bundle of the next runs."""
+    route.plan(_plan(("SL-0", "a.py", None), ("SL-1", PROTECTED, "SL-0")))
+    source = route.repo / PROTECTED
+    source.parent.mkdir(exist_ok=True)
+    source.write_text("protected\n", encoding="utf-8")
+    commit_fixture_paths(route.repo, "a protected file", source)
+    folder = route.repo / BUNDLE
+    folder.parent.mkdir()
+    with (route.repo / ".git" / "info" / "exclude").open("a", encoding="utf-8") as exclude:
+        exclude.write("\nbundles/\n")
+
+    def give(which):
+        if which == "none":
+            monkeypatch.delenv("PHASE_LOOP_SOURCE_BUNDLE", raising=False)
+            return
+        path = folder.with_name(f"{which}.json")
+        _write_bundle(route.repo, route.roadmap, path, phase="OTHER" if which == "foreign" else "RUNNER",
+                      allowed=[PROTECTED] if which == "looser" else [])
+        monkeypatch.setenv("PHASE_LOOP_SOURCE_BUNDLE", f"bundles/{which}.json")
+
+    def run():
+        return route.run(closeout_mode="commit")[0].phases["RUNNER"]
+
+    def pause(cause):
+        with monkeypatch.context() as patch:
+            if cause == "halt before the first":
+                patch.setattr(lane_wave_executor, "stop_requested", lambda _repo: True)
+            else:
+                _pause_after_the_first_lane(route, patch, cause)
+            assert run() == "blocked"
+        assert _ids(route) == ([] if cause == "halt before the first" else ["SL-0"])
+
+    return SimpleNamespace(give=give, run=run, pause=pause, committed=lambda: route.git("show", f"HEAD:{PROTECTED}"))
+
+
+def _ids(route):
+    return [item[0] for item in route.remote]
+
+
+PAUSED = pytest.mark.parametrize("cause", ["halt before the first", "halt", "no worktree"])
+
+
+@PAUSED
+@pytest.mark.parametrize("given", ["same", "none", "looser"])
+def test_lanes_that_go_on_keep_the_limits_of_their_execution(route, limits, cause, given):
+    limits.give("same")
+    limits.pause(cause)
+    limits.give(given)
+    for _again in range(2):
+        assert (limits.run(), limits.committed()) == ("blocked", "protected")
+        assert _ids(route) == ["SL-0", "SL-1"] and not route.host
+    assert PROTECTED in route.blocker()["blocker_summary"]
+
+
+@PAUSED
+def test_lanes_do_not_go_on_with_the_bundle_of_another_phase(route, limits, cause):
+    limits.give("same")
+    limits.pause(cause)
+    ran = _ids(route)
+    limits.give("foreign")
+    for _again in range(2):
+        assert (limits.run(), _ids(route)) == ("blocked", ran)
+    limits.give("none")
+    assert (limits.run(), limits.committed(), _ids(route)) == ("blocked", "protected", ["SL-0", "SL-1"])
+
+
+@PAUSED
+def test_lanes_do_not_go_on_with_unknown_limits(route, limits, cause):
+    limits.give("same")
+    limits.pause(cause)
+    ran = _ids(route)
+    _forget(route.repo, broken=True)
+    for given in ("same", "looser"):
+        limits.give(given)
+        assert (limits.run(), _ids(route)) == ("blocked", ran)
+        assert "cannot be read, so its write limits are unknown" in route.blocker()["blocker_summary"]
+    assert route.blocker()["human_required"] is False and not route.host
+
+
+def test_lanes_do_not_start_after_a_refused_bundle_without_a_fitting_one(route, limits):
+    limits.give("foreign")
+    for _again in range(3):
+        assert (limits.run(), _ids(route)) == ("blocked", [])
+    assert "Give the run the source bundle of RUNNER." in route.blocker()["blocker_summary"]
+    limits.give("same")
+    assert (limits.run(), limits.committed(), _ids(route)) == ("blocked", "protected", ["SL-0", "SL-1"])
+
+
+@PAUSED
+def test_a_reopen_ends_the_limits_of_a_pause(route, limits, cause):
+    limits.give("same")
+    limits.pause(cause)
+    if route.git("status", "--porcelain"):
+        commit_fixture_paths(route.repo, "by hand", route.repo / "a.py")
+    assert main([*REOPEN, "--repo", str(route.repo)]) == 0
+    limits.give("looser")
+    assert (limits.run(), limits.committed(), route.host) == ("complete", "done", [])
+
+
+@PAUSED
+@pytest.mark.parametrize("given, end", [("none", ("complete", "done")), ("same", ("blocked", "protected")),
+                                        ("looser", ("complete", "done"))])
+def test_lanes_without_a_bundle_go_on_with_the_one_of_this_run(route, limits, cause, given, end):
+    limits.give("none")
+    limits.pause(cause)
+    limits.give(given)
+    assert (limits.run(), limits.committed()) == end
+    assert _ids(route) == ["SL-0", "SL-1"] and not route.host
+
+
+def test_the_details_of_a_refused_lane_follow_the_way_out(route, monkeypatch):
+    real = thin.run_lane
+
+    def run_lane(spec, **kwargs):
+        (Path(spec.wrapped_cwd) / "x.py").write_text("of no lane\n", encoding="utf-8")
+        return real(spec, **kwargs)
+
+    monkeypatch.setattr(thin, "run_lane", run_lane)
+    route.run()
+    text = route.blocker()["blocker_summary"]
+    assert "lane_transport_refused" in text and "The work is kept in " in text
+    assert " and the phase again. " in text and ".:" not in text
 
 
 # --- what stays on the host ---------------------------------------------------------------------
