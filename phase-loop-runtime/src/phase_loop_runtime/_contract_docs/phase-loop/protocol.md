@@ -1309,9 +1309,13 @@ Harness-local workflow skills follow the `<harness>-<workflow>` pattern frozen
 in `docs/phase-loop/harness-skill-matrix.md`. The active harness families are
 Codex, Claude Code, Gemini CLI, and OpenCode. Direct Codex, direct Gemini, and
 direct OpenCode launcher routes remain compatibility-supported during this
-roadmap. Claude Code execution defaults to the Channel route, which needs a session
-id in `PHASE_LOOP_CHANNEL_SESSION_ID` or `PHASE_LOOP_CLAUDE_CHANNEL_SESSION_ID`;
-without one the launch is blocked. `claude -p` is the opt-in `print` route. In CI there is no default: set
+roadmap. Claude Code execution defaults to the Agent View route, which starts its own
+session in a folder you trusted in Claude. The `channel` route needs the id of a session
+registered with the sidecar, in `PHASE_LOOP_CHANNEL_SESSION_ID` or
+`PHASE_LOOP_CLAUDE_CHANNEL_SESSION_ID`. It is used when the sidecar reports that session
+or when `PHASE_LOOP_CLAUDE_ROUTE=channel` names it; in the second case a launch without
+the session is blocked. An Agent View launch that fails or waits blocks the
+phase with its reason; after `claude stop` the next run starts the phase again. `claude -p` is the opt-in `print` route. In CI there is no default: set
 `PHASE_LOOP_CLAUDE_ROUTE`. `CI` counts as off when it is unset, empty, `0`,
 `false` or `no`, ignoring case and surrounding spaces.
 

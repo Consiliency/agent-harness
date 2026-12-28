@@ -320,7 +320,7 @@ class SupervisorProvenanceTest(unittest.TestCase):
 
 
 class ChannelRouteModelBindingTest(unittest.TestCase):
-    """CR round-5 finding 3(d): exercise the PRODUCTION-DEFAULT claude CHANNEL route (not
+    """CR round-5 finding 3(d): exercise the claude CHANNEL route (not
     print — the suite conftest pins print, which is exactly why this defect hid). The
     channel `send` binds no --model; assert that and the session_model_unbound provenance."""
 
@@ -354,7 +354,7 @@ class ChannelRouteModelBindingTest(unittest.TestCase):
                 else:
                     os.environ[k] = v
 
-        # Production-default channel route resolved for an execute action.
+        # Channel route resolved for an execute action.
         self.assertEqual(spec.claude_route, "claude_channel")
         # The `send` transport binds neither --model nor --effort (print/agent_view routes DO).
         self.assertNotIn("--model", spec.command)

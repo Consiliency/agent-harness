@@ -218,8 +218,8 @@ behavior. The validated facts are: normal `claude -p` worked under Claude Code
 subscription auth; `--bare -p` failed without API-key or helper auth; fakechat
 Channel ingress and reply worked without spawning `claude -p`; and remote
 permission relay remains unproven. `IF-0-BASELINE-1` therefore freezes the
-Claude route policy as Channel-first for managed local sessions, Agent View for
-async dispatch, and `claude -p` only as a compatibility route when the task
+Claude route policy as Agent View by default, Channel for registered
+sessions, and `claude -p` only as a compatibility route when the task
 explicitly accepts one-shot and billing-sensitive execution.
 
 `CHANNEL` adds the repo-local local-only proof surface for that replacement
@@ -252,8 +252,7 @@ Route is limited to `claude_channel`, `claude_agent_view`, or `claude_print`.
 `auth_posture` records `subscription_local`, `api_key`, or `unknown`;
 `billing_posture` records `subscription_included`, `api_key_billed`,
 `usage_credit`, or `unknown` and is never inferred from command success alone.
-The local governed default remains `claude_channel`; `claude_agent_view` is the
-async route; `claude_print` is billing-sensitive compatibility and must not be
+The local default is `claude_agent_view`; `claude_channel` needs a registered session; `claude_print` is billing-sensitive compatibility and must not be
 used as a silent fallback from a failed Channel preflight. `IF-0-DFCHCONTRACT-2`
 keeps `phase_loop_closeout.v1` governed-compatible through nested
 `verification.status` and `source_bundle.pipeline_mode`. The fixture
@@ -308,8 +307,8 @@ the protected harness process allowlist.
 
 `HARDEN` packaged that Channel path in the dotfiles repository. The plugin and launch
 script named below are not published here; this repository ships only the sidecar
-(`python -m phase_loop_runtime.claude_channel_sidecar`). Without the plugin, set
-`PHASE_LOOP_CLAUDE_ROUTE` to `agent_view` or `print`.
+(`python -m phase_loop_runtime.claude_channel_sidecar`). Without the plugin, leave
+`PHASE_LOOP_CLAUDE_ROUTE` unset for Agent View, or set it to `print`.
 `IF-0-HARDEN-1` freezes
 `claude-config/plugins/phase-loop-channel/.claude-plugin/plugin.json`,
 `package.json`, `bun.lock`, the plugin README, root README, ONBOARDING, and
@@ -354,22 +353,25 @@ terminal output as a contract. Stopped and done sessions are eligible for
 documented `claude rm <id>` cleanup, while blocked records are not force-removed
 by list or status operations; if `claude rm` refuses a blocked record, the
 adapter reports an operator-visible blocker summary and does not mark the
-session deleted. BG does not promote Agent View to the default Claude route,
-does not parse `~/.claude/jobs` as the primary API, and does not change the
-Channel-first policy for managed local sessions.
+session deleted. BG does not parse `~/.claude/jobs` as the primary API. Agent View
+later became the default Claude route when no Channel session is registered.
 
 `DFSMOKE` closes the migration baseline for operator routing. When
-`PHASE_LOOP_CLAUDE_ROUTE` is unset the route is Channel, except in CI (`CI` set to anything but
+`PHASE_LOOP_CLAUDE_ROUTE` is unset the route is Channel when the sidecar reports the
+configured session, and Agent View otherwise (with a warning when a session id is set), except in CI (`CI` set to anything but
 empty, `0`, `false` or `no`, ignoring case and surrounding spaces),
 where the launch is refused until a route is named. Live `review` launches are
 refused on the Channel and Agent View routes (`executor_review_route_unsupported`);
-use `print` for those. The primary local
-route is `PHASE_LOOP_CLAUDE_ROUTE=channel` with `PHASE_LOOP_CHANNEL_SESSION_ID` or
+use `print` for those. The route
+into an existing session is `PHASE_LOOP_CLAUDE_ROUTE=channel` with `PHASE_LOOP_CHANNEL_SESSION_ID` or
 `PHASE_LOOP_CLAUDE_CHANNEL_SESSION_ID` (required) and `PHASE_LOOP_CLAUDE_CHANNEL_URL`
 (optional, default `http://127.0.0.1:8765`); this preserves
 subscription-authenticated local Claude Code sessions and blocks on failed
-Channel preflight. The async route is `PHASE_LOOP_CLAUDE_ROUTE=agent_view` and
-uses Agent View / `claude --bg` lifecycle metadata. The CI or one-shot route is
+Channel preflight. The default route, `PHASE_LOOP_CLAUDE_ROUTE=agent_view`,
+uses Agent View / `claude --bg` lifecycle metadata. Each launch starts a session on the
+operator's Claude plan, in a folder whose own trust prompt was accepted (a parent's does not
+count), without a default deadline. When it fails or waits, the phase is
+blocked with its reason; after `claude stop` the next run starts the phase again. The CI or one-shot route is
 `PHASE_LOOP_CLAUDE_ROUTE=print`, is billing-sensitive `claude -p`
 compatibility, and must be selected explicitly. Emergency PTY/tmux control is a
 manual fallback for legacy TUI sessions only, not the first-class control plane.
@@ -602,7 +604,7 @@ The original local claims above came from these April 2026 commands. Rows that c
 3. `README.md` and `bootstrap.sh` already distinguish shared private skills from harness-private workflow skills. INJECT should preserve that split instead of flattening all harnesses into one install root.
 4. Gemini and OpenCode both have native skill ecosystems, but they are not contract-compatible with Codex workflow skill names. INJECT should model these as separate delivery modes: native skill discovery where supported, inline or file-based instruction fallback otherwise.
 5. Claude Code currently has a documented non-interactive `--print` path plus prompt and plugin injection surfaces, but the DOCSCLOSE disposable planning smoke timed out before closeout. Operator docs should keep `claude_solo` and `claude_delegated_worker` proof-blocked until that verifier passes, while treating `claude_subagent` and `claude_agent_team` as governed experimental slices and keeping ThawedCode-specific automation manual-only unless a later phase verifies it directly.
-6. IF-0-BASELINE-1 freezes Claude routing policy for downstream work: Channel-first for managed local sessions, Agent View for async dispatch, and `claude -p` only as the explicit compatibility route when one-shot and billing-sensitive execution is acceptable.
+6. IF-0-BASELINE-1 freezes Claude routing policy for downstream work: Agent View by default, Channel for registered sessions, and `claude -p` only as the explicit compatibility route when one-shot and billing-sensitive execution is acceptable.
 7. OpenCode currently defaults to permissive permissions unless config narrows them, while Codex, Claude Code, and Gemini expose more explicit command-line approval toggles. CAPREG should treat permission posture as part of capability selection instead of assuming one safe default across harnesses.
 8. The generic command adapter is not ready for promotion beyond an experimental wrapper until a later roadmap proves how prompt text, cwd, model selection, approval posture, and observability remain constrained across arbitrary commands.
 ## Shared Compatibility Fixtures
