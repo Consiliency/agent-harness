@@ -146,6 +146,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   tries to repair them in roadmap order, each at most once, until one stays blocked. Before,
   it started nothing. A phase that needs a person is still not relaunched
   (agent-harness#2783).
+- Governed review takes the author vendor of an OpenCode phase from the model recorded for
+  the launch. Phases on the shipped OpenAI models are reviewed as before. A recorded model
+  that is missing or names no recognised vendor holds the review with
+  `author_provider_unknown`; a person then reviews and commits the work and records the
+  phase with `phase-loop reconcile --phase <alias> --verification-status passed`. Lane
+  launch records now carry the launched model.
 - With `--phase-scheduler concurrent`, a blocked phase is repaired at most once per run, also
   while other phases wait for it. If its repair corrects only the plan, the phase is executed
   in the same run only when another phase waits for it. A blocker that only a person can

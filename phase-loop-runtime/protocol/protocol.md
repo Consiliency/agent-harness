@@ -1907,6 +1907,14 @@ Shared event semantics include:
   no provider is recorded as an author overlap instead of holding. When a producer ships,
   it must take the value from the trusted launcher's route record, never from executor
   output
+- on OpenCode records reviewed in governed mode: OpenCode runs models of any vendor, so its
+  author vendor is every vendor its recorded model names. A dispatch event records the
+  model as the top-level `model` and as `metadata.launch.selected_model`; a work-unit
+  launch records it as `launched_model` in its launch policy, taken from the built launch
+  spec. A policy's `model` is the phase's selection and is not evidence. A missing model,
+  or one that names no recognised vendor, holds (`author_provider_unknown`), and a later
+  dispatch cannot clear it: a person reviews the work, commits it, and records the phase
+  with `phase-loop reconcile --phase <alias> --verification-status passed`
 - model provenance and executor metadata when available
 - dispatch metadata when selection occurs: `selected_executor`, `source`,
   `selected_via`, `considered_executors`, `fallback_applied`,

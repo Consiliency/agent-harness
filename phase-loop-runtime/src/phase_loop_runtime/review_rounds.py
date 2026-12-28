@@ -45,9 +45,8 @@ from .governed_review import (
     GovernedComposition,
     _findings_from_panel,
     author_evidence_hold,
-    author_vendor_for_executor,
-    coerce_author_vendors,
     compose_governed_board,
+    gate_author_evidence,
     governed_board_gate,
     governed_hold,
     landing_lineup_hold,
@@ -880,10 +879,7 @@ def run_review_round(
     """
     if run_mode != "governed":
         return GateResult(ran=False, promoted=True)
-    evidence = coerce_author_vendors(
-        author_vendors if author_vendors is not None
-        else author_vendor_for_executor(author_executor or "")
-    )
+    evidence = gate_author_evidence(author_vendors, author_executor)
     if (author_hold := author_evidence_hold(evidence)) is not None:
         return author_hold
     from .advisor_board.config import BoardConfigError
