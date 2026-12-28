@@ -134,6 +134,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   those files are committed or the gate is bypassed. Repeated refusals no longer make it
   forget which phase owns a file. A blocker recorded as needing a person also survives a
   stale Pipeline plan and an active maintenance loop (agent-harness#2760).
+- `phase-loop attest` checks the checkout before it loads any other module of this package, as
+  the verification evidence contract says.
 - The verification evidence contract describes what `verification.log`, `verification.json` and
   `phase-test-outcomes.json` hold, all three without redaction, and which short flag the
   redaction of persisted copies knows (`-t`).

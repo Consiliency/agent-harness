@@ -14,8 +14,6 @@ import sys
 import time
 from pathlib import Path
 
-from .roadmap_lint import RoadmapStatusError
-
 _LOGGER = logging.getLogger("phase_loop_runtime.cli")
 _MAX_JSON_DEPTH = 128
 
@@ -166,6 +164,7 @@ from .docs_freshness import scan_docs_freshness
 from .discovery import AmbiguousRoadmapError, SupersededRoadmapStateError, find_plan_artifact, phase_source_bundle_diagnostic, resolve_python_pin, resolve_repo, resolve_suite_command, select_roadmap
 from .events import append_event, read_events
 from .roadmap_authority import RoadmapAuthorityError, assert_roadmap_authorized
+from .roadmap_lint import RoadmapStatusError
 from .git_topology import collect_git_topology
 from .handoff import handoff_metadata, write_tui_handoff
 from .injection import SkillBundleResolutionError
