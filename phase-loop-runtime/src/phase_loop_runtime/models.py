@@ -935,6 +935,12 @@ class PhaseSourceBundle:
             raise ValueError("source bundle phase_alias must not be empty")
         require_literal(self.pipeline_mode, PIPELINE_MODE_LITERALS, "pipeline mode")
 
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> "PhaseSourceBundle":
+        """Read back what ``to_json`` wrote."""
+        sources = tuple(PipelineProtectedSource(**source) for source in data["protected_sources"])
+        return cls(**{**data, "protected_sources": sources, "source_files": tuple(data.get("source_files") or ())})
+
     def plan_metadata(self) -> PipelinePlanMetadata:
         return PipelinePlanMetadata(
             source_bundle=self.path,

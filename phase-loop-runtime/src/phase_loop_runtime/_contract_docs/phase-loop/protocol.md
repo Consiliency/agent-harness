@@ -456,6 +456,16 @@ with matching SHA-256 hashes.
 
 Governed Pipeline owns adoption, source-bundle emission, canonical refresh,
 replan, closeout ingest, Greenfield reduction, and Portal projection.
+
+An execution records the source bundle that it was checked with. So does a repair of a phase that has
+no such record, for example because its execution was refused. Later repairs of the phase and the
+closeout of the files that it left keep the write limits of that record, in every later run and
+whatever that run is given, until the phase is complete or reopened. Only a phase without a record
+takes them from the bundle of the run. If its start was refused for its bundle, a run whose own
+bundle gives no limits for it, such as another phase's or an unreadable one, launches no repair:
+give the run the source bundle of that phase. A run without any bundle repairs it, without limits.
+For new limits, change the bundle, commit it, run `phase-loop reopen` and run the phase again.
+
 Governed-pipeline owns canonical source-truth refresh, source-bundle emission,
 protected-source freshness, scheduling, closeout ingest, Greenfield reduction,
 and Portal projection. Dotfiles consumes those inputs and emits redacted

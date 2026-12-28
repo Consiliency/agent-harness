@@ -1942,13 +1942,17 @@ def load_phase_source_bundle(
     phase: str | None = None,
     roadmap: Path | None = None,
     pipeline_mode: str | None = None,
+    limits_only: bool = False,
 ) -> PhaseSourceBundle | None:
+    """``limits_only``: for the write limits of a phase that has started. Its own work may have
+    changed protected files, so those are not compared."""
     bundle, diagnostic = _read_phase_source_bundle(
         repo,
         bundle_path,
         phase=phase,
         roadmap=roadmap,
         pipeline_mode=pipeline_mode,
+        protected_files=not limits_only,
     )
     return None if diagnostic is not None else bundle
 
@@ -1978,6 +1982,7 @@ def _read_phase_source_bundle(
     phase: str | None,
     roadmap: Path | None,
     pipeline_mode: str | None,
+    protected_files: bool = True,
 ) -> tuple[PhaseSourceBundle | None, PipelineMetadataDiagnostic | None]:
     try:
         mode = pipeline_mode or ("pipeline_optional" if bundle_path else "standalone")
@@ -2127,7 +2132,9 @@ def _read_phase_source_bundle(
                 metadata=metadata,
                 actual_sha256=actual_sha256,
             )
-        protected_diagnostic = _protected_source_file_diagnostic(repo, protected_source, metadata, actual_sha256)
+        protected_diagnostic = (
+            _protected_source_file_diagnostic(repo, protected_source, metadata, actual_sha256) if protected_files else None
+        )
         if protected_diagnostic is not None:
             return None, protected_diagnostic
         protected_sources.append(protected_source)
