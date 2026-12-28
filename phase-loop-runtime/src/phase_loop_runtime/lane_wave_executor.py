@@ -851,10 +851,30 @@ def _run_placed_lane_workers(
     return worker_results, outcomes, return_errors, lane_verifications
 
 
+def _lane_pins_conflict(ir, executor: str, operator_executor: str | None) -> bool:
+    """True when a lane is pinned to an executor other than the phase's.
+
+    A lane without its own pin inherits the phase's ``execute:`` pin, which the
+    operator's ``--executor`` outranks. A pin on the lane's own line still conflicts.
+    """
+    own_pins = {
+        rule.lane
+        for rule in (ir.execution_policy.rules if ir.execution_policy else ())
+        if rule.lane and rule.executor
+    }
+    return any(
+        lane.execution_policy
+        and lane.execution_policy.executor not in {None, executor}
+        and (operator_executor is None or lane.lane_id.upper() in own_pins)
+        for lane in ir.lanes
+    )
+
+
 def execute_lane_waves(
     *, repo: Path, roadmap: Path, plan: Path, phase: str, executor: str,
     max_workers: int, prepare: Callable, trusted_closeout: Callable,
-    event: Callable, dry_run: bool = False, pool: Callable = run_phase_worker_pool,
+    event: Callable, operator_executor: str | None = None,
+    dry_run: bool = False, pool: Callable = run_phase_worker_pool,
     caller_run_id: str | None = None, keep_run_tmp: bool = False,
     place_lane_worker: Callable | None = None,
     on_lane_settled: Callable[[str, str], None] | None = None,
@@ -883,7 +903,7 @@ def execute_lane_waves(
     ir = parse_phase_plan_ir(plan)
     if ir.diagnostics or not ir.lanes:
         return LaneExecutionResult("serial", "no_verified_lanes", {})
-    if any(lane.execution_policy and lane.execution_policy.executor not in {None, executor} for lane in ir.lanes):
+    if _lane_pins_conflict(ir, executor, operator_executor):
         return LaneExecutionResult("serial", "executor_pin_conflict", {})
     head = resolve_base_sha(repo)
     plan_identity = hashlib.sha256(plan.read_bytes()).hexdigest()

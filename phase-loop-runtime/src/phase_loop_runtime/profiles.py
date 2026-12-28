@@ -741,11 +741,53 @@ def resolve_profile_for_executor(
     )
 
 
+def without_overridden_executor(
+    rule: ExecutionPolicyRule | None, operator_executor: str | None
+) -> ExecutionPolicyRule | None:
+    """Drop the executor pin the operator's ``--executor`` outranks.
+
+    The model and the override reason belong to that executor, so they go with the pin.
+    A rule that names no executor, or the same one, is returned unchanged.
+    """
+    if rule is None or operator_executor is None or rule.executor in (None, operator_executor):
+        return rule
+    return replace(rule, executor=None, model=None, override_reason=None)
+
+
+def overridden_effort_unsupported(
+    rule: ExecutionPolicyRule | None, operator_executor: str | None, executor: str
+) -> bool:
+    """True when ``executor`` cannot run the effort of a rule ``--executor`` overrides.
+
+    The effort was chosen for the policy's executor, so ``executor``'s default replaces
+    it. A line keeps saying how when it inherits the default, or when its fallback is an
+    effort that ``executor`` supports; a fallback model or executor does not help here.
+    """
+    capability = provider_policy_capabilities()[executor]
+    fallback = rule.fallback if rule is not None else None
+    return (
+        without_overridden_executor(rule, operator_executor) is not rule
+        and rule.effort is not None
+        and rule.unsupported_policy_behavior != "inherit_default"
+        and rule.effort not in capability.supported_efforts
+        and not (
+            rule.unsupported_policy_behavior == "fallback"
+            and capability.effort_map.get(fallback, fallback) in capability.supported_efforts
+        )
+    )
+
+
+def _without_effort(rule: ExecutionPolicyRule) -> ExecutionPolicyRule:
+    """Drop an effort the executor cannot run, with the fallback that does not help either."""
+    return replace(rule, effort=None, fallback=None, unsupported_policy_behavior="block")
+
+
 def resolve_execution_policy(
     *,
     action: str,
     executor: str,
     model_selection: ModelSelection,
+    operator_executor: str | None = None,
     operator_model: str | None = None,
     operator_effort: str | None = None,
     plan_policy: ExecutionPolicyRule | None = None,
@@ -779,6 +821,18 @@ def resolve_execution_policy(
     if model_selection.model is not None and model_selection.model != model_selection.model.strip():
         model_selection = replace(model_selection, model=model_selection.model.strip())
 
+    named_plan_policy, named_roadmap_policy = plan_policy, roadmap_policy
+    overridden_executor = next(
+        (
+            rule.executor
+            for rule in (plan_policy, roadmap_policy)
+            if without_overridden_executor(rule, operator_executor) is not rule
+        ),
+        None,
+    )
+    plan_policy = without_overridden_executor(plan_policy, operator_executor)
+    roadmap_policy = without_overridden_executor(roadmap_policy, operator_executor)
+
     pre_flip_executor = executor
     policy, source = _merge_policies(plan_policy, roadmap_policy, model_policy_rule)
     if _claude_model_needs_claude_executor(executor, model_selection.model, policy):
@@ -795,6 +849,16 @@ def resolve_execution_policy(
         ):
             model_policy_rule = shipped_model_policy_rule(action, executor)
             policy, source = _merge_policies(plan_policy, roadmap_policy, model_policy_rule)
+    final_executor = (policy.executor if policy else None) or executor
+    dropped_efforts: list[str] = []
+    if overridden_effort_unsupported(named_plan_policy, operator_executor, final_executor):
+        dropped_efforts.append(named_plan_policy.effort)
+        plan_policy = _without_effort(plan_policy)
+    if overridden_effort_unsupported(named_roadmap_policy, operator_executor, final_executor):
+        dropped_efforts.append(named_roadmap_policy.effort)
+        roadmap_policy = _without_effort(roadmap_policy)
+    if dropped_efforts:
+        policy, source = _merge_policies(plan_policy, roadmap_policy, model_policy_rule)
     work_unit_kind = (
         (policy.work_unit_kind if policy else None)
         or ACTION_WORK_UNITS[action]
@@ -829,6 +893,12 @@ def resolve_execution_policy(
             policy_effort = policy.effort
             effort_source = source or policy.source
 
+    if operator_executor is not None and policy_executor == operator_executor:
+        executor_source = "CLI/operator override"
+        if overridden_executor is not None:
+            override_reason = f"operator supplied --executor; policy named `{overridden_executor}`"
+            if dropped_efforts and operator_effort is None:
+                override_reason += f" and effort `{dropped_efforts[0]}`, which `{final_executor}` does not support"
     if operator_model is not None:
         # Already validated and normalized at the entry seam above.
         policy_model = operator_model

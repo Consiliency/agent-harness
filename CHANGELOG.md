@@ -56,6 +56,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `governed_tier_lineup_unavailable`. See GOVROUND in
   `advisor_board/CONTRACTS.md`.
 
+- Let `--executor` override an executor named in a plan or roadmap Execution Policy, as the
+  protocol says. This includes a `review: executor=` line: `--executor` now also decides who
+  runs the review phase action. The model on the same policy line is set aside too, and so is
+  an effort that the chosen executor does not support. The runner prints the override. Lanes
+  that only inherit the overridden executor still run concurrently.
 - A president-tier review board with no seat that counts toward landing is now blocked
   with `no_usable_review` and no president is asked. Every seat result, dissent and
   pending native request is kept.
