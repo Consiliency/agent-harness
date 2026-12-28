@@ -89,14 +89,6 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
-- `prune_merged_worktrees.sh`, the helper that removes merged worktrees, asks `origin` which
-  commit `main` is on and no longer trusts the local `origin/main`. That ref could be wrong
-  after a failed or narrow fetch, and the helper could then remove unmerged work. It also keeps a
-  worktree that contains another checkout, leaves the last clean check to `git worktree remove`
-  instead of forcing it, and keeps the worktree when one of its own checks cannot run. It needs
-  Git 2.36 or later. The "prune after merge" rules in the execute skills now use the helper
-  instead of `git worktree remove --force`, `git branch -D` and `sudo rm -rf` by hand
-  (agent-harness#2827).
 - Block the phase when the executor's CLI is not installed, instead of ending `phase-loop run`
   with a traceback. The blocker names the missing program and is handled like a failed sign-in,
   also for a repair, a review, a delegated child and a lane, and when the program disappears
@@ -190,6 +182,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   now inherits the default model, and a named fallback replaces only such a name. A policy that names one of the
   internal aliases itself still passes it through. The sample policy in `protocol.md` now
   names a real model (agent-harness#2812).
+- `prune_merged_worktrees.sh`, the helper that removes merged worktrees, asks `origin` which
+  commit `main` is on and no longer trusts the local `origin/main`. That ref could be wrong
+  after a failed or narrow fetch, and the helper could then remove unmerged work. It also keeps a
+  worktree that contains another checkout, leaves the last clean check to `git worktree remove`
+  instead of forcing it, and keeps the worktree when one of its own checks cannot run. It needs
+  Git 2.36 or later. The "prune after merge" rules in the execute skills now use the helper
+  instead of `git worktree remove --force`, `git branch -D` and `sudo rm -rf` by hand
+  (agent-harness#2827).
 
 ## [0.7.63] - 2026-12-25
 
