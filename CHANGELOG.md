@@ -17,14 +17,15 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `applied-plans.log` included. `sync-skills --apply` still replaces the
   `<harness>-phase-loop` skill with its notes. Copy what you want to keep first
   (agent-harness#2795).
-- **Git.** The closeout needs Git 2.25 or later. Publishing stops before the commit if no Git
-  author or committer is configured, or if one uses a reserved address. Set `user.name` and
-  `user.email`.
+- **Git.** The closeout needs Git 2.25 or later. Set `user.name` and `user.email` before you
+  publish. Publishing stops before the commit if Git has no usable author or committer, or if
+  one uses a reserved address. If you set nothing, Git may build an address from your login and
+  host name, and that address may be published.
 - **Claude Channel sidecar.** Restart a running sidecar after the update. If it has a bearer
   token, every client must send it, also for reads: a Channel plugin that polls without the
-  header receives no messages. The sidecar also refuses requests to any address
-  but `localhost` and loopback addresses, such as `host.docker.internal`, and requests with
-  an `Origin` header.
+  header receives no messages. The sidecar also refuses requests that call it by
+  another name than `localhost` or a loopback address, for example `host.docker.internal`,
+  and requests with an `Origin` header.
 - **Governed review of OpenCode phases.** If the recorded model is missing or names no
   recognised vendor, the review holds with `author_provider_unknown`, and the message says
   how to go on.

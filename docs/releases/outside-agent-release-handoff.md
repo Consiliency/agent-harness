@@ -35,7 +35,7 @@ Changes since `v0.7.63`:
 
 - Consiliency/agent-harness#2794 renews the jailed Claude seat's open-egress exception through 2027-02-02T00:00Z (exclusive). Installs older than this release refuse that seat from 2027-01-03T00:00Z.
 - Consiliency/agent-harness#2728 runs governed planning, closeout and train-delta reviews on the authorized review board and binds each to one exact base and candidate.
-- Consiliency/agent-harness#2727 blocks a board without a usable review, and records a Tier 3 audit that never sent its request as `not_evaluated`.
+- Consiliency/agent-harness#2727 blocks a president-tier board without a usable review, and records a Tier 3 audit that never sent its request as `not_evaluated`.
 - Consiliency/agent-harness#2726 adds `phase-loop skill-closeout` and `phase-loop review-packet`, the `skill-edit` profile and the Haiku 5.5 lite default.
 - Consiliency/agent-harness#2860 reads the author and reviewer vendors of OpenCode and Gemini from the recorded model. An author model that is missing or names no recognised vendor holds the review with `author_provider_unknown`; a missing Gemini model still counts as Gemini. A reviewer seat whose model names no recognised vendor is left out.
 - Consiliency/agent-harness#2859 checks every request to the Claude Channel sidecar in one place, reads included.
