@@ -98,8 +98,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   side of a rename is added only for an exact move, a staged rename or files that the phase
   reported. A deletion or rename that a person committed after a manual closeout finishes the
   phase. The blockers for files outside the plan name the steps that lead on. A name with `*`,
-  `?` or `[` stands for that file only. Events that hold the old spelling of a name still work
-  (agent-harness#2834).
+  `?` or `[` stands for that file only. Events that hold the old spelling of a name still work.
+  The closeout now needs Git 2.25 or later (agent-harness#2834).
 - Block the phase when the executor's CLI is not installed, instead of ending `phase-loop run`
   with a traceback. The blocker names the missing program and is handled like a failed sign-in,
   also for a repair, a review, a delegated child and a lane, and when the program disappears
