@@ -2646,8 +2646,7 @@ def _launch_with_spec_impl(
             dependency.validate_command(command, provider=spec.executor)
         result = None
         assignment = spec.harness_lane_assignment
-        if (spec.executor == "pi" and action == "execute"
-                and assignment is not None and assignment.work_unit_kind == "lane_execute"
+        if (spec.executor == "pi" and action == "execute" and assignment is not None
                 # A caller that places the lane itself skips this route. A variable of the runner's
                 # own environment does not: run_lane answers that one.
                 and "PI_SANDBOX_PLACEMENT" not in (extra_env or {})):

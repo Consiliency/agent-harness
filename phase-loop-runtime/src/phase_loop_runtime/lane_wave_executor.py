@@ -858,8 +858,12 @@ def execute_lane_waves(
     caller_run_id: str | None = None, keep_run_tmp: bool = False,
     place_lane_worker: Callable | None = None,
     on_lane_settled: Callable[[str, str], None] | None = None,
+    keep_single_lanes: bool = False,
 ) -> LaneExecutionResult:
     """Prepare a whole wave, drain it, then journal and transport each lane.
+
+    ``keep_single_lanes``: also run a lane that has nothing to run beside, instead of leaving the
+    phase to a launch of its own.
 
     ``prepare`` receives an actual creator-returned assignment and returns an
     already resolved launch spec. It must not launch a provider.
@@ -909,7 +913,7 @@ def execute_lane_waves(
     if len(completed) != len(ir.lanes):
         if first.status != "ready" or first.ready_wave is None:
             return LaneExecutionResult("serial", "ownership_ambiguous", {"decision": first.to_json()})
-        if place_lane_worker is None and (
+        if place_lane_worker is None and not keep_single_lanes and (
             max_workers == 1 or (not completed and len(first.ready_wave.lane_ids) < 2)
         ):
             return LaneExecutionResult("serial", "serial_selection", {})

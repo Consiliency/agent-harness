@@ -6153,20 +6153,38 @@ def run_loop(
                     )
             return _DispatchOutcome("fall", status_after_closeout)
 
+        def _pi_lanes_go_to_openshell() -> bool:
+            from .lane_launch import lane_placement_mode
+            from .sandbox_policy import PlacementConfigError
+            from .thin_openshell_runner import enabled_for
+
+            try:
+                return (
+                    lane_scheduler_mode == "concurrent" and max_parallel_lanes > 1 and jevdrill_adapter is None
+                    and enabled_for("pi", dry_run=dry_run) and lane_placement_mode() == "disabled"
+                )
+            except PlacementConfigError:
+                return False  # which the lane wave refuses
+
         def _dispatch_phase() -> "_DispatchOutcome":
             outcome, prep = _prepare_phase_launch()
             if outcome is not None:
                 return outcome
             from .lane_wave_executor import execute_lane_waves, lane_recovery_blocker
             from .lane_capacity import LaneCapacity, memory_capacity
+            from . import thin_openshell_runner
 
             prep_scratch: RunScratchHandle | None = (
                 prep.run_scratch if isinstance(prep.run_scratch, RunScratchHandle) else None
             )
             scratch_finalized = False
-            placement_conflict = False
+            openshell_stop = False
+            repair_of_openshell_lanes = (
+                prep.launch_action == "repair" and prep.request.executor == "pi" and _pi_lanes_go_to_openshell()
+                and _ran_in_openshell(repo, roadmap, alias)
+            )
             try:
-                if prep.launch_action == "execute" and prep.plan is not None:
+                if (prep.launch_action == "execute" and prep.plan is not None) or repair_of_openshell_lanes:
                     def lane_event(lane_id, metadata):
                         append_event(repo, LoopEvent(
                             timestamp=utc_now(), repo=str(repo), roadmap=str(roadmap),
@@ -6178,7 +6196,12 @@ def run_loop(
                             **event_provenance(roadmap, alias),
                         ))
 
-                    if jevdrill_adapter is not None:
+                    if repair_of_openshell_lanes:
+                        openshell_stop = True
+                        lane_status, lane_reason, lane_metadata = (
+                            "blocked", thin_openshell_runner.REPAIR, {"route": "openshell"},
+                        )
+                    elif jevdrill_adapter is not None:
                         # JEVHOST S4: lane workers build their own launch requests and
                         # would bypass the adapter, so an adapter run always takes the
                         # whole-phase path through launch_jevdrill, and says so.
@@ -6239,8 +6262,6 @@ def run_loop(
                             _placement_mode = _lane_launch.lane_placement_mode()
                         except _PlacementConfigError:
                             _placement_mode = "invalid"
-                        from . import thin_openshell_runner
-
                         thin_openshell_wave = _placement_mode == "disabled" and thin_openshell_runner.enabled_for(
                             prep.request.executor, dry_run=dry_run,
                         )
@@ -6260,13 +6281,14 @@ def run_loop(
                             )
                         elif thin_openshell_wave and thin_openshell_runner.inherited_placement():
                             # Before any lane starts, so there is nothing to recover afterwards.
-                            placement_conflict = True
+                            openshell_stop = True
                             lane_status, lane_reason, lane_metadata = (
                                 "blocked", thin_openshell_runner.PLACEMENT_CONFLICT, {"route": "openshell"},
                             )
                         elif thin_openshell_wave and capacity.effective < 1:
+                            openshell_stop = True
                             lane_status, lane_reason, lane_metadata = (
-                                "blocked", "OpenShell OAuth route unavailable", {"route": "openshell"},
+                                "blocked", thin_openshell_runner.NO_CAPACITY, {"route": "openshell"},
                             )
                         elif _placement_mode == "enabled" and capacity.effective < 1:
                             lane_status, lane_reason, lane_metadata = (
@@ -6588,12 +6610,19 @@ def run_loop(
                                         ),
                                         dry_run=dry_run, caller_run_id=caller_run_id,
                                         keep_run_tmp=effective_keep_run_tmp,
+                                        keep_single_lanes=thin_openshell_wave,
                                     )
                                 except GovernedExecutorRefused as exc:
                                     # agent-harness#2051: as above, for the unplaced lane route.
                                     return _governed_refusal_outcome(exc.refusal)
                                 lane_status, lane_reason = lane_result.status, lane_result.reason
                                 lane_metadata = {**lane_result.metadata, "route": "interim_local"}
+                                if (
+                                    thin_openshell_wave and lane_status == "serial"
+                                    and lane_reason in thin_openshell_runner.STOPS
+                                ):
+                                    # The phase has lanes, but none can start. Its launch would put Pi on this host.
+                                    lane_status, openshell_stop = "blocked", True
                         lane_metadata = {**lane_metadata, "capacity": capacity.to_json()}
                     else:
                         lane_status, lane_reason, lane_metadata = "serial", "off", {}
@@ -6623,13 +6652,19 @@ def run_loop(
                                 if transport := lane.get("transport"):
                                     blocker["blocker_summary"] += (
                                         f": {transport['reason']}. The work is kept in {lane['worktree']}")
-                        if placement_conflict:
-                            # Only a person can choose. A repair would start Pi with the same variables.
+                        if openshell_stop:
+                            # Only a person can go on: a repair would start Pi on this host.
                             roadmap_arg = shlex.quote(roadmap_repo_relative_path(repo, roadmap))
+                            before = f" It was blocked by: {snapshot.blocker_summary}" if repair_of_openshell_lanes else ""
                             blocker = {**blocker, "human_required": True, "blocker_summary": (
-                                f"{lane_reason}. Then run `phase-loop reopen --roadmap {roadmap_arg} "
-                                f"--phase {alias} --reason \"<why>\"` and the phase again."
-                            ), "required_human_inputs": ("Unset one of the two variables, then reopen the phase.",)}
+                                f"{thin_openshell_runner.stop_text(lane_reason)}. Then run "
+                                f"`phase-loop reopen --roadmap {roadmap_arg} "
+                                f"--phase {alias} --reason \"<why>\"` and the phase again.{before}"
+                            ), "required_human_inputs": (
+                                "Unset one of the two variables, then reopen the phase."
+                                if lane_reason == thin_openshell_runner.PLACEMENT_CONFLICT
+                                else "Correct the cause that the blocker names, then reopen the phase.",
+                            )}
                         if lane_reason == "integrated_verification_failed":
                             blocker = {"human_required": False, "blocker_class": "repeated_verification_failure",
                                        "blocker_summary": verification.get("blocker_summary") or lane_reason,
@@ -7240,6 +7275,8 @@ def run_loop(
                 and phase is None
                 and not coordinator_waves
                 and not dry_run
+                # Phases that run side by side are whole launches on this host, without their lanes.
+                and not (executor in {None, "pi"} and _pi_lanes_go_to_openshell())
             ):
                 if blocked_at_start is None:
                     blocked_at_start = frozenset(
@@ -13613,6 +13650,26 @@ def _planned_repair_closeout(automation: dict[str, object]) -> bool:
     if _optional_automation_literal(automation.get("automation_blocker_summary")):
         return False
     return True
+
+
+def _ran_in_openshell(repo: Path, roadmap: Path, phase: str) -> bool:
+    """Whether the phase's newest execution was a lane wave for OpenShell."""
+    for event in reversed(read_events(repo)):
+        if (
+            str(event.get("phase", "")).upper() != phase.upper()
+            or not roadmap_paths_match(event.get("repo"), event.get("roadmap"), repo, roadmap)[0]
+        ):
+            continue
+        metadata = event.get("metadata")
+        metadata = metadata if isinstance(metadata, dict) else {}
+        lanes, request = metadata.get("lane_scheduler"), metadata.get("launch_request")
+        capacity = lanes.get("capacity") if isinstance(lanes, dict) else None
+        if isinstance(capacity, dict):
+            # A plan without usable lanes runs as one launch on this host, and so does its repair.
+            return capacity.get("reason") == "openshell" and lanes.get("reason") != "no_verified_lanes"
+        if event.get("action") == "phase_reopen" or (isinstance(request, dict) and request.get("action") == "execute"):
+            return False
+    return False
 
 
 def _latest_planned_repair_child_automation(repo: Path, phase: str) -> dict[str, object] | None:

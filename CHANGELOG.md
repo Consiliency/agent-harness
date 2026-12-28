@@ -244,6 +244,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 - Autonomous Pi lanes with `PHASE_LOOP_THIN_OPENSHELL_CONFIG` set are refused while the
   runner's environment also sets `PI_SANDBOX_PLACEMENT`. The refusal names both variables, and
   no lane starts. Unset the one you do not want; an empty `PI_SANDBOX_PLACEMENT` counts as unset.
+- With `PHASE_LOOP_THIN_OPENSHELL_CONFIG` set, all lanes of an autonomous Pi phase run in
+  OpenShell. With one sandbox they run one after another. If the lanes cannot start, or a repair
+  would follow them, the phase stops and asks a person. Phases are not started side by side
+  while this route is on.
 - OpenShell namespace verification works on Python builds without `os.PIDFD_NONBLOCK`
   (agent-harness#2740).
 - OpenShell no longer occasionally refuses a valid time limit with `worker_mapping_invalid`

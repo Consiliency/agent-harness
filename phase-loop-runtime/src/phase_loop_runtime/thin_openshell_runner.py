@@ -48,6 +48,19 @@ PLACEMENT_CONFLICT = (
     f"PI_SANDBOX_PLACEMENT and {CONFIG_ENV} are both set. Unset PI_SANDBOX_PLACEMENT to run Pi lanes "
     f"in OpenShell, or unset {CONFIG_ENV} to run them on this host"
 )
+NO_CAPACITY = "OpenShell OAuth route unavailable"
+REPAIR = "openshell_repair"
+# Why a phase that belongs in OpenShell stops, by the reason that the lane wave gives.
+STOPS = {
+    PLACEMENT_CONFLICT: PLACEMENT_CONFLICT,
+    NO_CAPACITY: f"{NO_CAPACITY}: no usable gateway is configured. Check the file in {CONFIG_ENV} and the openshell:// "
+                 "sandbox roots",
+    "worktree_unavailable": "The worktrees for the Pi lanes could not be made. Check the free space and WORKTREE_ROOT",
+    "ownership_ambiguous": "The plan does not say clearly which lane owns which file. Correct its owned files",
+    "executor_pin_conflict": "The plan gives a lane to another executor than Pi. Correct the plan or choose that executor",
+    REPAIR: "This phase ran in OpenShell, and a repair of the whole phase would start Pi on this host. Correct the "
+            "problem by hand and commit it together with what the lanes left; the lanes then run again on top of it",
+}
 _PROBE_TIMEOUT = 10
 _SLOT_RETRY_SECONDS = 1
 _PROVISION_TIMEOUT = 60
@@ -186,6 +199,13 @@ def enabled_for(executor: str, *, dry_run: bool) -> bool:
 def inherited_placement() -> bool:
     """Whether the runner's own environment already places Pi. Empty means unset, as in Pi."""
     return bool(os.environ.get("PI_SANDBOX_PLACEMENT"))
+
+
+def stop_text(reason: str) -> str:
+    text = STOPS[reason]
+    if reason != PLACEMENT_CONFLICT:  # which says it itself
+        text += f". Or unset {CONFIG_ENV} to run the phase on this host"
+    return text
 
 
 def _gateways(config_path: Path) -> Iterator[_Gateway]:
