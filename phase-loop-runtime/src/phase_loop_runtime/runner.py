@@ -132,6 +132,8 @@ class _DispatchPrep(NamedTuple):
     # governed-checked before launch construction (``_plan_ready_lane_wave``).
     serialized_lane_wave: object = None
     governed_plan_sha256: str | None = None
+    # Set when this planning launch replaces a plan whose source bundle cannot be used.
+    replan_note: str | None = None
 
 from .agent_view_cleanup import stop_verified_session as stop_verified_agent_view_session
 from .broker import validate_delegation_request
@@ -152,6 +154,8 @@ from .roadmap_authority import active_authorized_roadmap
 from .closeout_validation import validate_produced_gates
 from .discovery import (
     PLAN_RE,
+    _read_phase_source_bundle,
+    _resolve_bundle_path,
     dispatch_hints_for_action,
     execution_policy_dispatch_hints,
     execution_policy_for_action,
@@ -240,6 +244,7 @@ from .models import (
     metadata_command,
     utc_now,
     PhaseSourceBundle,
+    PipelineMetadataDiagnostic,
 )
 from .observability import (
     apply_child_terminal_summary_overlay,
@@ -1233,10 +1238,28 @@ def _stale_pipeline_plan_candidate(repo: Path, roadmap: Path, phase: str):
         match = PLAN_RE.search(candidate.name)
         if not match or match.group(2).lower() != phase.lower():
             continue
+        plan_roadmap = plan_metadata(candidate).get("roadmap")
+        if plan_roadmap and normalize_roadmap_ref(plan_roadmap) != roadmap_repo_relative_path(repo, roadmap):
+            continue  # the plan of another roadmap, with a bundle of its own
         diagnostic = pipeline_execution_plan_diagnostic(repo, candidate, phase=phase, roadmap=roadmap)
+        if diagnostic is None and plan_artifact_diagnostic(repo, candidate, roadmap, phase) == "mismatched_roadmap_sha256":
+            metadata = parse_pipeline_plan_metadata(candidate)
+            if metadata.required:
+                diagnostic = PipelineMetadataDiagnostic(
+                    kind="mismatched_roadmap_sha256",
+                    message="The plan was made for another version of the selected roadmap, but its Pipeline source bundle fits",
+                    metadata=metadata,
+                )
         if diagnostic is not None:
             return candidate, diagnostic
     return None
+
+
+def _other_roadmap_only(diagnostic):
+    """For a launch that continues a phase: a repair, or a work unit with a bundle given to the run.
+    The phase's own work may have changed protected files by then, so only a bundle made for
+    another roadmap stops it."""
+    return diagnostic if diagnostic is not None and diagnostic.kind == "mismatched_roadmap_sha256" else None
 
 
 def status_snapshot(repo: Path, roadmap: Path, pipeline_mode: str = "standalone", *, read_only: bool = True) -> StateSnapshot:
@@ -2580,9 +2603,22 @@ def run_loop(
                     return (_DispatchOutcome("break", None), None)
             # agent-harness#2749: a phase that waits for a person stops below with its own blocker.
             waits_for_person = status == "blocked" and snapshot.human_required
+            # A plan that requires a source bundle never loses it unasked: a new plan needs a bundle from
+            # this run, which the planning below holds to the same requirement, or a person who asks for it.
+            requires_bundle = effective_pipeline_mode == "pipeline_required" or _plan_requires_a_bundle(plan, stale_pipeline_plan)
+            plans_again = stale_pipeline_plan is not None and explicit_product_action not in {"execute", "review"} and (
+                force_replan or explicit_product_action == "plan" or bool(effective_source_bundle_path)
+            )
             if (
-                (status in {"planned", "executed"} or explicit_product_action in {"execute", "review"})
+                (
+                    status in {"planned", "executed"} or explicit_product_action in {"execute", "review"}
+                    or (requires_bundle and status not in {"blocked", "awaiting_phase_closeout"})
+                    # Its blocker is gone, so the phase would start again below.
+                    or (requires_bundle and status == "blocked" and repair_precondition_for_snapshot(
+                        repo, roadmap, alias, plan, snapshot)["status"] == "cleared")
+                )
                 and stale_pipeline_plan is not None
+                and not plans_again
                 and not waits_for_person
             ):
                 stale_plan, execution_diagnostic = stale_pipeline_plan
@@ -2607,7 +2643,7 @@ def run_loop(
                                 "status": "blocked",
                                 "diagnostic": execution_diagnostic.to_json(),
                                 "plan": str(stale_plan),
-                                "next_action": "Repair or replan the Pipeline-aware phase before launching child execution.",
+                                "next_action": _after_a_plan_bundle_stop(repo, roadmap, alias, stale_plan, execution_diagnostic),
                             },
                             "terminal_summary": _pipeline_blocked_terminal_summary(
                                 repo=repo,
@@ -2616,7 +2652,7 @@ def run_loop(
                                 phase=alias,
                                 blocker=execution_blocker,
                                 diagnostic=execution_diagnostic,
-                                next_action="Repair or replan the Pipeline-aware phase before launching child execution.",
+                                next_action=_after_a_plan_bundle_stop(repo, roadmap, alias, stale_plan, execution_diagnostic),
                             ),
                         },
                         **event_provenance(roadmap, alias),
@@ -2677,7 +2713,12 @@ def run_loop(
                     )
                     return (_DispatchOutcome("break", None), None)
             if work_unit_mode and status in {"planned", "executed"} and plan is not None:
-                execution_diagnostic = pipeline_execution_plan_diagnostic(repo, plan, phase=alias, roadmap=roadmap)
+                supplied_bundle_diagnostic = _other_roadmap_only(phase_source_bundle_diagnostic(
+                    repo, effective_source_bundle_path, phase=alias, roadmap=roadmap,
+                    pipeline_mode=effective_pipeline_mode,
+                ))
+                execution_diagnostic = supplied_bundle_diagnostic or pipeline_execution_plan_diagnostic(
+                    repo, plan, phase=alias, roadmap=roadmap, pipeline_mode=effective_pipeline_mode)
                 if execution_diagnostic is not None:
                     classifications[alias] = "blocked"
                     execution_blocker = pipeline_execution_blocker(execution_diagnostic)
@@ -2709,7 +2750,11 @@ def run_loop(
                                     phase=alias,
                                     blocker=execution_blocker,
                                     diagnostic=execution_diagnostic,
-                                    next_action="Repair or replan the Pipeline-aware phase before launching child work units.",
+                                    next_action=(
+                                        _after_a_bundle_stop(repo, roadmap, alias, execution_diagnostic)
+                                        if supplied_bundle_diagnostic is not None
+                                        else _after_a_plan_bundle_stop(repo, roadmap, alias, plan, execution_diagnostic)
+                                    ),
                                 ),
                             },
                             **event_provenance(roadmap, alias),
@@ -3012,7 +3057,12 @@ def run_loop(
                                         "Repair launch skipped because trusted repair context is incomplete. "
                                         "Inspect `.phase-loop/tui-handoff.md`, run `phase-loop handoff`, "
                                         "then verify `phase-loop status --json` before retrying repair."
-                                        + ("" if plan is not None else f" {_reopen_without_a_plan(repo, roadmap, alias)}")
+                                        + (
+                                            "" if plan is not None
+                                            else f" {_after_a_plan_bundle_stop(repo, roadmap, alias, *stale_pipeline_plan)}"
+                                            if stale_pipeline_plan is not None
+                                            else f" {_reopen_without_a_plan(repo, roadmap, alias)}"
+                                        )
                                     ),
                                     "required_human_inputs": (),
                                     "access_attempts": (),
@@ -3119,20 +3169,25 @@ def run_loop(
                 _arm_planning_gate()
             planner_source_bundle_context = None
             execution_source_bundle_context = None
+            replan_note = None
             if launch_action == "plan":
-                bundle_diagnostic = phase_source_bundle_diagnostic(
+                planner_source_bundle_context, bundle_diagnostic = _read_phase_source_bundle(
                     repo,
                     effective_source_bundle_path,
                     phase=alias,
                     roadmap=roadmap,
-                    pipeline_mode=effective_pipeline_mode,
+                    pipeline_mode=(
+                        "pipeline_required" if requires_bundle and effective_source_bundle_path else effective_pipeline_mode
+                    ),
                 )
                 if bundle_diagnostic is not None:
                     classifications[alias] = "blocked"
                     bundle_blocker = {
                         "human_required": bundle_diagnostic.human_required,
                         "blocker_class": bundle_diagnostic.blocker_class,
-                        "blocker_summary": f"Pipeline source bundle validation failed: {bundle_diagnostic.kind}",
+                        "blocker_summary": (
+                            f"Pipeline source bundle validation failed: {bundle_diagnostic.kind}. {bundle_diagnostic.message}"
+                        ),
                         "required_human_inputs": (),
                     }
                     append_event(
@@ -3160,9 +3215,8 @@ def run_loop(
                                     terminal_status="blocked",
                                     terminal_blocker=bundle_blocker,
                                     verification_status="blocked",
-                                    next_action=(
-                                        "Repair the Pipeline source bundle or rerun planning without pipeline_required mode "
-                                        "before launching child planning."
+                                    next_action=_after_a_bundle_stop(
+                                        repo, roadmap, alias, bundle_diagnostic, reopen=True, needed=requires_bundle
                                     ),
                                 ),
                             },
@@ -3170,25 +3224,26 @@ def run_loop(
                         ),
                     )
                     return (_DispatchOutcome("break", None), None)
-                planner_source_bundle_context = load_phase_source_bundle(
+                replan_note = _replanned_for_a_bundle(
+                    repo, alias, plan, stale_pipeline_plan, planner_source_bundle_context
+                )
+                if replan_note is not None:
+                    print(f"phase-loop: {replan_note}", file=sys.stderr)
+            elif launch_action in {"execute", "review", "repair"}:
+                # Read once: the launch gets the bundle that was checked.
+                supplied_bundle, supplied_bundle_diagnostic = _read_phase_source_bundle(
                     repo,
                     effective_source_bundle_path,
                     phase=alias,
                     roadmap=roadmap,
                     pipeline_mode=effective_pipeline_mode,
                 )
-            elif launch_action in {"execute", "review"}:
-                supplied_bundle_diagnostic = (
-                    phase_source_bundle_diagnostic(
-                        repo,
-                        effective_source_bundle_path,
-                        phase=alias,
-                        roadmap=roadmap,
-                        pipeline_mode=effective_pipeline_mode,
-                    )
-                    if effective_source_bundle_path or effective_pipeline_mode
-                    else None
-                )
+                execution_diagnostic = pipeline_execution_plan_diagnostic(
+                    repo, plan, phase=alias, roadmap=roadmap, pipeline_mode=effective_pipeline_mode,
+                ) if plan is not None else None
+                if launch_action == "repair":
+                    supplied_bundle_diagnostic = _other_roadmap_only(supplied_bundle_diagnostic)
+                    execution_diagnostic = _other_roadmap_only(execution_diagnostic)
                 if supplied_bundle_diagnostic is not None:
                     classifications[alias] = "blocked"
                     execution_blocker = pipeline_execution_blocker(supplied_bundle_diagnostic)
@@ -3212,7 +3267,9 @@ def run_loop(
                                     "diagnostic": supplied_bundle_diagnostic.to_json(),
                                     "source_bundle_path": str(effective_source_bundle_path or ""),
                                     "pipeline_mode": effective_pipeline_mode or "standalone",
-                                    "next_action": "Repair the Pipeline source bundle before launching child execution.",
+                                    "next_action": _after_a_bundle_stop(
+                                        repo, roadmap, alias, supplied_bundle_diagnostic, reopen=plan is None
+                                    ),
                                 },
                                 "terminal_summary": _pipeline_blocked_terminal_summary(
                                     repo=repo,
@@ -3221,14 +3278,15 @@ def run_loop(
                                     phase=alias,
                                     blocker=execution_blocker,
                                     diagnostic=supplied_bundle_diagnostic,
-                                    next_action="Repair the Pipeline source bundle before launching child execution.",
+                                    next_action=_after_a_bundle_stop(
+                                        repo, roadmap, alias, supplied_bundle_diagnostic, reopen=plan is None
+                                    ),
                                 ),
                             },
                             **event_provenance(roadmap, alias),
                         ),
                     )
                     return (_DispatchOutcome("break", None), None)
-                execution_diagnostic = pipeline_execution_plan_diagnostic(repo, plan, phase=alias, roadmap=roadmap) if plan is not None else None
                 if execution_diagnostic is not None:
                     classifications[alias] = "blocked"
                     execution_blocker = pipeline_execution_blocker(execution_diagnostic)
@@ -3251,7 +3309,7 @@ def run_loop(
                                     "status": "blocked",
                                     "diagnostic": execution_diagnostic.to_json(),
                                     "plan": str(plan),
-                                    "next_action": "Repair or replan the Pipeline-aware phase before launching child execution.",
+                                    "next_action": _after_a_plan_bundle_stop(repo, roadmap, alias, plan, execution_diagnostic),
                                 },
                                 "terminal_summary": _pipeline_blocked_terminal_summary(
                                     repo=repo,
@@ -3260,14 +3318,15 @@ def run_loop(
                                     phase=alias,
                                     blocker=execution_blocker,
                                     diagnostic=execution_diagnostic,
-                                    next_action="Repair or replan the Pipeline-aware phase before launching child execution.",
+                                    next_action=_after_a_plan_bundle_stop(repo, roadmap, alias, plan, execution_diagnostic),
                                 ),
                             },
                             **event_provenance(roadmap, alias),
                         ),
                     )
                     return (_DispatchOutcome("break", None), None)
-                execution_source_bundle_context = _execution_source_bundle(alias, plan)
+                if launch_action != "repair":  # its limits come from the record of the execution
+                    execution_source_bundle_context = supplied_bundle or _execution_source_bundle(alias, plan)
             plan_hints_doc = parse_dispatch_hints_doc(plan, kind="plan") if plan is not None else ({}, ())
             roadmap_hints_doc = parse_dispatch_hints_doc(roadmap, kind="roadmap")
             plan_dispatch_hints = (
@@ -4522,6 +4581,7 @@ def run_loop(
                 run_scratch=run_scratch,
                 serialized_lane_wave=serialized_lane_wave,
                 governed_plan_sha256=governed_plan_sha256,
+                replan_note=replan_note,
             ))
 
         def _report_acceptance(prep: "_DispatchPrep", result, verdict: str | None) -> None:
@@ -4711,6 +4771,8 @@ def run_loop(
                     keep_run_tmp=effective_keep_run_tmp,
                 )
                 failure_metadata = _launch_failure_metadata(result, artifacts, request=request, spec=spec) | files_left()
+                if prep.replan_note is not None:
+                    failure_metadata["replanned_for_source_bundle"] = prep.replan_note
                 if failure_cleanup:
                     failure_metadata["run_tmp_cleanup"] = failure_cleanup
                 if launch_blocker:
@@ -4793,6 +4855,8 @@ def run_loop(
                     keep_run_tmp=effective_keep_run_tmp,
                 )
                 failure_metadata = _launch_failure_metadata(result, artifacts, request=request, spec=spec) | files_left()
+                if prep.replan_note is not None:
+                    failure_metadata["replanned_for_source_bundle"] = prep.replan_note
                 if contract_cleanup:
                     failure_metadata["run_tmp_cleanup"] = contract_cleanup
                 failure_metadata["terminal_summary"] = _persist_terminal_summary(
@@ -5887,6 +5951,8 @@ def run_loop(
                     launch_metadata["operator_approval"] = _injected_approval
             if repair_loop_pivot:
                 launch_metadata["repair_loop_guard"] = repair_loop_pivot
+            if prep.replan_note is not None:
+                launch_metadata["replanned_for_source_bundle"] = prep.replan_note
             if rotation_state is not None:
                 launch_metadata["rotation"] = {
                     "mode": rotation_state.mode,
@@ -7998,7 +8064,7 @@ def _launch_ready_lane_wave(
             phase=phase,
             blocker=blocker,
             diagnostic=execution_diagnostic,
-            next_action="Repair or replan the Pipeline-aware phase before launching scheduler lane work.",
+            next_action=_after_a_plan_bundle_stop(repo, roadmap, phase, plan, execution_diagnostic),
         )
         return {
             "phase_status": "blocked",
@@ -8530,7 +8596,7 @@ def launch_harness_lane_work_unit(
             terminal_status="blocked",
             terminal_blocker=blocker,
             verification_status="blocked",
-            next_action="Repair or replan the Pipeline-aware phase before launching harness lane work.",
+            next_action=_after_a_plan_bundle_stop(repo, roadmap, assignment.phase, plan, diagnostic),
         )
         terminal_summary = _attach_phase_loop_closeout(
             repo=repo,
@@ -14752,17 +14818,103 @@ def _signal_name(signum: int) -> str:
         return f"signal {signum}"
 
 
+def _plan_requires_a_bundle(plan: Path | None, stale_plan) -> bool:
+    """``stale_plan``: a refused plan and its diagnostic. A plan with an unknown mode counts as requiring."""
+    try:
+        path = plan or (stale_plan[0] if stale_plan is not None else None)
+        return path is not None and parse_pipeline_plan_metadata(path).required
+    except ValueError:
+        return True
+
+
+def _replanned_for_a_bundle(repo: Path, phase: str, plan: Path | None, stale_plan, new_bundle) -> str | None:
+    """What a person is told when a phase with a source bundle in its old plan is planned again."""
+    if stale_plan is not None:
+        plan, diagnostic = stale_plan
+        reason = f"names a source bundle that cannot be used: {diagnostic.kind}. {diagnostic.message}."
+    elif plan is not None and parse_pipeline_plan_metadata(plan).source_bundle:
+        reason = "names a source bundle."
+    else:
+        return None
+    return (
+        f"{phase} is planned again. Its old plan {_repo_relative(repo, plan)} {reason} "
+        + ("The new plan has no source bundle and requires none, because this run was given none."
+           if new_bundle is None else "The new plan gets the source bundle of this run.")
+    )
+
+
+_IF_DIRTY = "If the working tree is dirty, commit or stash those files first, or add `--allow-dirty`."
+
+
+def _after_a_bundle_stop(
+    repo: Path, roadmap: Path, phase: str, diagnostic, *, reopen: bool = False, needed: bool = False
+) -> str:
+    """The ways on after a run refused the bundle that it was given.
+
+    ``reopen``: the phase has no plan to repair, or was to be planned, so it must be reopened first.
+    ``needed``: a run without a bundle would stop too."""
+    again = f"run `{_reopen_command_text(repo, roadmap, phase)}` and then the phase again" if reopen else "run the phase again"
+    if_dirty = f" {_IF_DIRTY}" if reopen else ""
+    if diagnostic.kind == "mismatched_roadmap_sha256":
+        return (
+            f"Make the Pipeline source bundle again for {roadmap_repo_relative_path(repo, roadmap)}, then {again}. "
+            f"Or, if the bundle is the right one, select its roadmap with `--roadmap`.{if_dirty}"
+        )
+    without = "" if needed else ", or leave it out if the run does not require one"
+    return f"Repair the Pipeline source bundle{without}. Then {again}.{if_dirty}"
+
+
+def _after_a_plan_bundle_stop(repo: Path, roadmap: Path, phase: str, plan: Path, diagnostic) -> str:
+    """The ways on after a run refused the bundle that the phase plan names."""
+    roadmap_ref = roadmap_repo_relative_path(repo, roadmap)
+    run = f"phase-loop run --roadmap {shlex.quote(roadmap_ref)} --phase {phase}"
+    text = (
+        f"To plan {phase} again, run `{_reopen_command_text(repo, roadmap, phase)}`, then one of these with the other "
+        f"options of this run. With a bundle made for {roadmap_ref}: `{run} --source-bundle \"<file>\"`. Without a "
+        f"bundle: `{run} --force-replan`; the new plan then has no source bundle and requires none, so leave out "
+        "`--pipeline-mode pipeline_required`. "
+        f"To keep {_repo_relative(repo, plan)}, make its Pipeline source bundle again for {roadmap_ref}, record the "
+        "bundle's SHA-256 in the plan as `source_bundle_sha256` and the roadmap's as `roadmap_sha256`, and run the "
+        "phase again."
+    )
+    if recorded := _overwritten_bundle_sha256(repo, plan):
+        text += (
+            " The bundle file is not the one that the plan was made with. If the roadmap and the protected sources are "
+            f"unchanged, it is enough to put back the file with SHA-256 {recorded} and to run the phase again."
+        )
+    if diagnostic.kind == "mismatched_roadmap_sha256" and diagnostic.actual_sha256:
+        text += " Or, if the bundle is the right one, select its roadmap with `--roadmap`."
+    return f"{text} {_IF_DIRTY}"
+
+
+def _overwritten_bundle_sha256(repo: Path, plan: Path) -> str | None:
+    """The hash that the plan records for its bundle, if the file is gone or is another one now."""
+    try:
+        metadata = parse_pipeline_plan_metadata(plan)
+        if not metadata.source_bundle or not metadata.source_bundle_sha256:
+            return None
+        bundle = _resolve_bundle_path(repo, metadata.source_bundle)
+        same = bundle.is_file() and hashlib.sha256(bundle.read_bytes()).hexdigest() == metadata.source_bundle_sha256
+    except (OSError, ValueError):
+        return None
+    return None if same else metadata.source_bundle_sha256
+
+
+def _reopen_command_text(repo: Path, roadmap: Path, phase: str) -> str:
+    roadmap_arg = shlex.quote(roadmap_repo_relative_path(repo, roadmap))
+    return f"phase-loop reopen --roadmap {roadmap_arg} --phase {phase} --reason \"<why>\""
+
+
 def _reopen_without_a_plan(repo: Path, roadmap: Path, phase: str) -> str:
     """How to clear a blocked phase that has no plan: a repair needs one, so no run can.
 
     The command names the roadmap: without it, `reopen` acts on the roadmap of the last run,
     which may have a phase of the same name.
     """
-    roadmap_arg = shlex.quote(roadmap_repo_relative_path(repo, roadmap))
     return (
         f"{phase} has no plan, so another run cannot repair it. To plan it again, run "
-        f"`phase-loop reopen --roadmap {roadmap_arg} --phase {phase} --reason \"<why>\"`, then run the "
-        "phase. If the working tree is dirty, commit or stash those files first, or add `--allow-dirty`."
+        f"`{_reopen_command_text(repo, roadmap, phase)}`, then run the "
+        f"phase. {_IF_DIRTY}"
     )
 
 
@@ -17612,7 +17764,7 @@ def _write_deterministic_closeout(
             terminal_status="blocked",
             terminal_blocker=blocker,
             verification_status="blocked",
-            next_action="Repair or replan the Pipeline-aware phase before accepting deterministic closeout.",
+            next_action=_after_a_plan_bundle_stop(repo, roadmap, phase, plan, diagnostic),
         )
 
     changed_paths = (

@@ -452,7 +452,34 @@ entries, and protected-source hash checks before execution. When
 `freshness.source_bundle_hash` is a SHA-256 digest, it must match the source
 bundle bytes. Protected-source entries must cite one of
 `PIPELINE_PROTECTED_SOURCE_CATEGORIES`, and protected-source files must exist
-with matching SHA-256 hashes.
+with matching SHA-256 hashes. A protected file without a SHA-256 hash is a
+`malformed_source_bundle`; a protected directory needs none.
+
+A pipeline-required run uses only a bundle made for the selected roadmap:
+`roadmap.sha256` in the bundle must be the SHA-256 of that roadmap's bytes. It is
+compared by content, so a renamed or moved roadmap still matches, and an amended
+roadmap needs a new bundle. Otherwise a planning, execute, review or repair launch and a
+work unit stop before they start, with `mismatched_roadmap_sha256`, whatever else is wrong
+with the bundle. The rule covers a bundle from the command line, from the environment or
+from the phase plan, and the plan's own `pipeline_mode` does not relax it. A plan that says
+`pipeline_required` in a run of another mode covers only the bundle that it names, not one
+given to the run.
+A `repair` launch and a work unit continue a phase whose own work may have changed
+protected files, so of the checks on a bundle given to the run only this one stops them.
+A bundle without a roadmap hash is a `malformed_source_bundle` and does not stop them.
+
+A phase whose plan says `pipeline_required` does not lose its source bundle unasked. If the
+plan's bundle cannot be used, the phase stops, whether it was planned, executed or not started.
+It is planned again only if the run brings a bundle that fits the selected roadmap, which is
+held to `pipeline_required` in every mode of the run, or if a person asks for a new plan with
+`--force-replan`. Without a bundle, that new plan has none and requires none. The run says so,
+the planning event keeps the text in `replanned_for_source_bundle`, and `status` shows it until
+the phase is complete.
+
+A stop names its ways out: a new plan with or without a bundle, both after `phase-loop reopen`,
+or the old plan with a bundle made again. If the bundle file is no longer the one that the plan
+was made with, putting that file back is enough. A plan of another roadmap never stops the
+selected one.
 
 Governed Pipeline owns adoption, source-bundle emission, canonical refresh,
 replan, closeout ingest, Greenfield reduction, and Portal projection.
@@ -2803,6 +2830,8 @@ Unsupported direct invocation must fail closed with a typed diagnostic. The foll
 - Invalid or unsupported `--mode`.
 - Stale `freshness.source_bundle_hash` when it is a SHA-256 digest.
 - Unknown phase IDs or aliases in the source bundle.
+- In `pipeline_required` mode, a source bundle made for another roadmap or another
+  version of it.
 - Missing or stale protected source entries.
 - Malformed `phase_loop_closeout.v1` payloads.
 - Missing or incompatible runner for the requested phase.

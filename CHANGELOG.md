@@ -222,6 +222,19 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `plans/manifest.json` (agent-harness#2747).
 - Errors about which roadmap is active, or about `specs/roadmap-status.json` not matching
   the tracked roadmaps and their banners, now say how to fix them (agent-harness#2757).
+- A `pipeline_required` run compares the source bundle's `roadmap.sha256` with the content of
+  the selected roadmap. If they differ, a planning, execute, review or repair launch and a work
+  unit stop before they start, with `mismatched_roadmap_sha256`. This covers a bundle from the
+  command line, the environment or the phase plan. A renamed roadmap keeps its bundle; after an
+  amendment, make the bundle again. In this mode a protected file without a bare SHA-256 hash is
+  a `malformed_source_bundle`.
+- A stop for a source bundle names the problem in full and the ways on, in the blocker, the next
+  action and the closeout. A phase whose plan requires a source bundle that cannot be used stops
+  in every state. It is planned again if the run brings a bundle that fits, or with
+  `--force-replan`; without a bundle, the new plan has none. The run and `phase-loop status` say
+  why a phase is planned again, and whether the new plan has a source bundle.
+- The source bundle of another roadmap's phase plan no longer stops a phase of the same name in
+  the selected roadmap. This applies to every pipeline mode.
 - A `pi-runner` launch on OpenShell whose egress grant does not match its reservation now
   returns the documented refusal, `sandbox_launch_admission_refused` with diagnostic
   `launch_input_unbound`, and exits 10. It exited 70 with `response_invalid`. Nothing was
