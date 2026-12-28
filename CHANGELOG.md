@@ -148,6 +148,19 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   those files are committed or the gate is bypassed. Repeated refusals no longer make it
   forget which phase owns a file. A blocker recorded as needing a person also survives a
   stale Pipeline plan and an active maintenance loop (agent-harness#2760).
+- `outside-agent-validate` and `outside-agent-preflight` end with exit code 3 and the blocker
+  `secret_like_value_present` if a text or path of the submission holds a complete token or
+  private key of a known shape. The verdict names the field, not the value. Words such as
+  "task-list" and example prefixes pass.
+- `phase-loop attest` checks the checkout before it loads any other module of this package, as
+  the verification evidence contract says.
+- The verification evidence contract describes what `verification.log`, `verification.json` and
+  `phase-test-outcomes.json` hold, all three without redaction, and which short flag the
+  redaction of persisted copies knows (`-t`).
+- The JSON that `phase-loop monitor --notify-command` sends to its command shows `<redacted>` in
+  its text in place of tokens of several known issuers, private keys and other values in the form
+  of a credential. Matching is by pattern and is no guarantee. Fields and the values of path
+  fields are unchanged.
 - A failed launch is reported as an account or billing problem only when its output shows a
   login, quota or billing failure. A child killed by a signal is reported by that signal. If
   the phase has no plan yet, it stays blocked and the message names the `phase-loop reopen`

@@ -7,6 +7,7 @@ from pathlib import PurePosixPath
 from typing import Any, Mapping
 
 from .outside_agent_core import OutsideAgentBlocker
+from .outside_agent_redaction import holds_a_credential
 
 
 @dataclass(frozen=True)
@@ -62,6 +63,12 @@ def normalize_outside_agent_ref(ref: str) -> str:
         raise ValueError("path_traversal_ref")
     if any(part in ("", ".") for part in path.parts):
         raise ValueError("unsafe_source_ref")
+    # Keep the spelling by which the output filter knows a token: a path turns "1//0" into "1/0",
+    # and the filter reads "x/1//0" as a part of a web address, which a path cannot be.
+    refresh_token = normalized[max(normalized.find("1//0"), 0) :]
+    for spelling in (ref, refresh_token):
+        if holds_a_credential(spelling):
+            return spelling
     return path.as_posix()
 
 

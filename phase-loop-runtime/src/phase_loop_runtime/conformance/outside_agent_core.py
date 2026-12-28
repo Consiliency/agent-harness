@@ -58,7 +58,12 @@ def validate_outside_agent_submission(
     contract_pin: OutsideAgentContractPin = EXPECTED_OUTSIDE_AGENT_CONTRACT_PIN,
     input_digest: str | None = None,
 ) -> OutsideAgentConformanceVerdict:
-    """Validate a canonical submission with a schema-only structural boundary."""
+    """Validate the structure by the pinned schema, then refuse credentials in the values.
+
+    The schema alone decides about the structure. A submission that satisfies it is then searched
+    for complete tokens and private keys.
+    """
+    from .outside_agent_redaction import outside_agent_credential_blockers
     from .outside_agent_schema import validate_outside_agent_submission_schema
 
     captured_digest = input_digest or _digest_mapping(submission)
@@ -69,6 +74,7 @@ def validate_outside_agent_submission(
     evidence_refs = _project_evidence_refs(submission)
     if not blockers:
         blockers.extend(_source_bundle_blockers(submission))
+        blockers.extend(outside_agent_credential_blockers(submission))
 
     return OutsideAgentConformanceVerdict(
         verdict_schema_version=contract_pin.verdict_schema_version,
