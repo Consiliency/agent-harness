@@ -188,6 +188,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   not launched again, completed or reopened since. One exception stays as before: a repair that is
   killed together with the runner leaves no record, so an older report can still count. Reports of
   another roadmap with the same phase name are ignored (agent-harness#2789).
+- Name the packaging fault when the `grok` on `PATH` is npm's launcher script. The isolated
+  availability probe holds only that one file, so the launcher cannot load the files beside
+  it. The seat is still left out, now with `board_seat_cli_needs_companion_files` and the
+  remedy: put the directory of the self-contained `grok` binary first on `PATH`. Before, it
+  said `board_seat_probe_failed` and to run the probe by hand, which succeeds
+  (agent-harness#2725).
 - `phase-loop dry-run` and `maintain-skills --dry-run` no longer rewrite
   `plans/manifest.json` (agent-harness#2747).
 - Errors about which roadmap is active, or about `specs/roadmap-status.json` not matching
