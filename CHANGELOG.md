@@ -31,6 +31,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Changed
 
+- Keep a skill's `reflections/`, `plans/` and `applied-plans.log` when an install or upgrade
+  replaces it. A skill you edited is copied to `<skill root>-backup/` first. The first upgrade
+  copies nearly every installed skill once, because older installs kept no record of their files.
+  A linked skill becomes a folder with a copy of the notes; the folder it linked to is not
+  changed. Two installs into the same skill root now run one after the other.
 - On 2026-12-26 the owner approved a second renewal of the jailed Claude seat's
   open-egress exception, through 2027-02-02T00:00Z (exclusive), ending sooner when
   the allowlist is registered. Installs older than this release refuse that seat from

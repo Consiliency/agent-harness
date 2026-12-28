@@ -2220,6 +2220,14 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
             mode=mode,
             apply=bool(args.apply),
         )
+        backup_verb = "saved" if args.apply else "would save"
+        for action in actions:
+            if action.backup:
+                print(
+                    f"phase-loop install: {action.installed_name} was edited, or was installed by a "
+                    f"release that kept no record of its files; {backup_verb} a copy in {action.backup}",
+                    file=sys.stderr,
+                )
         if as_json:
             print(actions_to_json(actions))
         else:

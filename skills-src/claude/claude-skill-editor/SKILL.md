@@ -165,7 +165,7 @@ Use the actual contributing model in attribution; for example, `Claude Opus 4.8`
 
 `git push` the feature branch unless `--no-push`. Opening and merging the PR follow the repo's own review rules.
 
-Append the plan's timestamp + path to `$(phase-loop skill-paths bundle-root --harness=claude)/claude-skill-editor/applied-plans.log` so Step 2's double-apply check has state to read. Reinstalling the skills (an applied `phase-loop install`, or `install-agent-harness.sh`) deletes this log and each skill's `reflections/` and `plans/`; back them up first and restore them afterwards.
+Append the plan's timestamp + path to `$(phase-loop skill-paths bundle-root --harness=claude)/claude-skill-editor/applied-plans.log` so Step 2's double-apply check has state to read. Reinstalling the skills (an applied `phase-loop install`, or `install-agent-harness.sh`) keeps this log and each skill's `reflections/` and `plans/`.
 
 ### Step 7 — Close-out (standard pattern)
 
@@ -258,7 +258,7 @@ Exit message to user:
 > Handoff written to `<REPO_LOCAL_HANDOFF>`.
 > Bundle regenerated; parity and drift gates `<pass|fail>`.
 >
-> Recommended next step: review and merge the branch. The improved skill instructions take effect only after the skills are reinstalled; back up their `reflections/`, `plans/` and `applied-plans.log` first.
+> Recommended next step: review and merge the branch. The improved skill instructions take effect only after the skills are reinstalled, which keeps their `reflections/`, `plans/` and `applied-plans.log`.
 
 ## Failure policy
 
