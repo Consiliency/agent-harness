@@ -134,6 +134,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   those files are committed or the gate is bypassed. Repeated refusals no longer make it
   forget which phase owns a file. A blocker recorded as needing a person also survives a
   stale Pipeline plan and an active maintenance loop (agent-harness#2760).
+- The verification evidence contract describes what `verification.log`, `verification.json` and
+  `phase-test-outcomes.json` hold, all three without redaction, and which short flag the
+  redaction of persisted copies knows (`-t`).
 - The JSON that `phase-loop monitor --notify-command` sends to its command shows `<redacted>` in
   its text in place of tokens of several known issuers, private keys and other values in the form
   of a credential. Matching is by pattern and is no guarantee. Fields and the values of path
