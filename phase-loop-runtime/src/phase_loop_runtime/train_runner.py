@@ -1359,7 +1359,8 @@ def _fab_delta_readmit(
         # agent-harness#2051: this reads the whole workspace's history, so the cutover
         # matters here. A Pi selection marked ``routed_provider_required`` with no valid
         # provider record holds the delta review; an unmarked Pi selection predates the
-        # contract and is recorded as an author overlap, never a hold.
+        # contract and is recorded as an author overlap, never a hold. An OpenCode selection
+        # whose recorded model is missing or unknown holds it too.
         _dispatch_authors = author_vendors_for_dispatch_events(read_events(workspace))
         author_vendors = _dispatch_authors.union(_delta_authors)
         review = delta_review_fn(workspace, reviewed_diff, author_vendors)

@@ -30,7 +30,8 @@ from dataclasses import dataclass
 from dataclasses import replace
 from typing import Callable, Iterable, Iterator, Mapping, Sequence
 
-from .advisor_board.schema import vendor_family, vendor_of_harness
+from .advisor_board.schema import vendor_family, vendor_of_harness, vendor_of_model
+from .capability_registry import provider_policy_capabilities
 from .closeout_validators import ReviewFinding
 from .models import ROUTED_EXECUTORS, ROUTED_PROVIDER_EVENT_KEY, ROUTED_PROVIDER_REQUIRED_EVENT_KEY
 from pathlib import Path
@@ -85,6 +86,17 @@ def author_vendor_for_model(model_id: str) -> str:
 # author and a reviewer differ. Independence needs positive evidence of a different
 # vendor, carried by the typed ``AuthorVendors`` below and never by strings in a set.
 ROUTED_EXECUTOR_LANES: frozenset[str] = frozenset(ROUTED_EXECUTORS)
+# OpenCode is native to no vendor either: it runs the model the run selects. Its vendor is
+# read from the recorded model (``_dispatch_model_vendors``), never from its name or from
+# the shipped default model.
+MODEL_VENDOR_EXECUTORS: frozenset[str] = frozenset({"opencode"})
+# Agy (the Gemini executor) passes a model name that is not a Gemini name on unchanged, and
+# it serves models of other vendors too. With no name it runs its own Gemini default, so its
+# vendor is Gemini unless the recorded model says otherwise (``_executor_model_vendors``).
+_AGY_EXECUTOR = "gemini"
+# The launch-policy key a work-unit launch records the model of its built launch spec under.
+# ``model`` in a policy is only the phase's selection, which may belong to another executor.
+LAUNCHED_MODEL_POLICY_KEY = "launched_model"
 AUTHOR_PROVIDER_UNKNOWN = "author_provider_unknown"
 REVIEWER_PROVIDER_UNKNOWN = "reviewer_provider_unknown"
 AUTHOR_PROVIDER_OVERLAP = "governed_author_provider_overlap"
@@ -173,7 +185,8 @@ class AuthorVendors:
     ``vendors``: every vendor family the authors count as, plus each routed lane's own
     name, so the router's own review seat stays excluded.
     ``unresolved_lanes``: routed lanes with a dispatch that had to record its provider and
-    did not, or whose record conflicts. The governed gates hold on these with
+    did not, or whose record conflicts, and ``opencode`` or ``gemini`` when one of its launches records
+    a model of no recognised vendor (for ``opencode`` also no model). The governed gates hold on these with
     ``author_provider_unknown``.
     ``overlap_lanes``: routed lanes with a dispatch written before the cutover marker
     (``routed_provider_required``) and no provider. That provider can never be recorded
@@ -183,7 +196,7 @@ class AuthorVendors:
 
     Iterating yields ``vendors`` (sorted), so a caller that only reads the vendor set keeps
     working. A plain vendor set carries no provider record: ``coerce_author_vendors`` makes
-    every routed lane in it unresolved.
+    every routed lane, and ``opencode``, in it unresolved.
     """
 
     vendors: frozenset[str] = frozenset()
@@ -211,7 +224,8 @@ class AuthorVendors:
 
 def coerce_author_vendors(authors: "AuthorVendors | Iterable[str] | str | None") -> AuthorVendors:
     """``AuthorVendors`` as given; a vendor string or plain set becomes one whose routed
-    lanes are unresolved, because a bare lane name records no provider."""
+    lanes and OpenCode are unresolved, because a bare lane name records no provider and no
+    model."""
     if isinstance(authors, AuthorVendors):
         return authors
     if authors is None:
@@ -219,7 +233,22 @@ def coerce_author_vendors(authors: "AuthorVendors | Iterable[str] | str | None")
     if isinstance(authors, str):
         authors = (authors,)
     vendors = frozenset(str(a).lower() for a in authors if a)
-    return AuthorVendors(vendors=vendors, unresolved_lanes=vendors & ROUTED_EXECUTOR_LANES)
+    return AuthorVendors(
+        vendors=vendors, unresolved_lanes=vendors & (ROUTED_EXECUTOR_LANES | MODEL_VENDOR_EXECUTORS),
+    )
+
+
+def gate_author_evidence(
+    author_vendors: "AuthorVendors | Iterable[str] | None", author_executor: str | None,
+) -> AuthorVendors:
+    """The author evidence of a gate call: the recorded evidence when there is any, else the
+    vendor of the named executor. OpenCode's name alone gives no vendor, so it is unresolved."""
+    if author_vendors is not None:
+        return coerce_author_vendors(author_vendors)
+    executor = normalize_executor(author_executor)
+    if executor in MODEL_VENDOR_EXECUTORS:
+        return coerce_author_vendors(executor)
+    return coerce_author_vendors(author_vendor_for_executor(author_executor or ""))
 
 
 def _same_provider_record(first: object, second: object) -> bool:
@@ -273,6 +302,51 @@ def _work_unit_launch_policy(event: Mapping) -> Mapping | None:
     launch = work_unit.get("launch_metadata") if isinstance(work_unit, Mapping) else None
     policy = launch.get("policy") if isinstance(launch, Mapping) else None
     return policy if isinstance(policy, Mapping) else None
+
+
+def launched_model_policy(spec: object) -> dict[str, str]:
+    """The launch-policy entry naming the model a built launch spec launches; empty when the
+    spec binds none. It comes from the spec, never from a selection or executor output."""
+    model = getattr(spec, "selected_model", None)
+    return {LAUNCHED_MODEL_POLICY_KEY: model} if isinstance(model, str) and model.strip() else {}
+
+
+def _executor_model_vendors(executor: str, model: object) -> frozenset[str]:
+    """Vendor families ``model`` names on an executor that runs models of several vendors;
+    empty when it names none. The Gemini executor launches its Gemini default when no model
+    is given. It knows short and display names (``pro``, ``Gemini 4 Argon (High)``), and the
+    runtime's registered policy aliases (``phase-loop-execute-medium``) are Gemini settings."""
+    families = routed_provider_vendors(model)
+    if executor != _AGY_EXECUTOR:
+        return families
+    name = model.strip() if isinstance(model, str) else model
+    if name in (None, "", *provider_policy_capabilities()[_AGY_EXECUTOR].model_aliases.values()):
+        return frozenset({_AGY_EXECUTOR})
+    named = vendor_of_model(model) if isinstance(model, str) else ""
+    return families | ({named} if named else set())
+
+
+def _dispatch_model_vendors(executor: str, event: Mapping[str, object]) -> frozenset[str]:
+    """Vendor families of the model one OpenCode or Gemini dispatch ran; empty when a
+    recorded model names no recognised vendor.
+
+    A work-unit launch records it in its launch policy (``launched_model_policy``). Every
+    other event records it as the top-level ``model``, and a launch also as
+    ``selected_model`` of its launch metadata: each copy present must name a vendor, and
+    every vendor named counts. The phase event beside a work-unit launch carries the run's
+    own selection, which may belong to another executor: it records no launched model.
+    """
+    policy = _work_unit_launch_policy(event)
+    if policy is not None:
+        return _executor_model_vendors(executor, policy.get(LAUNCHED_MODEL_POLICY_KEY))
+    metadata = event.get("metadata")
+    metadata = metadata if isinstance(metadata, Mapping) else {}
+    models = [None if metadata.get("work_unit_mode") is True else event.get("model")]
+    launch = metadata.get("launch")
+    if isinstance(launch, Mapping) and launch.get("selected_model") is not None:
+        models.append(launch["selected_model"])
+    families = [_executor_model_vendors(executor, model) for model in models]
+    return frozenset().union(*families) if all(families) else frozenset()
 
 
 def legacy_work_unit_launch_executor(event: Mapping) -> str | None:
@@ -461,7 +535,9 @@ def author_vendors_for_dispatch_events(events: Iterable[object]) -> AuthorVendor
     A native executor contributes its vendor family. A routed executor contributes its
     lane plus every vendor its recorded provider names (``routed_provider_vendors``); see
     ``_routed_dispatch_evidence`` for when it is unresolved (the gates hold) or an
-    overlap (the review runs and records it).
+    overlap (the review runs and records it). OpenCode and Gemini contribute the vendors
+    their recorded model names, and are unresolved when that model is unknown, OpenCode also
+    when it is missing (``_dispatch_model_vendors``).
 
     Governed runs refuse to select a routed executor (``governed_executor_refusal``), so a
     Pi record reaches this reader only from an autonomous run or older history. With no
@@ -482,15 +558,20 @@ def author_vendors_for_dispatch_events(events: Iterable[object]) -> AuthorVendor
             continue
         executor = event.get("selected_executor")
         if not executor:
-            # An older work-unit launch: only a routed lane is restored from its runner
-            # launch policy, and it takes the same provider validation as a top-level
-            # selection (no marker and no record is the legacy overlap).
-            legacy = legacy_work_unit_launch_executor(event)
-            lane = author_vendor_for_executor(legacy) if legacy else ""
-            if lane not in ROUTED_EXECUTOR_LANES:
+            # An older work-unit launch: only a routed lane or OpenCode is restored from its
+            # runner launch policy, and it takes the same validation as a top-level
+            # selection (a routed lane with no marker and no record is the legacy overlap).
+            executor = legacy_work_unit_launch_executor(event)
+            if normalize_executor(executor) not in MODEL_VENDOR_EXECUTORS | ROUTED_EXECUTOR_LANES:
                 continue
-        else:
-            lane = author_vendor_for_executor(str(executor))
+        name = normalize_executor(executor)
+        if name in MODEL_VENDOR_EXECUTORS or name == _AGY_EXECUTOR:
+            families = _dispatch_model_vendors(name, event)
+            vendors.update(families or {name})
+            if not families:
+                unresolved.add(name)
+            continue
+        lane = author_vendor_for_executor(str(executor))
         if not lane:
             continue
         vendors.add(lane)
@@ -516,13 +597,16 @@ def reviewer_vendor_families(harness: object, model: object = "") -> frozenset[s
     (``routed_provider_vendors``). A native lane also keeps its model-first projection
     (``vendor_family``), or its lane vendor when no model is given. A routed lane is
     established only by a model id that names a vendor; the lane name alone, or
-    ``auto``, leaves the reviewer's provider unknown.
+    ``auto``, leaves the reviewer's provider unknown. The same holds for OpenCode, and for a
+    Gemini lane whose model names no vendor (``_executor_model_vendors``).
     """
     lane = str(harness or "").lower()
     model_id = model.strip() if isinstance(model, str) else ""
     named = routed_provider_vendors(model_id)
     if vendor_of_harness(lane) in ROUTED_EXECUTOR_LANES:
         return named
+    if (lane in MODEL_VENDOR_EXECUTORS or lane == _AGY_EXECUTOR) and not _executor_model_vendors(lane, model_id):
+        return frozenset()
     legacy = vendor_family(model_id, lane) if model_id else vendor_of_harness(lane)
     return named | ({legacy} if legacy else set())
 
@@ -548,10 +632,9 @@ def select_reviewer_pool(
     ``degraded_reason`` is set when no disjoint reviewer is available.
 
     ABDHOME (model-first fix): the disjointness compares VENDOR FAMILY to VENDOR
-    FAMILY, not leg-name to family. Each available leg is projected through the
-    frozen ``vendor_of_harness`` before exclusion, so a same-vendor breadth lane
-    (e.g. an ``opencode`` reviewer over a ``codex``-authored artifact — both the
-    ``codex`` family) is correctly excluded. For the built-3 / default panel the
+    FAMILY, not leg-name to family. Each available leg is projected through
+    ``reviewer_vendor_families`` before exclusion; a leg name that gives no vendor
+    (``pi``, ``opencode``) is never counted as independent. For the built-3 / default panel the
     leg name IS its family, so this is byte-neutral. The returned pool keeps the
     original leg NAMES (``invoke_panel`` dispatches on those).
     """
@@ -897,22 +980,36 @@ def governed_hold(
 
 
 def _author_provider_unknown_hold(lanes: Iterable[str]) -> GateResult:
-    """agent-harness#2051: fail-closed hold for an author whose routed provider is unknown."""
-    named = ", ".join(repr(lane) for lane in sorted(lanes))
-    return _block_result(
-        AUTHOR_PROVIDER_UNKNOWN,
-        "governed_author_provider_unknown",
-        (
-            f"governed mode cannot establish reviewer≠author: the phase has a selection of "
+    """agent-harness#2051: fail-closed hold for an author whose vendor is unknown."""
+    routed = sorted(set(lanes) & ROUTED_EXECUTOR_LANES)
+    models = sorted(set(lanes) - ROUTED_EXECUTOR_LANES)
+    causes = []
+    if routed:
+        named = ", ".join(repr(lane) for lane in routed)
+        causes.append(
+            f"the phase has a selection of "
             f"routed executor lane(s) {named} whose provider record is missing, malformed "
             f"or conflicting. A router label is not a vendor, so no reviewer is provably a "
             f"different vendor. Governed runs cannot use the Pi executor until its routed "
             f"provider is recorded, so this comes from older history: required evidence is "
             f"a valid top-level {ROUTED_PROVIDER_EVENT_KEY!r} on each event marked "
             f"{ROUTED_PROVIDER_REQUIRED_EVENT_KEY!r}, with no differing 'metadata' copy. "
-            f"A later dispatch cannot clear it; use a native executor for governed phases; "
-            f"holding (non-human)"
-        ),
+            f"A later dispatch cannot clear it; use a native executor for governed phases"
+        )
+    if models:
+        named = ", ".join(repr(lane) for lane in models)
+        causes.append(
+            f"the phase has a selection of executor(s) {named}, which run models of several "
+            f"vendors, whose recorded model is missing or names no recognised vendor. A later "
+            f"dispatch cannot clear it: a person reviews the work, commits it, and records "
+            f"the phase with 'phase-loop reconcile --phase <alias> --verification-status "
+            f"passed'"
+        )
+    return _block_result(
+        AUTHOR_PROVIDER_UNKNOWN,
+        "governed_author_provider_unknown",
+        f"governed mode cannot establish reviewer≠author: {'; '.join(causes)}; "
+        f"holding (non-human)",
     )
 
 
@@ -976,10 +1073,7 @@ def governed_planning_gate(
     if run_mode != "governed":
         return GateResult(ran=False, promoted=True)
 
-    evidence = coerce_author_vendors(
-        author_vendors if author_vendors is not None
-        else author_vendor_for_executor(author_executor or "")
-    )
+    evidence = gate_author_evidence(author_vendors, author_executor)
     if evidence.unresolved_lanes:
         return _author_provider_unknown_hold(evidence.unresolved_lanes)
     authors = evidence.vendors
@@ -1353,10 +1447,7 @@ def governed_board_gate(
             "invalid_falsifier_policy", "governed_invalid_falsifier_policy",
             f"unsupported falsifier policy {falsifier_policy!r}; holding (non-human)",
         )
-    evidence = coerce_author_vendors(
-        author_vendors if author_vendors is not None
-        else author_vendor_for_executor(author_executor or "")
-    )
+    evidence = gate_author_evidence(author_vendors, author_executor)
     if (author_hold := author_evidence_hold(evidence)) is not None:
         return author_hold
     if canonical_repo_authority is None:

@@ -300,6 +300,7 @@ from .governed_review import (
     checked_run_mode,
     governed_executor_refusal,
     governed_hold,
+    launched_model_policy,
     require_executor_allowed,
     run_mode_scope,
 )
@@ -6422,6 +6423,7 @@ def run_loop(
                                             )
                                         unit_policy: dict[str, object] = {
                                             "executor": resolved_executor,
+                                            **launched_model_policy(lane_spec),
                                             "work_unit_kind": assignment.work_unit_kind,
                                             "harness_lane_assignment": assignment.to_json(),
                                             "source": "lane_scheduler",
@@ -8976,6 +8978,7 @@ def launch_harness_lane_work_unit(
         artifacts_str = {key: str(value) for key, value in artifacts.items()}
         unit_policy: dict[str, object] = {
             "executor": resolved_executor,
+            **launched_model_policy(spec),
             "work_unit_kind": assignment.work_unit_kind,
             "harness_lane_assignment": assignment.to_json(),
         }
@@ -17266,7 +17269,9 @@ def _phase_author_vendors(repo, alias) -> AuthorVendors:
     (``governed_review.governed_executor_refusal``), so a Pi record here comes from an
     autonomous run or older history: with no provider record it is an author overlap;
     a marked or invalid record holds ``author_provider_unknown`` (see
-    ``governed_review.author_vendors_for_dispatch_events``).
+    ``governed_review.author_vendors_for_dispatch_events``). OpenCode runs models of any
+    vendor: its author vendor is that of the recorded model, and a missing or unknown model
+    holds the same way.
     """
     target = str(alias).upper()
     return author_vendors_for_dispatch_events(
