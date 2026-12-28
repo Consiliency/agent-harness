@@ -10,15 +10,21 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Before you update
 
+- **Jailed Claude seat.** Install this release before 2027-01-03T00:00Z. Older installs refuse
+  that seat from then on.
 - **Saved skill notes.** `phase-loop install --apply` now keeps each skill's top-level
   `reflections/`, and still replaces everything else in the skill's folder, `plans/` and
   `applied-plans.log` included. `sync-skills --apply` still replaces the
   `<harness>-phase-loop` skill with its notes. Copy what you want to keep first
   (agent-harness#2795).
-- **Git.** The closeout needs Git 2.25 or later.
+- **Git.** The closeout needs Git 2.25 or later. Publishing stops before the commit if no Git
+  author or committer is configured, or if one uses a reserved address. Set `user.name` and
+  `user.email`.
 - **Claude Channel sidecar.** Restart a running sidecar after the update. If it has a bearer
   token, every client must send it, also for reads: a Channel plugin that polls without the
-  header receives no messages.
+  header receives no messages. The sidecar also refuses requests to any address
+  but `localhost` and loopback addresses, such as `host.docker.internal`, and requests with
+  an `Origin` header.
 - **Governed review of OpenCode phases.** If the recorded model is missing or names no
   recognised vendor, the review holds with `author_provider_unknown`, and the message says
   how to go on.
@@ -102,7 +108,7 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 - The workflow skills of all four harnesses are corrected against the current code: handoff
   templates, publishing, lane merge and cleanup, new roadmaps, release plans and release
-  trains. Every installed skill is replaced by this release (agent-harness#2818).
+  trains. `phase-loop install --apply` replaces the installed skills (agent-harness#2818).
 
 - Publishing now commits with your configured Git author and committer instead of a fixed
   placeholder, and stops before committing if either is missing or uses a reserved address.
