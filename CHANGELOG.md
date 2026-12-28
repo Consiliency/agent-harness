@@ -134,6 +134,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   those files are committed or the gate is bypassed. Repeated refusals no longer make it
   forget which phase owns a file. A blocker recorded as needing a person also survives a
   stale Pipeline plan and an active maintenance loop (agent-harness#2760).
+- `outside-agent-validate` and `outside-agent-preflight` end with exit code 3 and the blocker
+  `secret_like_value_present` if a text or path of the submission holds a complete token or
+  private key of a known shape. The verdict names the field, not the value. Words such as
+  "task-list" and example prefixes pass.
 - `phase-loop attest` checks the checkout before it loads any other module of this package, as
   the verification evidence contract says.
 - The verification evidence contract describes what `verification.log`, `verification.json` and
