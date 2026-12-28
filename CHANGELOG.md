@@ -110,6 +110,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   validate` reads the jail digest of each W0 head from a reviewed table beside the records, with
   the system paths of the host that ran it. `claude_bakeoff tui-digests` prints that table
   (agent-harness#1820).
+- A jailed Claude review leg keeps its own result on `print` and `sdk` when the broker's deadline
+  or a cancellation ends the wait first, as it does on the interactive transport
+  (agent-harness#1820).
 - The Claude transport audit lists the runtime from the repository root, also when `--repo` names
   a subdirectory (agent-harness#1820).
 - The Claude W0 measurement kit reads the CLI version of an npm install, whose image sits in

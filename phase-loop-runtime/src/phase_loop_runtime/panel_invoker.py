@@ -28464,8 +28464,15 @@ def _default_spawn(
                         getattr(detail, "template", detail)) is _ProviderCompatibilityDetail), None)
                     if leg != "gemini" or disposition != "deadline_exceeded":
                         late_check = None
+                    # A jailed Claude leg that ended on a code of its own keeps it on every
+                    # transport; without one, only the TUI has endings to tell apart here.
+                    claude_contained = (
+                        leg == "claude" and jailed and isinstance(leg_detail, _LegFailure)
+                        and leg_detail.template in _CLAUDE_CONTAINMENT_CODES
+                    )
                     if type(exc) is not ValueError or not (
-                            late_check or (leg == "codex" and jailed) or claude_tui_disposition):
+                            late_check or (leg == "codex" and jailed) or claude_tui_disposition
+                            or claude_contained):
                         raise
                     containment_codes = (
                         _CODEX_CONTAINMENT_CODES if leg == "codex" else _CLAUDE_CONTAINMENT_CODES
