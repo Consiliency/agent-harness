@@ -24,7 +24,7 @@ After the template: Notes on filling in the template.
 ````markdown
 # <Project Name> — Phase Plan v<N>
 
-> How to use this document: save to `specs/phase-plans-v<N>.md`, then run `/claude-plan-phase <ALIAS>` to produce the lane-level plan for each phase (→ `plans/phase-plan-v<N>-<alias>.md`), then `/claude-execute-phase <plan-doc-path>` to build it.
+> How to use this document: save to `specs/phase-plans-v<N>.md`, then run `/claude-plan-phase specs/phase-plans-v<N>.md <ALIAS>` to produce the lane-level plan for each phase (→ `plans/phase-plan-v<N>-<ALIAS>.md`), then `/claude-execute-phase <plan-doc-path>` to build it.
 
 ---
 
@@ -137,6 +137,13 @@ These gates are the narrowest contracts that unblock downstream phases. `/claude
 - IF-0-P1-1
 - IF-0-P1-2
 
+**Spec closeout policy**
+- schema: `spec_delta_closeout.v1`
+- decision: `<literal>`
+- target surfaces: `<repo-relative paths or globs>`
+- evidence paths: `<repo-relative metadata-only artifacts>`
+- redaction posture: `metadata_only`
+
 ---
 
 ### Phase 2A — <Name> (P2A)
@@ -177,7 +184,7 @@ These gates are the narrowest contracts that unblock downstream phases. `/claude
 
 ## Execution Notes
 
-- **Planning**: `/claude-plan-phase <ALIAS>` for each phase. Phases with no dependency path between them in the DAG can be planned concurrently (e.g., `<alias-x>` and `<alias-y>`).
+- **Planning**: `/claude-plan-phase specs/phase-plans-v<N>.md <ALIAS>` for each phase. Phases with no dependency path between them in the DAG can be planned concurrently (e.g., `<alias-x>` and `<alias-y>`).
 - **Execution**: `/claude-execute-phase <plan-doc-path>` after each plan is approved. Same cross-phase parallelism applies.
 - **Critical path**: <longest DAG path, e.g., `P1 → P2A → P2B → P3 → P4 → P5`> — wall-clock minimum without speedups.
 - **Parallel branches**: <e.g., `P6A` can start after P1 merge; `P6B` after P4 merge; both finish before final verification>.

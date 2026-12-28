@@ -6,8 +6,8 @@ from the skill; "Publication mode" (a) in `SKILL.md` covers them.
 ## Publication mode (b)
 
 - (b) Interactive orchestrator on a clean, non-protected feature branch (a clear
-  interactive signal, and the merge target passed the merge-target safety gate). After the
-  Step-9 clean-tree state, run `phase-loop publication-mode --repo .` and do what its
+  interactive signal, and the merge target passed the merge-target safety gate). After
+  closeout leaves a clean tree, run `phase-loop publication-mode --repo .` and do what its
   `PUBLICATION_ACTION:` line says (see "Interactive publication mode" below). With `ready`,
   push the merge-target branch and open a PR (`gh pr create`, `--draft` if dependencies
   remain or verification was partial/skipped, else ready) instead of leaving the lane merge
@@ -28,7 +28,7 @@ On the interactive path, run `phase-loop publication-mode --repo .` immediately 
 - `none`: no `git push`, no `gh pr create`, no `gh pr edit`, no `gh pr ready`. The phase still completes: lanes merge locally and closeout runs. The final report names the local branch and says publication was withheld by the publication mode.
 - A non-zero exit, `publication_mode=error`, or a missing command: publish nothing and report the error. Finish the phase locally as under `none`; never fall back to `ready`.
 
-The mode comes from the repo's committed `.phase-loop-publication.toml` and the user's `agent-harness/publication.toml`; the most restrictive wins. It governs only this interactive path. Runner-managed closeout (mode (a)) stays under `--closeout-mode`.
+The mode comes from the repo's committed `.phase-loop-publication.toml` and the user's `$XDG_CONFIG_HOME/agent-harness/publication.toml` (default `~/.config/agent-harness/publication.toml`); the most restrictive wins. It governs only this interactive path. Runner-managed closeout (mode (a)) stays under `--closeout-mode`.
 
 ## Draft PR early — push on first commit (visibility)
 
@@ -37,4 +37,4 @@ for pending-work draft text and the final description refresh before readiness.
 
 Do not let a phase branch accumulate commits only locally — that is how lanes drift 70–100 commits ahead of `origin` and in-flight work stays invisible. On the FIRST commit of a phase, unless the interactive publication mode above is `none`, push the branch to `origin` and open a DRAFT PR (`gh pr create --draft`); keep pushing as the phase progresses, and flip the PR to ready at closeout once verification is green. The early draft PR is the visibility contract, not a request to merge.
 
-Respect the publication ownership above: in runner-managed / governed mode the RUNNER owns publication, so the runner performs the early push and draft-PR — do not independently publish or bypass the governed pre-merge review panel. In the interactive-orchestrator path you perform the early push + draft PR yourself on the first commit, as the interactive publication mode allows.
+Respect the publication ownership above: in runner-managed / governed mode the RUNNER owns publication, and `phase-loop run` pushes only at closeout (`--closeout-mode push`, its default) and opens no PR — do not independently publish or bypass the governed pre-merge review panel. In the interactive-orchestrator path you perform the early push + draft PR yourself on the first commit, as the interactive publication mode allows.

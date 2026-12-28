@@ -187,9 +187,10 @@ from .events import append_work_unit_event, read_work_unit_events
 from .fab_provenance import atomic_write_text_durable, fsync_run_store_durable
 from .git_ops import expand_dir_dirty_paths, pipeline_write_boundary_diagnostic
 from .git_topology import collect_git_topology, resolve_closeout_push_target
-from .handoff import tui_handoff_path, write_tui_handoff
+from .handoff import PUSH_FAILED_BLOCKER_CLASS, PUSH_FAILED_REASON, tui_handoff_path, write_tui_handoff
 from . import launcher as _launcher_module
 from .launcher import (
+    EXECUTOR_CLI_MISSING,
     LaunchResult,
     build_launch_request,
     build_launch_spec,
@@ -1975,6 +1976,12 @@ def run_loop(
     restarted_this_run: set[str] = set()
     # The phases that were already blocked at this run's first scheduling step.
     blocked_at_start: frozenset[str] | None = None
+    # agent-harness#2824: closeouts of earlier runs whose commit still waits for a push. A run
+    # tries each of them once.
+    unpushed_closeouts: dict[str, dict[str, object]] = {
+        item: closeout for item, status in classifications.items() if status == "blocked"
+        and (closeout := _failed_closeout_push(repo, roadmap, item)) is not None
+    } if closeout_mode == "push" and not dry_run else {}
     # Set per-phase by the concurrent scheduler so _prepare_phase_launch targets
     # the phase's isolated worktree; None for the serial/coordinator paths.
     concurrent_exec_repo: Path | None = None
@@ -2026,6 +2033,7 @@ def run_loop(
             phase_alias: str,
             closeout_snapshot: StateSnapshot,
             closeout_selection,
+            failed_push: dict[str, object] | None = None,
         ) -> tuple[str, LoopEvent]:
             pending_meta = pending_run_scratch_for_phase(repo, phase_alias, roadmap=roadmap)
             pending_handle = RunScratchHandle.from_metadata(repo, pending_meta) if pending_meta else None
@@ -2045,6 +2053,7 @@ def run_loop(
                     closeout_mode=closeout_mode,
                     allow_unowned_reason=allow_unowned_reason,
                     run_mode=run_mode,
+                    failed_push=failed_push,
                 )
             cleanup_result: dict[str, object] = {}
             if pending_handle is not None:
@@ -2742,6 +2751,14 @@ def run_loop(
             launch_action = None
             if explicit_product_action == "repair" or status == "blocked":
                 if snapshot.human_required:
+                    failed_push = unpushed_closeouts.pop(alias, None)
+                    if failed_push is not None and snapshot.blocker_class == PUSH_FAILED_BLOCKER_CLASS:
+                        classifications[alias], closeout_event = _run_deferred_phase_closeout(
+                            alias, snapshot, selection, failed_push=failed_push
+                        )
+                        if phase:
+                            return (_DispatchOutcome("break", None), None)
+                        return (_DispatchOutcome("continue", None), None)
                     # BREAKGLASS (#71): a non-empty operator
                     # ``--closeout-allow-unowned`` reason breaks through a sticky
                     # human-required ``closeout_scope_violation`` — route into
@@ -4118,8 +4135,10 @@ def run_loop(
                         lookup_only=lease_authority is not None,
                     )
                 except AgyImageUnqualified as exc:
-                    detail = f"{exc}: {exc.reason}" if exc.reason else str(exc)
-                    spec = replace(spec, available=False, reason=detail)
+                    # A program that is not there is the preflight's to record, as for the others.
+                    if _launcher_module.missing_cli_summary(spec.executor, spec.command[0], exc) is None:
+                        detail = f"{exc}: {exc.reason}" if exc.reason else str(exc)
+                        spec = replace(spec, available=False, reason=detail)
             if not spec.available and (
                 not dry_run
                 or spec.executor == "command"
@@ -4262,7 +4281,8 @@ def run_loop(
                         terminal_status="blocked",
                         terminal_blocker=event_blocker,
                         verification_status="blocked",
-                        next_action=(
+                        next_action=f"{preflight.next_action} {_way_on_after_an_install(alias)}"
+                        if getattr(preflight, "next_action", None) else (
                             f"Restore {_executor_display_name(spec.executor)} CLI auth or subscription readiness before retrying live execution."
                         ),
                         artifact_paths={key: str(value) for key, value in artifacts.items()} if artifacts else {},
@@ -4511,7 +4531,7 @@ def run_loop(
                 validated_closeout=validated_plan_closeout,
             )
             if result.failed:
-                launch_blocker = launch_contract_blocker or _executor_launch_failure_blocker(
+                launch_blocker = _missing_cli_blocker(result) or launch_contract_blocker or _executor_launch_failure_blocker(
                     spec.executor, alias, result.output, returncode=result.returncode,
                     next_step=(
                         "" if find_plan_artifact(repo, alias, roadmap=roadmap) is not None
@@ -4541,7 +4561,10 @@ def run_loop(
                             terminal_status="blocked",
                             terminal_blocker=launch_blocker,
                             verification_status="blocked",
-                            next_action=launch_blocker["blocker_summary"],
+                            next_action=(
+                                f"{result.output} Install it or select another executor. {_way_on_after_an_install(alias)}"
+                                if result.unavailable_reason == EXECUTOR_CLI_MISSING else launch_blocker["blocker_summary"]
+                            ),
                             artifact_paths={key: str(value) for key, value in artifacts.items()} if artifacts else {},
                             run_tmp_cleanup=failure_cleanup,
                         ),
@@ -6535,6 +6558,7 @@ def run_loop(
                     and bool((allow_unowned_reason or "").strip())
                     and closeout_mode != "manual"
                 )
+                push_again = choice in unpushed_closeouts and snapshot.blocker_class == PUSH_FAILED_BLOCKER_CLASS
                 # What a turn would do: start the phase again, or repair it.
                 cleared = repair_precondition_for_snapshot(
                     repo, roadmap, choice, find_plan_artifact(repo, choice, roadmap=roadmap), snapshot
@@ -6546,7 +6570,7 @@ def run_loop(
                 )
                 # Every branch below asks serial_allowed before it returns "serial".
                 serial_allowed = any(choice in item for item in startable) and (
-                    break_glass or not (needs_person or turn_used)
+                    break_glass or push_again or not (needs_person or turn_used)
                 )
             if not ready:
                 # agent-harness#2783: every unfinished phase is blocked. Give the serial
@@ -7410,7 +7434,8 @@ def launch_delegated_child(
                 quiet_blocker_seconds=quiet_blocker_seconds,
             )
         child_automation = _parsed_child_automation(result, spec)
-        terminal_status = "planned" if dry_run else ("unknown" if result.failed else "executed")
+        missing_cli = _missing_cli_blocker(result)
+        terminal_status = "blocked" if missing_cli else "planned" if dry_run else ("unknown" if result.failed else "executed")
         preliminary_summary = {
             "terminal_status": terminal_status,
             "verification_status": "failed" if result.failed else ("not_run" if not dry_run else "passed"),
@@ -7439,9 +7464,11 @@ def launch_delegated_child(
             artifacts,
             build_terminal_summary(
                 terminal_status=terminal_status,
-                terminal_blocker=None if not result.failed else {"human_required": False, "blocker_summary": "Delegated child launch failed."},
+                terminal_blocker=missing_cli or (
+                    None if not result.failed else {"human_required": False, "blocker_summary": "Delegated child launch failed."}
+                ),
                 verification_status="failed" if result.failed else ("not_run" if not dry_run else "passed"),
-                next_action=(
+                next_action=str(missing_cli["blocker_summary"]) if missing_cli else (
                     "Inspect the delegated child log and lineage metadata before retrying."
                     if result.failed
                     else "Inspect the delegated child artifacts through the runner metadata."
@@ -8601,6 +8628,31 @@ def launch_harness_lane_work_unit(
                     provenance=precomputed_provenance,
                 )
 
+        def _settle_blocked(reason_text: str) -> WorkUnitState:
+            blocked_wu = replace(state, status="blocked", updated_at=utc_now())
+            write_work_unit_state(
+                repo, blocked_wu, roadmap=roadmap, plan=plan, stamp_provenance=False
+            )
+            append_work_unit_event(
+                repo,
+                WorkUnitEventMetadata(
+                    identity=identity,
+                    status="blocked",
+                    event_type="blocked",
+                    launch_metadata={"reason": reason_text},
+                    artifacts=artifacts_str,
+                    heartbeat_path=blocked_wu.heartbeat_path,
+                    terminal_summary_path=blocked_wu.terminal_summary_path,
+                ),
+                roadmap=roadmap,
+                plan=plan,
+                roadmap_sha256=blocked_wu.roadmap_sha256,
+                phase_sha256=blocked_wu.phase_sha256,
+                plan_sha256=blocked_wu.plan_sha256,
+                stamp_provenance=False,
+            )
+            return blocked_wu
+
         if placement_active:
             cancel_ev = (
                 placement_cancelled
@@ -8608,31 +8660,6 @@ def launch_harness_lane_work_unit(
                 else threading.Event()
             )
             launch_entered = [False]
-
-            def _settle_blocked(reason_text: str) -> WorkUnitState:
-                blocked_wu = replace(state, status="blocked", updated_at=utc_now())
-                write_work_unit_state(
-                    repo, blocked_wu, roadmap=roadmap, plan=plan, stamp_provenance=False
-                )
-                append_work_unit_event(
-                    repo,
-                    WorkUnitEventMetadata(
-                        identity=identity,
-                        status="blocked",
-                        event_type="blocked",
-                        launch_metadata={"reason": reason_text},
-                        artifacts=artifacts_str,
-                        heartbeat_path=blocked_wu.heartbeat_path,
-                        terminal_summary_path=blocked_wu.terminal_summary_path,
-                    ),
-                    roadmap=roadmap,
-                    plan=plan,
-                    roadmap_sha256=blocked_wu.roadmap_sha256,
-                    phase_sha256=blocked_wu.phase_sha256,
-                    plan_sha256=blocked_wu.plan_sha256,
-                    stamp_provenance=False,
-                )
-                return blocked_wu
 
             try:
                 with (
@@ -8739,7 +8766,14 @@ def launch_harness_lane_work_unit(
             # Keep persisted state `running` for reconciliation; post-handoff summary/metrics
             # errors must NEVER overwrite `running` to `blocked`.
             pi_result = outcome.launch_result
-            if outcome.status == "uncertain":
+            missing_cli = _missing_cli_blocker(pi_result) if pi_result is not None else None
+            if missing_cli:
+                # Nothing was started, so nothing can close this lane later.
+                state = _settle_blocked(EXECUTOR_CLI_MISSING)
+                wu_succeeded = False
+                next_action_text = str(missing_cli["blocker_summary"])
+                term_status = verif_status = "blocked"
+            elif outcome.status == "uncertain":
                 wu_succeeded = False
                 next_action_text = "Reconcile uncertain LaneExec lane launch before retrying."
                 term_status = "executing"
@@ -8778,7 +8812,7 @@ def launch_harness_lane_work_unit(
             work_unit_scratch_finalized = True
             terminal_summary = build_terminal_summary(
                 terminal_status=term_status,
-                terminal_blocker=None,
+                terminal_blocker=missing_cli,
                 verification_status=verif_status,
                 next_action=next_action_text,
                 artifact_paths=artifacts_str,
@@ -8859,11 +8893,15 @@ def launch_harness_lane_work_unit(
             work_unit_scratch, succeeded=wu_succeeded, keep_run_tmp=work_unit_keep_tmp
         )
         work_unit_scratch_finalized = True
+        missing_cli = _missing_cli_blocker(result)
+        if missing_cli:
+            state = _settle_blocked(EXECUTOR_CLI_MISSING)
         terminal_summary = build_terminal_summary(
-            terminal_status="complete" if dry_run else "executing",
-            terminal_blocker=None,
-            verification_status="passed" if dry_run else "not_run",
-            next_action="Dry-run fake harness lane launch recorded." if dry_run else "Await harness lane closeout.",
+            terminal_status="blocked" if missing_cli else "complete" if dry_run else "executing",
+            terminal_blocker=missing_cli,
+            verification_status="blocked" if missing_cli else "passed" if dry_run else "not_run",
+            next_action=str(missing_cli["blocker_summary"]) if missing_cli
+            else "Dry-run fake harness lane launch recorded." if dry_run else "Await harness lane closeout.",
             artifact_paths=artifacts_str,
             work_unit=state.to_json(),
             run_tmp_cleanup=wu_cleanup,
@@ -14373,6 +14411,27 @@ def _reopen_without_a_plan(repo: Path, roadmap: Path, phase: str) -> str:
     )
 
 
+def _way_on_after_an_install(phase: str) -> str:
+    """The blocker stays until a person clears it, and dispatch skips the executor for a while."""
+    return (
+        f"Then run `phase-loop reopen --phase {phase} --reason \"<why>\"` and "
+        "`phase-loop run --reset-capability` with the same options as before."
+    )
+
+
+def _missing_cli_blocker(result: LaunchResult) -> dict[str, object] | None:
+    """The blocker of a launch whose program was gone, the same as the preflight records."""
+    if result.unavailable_reason != EXECUTOR_CLI_MISSING:
+        return None
+    return {
+        "human_required": False,
+        "blocker_class": "account_or_billing_setup",
+        "blocker_summary": result.output,
+        "required_human_inputs": (),
+        "access_attempts": (),
+    }
+
+
 def _executor_launch_failure_blocker(
     executor: str, phase: str, output: str, *, returncode: int | None = None, next_step: str = ""
 ) -> dict[str, object] | None:
@@ -15034,6 +15093,7 @@ def _perform_phase_closeout(
     closeout_mode: str,
     allow_unowned_reason: str | None = None,
     run_mode: str = "autonomous",
+    failed_push: dict[str, object] | None = None,
 ) -> tuple[str, LoopEvent]:
     """agent-harness#211: wrap the canonical closeout with the goal-coverage gate as the
     FINAL word. The gate must run AFTER the inner closeout decides the terminal status —
@@ -15044,7 +15104,7 @@ def _perform_phase_closeout(
     status, event = _perform_phase_closeout_impl(
         repo, roadmap, phase, snapshot, selection,
         action=action, closeout_mode=closeout_mode,
-        allow_unowned_reason=allow_unowned_reason, run_mode=run_mode,
+        allow_unowned_reason=allow_unowned_reason, run_mode=run_mode, failed_push=failed_push,
     )
     if status != "complete":
         return status, event
@@ -15115,7 +15175,10 @@ def _perform_phase_closeout_impl(
     closeout_mode: str,
     allow_unowned_reason: str | None = None,
     run_mode: str = "autonomous",
+    failed_push: dict[str, object] | None = None,
 ) -> tuple[str, LoopEvent]:
+    """``failed_push``: the closeout of an earlier run (``_failed_closeout_push``). Its commit
+    exists, so only the push is done again."""
     terminal_status = snapshot.closeout_terminal_status or "executed"
     verification_status = "passed" if terminal_status == "complete" else "not_run"
     metadata = {
@@ -15164,6 +15227,11 @@ def _perform_phase_closeout_impl(
             metadata=metadata,
             **event_provenance(roadmap, phase),
         )
+
+    if failed_push is not None:
+        status, blocker, metadata["closeout"] = _push_closeout_again(repo, phase, failed_push)
+        return status, _closeout_event()
+    push_failure: dict[str, object] | None = None
 
     # CR gemini#5/#1: expand collapsed owned directories on the TRUSTED path too
     # (not only the fallback), so a collapsed owned dir's TRACKED members are
@@ -15814,10 +15882,14 @@ def _perform_phase_closeout_impl(
                         repo, remote=str(remote), push_ref=str(push_ref), candidate_sha=fab_gated_sha
                     )
                     if eligibility.get("allowed"):
-                        _git(repo, "push", str(remote), f"{fab_gated_sha}:{push_ref}")
-                        metadata["closeout"].update(
-                            {"closeout_action": "push", "closeout_push_ref": f"{remote} {push_ref}"}
-                        )
+                        returncode = _push_closeout(repo, remote, fab_gated_sha, push_ref)
+                        if returncode:
+                            push_failure = {"remote": remote, "push_ref": push_ref, "source": "gated_commit",
+                                            "returncode": returncode}
+                        else:
+                            metadata["closeout"].update(
+                                {"closeout_action": "push", "closeout_push_ref": f"{remote} {push_ref}"}
+                            )
                     else:
                         metadata["closeout"].update(
                             {
@@ -15830,13 +15902,17 @@ def _perform_phase_closeout_impl(
                 # Non-FAB path — byte-for-byte unchanged: resolve fresh, push HEAD.
                 decision = resolve_closeout_push_target(repo, collect_git_topology(repo))
                 if decision.get("allowed"):
-                    _git(repo, "push", str(decision["remote"]), f"HEAD:{decision['push_ref']}")
-                    metadata["closeout"].update(
-                        {
-                            "closeout_action": "push",
-                            "closeout_push_ref": f"{decision['remote']} {decision['push_ref']}",
-                        }
-                    )
+                    returncode = _push_closeout(repo, decision["remote"], "HEAD", decision["push_ref"])
+                    if returncode:
+                        push_failure = {"remote": decision["remote"], "push_ref": decision["push_ref"],
+                                        "source": "head", "returncode": returncode}
+                    else:
+                        metadata["closeout"].update(
+                            {
+                                "closeout_action": "push",
+                                "closeout_push_ref": f"{decision['remote']} {decision['push_ref']}",
+                            }
+                        )
                 else:
                     metadata["closeout"].update(
                         {
@@ -15845,6 +15921,14 @@ def _perform_phase_closeout_impl(
                             "closeout_refusal_reason": decision.get("refusal_reason"),
                         }
                     )
+    if push_failure is not None:
+        metadata["closeout"]["push_failure"] = push_failure
+        if metadata["closeout"].get("closeout_commit"):
+            metadata["closeout"].update({
+                "closeout_action": "push_refused",
+                "closeout_push_ref": push_failure["push_ref"],
+                "closeout_refusal_reason": PUSH_FAILED_REASON,
+            })
     # OWNFIX #36-item1: if the owned subset committed cleanly but a genuinely-unowned
     # remainder exists, surface it loudly AFTER preserving the owned work. Only fires on
     # commit success (status complete/planned) so it never overrides an earlier block
@@ -15897,6 +15981,9 @@ def _perform_phase_closeout_impl(
                     "unowned_dirty_paths": list(unowned_remainder),
                 }
             )
+    if push_failure is not None and status in ("complete", "planned"):
+        push_failure["status_after_push"] = status
+        status, blocker = "blocked", _push_failed_blocker(phase, metadata["closeout"])
     return status, _closeout_event()
 
 
@@ -16381,6 +16468,140 @@ def _fab_pinned_push_eligibility(repo, *, remote: str, push_ref: str, candidate_
     except ValueError:
         return {"allowed": False, "refusal_reason": "behind_upstream_uncertain"}
     return {"allowed": True}
+
+
+def _push_closeout(repo: Path, remote: object, source: str, push_ref: object) -> int:
+    """Push and return Git's exit code. What Git or the remote prints is not kept: it can name
+    a URL with a login."""
+    try:
+        _git(repo, "push", str(remote), f"{source}:{push_ref}")
+    except subprocess.CalledProcessError as exc:
+        return exc.returncode or 1
+    return 0
+
+
+def _push_failed_blocker(phase: str, closeout: dict[str, object]) -> dict[str, object]:
+    failure = closeout["push_failure"]
+    assert isinstance(failure, dict)
+    commit = str(closeout["closeout_commit"])[:12]
+    gated = failure["source"] == "gated_commit"
+    why = (
+        f"`git push` to `{failure['remote']} {failure['push_ref']}` failed with exit code {failure['returncode']}"
+        if failure.get("returncode") else f"the push was refused ({failure.get('refusal_reason')})"
+    )
+    if failure.get("refusal_reason") == "closeout_commit_not_in_branch":
+        inputs = (
+            f"The branch contains neither {commit} nor a rebased copy with the same patch. Restore the commit "
+            "and run `phase-loop run` again.",
+            f"If a new commit replaces it, verify and push that one, then run `phase-loop reconcile --phase {phase} "
+            "--closeout-commit <sha> --verification-status passed`.",
+        )
+    elif gated:
+        inputs = (
+            "Run the push by hand to see the cause. If the remote branch has moved, fetch and merge it and push the merge.",
+            f"Then run `phase-loop run` again: it pushes {commit}, or finds it on the remote branch, and finishes {phase}.",
+            f"If another commit replaces {commit} (a rebase, an amended message or a squash), verify and push that one, "
+            f"then run `phase-loop reconcile --phase {phase} --closeout-commit <sha> --verification-status passed`.",
+        )
+    else:
+        inputs = (
+            "Run the push by hand to see the cause. If the remote branch has moved, fetch it and merge or rebase onto it.",
+            f"Then run `phase-loop run` again: it pushes the branch and finishes {phase}.",
+        )
+    first = {
+        "post_commit_dirty_worktree": "Commit, move or ignore the uncommitted files, then run `phase-loop run` again.",
+        "missing_push_target": "Set an upstream for the branch, then run `phase-loop run` again.",
+    }.get(str(failure.get("refusal_reason")))
+    if first:
+        inputs = (first, *inputs)
+    return {
+        "human_required": True,
+        "blocker_class": PUSH_FAILED_BLOCKER_CLASS,
+        "blocker_summary": (
+            f"{phase} is verified and committed as {commit}, but {why}. The phase is not complete until "
+            "the commit is pushed."
+        ),
+        "required_human_inputs": inputs,
+        "access_attempts": (),
+    }
+
+
+def _failed_closeout_push(repo: Path, roadmap: Path, phase: str) -> dict[str, object] | None:
+    """The phase's newest closeout, if its commit still waits for a push that failed."""
+    for event in reversed(read_events(repo)):
+        if (
+            str(event.get("phase", "")).upper() != phase.upper()
+            or not roadmap_paths_match(event.get("repo"), event.get("roadmap"), repo, roadmap)[0]
+        ):
+            continue
+        if event.get("action") == "phase_reopen" or event.get("status") == "complete":
+            return None
+        metadata = event.get("metadata")
+        closeout = metadata.get("closeout") if isinstance(metadata, dict) else None
+        if not isinstance(closeout, dict):
+            continue
+        waits = (
+            closeout.get("closeout_refusal_reason") == PUSH_FAILED_REASON
+            and closeout.get("closeout_commit") and isinstance(closeout.get("push_failure"), dict)
+        )
+        return closeout if waits else None
+    return None
+
+
+def _commit_in_head(repo: Path, commit: str) -> str | None:
+    """``commit`` if HEAD contains it, else the commit of HEAD that a rebase made of it. A
+    rebase that changed the patch itself gives ``None``."""
+    if _run_git_closeout(repo, "merge-base", "--is-ancestor", commit, "HEAD").returncode == 0:
+        return commit
+    same = _git_output_or_empty(
+        repo, "rev-list", "--cherry-mark", "--right-only", "--no-merges", f"{commit}...HEAD", f"^{commit}^",
+    ).splitlines()
+    return next((line[1:] for line in same if line.startswith("=")), None)
+
+
+def _push_closeout_again(
+    repo: Path, phase: str, earlier: dict[str, object]
+) -> tuple[str, dict[str, object] | None, dict[str, object]]:
+    """Push the commit of an ``earlier`` closeout. Returns (status, blocker, closeout)."""
+    commit = str(earlier["closeout_commit"])
+    before = earlier["push_failure"]
+    assert isinstance(before, dict)
+    remote, push_ref = before.get("remote"), before.get("push_ref")
+    failure = {key: value for key, value in before.items() if key not in {"returncode", "refusal_reason"}}
+    refusal: object = None
+    returncode = 0
+    if before.get("source") == "gated_commit":
+        # Only the gated commit is pushed. A merge that a person made of it is theirs to push.
+        tracking = f"{remote}/{str(push_ref).removeprefix('refs/heads/')}"
+        if _run_git_closeout(repo, "merge-base", "--is-ancestor", commit, tracking).returncode != 0:
+            decision = _fab_pinned_push_eligibility(
+                repo, remote=str(remote), push_ref=str(push_ref), candidate_sha=commit)
+            refusal = None if decision.get("allowed") else decision.get("refusal_reason")
+            if refusal is None:
+                returncode = _push_closeout(repo, remote, commit, push_ref)
+    elif (present := _commit_in_head(repo, commit)) is None:
+        refusal = "closeout_commit_not_in_branch"
+    else:
+        commit = present
+        decision = resolve_closeout_push_target(repo, collect_git_topology(repo))
+        remote, push_ref = decision.get("remote") or remote, decision.get("push_ref") or push_ref
+        refusal = None if decision.get("allowed") else decision.get("refusal_reason")
+        if refusal is None:
+            returncode = _push_closeout(repo, remote, "HEAD", push_ref)
+    closeout = {key: value for key, value in earlier.items() if key not in {"closeout_refusal_reason", "push_failure"}}
+    closeout["closeout_commit"] = commit
+    if refusal is None and returncode == 0:
+        closeout.update({
+            "closeout_action": "push", "closeout_push_ref": f"{remote} {push_ref}", "pushed_after_failure": True,
+        })
+        return str(before.get("status_after_push") or "complete"), None, closeout
+    failure.update({"remote": remote, "push_ref": push_ref})
+    failure.update({"returncode": returncode} if returncode else {"refusal_reason": refusal})
+    closeout.update({
+        "closeout_action": "push_refused", "closeout_push_ref": push_ref,
+        "closeout_refusal_reason": PUSH_FAILED_REASON, "push_failure": failure,
+    })
+    return "blocked", _push_failed_blocker(phase, closeout), closeout
 
 
 def _fab_advance_ref(repo, new_sha: str, *, ref: str, expected_old: str) -> bool:

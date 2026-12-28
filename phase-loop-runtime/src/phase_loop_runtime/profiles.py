@@ -870,7 +870,7 @@ def resolve_execution_policy(
     fallback_applied = normalized_effort != policy_effort
     resolved_model = _resolve_policy_model(
         policy_executor,
-        work_unit_kind,
+        action,
         policy_model,
         fallback,
         unsupported_behavior,
@@ -1004,7 +1004,7 @@ def _merge_policies(
 
 def _resolve_policy_model(
     executor: str,
-    work_unit_kind: str,
+    action: str,
     model: str,
     fallback: str | None,
     unsupported_behavior: str,
@@ -1023,13 +1023,16 @@ def _resolve_policy_model(
     default inheritance must not outrank a CLI/operator override -- the
     precedence this module documents elsewhere. An operator pin may be validated
     and normalized downstream, but it is never SUBSTITUTED here.
+
+    agent-harness#2812 applies the same rule to policy and default models: only an
+    unknown ``phase-loop-*`` name is unsupported here. ``inherit_default`` then selects
+    the executor's default model, never an internal alias.
     """
 
     capability = provider_policy_capabilities()[executor]
     if not capability.model_aliases:
         return model
     allowed = set(capability.model_aliases.values())
-    default_alias = capability.model_aliases.get(work_unit_kind)
     if model in allowed:
         return model
     if operator_pinned:
@@ -1047,10 +1050,10 @@ def _resolve_policy_model(
                 f"model id for `{executor}`; pass a provider model id"
             )
         return model
-    if unsupported_behavior == "inherit_default" and default_alias:
-        return default_alias
+    if not model.startswith("phase-loop-"):
+        return model
     if unsupported_behavior == "fallback" and fallback in allowed:
         return fallback
-    if model.startswith("phase-loop-"):
-        raise ValueError(f"unsupported model `{model}` for provider `{executor}`")
-    return model
+    if unsupported_behavior == "inherit_default":
+        return resolve_profile_for_executor(action=action, executor=executor).model
+    raise ValueError(f"unsupported model `{model}` for provider `{executor}`")

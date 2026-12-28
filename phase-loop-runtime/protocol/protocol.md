@@ -639,7 +639,7 @@ The accepted syntax is line-oriented markdown:
 - work-unit defaults: work-unit=`lane_execute`, effort=`medium`, unsupported=`inherit_default`, inherit-default=`true`
 - execute: executor=`pi`, model=`auto`, effort=`medium`, work-unit=`lane_execute`, reason=`simple bounded lane default`
 - repair: executor=`claude`, model=`claude-sonnet-5`, effort=`medium`, work-unit=`repair`
-- SL-2: executor=`gemini`, model=`phase-loop-execute-medium`, effort=`medium`, work-unit=`lane_execute`, unsupported=`fallback`, fallback=`phase-loop-execute-medium`
+- SL-2: executor=`gemini`, model=`gemini-4-neon`, effort=`medium`, work-unit=`lane_execute`, unsupported=`fallback`, fallback=`high`
 ```
 
 Supported selectors are `work-unit defaults`, `roadmap`, `plan`, `execute`,
@@ -1359,6 +1359,9 @@ Unsupported provider policy must resolve to exactly one explicit behavior:
   mapping and record that fallback in launch metadata.
 - `inherit_default`: use the provider or profile default only when that default
   inheritance is explicitly recorded.
+
+For the Gemini executor, `fallback` and `inherit_default` replace a model only when it is an
+unknown `phase-loop-*` name. Any other model name is kept, and one that `agy` cannot use fails.
 
 Silent downgrade is forbidden. A requested effort such as `xhigh` must not
 become `high` unless `fallback` or `inherit_default` was selected and recorded.
@@ -2490,8 +2493,20 @@ when that is set, otherwise to the branch's upstream. The closeout records
 `push_refused` when its own check refuses the push, for example because there is
 no target or the local remote-tracking ref shows the branch behind its upstream.
 It does not fetch first. If `git push`
-itself fails, the command exits with an error, the commit stays local, and no
-closeout event is written.
+itself fails, the commit stays local and the closeout records `push_refused`
+with the reason `push_failed`, the commit and Git's exit code. What Git printed
+is not recorded, because it can name a URL with a login. The phase is then
+`blocked` for a person, not complete. After the person has fetched and
+integrated the remote branch, the next run in `push` mode does not commit again:
+it pushes the branch and completes the phase (a phase whose plan was closed out
+becomes `planned`). When the governed closeout gate pinned the pushed commit, the
+runner pushes only that commit, so the person pushes a merge of it by hand and
+the next run records it. The runner recognizes the commit itself or a copy with
+the same patch, and for a pinned commit only the commit itself. When another
+commit replaces it, for example after a rebase, an amended message or a squash,
+the phase can stay blocked until a person has verified and pushed the new commit
+and recorded it with
+`phase-loop reconcile --phase <alias> --closeout-commit <sha> --verification-status passed`.
 
 `manual` preserves verified phase-owned dirty output without mutating git
 state. `commit` may preserve only trusted phase-owned dirty paths in a local

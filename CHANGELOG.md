@@ -95,6 +95,19 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   remedy: put the directory of the self-contained `grok` binary first on `PATH`. Before, it
   said `board_seat_probe_failed` and to run the probe by hand, which succeeds
   (agent-harness#2725).
+- Block the phase when the executor's CLI is not installed, instead of ending `phase-loop run`
+  with a traceback. The blocker names the missing program and is handled like a failed sign-in,
+  also for a repair, a review, a delegated child and a lane, and when the program disappears
+  between the check and the launch. The next action names the commands that clear the block after
+  an install. If the program is there but could not be started, the check says that instead
+  (agent-harness#2811).
+- Record a `git push` that fails in the closeout as `push_refused` with the reason `push_failed`,
+  instead of ending the run with a traceback and no closeout event. The commit is kept and the
+  phase is blocked for a person, while independent phases still run with the concurrent scheduler.
+  `status` and the handoff give the first step and no longer list the committed files as dirty.
+  After the remote branch is integrated, the next run in `push` mode only pushes; it does not
+  commit again. The output of Git is not recorded, because it can
+  name a URL with a login (agent-harness#2824).
 - Fix a row window (`seat-window qualify`) ending in an `AttributeError` when `grok`
   is installed outside the managed releases. It could also stop another vendor's
   window with a ready Grok beside it. The window now ends in its typed refusal
@@ -158,10 +171,23 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `plans/manifest.json` (agent-harness#2747).
 - Errors about which roadmap is active, or about `specs/roadmap-status.json` not matching
   the tracked roadmaps and their banners, now say how to fix them (agent-harness#2757).
+- A `pi-runner` launch on OpenShell whose egress grant does not match its reservation now
+  returns the documented refusal, `sandbox_launch_admission_refused` with diagnostic
+  `launch_input_unbound`, and exits 10. It exited 70 with `response_invalid`. Nothing was
+  launched in either case. Shipped defaults refuse earlier, with
+  `sandbox_launch_image_refused`, or with `sandbox_launch_route_disabled` once the image is
+  allowlisted (agent-harness#2816).
 - OpenShell namespace verification works on Python builds without `os.PIDFD_NONBLOCK`
   (agent-harness#2740).
 - OpenShell no longer occasionally refuses a valid time limit with `worker_mapping_invalid`
   because of rounding (agent-harness#2735).
+- A plan or roadmap policy with `unsupported=inherit_default` no longer starts the Gemini
+  executor with an internal name such as `phase-loop-execute-medium`, which `agy` rejects.
+  The policy's own model, or the default model (`PHASE_LOOP_GEMINI_MODEL` if set), is kept,
+  as an explicit `--model` already was (agent-harness#671). An unknown `phase-loop-*` name
+  now inherits the default model, and a named fallback replaces only such a name. A policy that names one of the
+  internal aliases itself still passes it through. The sample policy in `protocol.md` now
+  names a real model (agent-harness#2812).
 
 ## [0.7.63] - 2026-12-25
 
