@@ -52,6 +52,7 @@ class ClaudeChannelSecurityTest(unittest.TestCase):
                     "input_preview": "echo ok",
                     "risk_class": "low",
                 },
+                bearer_token="local-token",
             )
             verdict = self._post_json(
                 f"{base}/sessions/s1/permission/verdict",
@@ -96,6 +97,7 @@ class ClaudeChannelSecurityTest(unittest.TestCase):
                     "input_preview": "echo ok",
                     "risk_class": "low",
                 },
+                bearer_token="local-token",
             )
             req = request.Request(
                 f"{base}/sessions/s1/permission/verdict",
@@ -113,7 +115,8 @@ class ClaudeChannelSecurityTest(unittest.TestCase):
             with self.assertRaises(HTTPError) as blocked:
                 request.urlopen(req, timeout=5).read()
             self.assertEqual(blocked.exception.code, 403)
-            audit = json.loads(request.urlopen(f"{base}/sessions/s1/permission/audit", timeout=5).read().decode("utf-8"))["audit"]
+            req = request.Request(f"{base}/sessions/s1/permission/audit", headers={"Authorization": "Bearer local-token"})
+            audit = json.loads(request.urlopen(req, timeout=5).read().decode("utf-8"))["audit"]
             self.assertEqual(audit, [])
         finally:
             server.shutdown()

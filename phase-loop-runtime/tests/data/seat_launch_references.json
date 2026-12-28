@@ -1870,6 +1870,13 @@
   },
   {
     "count": 1,
+    "function": "main",
+    "module": "claude_channel_sidecar",
+    "primitive": "io.read_text",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
     "function": "_checkout_reader.read",
     "module": "claude_seat_sdk",
     "primitive": "io.read_bytes",
