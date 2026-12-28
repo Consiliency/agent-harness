@@ -1393,6 +1393,49 @@ def test_prune_keeps_a_worktree_whose_activity_time_is_not_a_number(worktree_lay
     assert linked.exists() and "could not read activity mtime" in res.stderr, res.stdout + res.stderr
 
 
+@pytest.mark.parametrize("storage", ["files", "reftable"])
+def test_branch_in_use_check_resolves_head_of_a_damaged_record(tmp_path: Path, storage: str):
+    """Git does not list a checkout without its `gitdir` file, but its HEAD still needs the branch."""
+    repo, peer = tmp_path / "repo", tmp_path / "peer"
+    repo.mkdir()
+    made = subprocess.run(["git", "init", "-q", "-b", "main", f"--ref-format={storage}"], cwd=repo, capture_output=True)
+    if made.returncode:
+        pytest.skip("this Git has no reftable storage")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "one")
+    _git(repo, "worktree", "add", "-q", "-b", "alias", str(peer))
+    _git(repo, "branch", "topic")
+    if storage == "files":
+        _git(repo, "symbolic-ref", "refs/heads/alias", "refs/heads/topic")
+    else:
+        _git(peer, "symbolic-ref", "HEAD", "refs/heads/topic")
+    record = Path(_git(peer, "rev-parse", "--absolute-git-dir").strip())
+    call = f'PRUNE_MERGED_WORKTREES_LIB=1 source "{_SCRIPT}"\nbranch_not_in_use_anywhere "$1" && echo FREE || echo USED'
+    (record / "gitdir").unlink()
+    assert str(peer) not in _git(repo, "worktree", "list", "--porcelain")
+    _git(repo, "branch", "unused")
+    for branch, answer in (("topic", "USED"), ("unused", "FREE")):
+        res = subprocess.run(["bash", "-c", call, "bash", branch], cwd=repo, capture_output=True, text=True)
+        assert res.stdout.strip() == answer, (branch, res.stdout, res.stderr)
+
+
+def test_branch_in_use_check_finds_an_alias_of_the_branch(tmp_path: Path):
+    """The peer bisects on `alias`, which is a symbolic ref to `topic`."""
+    repo, peer = tmp_path / "repo", tmp_path / "peer"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    for i in range(3):
+        _git(repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", str(i))
+    _git(repo, "branch", "topic")
+    _git(repo, "worktree", "add", "-q", "-b", "alias", str(peer))
+    _git(repo, "symbolic-ref", "refs/heads/alias", "refs/heads/topic")
+    _git(peer, "bisect", "start", "HEAD", "HEAD~2")
+    res = subprocess.run(
+        ["bash", "-c", f'PRUNE_MERGED_WORKTREES_LIB=1 source "{_SCRIPT}"\nbranch_not_in_use_anywhere topic && echo FREE || echo USED'],
+        cwd=repo, capture_output=True, text=True,
+    )
+    assert res.stdout.strip() == "USED", res.stdout + res.stderr
+
+
 def test_branch_in_use_check_reads_every_record_whatever_the_shell_options(worktree_layout, tmp_path: Path):
     """A bisect in another checkout needs the branch, also after the first worktree is gone."""
     primary, linked, peer = worktree_layout["primary"], worktree_layout["linked"], tmp_path / "peer"
