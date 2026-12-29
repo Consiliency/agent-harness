@@ -1,9 +1,12 @@
 """A configured token is asked for on every route of the Claude Channel sidecar."""
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
+import socket
 import threading
+import time
 from contextlib import contextmanager
 
 import pytest
@@ -94,6 +97,77 @@ def test_an_unknown_session_asks_for_the_token_first():
     with _served("local-token") as (call, _state, _server):
         assert call("GET", "/sessions/other")[0] == 401
         assert call("GET", "/sessions/other", "Bearer local-token")[0] == 404
+
+
+BIG = 5 * 1024 * 1024  # more than the sidecar accepts, and more than the socket buffers hold
+BODIES = {  # the header lines of the body, and the body
+    "none": ([], b""),
+    "right": (["Content-Length: 18"], b'{"state": "ready"}'),
+    "not JSON": (["Content-Length: 8"], b"not json"),
+    "not an object": (["Content-Length: 2"], b"[]"),
+    "too large": ([f"Content-Length: {BIG}"], b"x" * BIG),
+    "never sent": (["Content-Length: 18"], b""),
+    "broken length": (["Content-Length: many"], b"not json"),
+    "two lengths": (["Content-Length: 2", "Content-Length: 2"], b"{}"),
+    "chunked": (["Transfer-Encoding: chunked"], b"2\r\n{}\r\n0\r\n\r\n"),
+}
+
+
+def _send(server, path, headers, body=b"", pause=0.0):
+    """The whole answer to exactly this request, read after the body is sent."""
+    with socket.create_connection(("127.0.0.1", server.server_port), timeout=4) as connection:
+        connection.sendall("\r\n".join([f"POST {path} HTTP/1.1", "Host: 127.0.0.1", *headers, "", ""]).encode())
+        time.sleep(pause)
+        connection.sendall(body)
+        answer = b""
+        while chunk := connection.recv(65536):
+            answer += chunk
+    head, _, text = answer.partition(b"\r\n\r\n")
+    return int(head.split()[1]), json.loads(text)
+
+
+@pytest.mark.parametrize("path", ["/sessions/s1/state", "/sessions/s1/other", "/other"])
+@pytest.mark.parametrize("body", BODIES)
+def test_the_token_is_asked_for_before_the_body_is_looked_at(body, path, monkeypatch):
+    parsed = []
+    monkeypatch.setattr(module, "_loads_strict_json", lambda raw: parsed.append(raw) or json.loads(raw))
+    headers, data = BODIES[body]
+    with _served("local-token") as (_call, state, server):
+        before = state()
+        for authorization, refused in (([], 401), (["Authorization: Bearer wrong"], 403)):
+            answer = _send(server, path, [*headers, *authorization], data)
+            assert answer == (refused, {"error": "authentication required"})
+        assert (state(), parsed) == (before, [])
+
+
+def test_a_refused_client_gets_its_answer_although_it_is_still_sending():
+    with _served("local-token") as (_call, _state, server):
+        assert _send(server, "/sessions/s1/state", *BODIES["not JSON"], pause=0.2)[0] == 401
+
+
+def test_with_the_token_the_body_is_checked_as_before():
+    with _served("local-token") as (_call, _state, server):
+        for body, expected in (("right", 200), ("not JSON", 400), ("not an object", 400), ("broken length", 400)):
+            headers, data = BODIES[body]
+            assert _send(server, "/sessions/s1/state", [*headers, "Authorization: Bearer local-token"], data)[0] == expected
+
+
+@pytest.mark.parametrize("sends", [False, True], ids=["silent", "never stops sending"])
+def test_a_refused_client_that_stays_connected_is_let_go(monkeypatch, sends):
+    """The thread of the request ends, although the client neither closes nor sends the whole body."""
+    monkeypatch.setattr(module, "_DROP_BODY_SECONDS", 0.3)
+    with _served("local-token") as (_call, _state, server):
+        ended, handle = threading.Event(), server.process_request_thread
+        monkeypatch.setattr(server, "process_request_thread", lambda *request: (handle(*request), ended.set()))
+        with socket.create_connection(("127.0.0.1", server.server_port), timeout=4) as connection:
+            connection.sendall(
+                b"POST /sessions/s1/state HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 999999\r\n\r\n")
+            deadline = time.monotonic() + 3
+            while not ended.wait(0.05) and time.monotonic() < deadline:
+                if sends:
+                    with contextlib.suppress(OSError):
+                        connection.sendall(b"x")
+            assert ended.is_set()
 
 
 def _started(monkeypatch, *arguments):

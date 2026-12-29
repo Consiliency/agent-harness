@@ -6,6 +6,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+### Changed
+
+- **Claude Channel sidecar.** A request that is refused gets the same answer whatever its body
+  is. A `POST` without the right token is answered with 401 or 403 before the body is read,
+  also on an unknown path. The body is then read and dropped, so that a client that is still
+  sending receives the answer.
+
 ## [0.7.64] - 2026-12-29
 
 ### Before you update
