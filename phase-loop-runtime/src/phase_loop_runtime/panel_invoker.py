@@ -8663,9 +8663,31 @@ _SEAT_OUTPUT_IDENTITIES = ContextVar("seat_output_identities", default=None)
 
 
 def _redact_seat_credentials(text):
-    for secret in _SEAT_REDACTIONS.get():
-        text = text.replace(secret, "[credential redacted]")
+    for form in _SEAT_REDACTIONS.get():
+        text = text.replace(form, "[credential redacted]")
     return text
+
+
+def _escaped_forms(secret: bytes) -> set[bytes]:
+    """``secret`` as a JSON string and as a part of a URL spell it."""
+    percent = {quoted.encode() for quoted in (urllib.parse.quote(secret, safe=""), urllib.parse.quote(secret))}
+    forms = percent | {re.sub(rb"%[0-9A-F]{2}", lambda code: code[0].lower(), form) for form in percent}
+    try:
+        written = json.dumps(secret.decode())[1:-1].encode()
+    except UnicodeDecodeError:
+        return forms
+    return forms | {written, written.replace(b"/", rb"\/")}
+
+
+def _seat_redaction_forms(secrets: Sequence[str]) -> tuple[str, ...]:
+    """What :func:`_redact_seat_credentials` removes: each secret and its encoded forms, the
+    longest first. A short value is removed only as it is: its hex can be an ordinary number."""
+    forms = {secret for secret in secrets if secret}
+    for secret in tuple(forms):
+        if len(secret) >= 8:
+            raw = secret.encode("utf-8", "replace")
+            forms |= {form.decode() for form in {*_seat_jail.secret_encodings(raw), *_escaped_forms(raw)}}
+    return tuple(sorted(forms, key=lambda form: (-len(form), form)))
 
 
 def _seat_credential(home: Path, relative: str) -> bytes:
@@ -9884,7 +9906,7 @@ def seat_profile(*, harness, executable, env, cwd, readonly_paths=(), readonly_f
             if research_runtime.needs_bin_on_path:
                 base_path = profile_env.get("PATH", "/usr/bin:/bin")
                 profile_env["PATH"] = f"{_research_runtime.RESEARCH_RUNTIME_BIN}:{base_path}"
-        token = _SEAT_REDACTIONS.set(tuple(redactions))
+        token = _SEAT_REDACTIONS.set(_seat_redaction_forms(redactions))
         stack.callback(_SEAT_REDACTIONS.reset, token)
         check_compatibility = None
         if agy_stream_argv is not None:
