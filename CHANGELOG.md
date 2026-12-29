@@ -25,6 +25,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 - A start that ends at the check of the executor's sign-in and quota records the write limits of
   its source bundle, until the phase is complete or reopened. If a phase has a record of its
   limits that cannot be read, it stops until it is reopened, also in a run without a bundle.
+- The write limits of a source bundle also count while the phase plan is out of date, for example
+  because a protected file has changed since the plan was made. A phase that would commit a
+  protected file which its plan and bundle do not both allow stops, names the file and says how
+  to go on.
 
 ## [0.7.64] - 2026-12-29
 

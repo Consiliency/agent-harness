@@ -1147,8 +1147,11 @@ def _pipeline_boundary_blocker(
     changed_before: set[str] | frozenset[str] = frozenset(),
 ) -> dict[str, object] | None:
     """``changed_before``: files that were already changed before the launch, and not by the phase. They
-    may be a person's work, so they are judged first, and no repair is asked to undo them."""
-    if plan is None or bundle is None:
+    may be a person's work, so they are judged first, and no repair is asked to undo them.
+
+    Without a plan nothing owns a file, so every protected one is refused. A caller whose plan may be out of
+    date, for example because of the changed file itself, gives the plan of the phase's last launch."""
+    if bundle is None:
         return None
     for_person = tuple(path for path in dirty_paths if path in changed_before)
     for paths in (for_person, tuple(dirty_paths)):
@@ -1163,7 +1166,7 @@ def _pipeline_boundary_blocker(
     else:
         return None
     by_person = paths is for_person
-    phase = str(plan_metadata(plan).get("phase") or "the phase")
+    phase = str((plan_metadata(plan) if plan is not None else {}).get("phase") or "the phase")
     again = f"run `{_reopen_with_new_limits(repo, roadmap, phase)}` and then the phase"
     source_bundle, record_it = "the source bundle", ""
     if _names_a_source_bundle(plan) and _resolve_bundle_path(repo, bundle.path) == _resolve_bundle_path(
@@ -3067,6 +3070,13 @@ def run_loop(
                 if repair_precondition["status"] != "cleared":
                     repair_context, repair_missing = _build_repair_context(repo, alias, plan, snapshot)
                     if repair_missing:
+                        forbidden = None
+                        if plan is None:  # perhaps because the phase changed a protected file: then name that file
+                            changed = _dirty_paths(repo)
+                            forbidden = _pipeline_boundary_blocker(
+                                repo, roadmap, _latest_launch_plan_path(repo, roadmap, alias), started_with_bundle, changed,
+                                changed_before=set(changed) - _own_earlier_files(repo, roadmap, alias),
+                            )
                         append_event(
                             repo,
                             LoopEvent(
@@ -3080,7 +3090,7 @@ def run_loop(
                                 reasoning_effort=selection.effort,
                                 source=selection.source,
                                 override_reason=selection.override_reason,
-                                blocker={
+                                blocker=forbidden or {
                                     "human_required": False,
                                     "blocker_class": snapshot.blocker_class,
                                     "blocker_summary": (
@@ -13501,7 +13511,7 @@ def _recover_verified_dirty_closeout(
     if not automation:
         return None
     dirty_paths = _dirty_paths(repo)
-    plan_for_ownership = plan or _latest_launch_plan_path(repo, phase)
+    plan_for_ownership = plan or _latest_launch_plan_path(repo, roadmap, phase)
     dirty_summary = _classify_dirty_paths(repo, roadmap, plan_for_ownership, [], dirty_paths, current_phase=phase)
     status, blocker = _dirty_outcome(
         dirty_summary,
@@ -13620,12 +13630,14 @@ def _finishable_report(
     repo: Path, roadmap: Path, phase: str, plan: Path | None, source_bundle
 ) -> dict[str, object] | None:
     """The report that a closeout may finish now, without another launch. The files may have
-    changed since the launch, so the write boundary is asked again."""
+    changed since the launch, so the write boundary is asked again. A changed protected file can put the
+    plan out of date, so without a current plan that of the last launch counts."""
     automation = _latest_verified_dirty_child_automation(repo, roadmap, phase)
     dirty_paths = _dirty_paths(repo) if automation else []
     if not dirty_paths:
         return None
-    if _pipeline_boundary_blocker(repo, roadmap, plan, source_bundle, dirty_paths) is not None:
+    launch_plan = plan or _latest_launch_plan_path(repo, roadmap, phase)
+    if _pipeline_boundary_blocker(repo, roadmap, launch_plan, source_bundle, dirty_paths) is not None:
         return None
     return automation
 
@@ -14031,9 +14043,12 @@ def _repair_fallback_candidate(
     return None
 
 
-def _latest_launch_plan_path(repo: Path, phase: str) -> Path | None:
+def _latest_launch_plan_path(repo: Path, roadmap: Path, phase: str) -> Path | None:
     for event in reversed(read_events(repo)):
-        if str(event.get("phase", "")).upper() != phase.upper():
+        if (
+            str(event.get("phase", "")).upper() != phase.upper()
+            or not roadmap_paths_match(event.get("repo"), event.get("roadmap"), repo, roadmap)[0]
+        ):
             continue
         metadata = event.get("metadata")
         if not isinstance(metadata, dict):
