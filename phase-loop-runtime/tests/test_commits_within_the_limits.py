@@ -151,12 +151,15 @@ def _waiting(tmp_path, monkeypatch, made, scheduler, *, release="0.7.64", reply=
         patch.setattr(runner, "_pipeline_boundary_blocker", lambda *_args, **_options: None)
         _launched, snapshot = _one_run(tmp_path, made, scheduler, mode="manual", replies=[reply])
     assert (snapshot.phases["ONE"], _committed_file(repo)) == ("awaiting_phase_closeout", "protected")
-    if release == "this one":
-        return
+    if release != "this one":
+        _forget_what_this_release_records(repo)
+
+
+def _forget_what_this_release_records(repo):
     lines = []
     for line in event_path(repo).read_text(encoding="utf-8").splitlines():
         event = json.loads(line)
-        for key in ("files_left", "pipeline_source_bundle"):
+        for key in ("files_left", "pipeline_source_bundle", "planning_source_bundle"):
             (event.get("metadata") or {}).pop(key, None)
         lines.append(json.dumps(event))
     event_path(repo).write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -299,6 +302,79 @@ def test_a_persons_text_next_to_waiting_work_is_left_alone(tmp_path, monkeypatch
     assert (repo / PROTECTED).read_text(encoding="utf-8") == "a person's text\n"
 
 
+# --- a plan step that waits, and an amended roadmap ---------------------------------------------------
+
+
+def _amend_the_roadmap(repo, roadmap):
+    with roadmap.open("a", encoding="utf-8") as file:
+        file.write("\nAmended.\n")
+    commit_fixture_paths(repo, "amend the roadmap", roadmap)
+
+
+@SCHEDULERS
+@pytest.mark.parametrize("bundle, allows", [("named by the plan", False), ("named by the plan", True), ("given to the run", True), ("none", False)])
+def test_a_waiting_plan_step_has_its_plan_after_the_roadmap_changed(tmp_path, monkeypatch, scheduler, bundle, allows):
+    """An earlier release left the step uncommitted. Its plan is for the old roadmap, and no launch names it."""
+    made = repo, roadmap, plans = _without_a_plan(tmp_path, monkeypatch, allowed=[PROTECTED] if allows else [])
+    if bundle != "given to the run":
+        monkeypatch.delenv("PHASE_LOOP_SOURCE_BUNDLE")
+    hook = repo / ".git" / "hooks" / "pre-commit"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    hook.chmod(0o755)
+    with monkeypatch.context() as patch:
+        _during_each_launch(patch, lambda: (
+            _new_plan(repo, roadmap, plans, bundle=BUNDLE if bundle == "named by the plan" else None),
+            (repo / PROTECTED).write_text("done\n", encoding="utf-8")))
+        patch.setattr(runner, "_refuse_a_commit_outside_the_limits", lambda *_args, **_options: None)
+        _one_run(tmp_path, made, scheduler, replies=["planned"])
+    hook.unlink()
+    assert _committed_file(repo) == "protected"
+    _forget_what_this_release_records(repo)
+    _git(repo, "reset", "-q")
+    _amend_the_roadmap(repo, roadmap)
+    snapshot = _one_run(tmp_path, made, scheduler)[1]
+    committed = allows or bundle == "none"
+    assert _committed_file(repo) == ("done" if committed else "protected")
+    if not committed:
+        assert (snapshot.phases["ONE"], TEXT in snapshot.blocker_summary) == ("blocked", True)
+
+
+@pytest.mark.parametrize("strict", ["phase-plan-v0-ONE.md", "phase-plan-v2-ONE.md", "phase-plan-v2-MORE-ONE.md"])
+@pytest.mark.parametrize("other", ["names no bundle", "names a looser bundle"])
+def test_of_two_plans_the_looser_one_does_not_win(tmp_path, monkeypatch, strict, other):
+    repo, roadmap, plans = _without_a_plan(tmp_path, monkeypatch)
+    _new_plan(repo, roadmap, plans, bundle=BUNDLE).rename(repo / "plans" / strict)
+    loose = repo / "bundles" / "loose.json"
+    _write_bundle(repo, roadmap, loose, allowed=[PROTECTED])
+    _new_plan(repo, roadmap, plans, bundle="bundles/loose.json" if other == "names a looser bundle" else None)
+    blocker, _ways_on = _asked_for_the_plan_step(repo, roadmap, given=None)
+    assert TEXT in blocker["blocker_summary"]
+
+
+def test_the_plan_of_another_roadmap_does_not_count(tmp_path, monkeypatch):
+    repo, roadmap, plans = _without_a_plan(tmp_path, monkeypatch, allowed=[PROTECTED])
+    other = _new_plan(repo, roadmap, plans, owns="src/one.py").rename(repo / "plans" / "phase-plan-v2-ONE.md")
+    other.write_text(other.read_text(encoding="utf-8").replace("phase-plans-v1", "phase-plans-v2"), encoding="utf-8")
+    _new_plan(repo, roadmap, plans)
+    assert _asked_for_the_plan_step(repo, roadmap, given=BUNDLE) is None
+
+
+def test_only_a_plan_step_takes_an_old_plan_from_the_folder(tmp_path, monkeypatch):
+    repo, roadmap, plans = _without_a_plan(tmp_path, monkeypatch, allowed=[PROTECTED])
+    _new_plan(repo, roadmap, plans)
+    blocker, _ways_on = _asked_for_the_plan_step(repo, roadmap, given=BUNDLE, plan_step=False)
+    assert TEXT in blocker["blocker_summary"]
+
+
+def _asked_for_the_plan_step(repo, roadmap, *, given, plan_step=True):
+    _amend_the_roadmap(repo, roadmap)
+    (repo / PROTECTED).write_text("done\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    return runner._refuse_a_commit_outside_the_limits(
+        repo, roadmap, "ONE", _git(repo, "write-tree"), plan_step=plan_step, source_bundle_path=given, pipeline_mode=None)
+
+
 # --- the other ways to a commit --------------------------------------------------------------------
 
 
@@ -348,6 +424,13 @@ def test_the_check_asks_git_for_the_files_and_refuses_if_git_fails(tmp_path, mon
     assert "Commit closeout failed during write_limits" in read_events(repo)[-1]["blocker"]["blocker_summary"]
     assert _one_run(tmp_path, made)[1].phases["ONE"] == "complete"
     assert _committed_file(repo) == "done"
+
+
+def test_a_failing_git_is_an_error_and_not_an_empty_commit(tmp_path, monkeypatch):
+    repo, roadmap, _plans = _with_bundle(tmp_path, monkeypatch, "execution")
+    with pytest.raises(subprocess.CalledProcessError):
+        runner._refuse_a_commit_outside_the_limits(
+            repo, roadmap, "ONE", "0" * 40, plan_step=False, source_bundle_path=BUNDLE, pipeline_mode=None)
 
 
 def test_moving_a_protected_file_away_counts_as_a_change_of_it(tmp_path, monkeypatch):

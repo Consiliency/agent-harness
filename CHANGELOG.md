@@ -28,12 +28,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 - If the bundle that a phase plan names is a folder or cannot be read, the phase stops and says
   how to go on. The printed command for a new plan with another bundle now has
   `--force-replan`.
-- **One comparison before every commit of a phase.** The runner compares the files of the commit
-  with the phase plan and the write limits of the source bundle. If they do not both allow a
-  protected file or a pipeline file, nothing is committed. The phase stops, names the file and
-  says how to go on. This also holds while the plan is out of date, for a plan step, for work that
-  an earlier run or release left waiting for its closeout, and with `--closeout-allow-unowned`. A
-  plan step may always write its own plan.
+- **One comparison before every commit of a phase.** The runner compares the files that it
+  has staged with the phase plan and the write limits of the source bundle. If they do not both
+  allow a protected file or a pipeline file, nothing is committed. The phase stops, names the file
+  and says how to go on. This also holds while the plan is out of date, for a plan step, for work
+  that an earlier run or release left waiting for its closeout, and with
+  `--closeout-allow-unowned`. A plan step may always write its own plan. A Git commit hook can
+  still add files after the comparison.
 
 ## [0.7.64] - 2026-12-29
 

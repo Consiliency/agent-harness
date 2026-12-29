@@ -1348,6 +1348,19 @@ def _unknown_limits_stop(
     }, ways_on
 
 
+def _plans_in_the_folder(repo: Path, roadmap: Path, phase: str) -> list[Path]:
+    """The phase's plans for this roadmap, also if they were made for an older text of it."""
+    found = []
+    for path in sorted((repo / "plans").glob("phase-plan-v*-*.md")):
+        metadata, match = plan_metadata(path), PLAN_RE.search(path.name)
+        named = metadata.get("roadmap")
+        if (metadata.get("phase") or (match.group(2) if match else "")).upper() == phase.upper() and (
+            not named or normalize_roadmap_ref(named) == roadmap_repo_relative_path(repo, roadmap)
+        ):
+            found.append(path)
+    return found
+
+
 def _refuse_a_commit_outside_the_limits(
     repo: Path, roadmap: Path, phase: str, tree: str, *,
     plan_step: bool, source_bundle_path: str | Path | None, pipeline_mode: str | None,
@@ -1362,22 +1375,26 @@ def _refuse_a_commit_outside_the_limits(
     ).stdout
     paths = {os.fsdecode(name) for name in listed.split(b"\0") if name}
     current = find_plan_artifact(repo, phase, roadmap=roadmap)
-    plan = current or _latest_launch_plan_path(repo, roadmap, phase)
-    limits, problem = _write_limits_of_a_started_phase(
-        repo, roadmap, phase, current, waiting=True,
-        source_bundle_path=source_bundle_path, pipeline_mode=pipeline_mode)
-    bundles = [limits]
+    plans = [current or _latest_launch_plan_path(repo, roadmap, phase)]
+    if plan_step and current is None:
+        # The roadmap may have changed since the step wrote its plan, and no launch names that plan.
+        # If there are several, all of them must allow the files.
+        plans = _plans_in_the_folder(repo, roadmap, phase) or plans
+    limits = [(plan, *_write_limits_of_a_started_phase(
+        repo, roadmap, phase, plan, waiting=True,
+        source_bundle_path=source_bundle_path, pipeline_mode=pipeline_mode)) for plan in plans]
     if plan_step:
-        paths -= set(parse_plan_ownership(repo, roadmap, plan).control_paths) - {
-            roadmap_repo_relative_path(repo, roadmap)}
-        planned_with, broken = _write_limits_of_the_planning(repo, roadmap, phase)
-        bundles.append(planned_with)
-        problem = problem or broken
+        for plan in plans:
+            paths -= set(parse_plan_ownership(repo, roadmap, plan).control_paths) - {
+                roadmap_repo_relative_path(repo, roadmap)}
+        planned_with = _write_limits_of_the_planning(repo, roadmap, phase)
+        limits += [(plan, *planned_with) for plan in plans]
     if not paths:
         return None
-    if problem:
-        return _unknown_limits_stop(repo, roadmap, phase, current, problem, pipeline_mode)
-    for bundle in bundles:
+    for plan, _bundle, problem in limits:
+        if problem:
+            return _unknown_limits_stop(repo, roadmap, phase, plan, problem, pipeline_mode)
+    for plan, bundle, _problem in limits:
         blocker = _pipeline_boundary_blocker(
             repo, roadmap, plan, bundle, sorted(paths), phase=phase,
             changed_before=paths - _own_earlier_files(repo, roadmap, phase),
