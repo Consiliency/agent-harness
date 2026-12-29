@@ -6,6 +6,33 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+### Before you update
+
+- **Private endpoints for review seats.** Review seats no longer reach any address in a private
+  range by default. If yours need a service there, add its exact address and port to
+  `~/.config/agent-harness/advisor-boards.toml` after the update:
+
+  ```toml
+  [sandbox]
+  allow_private_endpoints = ["10.1.2.3:8080"]
+  ```
+
+  Older releases refuse a `[sandbox]` table with this key. Remove it before you downgrade.
+
+### Added
+
+- **`[sandbox] allow_private_endpoints`.** The operator can name private endpoints that review
+  seats may reach, as exact `address:port` entries. The list is empty by default. A repository
+  file cannot set it, and a malformed entry refuses the review launch. `phase-loop doctor`
+  shows how many endpoints are set, without the addresses.
+
+### Changed
+
+- **Seat network filter.** The two endpoints that were built into the filter are gone. The new
+  setting replaces them.
+- **Malformed sandbox settings.** A seat that is refused for them now says so, instead of
+  `unknown failure; CLI output not retained`.
+
 ### Fixed
 
 - Error messages of the modular BAML runtime now go through the shared redaction, so they

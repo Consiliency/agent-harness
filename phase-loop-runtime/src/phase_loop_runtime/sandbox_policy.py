@@ -22,6 +22,10 @@ QUALIFICATION and capture jails keep their tmpfs ``/tmp`` and frozen env, becaus
 qualification evidence (follow-up agent-harness#1179); and the Gemini HEARTBEAT seat's jail
 mounts its own private ``/tmp`` (agent-harness#1181). Neither covers a bounded Gemini leg.
 
+A seat reaches no private address unless the operator names it: ``[sandbox]
+allow_private_endpoints`` in the user's ``advisor-boards.toml`` (:func:`egress_allowlist`).
+No environment variable and no repository file can set it.
+
 Environment overrides (all optional):
 
 * ``PHASE_LOOP_SANDBOX_STAGING_DIR`` -- the local directory each round's ``pl-panel-*``
@@ -94,6 +98,7 @@ __all__ = [
     "SandboxRootChoice",
     "SandboxSpaceError",
     "EgressPolicy",
+    "SETTINGS_REFUSAL",
     "parse_location",
     "remote_required",
     "configured_roots",
@@ -147,12 +152,11 @@ _MOUNTINFO = Path("/proc/self/mountinfo")
 _RAM_FSTYPES = frozenset({"tmpfs", "ramfs"})
 _CHILD_TMP_ENV_VARS = ("TMPDIR", "CLAUDE_CODE_TMPDIR")
 
-# The inference endpoints a seat may reach inside the private network, allowlisted by
-# HOST AND PORT. Never by host alone: the same machine serves qdrant (user data) and a
-# file_browser, and NFS, rpcbind and ssh besides.
-_INFERENCE_ALLOW: tuple[tuple[str, int], ...] = (
-    ("100.84.171.76", 8020),   # ai_router, fronts the models
-    ("100.84.171.76", 3131),   # service discovery
+#: The refusal of a launch whose sandbox settings cannot be read. Fixed text: it never
+#: carries a configured value, so it can be shown as a leg's detail.
+SETTINGS_REFUSAL = (
+    "sandbox settings are malformed; refusing to launch. Check [sandbox] in the operator's "
+    "advisor-boards.toml and the PHASE_LOOP_SANDBOX_* variables"
 )
 
 
@@ -1167,15 +1171,18 @@ def _local_fallback(local: Path, floor: int, timeout: float, reason: str) -> San
 
 @dataclass(frozen=True)
 class EgressPolicy:
-    """Deny private space, allow the public internet, allow named endpoints.
+    """Deny private space, allow the public internet, allow the operator's named endpoints.
 
     A panelist needs to search, read documentation and install packages, so blanket egress
     denial is the wrong boundary. What must stay unreachable is everything INSIDE: the rest
     of the tailnet, loopback services (the review broker among them), docker bridges, and
     cloud metadata.
+
+    ``allow`` is by HOST AND PORT, never by host alone: one machine often serves a model
+    beside file shares, databases and ssh. It is empty unless the operator names endpoints.
     """
 
-    allow: tuple[tuple[str, int], ...] = _INFERENCE_ALLOW
+    allow: tuple[tuple[str, int], ...] = ()
 
     def allows(self, host: str, port: int) -> bool:
         if (host, port) in self.allow:
@@ -1195,7 +1202,18 @@ class EgressPolicy:
 
 
 def egress_allowlist() -> EgressPolicy:
-    return EgressPolicy()
+    """The policy with the operator's ``[sandbox] allow_private_endpoints`` (default: none).
+
+    A malformed setting raises ``EgressUnavailable`` in every egress mode, so it refuses the
+    launch: it is neither ignored nor read as an allow.
+    """
+    from .advisor_board import config as _board_config
+    from .sandbox_egress import EgressUnavailable
+
+    try:
+        return EgressPolicy(_board_config.load_private_endpoints())
+    except (_board_config.BoardConfigError, OSError) as exc:
+        raise EgressUnavailable(SETTINGS_REFUSAL) from exc
 
 
 # ----------------------------------------------------------------------------------------

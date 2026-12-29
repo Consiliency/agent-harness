@@ -6993,6 +6993,8 @@ def _exception_failure(exc: BaseException) -> object:
         # A full disk is an operator-actionable environment failure (board round 8 of
         # agent-harness#908); its message names paths, so it gets our own template.
         return "env_failure: staging filesystem below its free-space floor"
+    if isinstance(exc, _sandbox_policy.SandboxConfigError):
+        return _sandbox_policy.SETTINGS_REFUSAL
     code = _caused_refusal_code(exc)
     if code is not None:
         return code
