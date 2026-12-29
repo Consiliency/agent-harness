@@ -6,6 +6,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+### Fixed
+
+- Error messages of the modular BAML runtime now go through the shared redaction, so they
+  also leave out a cookie, the user part of a URL, a key block, a flag followed by its
+  value and a path in a home folder.
+
 ## [0.7.65] - 2026-12-30
 
 ### Before you update

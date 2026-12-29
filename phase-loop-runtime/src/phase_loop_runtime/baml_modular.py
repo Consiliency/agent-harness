@@ -30,6 +30,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 # Imported here, never on a calling thread: importing the worker module has no
 # side effects, and it single-sources the fingerprint the worker echoes.
 from ._baml_worker import fingerprint as _fingerprint
+from .credential_redaction import redact_text
 
 
 class BamlValidationError(ValueError):
@@ -659,8 +660,8 @@ def _sanitize_error(exc: BaseException) -> str:
 
 
 # Redaction for every message and diagnostic this module publishes: known
-# values first, then key/value patterns (corrected character class and
-# replacement template), bearer values and common token shapes.
+# values first, then the shared pipeline, then key/value patterns, bearer
+# values and common token shapes.
 _SECRET_KV_RE = re.compile(
     r"(?i)(api[_-]?key|authorization|token|secret|password|passwd|credential)[\w-]*"
     r"(?P<value>[\"']?\s*[:=]\s*[\"']?(?:bearer\s+)?[^\s,;\"']*|\s+bearer\s+[^\s,;\"']*)"
@@ -683,6 +684,7 @@ def _known_secret_values() -> list[str]:
 def _redact_secrets(text: str) -> str:
     for value in _known_secret_values():
         text = text.replace(value, "<redacted>")
+    text = redact_text(text, identity=((), ()))  # not this host's user name: it can be an ordinary word
     text = _SECRET_KV_RE.sub(lambda m: m.group(1) + "=<redacted>", text)  # a key WITH a value only
     text = _BEARER_RE.sub("Bearer <redacted>", text)
     return _TOKEN_SHAPES_RE.sub("<redacted>", text)
