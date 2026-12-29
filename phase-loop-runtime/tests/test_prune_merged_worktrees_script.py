@@ -1436,6 +1436,26 @@ def test_branch_in_use_check_finds_an_alias_of_the_branch(tmp_path: Path):
     assert res.stdout.strip() == "USED", res.stdout + res.stderr
 
 
+@pytest.mark.parametrize("own_ref", ["refs/worktree/target", "refs/bisect/target"])
+def test_branch_in_use_check_finds_an_alias_that_only_another_checkout_can_resolve(tmp_path: Path, own_ref: str):
+    """The peer bisects on `alias`, which reaches `topic` through a ref that only the peer has."""
+    repo, peer = tmp_path / "repo", tmp_path / "peer"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    for i in range(3):
+        _git(repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", str(i))
+    for name in ("topic", "unused"):
+        _git(repo, "branch", name)
+    _git(repo, "worktree", "add", "-q", "-b", "alias", str(peer))
+    _git(peer, "bisect", "start", "HEAD", "HEAD~2")
+    _git(peer, "symbolic-ref", own_ref, "refs/heads/topic")
+    _git(repo, "symbolic-ref", "refs/heads/alias", own_ref)
+    call = f'PRUNE_MERGED_WORKTREES_LIB=1 source "{_SCRIPT}"\nbranch_not_in_use_anywhere "$1" && echo FREE || echo USED'
+    for branch, answer in (("topic", "USED"), ("unused", "FREE")):
+        res = subprocess.run(["bash", "-c", call, "bash", branch], cwd=repo, capture_output=True, text=True)
+        assert res.stdout.strip() == answer, (branch, res.stdout, res.stderr)
+
+
 def test_branch_in_use_check_reads_every_record_whatever_the_shell_options(worktree_layout, tmp_path: Path):
     """A bisect in another checkout needs the branch, also after the first worktree is gone."""
     primary, linked, peer = worktree_layout["primary"], worktree_layout["linked"], tmp_path / "peer"

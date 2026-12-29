@@ -171,9 +171,6 @@ branch_not_in_use_anywhere() (
   branch="$1" ref="refs/heads/$1"
   listed=$(git worktree list --porcelain 2>/dev/null) && [[ -n "$listed" ]] || return 1
   [[ $'\n'"$listed"$'\n' != *$'\n'"branch $ref"$'\n'* ]] || return 1
-  # Another branch can be a symbolic ref to this one, and a rebase or bisect can need that name.
-  aliases=$(git for-each-ref --format='%(symref)' 2>/dev/null) || return 1
-  [[ $'\n'"$aliases"$'\n' != *$'\n'"$ref"$'\n'* ]] || return 1
   common=$(git rev-parse --git-common-dir 2>/dev/null && printf x) || return 1
   common="${common%x}" # the `x` keeps a newline at the end of the folder's own name
   cd -P -- "${common%$'\n'}" || return 1
@@ -183,6 +180,10 @@ branch_not_in_use_anywhere() (
     for folder in "$git_dir" "$git_dir/rebase-merge" "$git_dir/rebase-apply"; do
       [[ ! -e "$folder" || ( -r "$folder" && -x "$folder" ) ]] || return 1
     done
+    # A symbolic ref can point to this branch, and a rebase or bisect can need that name. A
+    # checkout can have such refs of its own, so ask Git from each record.
+    aliases=$(git --git-dir="$git_dir" for-each-ref --format='%(symref)' 2>/dev/null) || return 1
+    [[ $'\n'"$aliases"$'\n' != *$'\n'"$ref"$'\n'* ]] || return 1
     # HEAD can name the branch through another symbolic ref, or be stored as a reftable.
     rc=0
     target=$(git --git-dir="$git_dir" symbolic-ref -q HEAD 2>/dev/null) || rc=$?
