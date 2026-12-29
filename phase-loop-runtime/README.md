@@ -24,11 +24,12 @@ git clone https://github.com/Consiliency/agent-harness
 agent-harness/install-agent-harness.sh --harness claude
 ```
 
-To install just this runtime package directly:
+To install just this runtime package directly
+(the exact pin works once that version is on PyPI):
 
 ```sh
 pip install phase-loop-runtime              # latest compatible release
-pip install phase-loop-runtime==0.7.63      # exact pin
+pip install phase-loop-runtime==0.7.64      # exact pin
 ```
 
 To pin a specific tag from source instead, substitute a tag from

@@ -6,6 +6,33 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+## [0.7.64] - 2026-12-29
+
+### Before you update
+
+- **Jailed Claude seat.** Install this release before 2027-01-03T00:00Z. Older installs refuse
+  that seat from then on.
+- **Saved skill notes.** `phase-loop install --apply` now keeps each skill's top-level
+  `reflections/`, and still replaces everything else in the skill's folder, `plans/` and
+  `applied-plans.log` included. `sync-skills --apply` still replaces the
+  `<harness>-phase-loop` skill with its notes. Copy what you want to keep first
+  (agent-harness#2795).
+- **Git.** The closeout needs Git 2.25 or later. Set `user.name` and `user.email` before you
+  publish. Publishing stops before the commit if Git has no usable author or committer, or if
+  one uses a reserved address. If you set nothing, Git may build an address from your login and
+  host name, and that address may be published.
+- **Claude Channel sidecar.** Restart a running sidecar after the update. If it has a bearer
+  token, every client must send it, also for reads: a Channel plugin that polls without the
+  header receives no messages. The sidecar also refuses requests that call it by
+  another name than `localhost` or a loopback address, for example `host.docker.internal`,
+  and requests with an `Origin` header.
+- **Governed review of OpenCode phases.** If the recorded model is missing or names no
+  recognised vendor, the review holds with `author_provider_unknown`, and the message says
+  how to go on.
+- **Pi phases on OpenShell.** If the lanes cannot start, the phase stops and asks a person.
+- **Thin OpenShell Pi lanes.** Update the agent-toolkit sandbox files together with this
+  package.
+
 ### Added
 
 - Add `phase-loop skill-closeout`, which checks and writes a skill run's reflection,
@@ -79,6 +106,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `a02153a805a11ee41ccbd88715633ac0f4664bdf`. `plan.mjs` and `writer-consumer.mjs`
   changed. A toolkit copy that still has the earlier versions is refused before
   launch, so update it together with this package.
+
+- The workflow skills of all four harnesses are corrected against the current code: handoff
+  templates, publishing, lane merge and cleanup, new roadmaps, release plans and release
+  trains. `phase-loop install --apply` replaces the installed skills (agent-harness#2818).
 
 - Publishing now commits with your configured Git author and committer instead of a fixed
   placeholder, and stops before committing if either is missing or uses a reserved address.
