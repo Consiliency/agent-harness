@@ -1,8 +1,9 @@
 """EC-GOVLEAN-7 / IF-0-GOVLEAN-5 — fleet planner/roadmap policy parity.
 
-Reads fleet sources and the packaged copies. It does not modify those trees.
-Falsified when any planner or roadmap variant omits a required content/behavior
-policy clause. The bundle parity tests hold the generated copies to the sources.
+Reads fleet sources and the eventual generated/package copies. It does not
+modify those trees. Falsified when any planner or roadmap variant omits a
+required content/behavior policy clause, or when generated/package copies
+lag the same clauses.
 """
 from __future__ import annotations
 
@@ -81,6 +82,10 @@ def _source_skill(harness: str, skill: str) -> Path:
     return SKILLS_SRC / harness / f"{harness}-{skill}" / "SKILL.md"
 
 
+def _generated_skill(skill: str) -> Path:
+    return GENERATED_BUNDLE / skill / "SKILL.md"
+
+
 def _packaged_skill(harness: str, skill: str) -> Path:
     return PACKAGED_BUNDLE / f"{harness}-{skill}" / "SKILL.md"
 
@@ -100,6 +105,13 @@ def _execute_phase_source_inventory() -> list[tuple[str, Path]]:
             _source_skill(harness, EXECUTE_PHASE_SKILL),
         )
         for harness in HARNESSES
+    ]
+
+
+def _generated_inventory() -> list[tuple[str, Path]]:
+    return [
+        (f"phase-loop-skills/{skill}/SKILL.md", _generated_skill(skill))
+        for skill in PLANNER_ROADMAP_SKILLS
     ]
 
 
@@ -165,6 +177,18 @@ def test_execute_phase_completed_lifecycle_enrolls_issue_closeout_arrays(
         assert field in closeout, (
             f"{label} completed lifecycle caller omits mandatory {field}"
         )
+
+
+@pytest.mark.parametrize(
+    ("label", "path"),
+    _generated_inventory(),
+    ids=[label for label, _path in _generated_inventory()],
+)
+def test_generated_planner_roadmap_skills_state_govlean_policy(
+    label: str, path: Path
+) -> None:
+    _require_skill_trees()
+    _assert_policy_markers(label, path)
 
 
 @pytest.mark.parametrize(
