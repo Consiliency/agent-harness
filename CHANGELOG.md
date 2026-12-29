@@ -13,6 +13,19 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   also on an unknown path. The body is then read and dropped, so that a client that is still
   sending receives the answer.
 
+### Fixed
+
+- **Source bundles that a phase plan names.** The write limits of the bundle that a phase plan
+  names in `source_bundle` count like those of a bundle given to the run, for an execution, its
+  repairs and the closeout. A phase can newly stop if its plan owns a protected file that the
+  bundle does not allow. The stop names the bundle and says how to go on: undo the change, or
+  allow the file in the bundle, record the bundle's new SHA-256 in the plan and run
+  `phase-loop reopen`. A repair also stops if the plan's bundle is gone or changed and no
+  earlier start recorded its limits.
+- A start that ends at the check of the executor's sign-in and quota records the write limits of
+  its source bundle, until the phase is complete or reopened. If a phase has a record of its
+  limits that cannot be read, it stops until it is reopened, also in a run without a bundle.
+
 ## [0.7.64] - 2026-12-29
 
 ### Before you update

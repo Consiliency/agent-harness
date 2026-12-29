@@ -15,6 +15,7 @@ import test_concurrent_blocked_dependencies_2737 as base
 from phase_loop_runtime import discovery, lane_wave_executor, runner
 from phase_loop_runtime.cli import main
 from phase_loop_runtime.events import event_path, read_events
+from phase_loop_runtime.launcher import AuthPreflightResult
 from phase_loop_test_utils import commit_fixture_paths, write_phase_plan
 from test_concurrent_blocked_dependencies_2737 import _loop
 from test_runner_verification_wins import _checked, _git
@@ -604,3 +605,163 @@ def test_the_limits_stay_after_the_roadmap_was_amended(tmp_path, monkeypatch, sc
     for _run in range(3):
         _one_run(tmp_path, made, scheduler)
         assert _git(repo, "log", "--format=%s", "--", PROTECTED).splitlines() == ["add a source bundle"]
+
+
+# --- a bundle that only the phase plan names --------------------------------------------------
+
+MODES = pytest.mark.parametrize("mode", ["standalone", "pipeline_optional", "pipeline_required"])
+
+
+def _sha256(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _named_in_plan(tmp_path, monkeypatch, start, *, mode="pipeline_optional", **options):
+    """As ``_with_bundle``, but the runs are given no bundle: ONE's plan names it."""
+    made = repo, _roadmap, plans = _with_bundle(tmp_path, monkeypatch, start, **options)
+    monkeypatch.delenv("PHASE_LOOP_SOURCE_BUNDLE")
+    head, line, body = plans["ONE"].read_text(encoding="utf-8").partition("---\n")
+    assert (head, line) == ("", "---\n")
+    plans["ONE"].write_text(
+        f"---\nsource_bundle: {BUNDLE}\nsource_bundle_sha256: {_sha256(repo / BUNDLE)}\npipeline_phase_id: ONE\n"
+        f"pipeline_mode: {mode}\n{body}", encoding="utf-8")
+    commit_fixture_paths(repo, "name the bundle in the plan", plans["ONE"])
+    return made
+
+
+def _record_in_plan(repo, plans, old):
+    text = plans["ONE"].read_text(encoding="utf-8")
+    assert text.count(old) == 1
+    plans["ONE"].write_text(text.replace(old, _sha256(repo / BUNDLE)), encoding="utf-8")
+
+
+@SCHEDULERS
+@MODES
+def test_the_bundle_of_the_plan_limits_an_execution_and_its_repairs(tmp_path, monkeypatch, scheduler, mode):
+    made = repo, roadmap, plans = _named_in_plan(tmp_path, monkeypatch, "execution", mode=mode)
+    before, old, texts = _head(repo), _sha256(repo / BUNDLE), []
+    for _run in range(3):
+        _launched, snapshot = _one_run(tmp_path, made, scheduler)
+        assert (snapshot.phases["ONE"], _head(repo)) == ("blocked", before)
+        texts.append(snapshot.blocker_summary)
+    # A plan that requires its bundle is out of date while a protected file is changed, so no repair starts.
+    assert _launch_actions(repo) == ["execute", *([] if mode == "pipeline_required" else ["repair"] * 2)]
+    text = texts[0]
+    assert f"({PROTECTED})" in text and f"the plan's source bundle {BUNDLE}" in text
+    # The way on that it prints.
+    _git(repo, "checkout", "--", PROTECTED)
+    _write_bundle(repo, roadmap, repo / BUNDLE, allowed=[PROTECTED])
+    assert "record the bundle's new SHA-256 in the plan as `source_bundle_sha256`" in text
+    _record_in_plan(repo, plans, old)
+    commit_fixture_paths(repo, "allow the file", repo / BUNDLE, plans["ONE"])
+    assert _reopen(repo, text) == 0
+    assert _one_run(tmp_path, made, scheduler)[1].phases["ONE"] == "complete"
+    assert _committed_file(repo) == "done"
+
+
+@SCHEDULERS
+@pytest.mark.parametrize("start", ["execution", "repair"])
+def test_what_the_plan_and_its_bundle_allow_is_committed(tmp_path, monkeypatch, scheduler, start):
+    made = repo, _roadmap, _plans = _named_in_plan(tmp_path, monkeypatch, start, allowed=[PROTECTED])
+    assert _one_run(tmp_path, made, scheduler)[1].phases["ONE"] != "blocked"
+    assert _committed_file(repo) == "done"
+
+
+@SCHEDULERS
+@pytest.mark.parametrize("given", [None, "for TWO"])
+def test_a_repair_without_a_record_takes_the_bundle_of_the_plan(tmp_path, monkeypatch, scheduler, given):
+    """The phase was started by an earlier release. The run may be given the bundle of another phase."""
+    made = repo, roadmap, _plans = _named_in_plan(tmp_path, monkeypatch, "repair")
+    if given:
+        _write_bundle(repo, roadmap, repo / "bundles" / "two.json", phase="TWO")
+        commit_fixture_paths(repo, "a bundle for TWO", repo / "bundles" / "two.json")
+        monkeypatch.setenv("PHASE_LOOP_SOURCE_BUNDLE", "bundles/two.json")
+    before = _head(repo)
+    for _run in range(2):
+        _launched, snapshot = _one_run(tmp_path, made, scheduler)
+        assert (snapshot.phases["ONE"], _head(repo)) == ("blocked", before)
+    assert _launch_actions(repo) and set(_launch_actions(repo)) == {"repair"}
+
+
+@SCHEDULERS
+def test_files_that_were_left_are_finished_within_the_limits_of_the_plans_bundle(tmp_path, monkeypatch, scheduler):
+    made = repo, roadmap, _plans = _named_in_plan(tmp_path, monkeypatch, "execution")
+    _verified_and_left(repo, roadmap, launch_request={})  # no execute launch on record
+    before = _head(repo)
+    _launched, snapshot = _one_run(tmp_path, made, scheduler)
+    assert (snapshot.phases["ONE"], _head(repo)) == ("blocked", before)
+
+
+@SCHEDULERS
+@pytest.mark.parametrize("damage", [item for item in DAMAGE if item != "nothing"])
+def test_a_plans_bundle_that_changed_gives_no_limits_for_a_repair(tmp_path, monkeypatch, scheduler, damage):
+    """Without a record of the start. The phase waits, and goes on when the file is back."""
+    made = repo, roadmap, _plans = _named_in_plan(tmp_path, monkeypatch, "repair")
+    good = (repo / BUNDLE).read_bytes()
+    DAMAGE[damage](repo, roadmap, repo / BUNDLE)
+    _git(repo, "commit", "-qam", "another bundle")
+    before = _head(repo)
+    for _run in range(2):
+        launched, snapshot = _one_run(tmp_path, made, scheduler)
+        assert (launched, snapshot.phases["ONE"], _head(repo)) == ([], "blocked", before)
+    assert f"The plan of ONE names the source bundle {BUNDLE}, which cannot be used" in snapshot.blocker_summary
+    way = read_events(repo)[-1]["metadata"]["terminal_summary"]["next_action"]
+    assert hashlib.sha256(good).hexdigest() in way and "put back the file" in way
+    (repo / BUNDLE).write_bytes(good)
+    commit_fixture_paths(repo, "the bundle of the plan", repo / BUNDLE)
+    launched, snapshot = _one_run(tmp_path, made, scheduler)
+    assert (launched, snapshot.phases["ONE"], _committed_file(repo)) == (["ONE"], "blocked", "protected")
+
+
+def test_a_preview_names_the_plans_bundle_and_records_nothing(tmp_path, monkeypatch, capsys):
+    repo, roadmap, _plans = _named_in_plan(tmp_path, monkeypatch, "repair")
+    (repo / BUNDLE).unlink()
+    _git(repo, "commit", "-qam", "no bundle")
+    before = [event["action"] for event in read_events(repo) if event["status"] == "blocked"]
+    runner.run_loop(repo, roadmap, phase="ONE", dry_run=True, executor="codex",
+                    disabled_executors=tuple(item for item in base.EXECUTORS if item != "codex"))
+    printed = capsys.readouterr().err
+    assert f"names the source bundle {BUNDLE}, which cannot be used" in printed and "`phase-loop reopen " in printed
+    assert [event["action"] for event in read_events(repo) if event["status"] == "blocked"] == before
+
+
+def test_a_person_is_told_to_record_the_bundle_again(tmp_path, monkeypatch):
+    made = repo, _roadmap, _plans = _named_in_plan(tmp_path, monkeypatch, "repair", owns="src/one.py")
+    (repo / PROTECTED).write_text("a person's text\n", encoding="utf-8")
+    _launched, snapshot = _one_run(tmp_path, made, leaves="src/one.py")
+    assert snapshot.human_required is True
+    assert f"make the plan's source bundle {BUNDLE} again" in snapshot.blocker_summary
+    assert "as `source_bundle_sha256`. Then run" in snapshot.blocker_summary
+
+
+# --- a record that is broken, and a start that ended before the launch ------------------------
+
+
+@SCHEDULERS
+def test_a_broken_record_stops_a_run_without_a_bundle_too(tmp_path, monkeypatch, scheduler):
+    """There is a record, so the execution had a bundle."""
+    made = repo, _roadmap, _plans = _with_bundle(tmp_path, monkeypatch, "execution")
+    before = _head(repo)
+    _one_run(tmp_path, made, scheduler)
+    _forget(repo, broken=True)
+    monkeypatch.delenv("PHASE_LOOP_SOURCE_BUNDLE")
+    launched, snapshot = _one_run(tmp_path, made, scheduler)
+    assert (launched, snapshot.phases["ONE"], _head(repo)) == ([], "blocked", before)
+    assert "write limits are unknown" in snapshot.blocker_summary
+
+
+@pytest.mark.parametrize("start", ["execution", "repair"])
+def test_a_start_that_ends_at_the_sign_in_check_leaves_its_limits(tmp_path, monkeypatch, start):
+    """The check found a used-up quota, so the next run repairs the phase without a `reopen`."""
+    made = repo, _roadmap, _plans = _with_bundle(tmp_path, monkeypatch, start)
+    before = _head(repo)
+    with monkeypatch.context() as patch:
+        patch.setattr(base, "AuthPreflightResult", lambda **_values: AuthPreflightResult(
+            ok=False, blocker_class="unretryable_external_outage", blocker_summary="no quota", metadata={}))
+        launched, snapshot = _one_run(tmp_path, made)
+    assert (launched, snapshot.phases["ONE"]) == ([], "blocked")
+    monkeypatch.delenv("PHASE_LOOP_SOURCE_BUNDLE")
+    for _run in range(2):
+        _launched, snapshot = _one_run(tmp_path, made)
+        assert (snapshot.phases["ONE"], _head(repo)) == ("blocked", before)
+    assert "repair" in _launch_actions(repo)

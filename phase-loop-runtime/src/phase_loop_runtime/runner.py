@@ -154,6 +154,7 @@ from .roadmap_authority import active_authorized_roadmap
 from .closeout_validation import validate_produced_gates
 from .discovery import (
     PLAN_RE,
+    _path_for_a_message,
     _read_phase_source_bundle,
     _resolve_bundle_path,
     dispatch_hints_for_action,
@@ -1164,12 +1165,18 @@ def _pipeline_boundary_blocker(
     by_person = paths is for_person
     phase = str(plan_metadata(plan).get("phase") or "the phase")
     again = f"run `{_reopen_with_new_limits(repo, roadmap, phase)}` and then the phase"
+    source_bundle, record_it = "the source bundle", ""
+    if _names_a_source_bundle(plan) and _resolve_bundle_path(repo, bundle.path) == _resolve_bundle_path(
+        repo, plan_metadata(plan)["source_bundle"]
+    ):
+        source_bundle = f"the plan's source bundle {_path_for_a_message(repo, bundle.path)}"
+        record_it = ", record the bundle's new SHA-256 in the plan as `source_bundle_sha256`"
     what_to_do = (
         "The file was already changed before this launch, so a person must decide. Commit it, stash it or undo it. "
-        f"After a commit, make the source bundle again, because it records the file's hash. Then {again}."
+        f"After a commit, make {source_bundle} again, because it records the file's hash{record_it}. Then {again}."
         if by_person else
         "Undo this change. Only a person may allow it: list the file in the plan's owned files and in "
-        f"`delegated_write_policy.owned_files` of the source bundle, commit, {again}."
+        f"`delegated_write_policy.owned_files` of {source_bundle}{record_it}, commit, {again}."
     )
     return {
         "human_required": diagnostic.human_required or by_person,
@@ -1195,9 +1202,9 @@ def _reopen_with_new_limits(repo: Path, roadmap: Path, phase: str) -> str:
 
 def _bundle_of_the_execution(repo: Path, roadmap: Path, phase: str) -> tuple[PhaseSourceBundle | None, str]:
     """The source bundle that the phase's newest execution was checked with, or a repair of a phase without
-    one, as recorded then. Without one, why: ``lost`` if that record cannot be read, ``refused`` if the start
-    was refused for its bundle. A ``reopen`` ends it, and so does the completion of the phase: the next
-    execution brings a bundle of its own."""
+    one, as recorded then. Without one, why: ``broken`` if there is a record that says nothing, ``lost`` if
+    nobody can tell whether there was one, ``refused`` if the start was refused for its bundle. A ``reopen``
+    ends it, and so does the completion of the phase: the next execution brings a bundle of its own."""
     problem = ""
     for event in reversed(read_events(repo)):
         if (
@@ -1230,7 +1237,7 @@ def _bundle_of_the_execution(repo: Path, roadmap: Path, phase: str) -> tuple[Pha
         try:
             return PhaseSourceBundle.from_json(record), ""
         except (AttributeError, KeyError, TypeError, ValueError):
-            return None, "lost"
+            return None, "broken"
     return None, problem
 
 
@@ -2134,18 +2141,18 @@ def run_loop(
 
         def _execution_source_bundle(phase_alias: str, phase_plan: Path | None):
             # Asked after the full check of an execution, or to finish what a phase has started.
-            if effective_source_bundle_path or effective_pipeline_mode:
-                return load_phase_source_bundle(
-                    repo,
-                    effective_source_bundle_path,
-                    phase=phase_alias,
-                    roadmap=roadmap,
-                    pipeline_mode=effective_pipeline_mode,
-                    limits_only=True,
-                )
-            if phase_plan is None:
-                return None
-            return load_execution_phase_source_bundle(repo, phase_plan, phase=phase_alias, roadmap=roadmap)
+            given = load_phase_source_bundle(
+                repo,
+                effective_source_bundle_path,
+                phase=phase_alias,
+                roadmap=roadmap,
+                pipeline_mode=effective_pipeline_mode,
+                limits_only=True,
+            )
+            if given is not None or phase_plan is None:
+                return given
+            return load_execution_phase_source_bundle(
+                repo, phase_plan, phase=phase_alias, roadmap=roadmap, limits_only=True)
 
         def _bundle_of_a_started_phase(phase_alias: str, phase_plan: Path | None):
             """The write limits for finishing or repairing a phase, or why they are unknown: those of
@@ -2153,9 +2160,13 @@ def run_loop(
             recorded, problem = _bundle_of_the_execution(repo, roadmap, phase_alias)
             if recorded is not None:
                 return recorded, ""
-            if problem == "lost" and (effective_source_bundle_path or _names_a_source_bundle(phase_plan)):
+            if problem == "broken" or (
+                problem == "lost" and (effective_source_bundle_path or _names_a_source_bundle(phase_plan))
+            ):
                 return None, problem
             given = _execution_source_bundle(phase_alias, phase_plan)
+            if given is None and _names_a_source_bundle(phase_plan):
+                return None, "plan"
             if problem == "refused" and given is None and effective_source_bundle_path:
                 return None, problem
             return given, ""
@@ -2952,10 +2963,20 @@ def run_loop(
                     return (_DispatchOutcome("break", None), None)
                 started_with_bundle, limits_unknown = _bundle_of_a_started_phase(alias, plan)
                 if limits_unknown:
+                    plan_bundle_text = after_limits_stop = ""
+                    if limits_unknown == "plan":
+                        plan_bundle_diagnostic = pipeline_execution_plan_diagnostic(
+                            repo, plan, phase=alias, roadmap=roadmap, pipeline_mode=effective_pipeline_mode)
+                        plan_bundle = _path_for_a_message(repo, plan_metadata(plan)["source_bundle"])
+                        plan_bundle_text = (
+                            f"The plan of {alias} names the source bundle {plan_bundle}, which cannot be used: "
+                            f"{plan_bundle_diagnostic.kind}. So the write limits of {alias} are unknown."
+                        )
+                        after_limits_stop = _after_a_plan_bundle_stop(repo, roadmap, alias, plan, plan_bundle_diagnostic)
                     limits_blocker = {
                         "human_required": False,
                         "blocker_class": "contract_bug",
-                        "blocker_summary": (
+                        "blocker_summary": plan_bundle_text if limits_unknown == "plan" else (
                             f"The start of {alias} was refused for its source bundle, and the bundle of this run does not "
                             f"fit {alias} either, so its write limits are unknown. Give the run the source bundle of {alias}."
                         ) if limits_unknown == "refused" else (
@@ -2967,7 +2988,7 @@ def run_loop(
                         "access_attempts": (),
                     }
                     if dry_run:
-                        print(f"phase-loop: {limits_blocker['blocker_summary']}", file=sys.stderr)
+                        print(f"phase-loop: {limits_blocker['blocker_summary']} {after_limits_stop}".rstrip(), file=sys.stderr)
                         return (_DispatchOutcome("break", None), None)
                     append_event(
                         repo,
@@ -2988,7 +3009,7 @@ def run_loop(
                                     terminal_status="blocked",
                                     terminal_blocker=limits_blocker,
                                     verification_status="not_run",
-                                    next_action=str(limits_blocker["blocker_summary"]),
+                                    next_action=after_limits_stop or str(limits_blocker["blocker_summary"]),
                                 ),
                             },
                             **event_provenance(roadmap, alias),
@@ -4488,6 +4509,10 @@ def run_loop(
                 if demoted_to:
                     event_blocker["demoted_to"] = demoted_to
                 _record_preflight_degradation(repo, spec.executor, alias, preflight)
+                start_limits = (
+                    execution_source_bundle_context if launch_action == "execute"
+                    else _bundle_of_a_started_phase(alias, plan)[0] if launch_action == "repair" else None
+                )
                 preflight_cleanup = cleanup_run_tmp(
                     run_scratch,
                     succeeded=False,
@@ -4538,6 +4563,8 @@ def run_loop(
                             "terminal_summary": terminal_summary,
                             "artifacts": {key: str(value) for key, value in artifacts.items()} if artifacts else {},
                             **({"run_tmp_cleanup": preflight_cleanup} if preflight_cleanup else {}),
+                            # The next run repairs the phase, so it must know the limits of this start.
+                            **({"pipeline_source_bundle": start_limits.to_json()} if start_limits is not None else {}),
                         },
                         selected_executor=dispatch_decision.selected_executor,
                         **event_provenance(roadmap, alias),

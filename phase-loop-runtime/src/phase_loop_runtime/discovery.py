@@ -1927,20 +1927,26 @@ def load_execution_phase_source_bundle(
     *,
     phase: str | None = None,
     roadmap: Path | None = None,
+    limits_only: bool = False,
 ) -> PhaseSourceBundle | None:
+    """``limits_only``: as below, but the file must still be the one that the plan records."""
     try:
         metadata = parse_pipeline_plan_metadata(plan)
     except ValueError:
         return None
     if metadata.empty or not metadata.source_bundle:
         return None
-    return load_phase_source_bundle(
+    bundle = load_phase_source_bundle(
         repo,
         metadata.source_bundle,
         phase=phase,
         roadmap=roadmap,
         pipeline_mode=metadata.pipeline_mode,
+        limits_only=limits_only,
     )
+    if limits_only and bundle is not None and bundle.sha256 != metadata.source_bundle_sha256:
+        return None
+    return bundle
 
 
 def load_phase_source_bundle(
