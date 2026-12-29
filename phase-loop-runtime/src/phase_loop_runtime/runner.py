@@ -2163,12 +2163,15 @@ def run_loop(
             recorded, problem = _bundle_of_the_execution(repo, roadmap, phase_alias)
             if recorded is not None:
                 return recorded, ""
-            if problem == "broken" or (
-                problem == "lost" and (effective_source_bundle_path or _names_a_source_bundle(phase_plan))
-            ):
+            launch_plan = phase_plan or _latest_launch_plan_path(repo, roadmap, phase_alias)
+            # An old plan matters only for files that its launch left to commit. Else the phase is planned again.
+            plan_names_one = _names_a_source_bundle(launch_plan) and (
+                phase_plan is not None or _finishable_report(repo, roadmap, phase_alias, launch_plan, None) is not None
+            )
+            if problem == "broken" or (problem == "lost" and (effective_source_bundle_path or plan_names_one)):
                 return None, problem
-            given = _execution_source_bundle(phase_alias, phase_plan)
-            if given is None and _names_a_source_bundle(phase_plan):
+            given = _execution_source_bundle(phase_alias, launch_plan)
+            if given is None and plan_names_one:
                 return None, "plan"
             if problem == "refused" and given is None and effective_source_bundle_path:
                 return None, problem
@@ -2968,14 +2971,16 @@ def run_loop(
                 if limits_unknown:
                     plan_bundle_text = after_limits_stop = ""
                     if limits_unknown == "plan":
+                        limits_plan = plan or _latest_launch_plan_path(repo, roadmap, alias)
                         plan_bundle_diagnostic = pipeline_execution_plan_diagnostic(
-                            repo, plan, phase=alias, roadmap=roadmap, pipeline_mode=effective_pipeline_mode)
-                        plan_bundle = _path_for_a_message(repo, plan_metadata(plan)["source_bundle"])
+                            repo, limits_plan, phase=alias, roadmap=roadmap, pipeline_mode=effective_pipeline_mode)
+                        plan_bundle = _path_for_a_message(repo, plan_metadata(limits_plan)["source_bundle"])
                         plan_bundle_text = (
                             f"The plan of {alias} names the source bundle {plan_bundle}, which cannot be used: "
                             f"{plan_bundle_diagnostic.kind}. So the write limits of {alias} are unknown."
                         )
-                        after_limits_stop = _after_a_plan_bundle_stop(repo, roadmap, alias, plan, plan_bundle_diagnostic)
+                        after_limits_stop = _after_a_plan_bundle_stop(
+                            repo, roadmap, alias, limits_plan, plan_bundle_diagnostic)
                     limits_blocker = {
                         "human_required": False,
                         "blocker_class": "contract_bug",
@@ -4520,8 +4525,8 @@ def run_loop(
                     event_blocker["demoted_to"] = demoted_to
                 _record_preflight_degradation(repo, spec.executor, alias, preflight)
                 start_limits = (
-                    execution_source_bundle_context if launch_action == "execute"
-                    else _bundle_of_a_started_phase(alias, plan)[0] if launch_action == "repair" else None
+                    _bundle_of_a_started_phase(alias, plan)[0] if launch_action == "repair" or start_lanes
+                    else execution_source_bundle_context if launch_action == "execute" else None
                 )
                 preflight_cleanup = cleanup_run_tmp(
                     run_scratch,
@@ -15154,7 +15159,7 @@ def _after_a_plan_bundle_stop(repo: Path, roadmap: Path, phase: str, plan: Path,
     run = f"phase-loop run --roadmap {shlex.quote(roadmap_ref)} --phase {phase}"
     text = (
         f"To plan {phase} again, run `{_reopen_command_text(repo, roadmap, phase)}`, then one of these with the other "
-        f"options of this run. With a bundle made for {roadmap_ref}: `{run} --source-bundle \"<file>\"`. Without a "
+        f"options of this run. With a bundle made for {roadmap_ref}: `{run} --source-bundle \"<file>\" --force-replan`. Without a "
         f"bundle: `{run} --force-replan`; the new plan then has no source bundle and requires none, so leave out "
         "`--pipeline-mode pipeline_required`. "
         f"To keep {_repo_relative(repo, plan)}, make its Pipeline source bundle again for {roadmap_ref}, record the "

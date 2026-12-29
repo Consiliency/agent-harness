@@ -1832,7 +1832,15 @@ def pipeline_plan_metadata_diagnostic(
             metadata=metadata,
             expected_sha256=metadata.source_bundle_sha256,
         )
-    actual_sha256 = hashlib.sha256(source_bundle.read_bytes()).hexdigest()
+    try:
+        actual_sha256 = hashlib.sha256(source_bundle.read_bytes()).hexdigest()
+    except OSError as exc:  # a folder, or no permission
+        return PipelineMetadataDiagnostic(
+            kind="malformed_source_bundle",
+            message=f"Pipeline source bundle cannot be read: {exc.strerror}",
+            metadata=metadata,
+            expected_sha256=metadata.source_bundle_sha256,
+        )
     if actual_sha256 != metadata.source_bundle_sha256:
         return PipelineMetadataDiagnostic(
             kind="mismatched_source_bundle_sha256",
@@ -1899,7 +1907,15 @@ def pipeline_execution_plan_diagnostic(
     )
     if bundle_diagnostic is not None and bundle_diagnostic.kind == "mismatched_roadmap_sha256":
         return bundle_diagnostic  # also if the file is no longer the one the plan recorded
-    actual_sha256 = hashlib.sha256(source_bundle.read_bytes()).hexdigest()
+    try:
+        actual_sha256 = hashlib.sha256(source_bundle.read_bytes()).hexdigest()
+    except OSError as exc:  # a folder, or no permission
+        return PipelineMetadataDiagnostic(
+            kind="malformed_source_bundle",
+            message=f"Pipeline source bundle cannot be read: {exc.strerror}",
+            metadata=metadata,
+            expected_sha256=metadata.source_bundle_sha256,
+        )
     if actual_sha256 != metadata.source_bundle_sha256:
         return PipelineMetadataDiagnostic(
             kind="mismatched_source_bundle_sha256",

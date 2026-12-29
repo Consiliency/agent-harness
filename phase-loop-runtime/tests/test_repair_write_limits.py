@@ -713,6 +713,34 @@ def test_a_plans_bundle_that_changed_gives_no_limits_for_a_repair(tmp_path, monk
     assert (launched, snapshot.phases["ONE"], _committed_file(repo)) == (["ONE"], "blocked", "protected")
 
 
+@SCHEDULERS
+@pytest.mark.parametrize("left", [False, True], ids=["a repair", "files to commit"])
+@pytest.mark.parametrize("fault", ["folder", "unreadable"])
+@MODES
+def test_a_plans_bundle_that_cannot_be_read_stops_the_phase(tmp_path, monkeypatch, scheduler, mode, fault, left):
+    made = repo, roadmap, plans = _named_in_plan(tmp_path, monkeypatch, "execution" if left else "repair", mode=mode)
+    if left:
+        _verified_and_left(repo, roadmap, launch_request={"action": "repair", "plan": str(plans["ONE"])})
+    if fault == "folder":
+        (repo / BUNDLE).unlink()
+        (repo / BUNDLE).mkdir()
+    else:
+        read = runner.Path.read_bytes
+
+        def read_bytes(path):
+            if path == repo / BUNDLE:
+                raise PermissionError(13, "Permission denied", str(path))
+            return read(path)
+
+        monkeypatch.setattr(runner.Path, "read_bytes", read_bytes)
+    before = _head(repo)
+    for _run in range(2):
+        launched, snapshot = _one_run(tmp_path, made, scheduler)
+        assert (launched, snapshot.phases["ONE"], _head(repo)) == ([], "blocked", before)
+        ends = [snapshot.blocker_summary, read_events(repo)[-1]["metadata"].get("terminal_summary", {}).get("next_action")]
+        assert any("make its Pipeline source bundle again" in (text or "") for text in ends), ends
+
+
 def test_a_preview_names_the_plans_bundle_and_records_nothing(tmp_path, monkeypatch, capsys):
     repo, roadmap, _plans = _named_in_plan(tmp_path, monkeypatch, "repair")
     (repo / BUNDLE).unlink()

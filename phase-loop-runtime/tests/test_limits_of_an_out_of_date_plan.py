@@ -9,9 +9,10 @@ import pytest
 from phase_loop_runtime import runner
 from phase_loop_test_utils import commit_fixture_paths
 from test_concurrent_blocked_dependencies_2737 import _loop
-from test_repair_write_limits import BUNDLE, PROTECTED, _committed_file, _one_run, _verified_and_left, _with_bundle
+from test_repair_write_limits import (
+    BUNDLE, DAMAGE, PROTECTED, _committed_file, _launch_actions, _one_run, _verified_and_left, _with_bundle)
 from test_runner_verification_wins import _git
-from test_stale_verified_report_2789 import SCHEDULERS, _head
+from test_stale_verified_report_2789 import SCHEDULERS, _event, _head
 
 
 def _required_by_the_plan(tmp_path, monkeypatch, start, *, mode="pipeline_required", **options):
@@ -101,3 +102,36 @@ def test_verified_files_on_record_are_finished_within_the_limits_only(tmp_path, 
     for _run in range(2):
         _launched, snapshot = _one_run(tmp_path, made, scheduler)
         assert (snapshot.phases["ONE"], _head(repo)) == ("blocked", before)
+
+
+@SCHEDULERS
+@pytest.mark.parametrize("runs", ["later run", "one run"])
+@pytest.mark.parametrize("bundle", ["as recorded", "allows the file", "deleted"])
+def test_an_out_of_date_plan_gives_the_limits_of_its_own_bundle(tmp_path, monkeypatch, scheduler, runs, bundle):
+    """Only the plan names the bundle, and an earlier release left the files without a record of it."""
+    made = repo, roadmap, plans = _required_by_the_plan(tmp_path, monkeypatch, "execution")
+    monkeypatch.delenv("PHASE_LOOP_SOURCE_BUNDLE")
+    _verified_and_left(repo, roadmap, launch_request={"action": "repair", "plan": str(plans["ONE"])})
+    if bundle != "as recorded":
+        DAMAGE[bundle](repo, roadmap, repo / BUNDLE)
+    before = _head(repo)
+    for _run in range(2):
+        launched, snapshot = _loop(
+            tmp_path, *made, scheduler=scheduler, max_phases=1 if runs == "later run" else 6, closeout_mode="commit",
+            replies={"ONE": ["uncommitted"] * 6}, leaves=PROTECTED)
+        assert (launched, snapshot.phases["ONE"], _head(repo)) == ([], "blocked", before)
+    text = f"protected_pipeline_source_write ({PROTECTED})" if bundle == "as recorded" else "which cannot be used"
+    assert text in snapshot.blocker_summary
+
+
+def test_an_out_of_date_plan_without_files_to_commit_is_planned_again(tmp_path, monkeypatch):
+    """The roadmap was amended and the old bundle is gone. Nothing waits for its limits."""
+    made = repo, roadmap, plans = _required_by_the_plan(tmp_path, monkeypatch, "execution", mode="pipeline_optional")
+    monkeypatch.delenv("PHASE_LOOP_SOURCE_BUNDLE")
+    _event(repo, roadmap, "blocked", blocker_class="dirty_worktree_conflict", metadata={
+        "launch_request": {"action": "repair", "plan": str(plans["ONE"])}})
+    roadmap.write_text(roadmap.read_text(encoding="utf-8") + "\nAmended.\n", encoding="utf-8")
+    (repo / BUNDLE).unlink()
+    _git(repo, "commit", "-qam", "amend the roadmap")
+    _one_run(tmp_path, made, replies=["planned"])
+    assert _launch_actions(repo) == ["repair", "plan"]

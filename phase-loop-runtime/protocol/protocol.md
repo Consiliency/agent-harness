@@ -497,10 +497,9 @@ A bundle that only the phase plan names limits writes like one given to the run,
 a record needs the file that the plan recorded: if it is gone or changed, the phase stops, and the
 stop names the file and the ways on.
 
-If the start of a phase was refused for its bundle, a run whose own
-bundle gives no limits for it, such as another phase's or an unreadable one, launches no repair:
-give the run the source bundle of that phase. If neither the run nor the plan names a bundle, a
-repair has no limits.
+If the start of a phase was refused for its bundle, and neither the bundle of the run nor one
+that the plan names gives limits for it, no repair is launched: give the run the source bundle of
+that phase. If neither the run nor the plan names a bundle, a repair has no limits.
 For new limits, change the bundle, commit it, run `phase-loop reopen` and run the phase again. If the
 plan names the bundle, also record the new SHA-256 in the plan as `source_bundle_sha256`.
 

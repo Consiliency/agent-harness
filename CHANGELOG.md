@@ -17,14 +17,17 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 - **Source bundles that a phase plan names.** The write limits of the bundle that a phase plan
   names in `source_bundle` count like those of a bundle given to the run, for an execution, its
-  repairs and the closeout. A phase can newly stop if its plan owns a protected file that the
-  bundle does not allow. The stop names the bundle and says how to go on: undo the change, or
-  allow the file in the bundle, record the bundle's new SHA-256 in the plan and run
-  `phase-loop reopen`. A repair also stops if the plan's bundle is gone or changed and no
-  earlier start recorded its limits.
+  repairs and the closeout. A phase can newly stop if its plan owns a protected file or a
+  pipeline file that the bundle does not allow. The stop names the bundle and says how to go on:
+  undo the change, or allow the file in the bundle, record the bundle's new SHA-256 in the plan
+  and run `phase-loop reopen`. A repair also stops if the plan's bundle is gone or changed, no
+  earlier start recorded its limits, and the run is given none that fits.
 - A start that ends at the check of the executor's sign-in and quota records the write limits of
   its source bundle, until the phase is complete or reopened. If a phase has a record of its
   limits that cannot be read, it stops until it is reopened, also in a run without a bundle.
+- If the bundle that a phase plan names is a folder or cannot be read, the phase stops and says
+  how to go on. The printed command for a new plan with another bundle now has
+  `--force-replan`.
 - The write limits of a source bundle also count while the phase plan is out of date, for example
   because a protected file has changed since the plan was made. A phase that would commit a
   protected file which its plan and bundle do not both allow stops, names the file and says how
