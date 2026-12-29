@@ -82,9 +82,9 @@ def test_the_last_launch_of_another_roadmap_does_not_count(tmp_path, monkeypatch
 def test_without_any_plan_every_protected_file_is_refused(tmp_path, monkeypatch):
     repo, roadmap, _plans = _with_bundle(tmp_path, monkeypatch, "repair", allowed=[PROTECTED])
     bundle = runner.load_phase_source_bundle(repo, BUNDLE, phase="ONE", roadmap=roadmap)
-    stop = runner._pipeline_boundary_blocker(repo, roadmap, None, bundle, ["src/one.py", PROTECTED])
+    stop = runner._pipeline_boundary_blocker(repo, roadmap, None, bundle, ["src/one.py", PROTECTED], phase="ONE")
     assert f"({PROTECTED})" in stop["blocker_summary"]
-    assert runner._pipeline_boundary_blocker(repo, roadmap, None, bundle, ["src/one.py"]) is None
+    assert runner._pipeline_boundary_blocker(repo, roadmap, None, bundle, ["src/one.py"], phase="ONE") is None
 
 
 @SCHEDULERS

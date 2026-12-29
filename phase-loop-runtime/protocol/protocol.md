@@ -500,6 +500,14 @@ stop names the file and the ways on.
 If the start of a phase was refused for its bundle, and neither the bundle of the run nor one
 that the plan names gives limits for it, no repair is launched: give the run the source bundle of
 that phase. If neither the run nor the plan names a bundle, a repair has no limits.
+Before the runner creates a commit for a phase, it compares the files of that commit with the plan and
+these limits. This holds for a closeout, for one that has waited since an earlier run or release, for a
+plan step, and for a run with `--closeout-allow-unowned`. A plan step may always write its own plan
+and `plans/manifest.json`. For anything else it has the limits that held when the planning started, and
+those of the bundle that the new plan names. If the plan is out of date, that of the last launch
+counts; without any plan, no protected file is allowed. A commit whose push failed is only pushed
+again.
+
 For new limits, change the bundle, commit it, run `phase-loop reopen` and run the phase again. If the
 plan names the bundle, also record the new SHA-256 in the plan as `source_bundle_sha256`.
 

@@ -83,11 +83,12 @@ def _run(tmp_path, dependencies, recorded, *, failing=(), full_phase=False, shar
 
 def _loop(
     tmp_path, repo, roadmap, plans, *, failing=(), full_phase=False, max_phases=None, scheduler="concurrent", replies=None,
-    closeout_mode="manual", leaves=None,
+    closeout_mode="manual", leaves=None, **options,
 ):
     """``replies``: what a phase's launches report, in order, before ``failing`` decides.
     ``max_phases``: an explicit limit instead of the number of phases. ``leaves``: the file that
-    the replies "uncommitted", "half-done" and "no-report" write, by default the phase's own."""
+    the replies "uncommitted", "half-done" and "no-report" write, by default the phase's own.
+    ``options``: more options of the run."""
     launched, probed = [], []
     replies = {phase: list(items) for phase, items in (replies or {}).items()}
     reports = {
@@ -145,7 +146,7 @@ def _loop(
             max_phases_explicit=max_phases is not None, full_phase=full_phase, closeout_mode=closeout_mode,
             # One fixed executor and no fallback: the runner would otherwise probe the
             # host's provider tools to choose one.
-            executor="codex", disabled_executors=tuple(item for item in EXECUTORS if item != "codex"),
+            executor="codex", disabled_executors=tuple(item for item in EXECUTORS if item != "codex"), **options,
         )
     assert probed == []
     return launched, snapshot

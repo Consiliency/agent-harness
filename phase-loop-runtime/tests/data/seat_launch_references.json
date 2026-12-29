@@ -9529,6 +9529,13 @@
   },
   {
     "count": 1,
+    "function": "_refuse_a_commit_outside_the_limits",
+    "module": "runner",
+    "primitive": "subprocess.run",
+    "role": "operator-out-of-scope"
+  },
+  {
+    "count": 1,
     "function": "_resolve_release_dispatch_operator_approval",
     "module": "runner",
     "primitive": "io.read_text",
