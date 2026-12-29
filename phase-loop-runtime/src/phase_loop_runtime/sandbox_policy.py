@@ -74,6 +74,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as _FutureTimeou
 from dataclasses import dataclass
 import hashlib
 from ipaddress import ip_address
+import errno
 import os
 from pathlib import Path
 import re
@@ -810,6 +811,32 @@ def resolve_staging() -> ScratchLocation:
 def staging_root() -> Path:
     """:func:`resolve_staging`'s directory."""
     return resolve_staging().path
+
+
+#: Memory-backed, but on hosts that mount every disk folder ``noexec`` still able to run a program.
+SHARED_MEMORY_ROOT = Path("/dev/shm")
+
+
+def program_staging_root() -> Path:
+    """Where a program copied for one launch can be started from: the staging root, or, when
+    that is mounted ``noexec``, the system temp dir or shared memory. An explicit
+    ``PHASE_LOOP_SANDBOX_STAGING_DIR`` is the only candidate when set. As for staging, RAM is
+    the DEGRADED last choice, or refused under ``PHASE_LOOP_SANDBOX_REFUSE_RAM=1``."""
+    def runs_programs(path: Path) -> bool:
+        return path.is_dir() and not os.statvfs(path).f_flag & os.ST_NOEXEC
+
+    root = staging_root()
+    if runs_programs(root):
+        return root
+    if not os.environ.get(_STAGING_DIR_ENV, "").strip():
+        others = [path for path in (legacy_staging_root(), SHARED_MEMORY_ROOT)
+                  if runs_programs(path) and os.access(path, os.W_OK | os.X_OK)]
+        for path in others:
+            if not is_ram_backed(path):
+                return path
+        if others:
+            return _degraded("program copies", others[0], "disk candidates cannot run programs").path
+    raise OSError(errno.EACCES, "no staging directory can run a program")
 
 
 def _child_tmp_dir() -> ScratchLocation:

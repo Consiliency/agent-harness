@@ -72,6 +72,15 @@ class PhaseLoopDocsTest(unittest.TestCase):
             text = (pi_root / name / "SKILL.md").read_text(encoding="utf-8")
             self.assertIn(f"name: {name}", text.splitlines()[:4])
 
+    def test_skill_matrix_preserves_direct_route_compatibility(self):
+        matrix = contract_doc_text("phase-loop", "harness-skill-matrix.md")
+
+        self.assertIn("Direct Codex, direct Gemini, and direct OpenCode launcher routes remain", matrix)
+        self.assertIn("compatibility-supported", matrix)
+        self.assertIn("Claude Code execution defaults to the Channel route.", matrix)
+        self.assertIn("non-interactive `claude -p` path, is billing-sensitive, and is never an automatic\nfallback", matrix)
+        self.assertNotIn("Pi-backed aliases", matrix)
+
     @pytest.mark.dotfiles_integration
     def test_readme_presents_neutral_command_as_generic_surface(self):
         text = (ROOT / "README.md").read_text(encoding="utf-8")
@@ -221,7 +230,8 @@ class PhaseLoopDocsTest(unittest.TestCase):
         self.assertIn("Gemini CLI routing defaults", pi)
         self.assertIn("`pro`", pi)
         self.assertIn("`auto`", pi)
-        self.assertIn("Automatic push is not a published default", pi)
+        self.assertIn("`phase-loop run` and `phase-loop resume` push by default", pi)
+        self.assertIn("`--closeout-mode manual` (or `--no-push`)", pi)
         self.assertIn(".phase-loop/metrics.jsonl", matrix)
         self.assertIn("gemini_cli_config_unverified_but_usable", matrix)
         self.assertIn("simple bounded\nscheduler-assigned lane execution defaults to Pi Agent", matrix)

@@ -1,5 +1,9 @@
 # SUBSTRATESOAK Governed Pipeline v25 Compatibility
 
+> Status: historical record of the SUBSTRATESOAK phase, written when the runtime was
+> vendored in dotfiles. The runtime now lives in `Consiliency/agent-harness`: read
+> `vendor/phase-loop-runtime/` below as `phase-loop-runtime/`.
+
 SUBSTRATESOAK proves compatibility through dotfiles-local fixtures and
 metadata-only closeout examples. The fixture matrix lives at
 `vendor/phase-loop-runtime/tests/fixtures/phase_loop_pipeline_bridge/substratesoak_*.json`,

@@ -10,7 +10,9 @@ Option A automated self-qualification plan (`Consiliency/agent-harness#2428`):
 - **Strict monotonic sequence & active-revocation preservation**: verifies the prior signed
   revocation artifact (failing closed if tampered or if a scheduled refresh finds no non-expired
   prior artifact — requiring explicit `workflow_dispatch` `bootstrap_initial=true` for first-time
-  init or >30-day expiry recovery), unions active binary/qualifier revocations by default so
+  init or >30-day expiry recovery; a bootstrap run inherits nothing, so for a recovery also pass every
+  revocation still in force in `revoked_binary_sha256s_json` and `revoked_qualifier_ids_json`, and a
+  `min_sequence` above the last published sequence), otherwise unions active binary/qualifier revocations by default so
   routine refreshes never drop revocations, advances `sequence = max(prior + 1, floor)`, and
   self-verifies round-trip through `seat_qualification_receipt.verify_and_record_revocation_list`.
 - **Safe before secret provisioning**: skips cleanly until the repository owner provisions the

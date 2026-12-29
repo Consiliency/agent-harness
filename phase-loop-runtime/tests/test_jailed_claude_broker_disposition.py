@@ -271,6 +271,34 @@ def test_tui_startup_quiescence_error_stays_fatal(monkeypatch, tmp_path):
         )
 
 
+def test_tui_startup_quiescence_error_survives_closing_the_terminal(monkeypatch, tmp_path):
+    openpty, close, slave = os.openpty, os.close, []
+
+    def pty():
+        master, fd = openpty()
+        slave.append(fd)
+        return master, fd
+
+    def close_then_fail(fd):
+        close(fd)
+        if slave and fd == slave[0]:
+            slave.clear()
+            raise OSError("terminal")
+
+    def launch(*args, **kwargs):
+        raise pi.ProviderProcessGroupQuiescenceError("check not proven gone")
+
+    monkeypatch.setattr(os, "openpty", pty)
+    monkeypatch.setattr(os, "close", close_then_fail)
+    monkeypatch.setattr(pi, "launch_provider", launch)
+    with pytest.raises(pi.ProviderProcessGroupQuiescenceError, match="check not proven gone"):
+        pi._run_claude_tui_session(
+            command=["/seat/bin/claude"], cwd=tmp_path, prompt="review", output_file=tmp_path / "out.txt",
+            timeout_s=5, env=dict(os.environ), backstop_s=5, seat_jail=_FakeJail(tmp_path),
+        )
+    assert not slave
+
+
 def test_early_post_proof_monitor_cancel_cleans_up_seat(monkeypatch, tmp_path):
     seat = _FakeSeat(tmp_path)
     cleaned = _patch_jailed_seat_io(monkeypatch)
@@ -6070,6 +6098,82 @@ def test_broker_disposition_preserves_typed_failures_and_containment_and_long_ti
             isinstance(spawned[2], pi._LegFailure)
             and spawned[2].template in {"claude leg deadline exceeded", "review_operation_cancelled"}
         )
+
+
+def _spawn_ended_by_the_broker(monkeypatch, tmp_path, transport, detail, disposition,
+                               error=ValueError):
+    """``_default_spawn`` with a leg that has already ended on ``detail`` (``None`` for no
+    detail) when the broker ends its own wait with ``disposition`` (``None`` for a normal end)."""
+    def run_jailed(seat, *, failure_detail_sink=None, **kwargs):
+        if detail is not None:
+            failure_detail_sink.append(pi._LegFailure(template=detail))
+        return "DEGRADED", ""
+
+    class EndingBroker:
+        def __init__(self, *args, **kwargs):
+            self.evidence: dict[str, object] = {}
+            self._cancel_event = threading.Event()
+            self._shutdown_disposition: str | None = None
+
+        def run_credentialless_client(self, adapter, *, deadline_s=None, cancel_event=None):
+            status, text = adapter.invoke()
+            if disposition is None:
+                return {"schema": "parent_unix_broker.v1", "status": status, "text": text}, self.evidence
+            adapter.cancel()
+            self._shutdown_disposition = disposition
+            if disposition != "unnamed":
+                self.evidence["broker_failure_disposition"] = disposition
+            raise error("credentialless broker client failed: deadline")
+
+        def close(self):
+            pass
+
+    _patch_jailed_claude_spawn_env(
+        monkeypatch, tmp_path, broker_cls=EndingBroker, exec_fn=run_jailed)
+    ct = pi._claude_seat_transport
+    monkeypatch.setattr(ct, "resolve_jailed_claude_transport", lambda env=None: (transport, None))
+    monkeypatch.setattr(ct, "transport_module", lambda name: SimpleNamespace(run_jailed=run_jailed))
+    monkeypatch.setattr(pi, "_claude_sdk_preflight", lambda *a, **k: None)
+    spawned = pi._default_spawn(
+        "claude", "ARTIFACT", mode="review", model="claude-opus-4-6",
+        review_authorization=SimpleNamespace(staged_tree_sha256="a" * 64),
+        canonical_repo_authority=tmp_path,
+    )
+    return spawned[0], spawned[1], getattr(spawned[2], "template", spawned[2])
+
+
+#: How a brokered leg ends when the broker's own failure is all that is known.
+_BROKER_FAILED = ("DEGRADED", "", "unknown failure; CLI output not retained")
+_BROKER_ENDS = [None, "deadline_exceeded", "operation_cancelled"]
+
+
+@pytest.mark.parametrize("disposition", _BROKER_ENDS)
+@pytest.mark.parametrize("transport", ["tui", "print", "sdk"])
+@pytest.mark.parametrize("code", sorted(pi._CLAUDE_CONTAINMENT_CODES))
+def test_the_leg_keeps_its_own_result_when_the_broker_ends_first(
+        monkeypatch, tmp_path, transport, disposition, code):
+    assert _spawn_ended_by_the_broker(
+        monkeypatch, tmp_path, transport, code, disposition) == ("DEGRADED", "", code)
+
+
+@pytest.mark.parametrize("disposition", ["deadline_exceeded", "operation_cancelled"])
+@pytest.mark.parametrize("detail", [None, "claude_seat_rate_limited"])
+@pytest.mark.parametrize("transport", ["print", "sdk"])
+def test_an_ordinary_leg_still_ends_as_the_broker_does(
+        monkeypatch, tmp_path, transport, detail, disposition):
+    assert _spawn_ended_by_the_broker(
+        monkeypatch, tmp_path, transport, detail, disposition) == _BROKER_FAILED
+
+
+@pytest.mark.parametrize("transport", ["tui", "print", "sdk"])
+@pytest.mark.parametrize("disposition, error", [
+    ("unnamed", ValueError), ("deadline_exceeded", type("OtherFailure", (ValueError,), {}))])
+def test_another_broker_failure_is_not_replaced_by_the_legs_result(
+        monkeypatch, tmp_path, transport, disposition, error):
+    """Only the broker's own deadline or cancellation ends a leg that has a result."""
+    assert _spawn_ended_by_the_broker(
+        monkeypatch, tmp_path, transport, min(pi._CLAUDE_CONTAINMENT_CODES), disposition,
+        error) == _BROKER_FAILED
 
 
 def test_local_rc124_long_bound_in_exec_jailed_claude_leg(monkeypatch, tmp_path):

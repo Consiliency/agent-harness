@@ -178,6 +178,9 @@ def _validate(service, req, cancelled):
         code = _gate(service, req, settings)
     except placement.LifecycleError:
         return _refusal(req, "sandbox_launch_input_mismatch")
+    if code == "launch_input_unbound":
+        # An admission diagnostic, not a launch code (LANEEXEC binding E2-2).
+        return _refusal(req, "sandbox_launch_admission_refused", code)
     if code:
         return _refusal(req, code)
     fixture_rt = _image_runtime_resolver(service, req)

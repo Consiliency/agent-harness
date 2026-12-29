@@ -1,5 +1,9 @@
 # SUBSTRATESOAK Reducer Receipt
 
+> Status: historical record of the SUBSTRATESOAK phase, written when the runtime was
+> vendored in dotfiles. The runtime now lives in `Consiliency/agent-harness`: read
+> `vendor/phase-loop-runtime/` below as `phase-loop-runtime/`.
+
 SUBSTRATESOAK reduces SL-0 through SL-3 against IF-0-SUBSTRATESOAK-1:
 cross-repo fixture matrix proves compatibility with Governed Pipeline v25
 without sibling repo mutation.

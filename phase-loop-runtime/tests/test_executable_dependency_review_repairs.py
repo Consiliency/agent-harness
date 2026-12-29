@@ -442,6 +442,59 @@ def test_required_gemini_stale_login_refuses_host_refresh(tmp_path, monkeypatch,
         fixture.close()
 
 
+@pytest.mark.parametrize('cancelled', [False, True])
+@pytest.mark.parametrize('supervised', [False, True])
+def test_a_checked_gemini_dependency_is_verified_at_its_launch(tmp_path, monkeypatch, supervised, cancelled):
+    """The real profile's check hands the launch the verification of its own dependency,
+    which also ends with the launch."""
+    import threading
+
+    class Spawned(Exception):
+        pass
+
+    def spawn(*args, **kwargs):
+        raise Spawned
+
+    fixture = build_fixture(tmp_path / 'fixture', provider='gemini')
+    home, cwd, cancel = tmp_path / 'home', tmp_path / 'work', threading.Event()
+    login = home / '.gemini/antigravity-cli/antigravity-oauth-token'
+    login.parent.mkdir(parents=True)
+    login.write_text('{}')
+    cwd.mkdir()
+    try:
+        with _managed(monkeypatch, fixture) as session:
+            verified, verify = [], type(session.dependency).revalidate
+
+            def revalidate(self):
+                verified.append(cancel.is_set())
+                return verify(self)
+
+            def check(*args, **kwargs):
+                verified.clear()
+                if cancelled:
+                    cancel.set()
+
+            monkeypatch.setattr(type(session.dependency), 'revalidate', revalidate)
+            monkeypatch.setattr(panel, '_gemini_credential_fresh', lambda _: True)
+            monkeypatch.setattr(panel, '_require_agy_compatibility', check)
+            monkeypatch.setattr(panel, '_probes_seat', lambda *a: False)
+            monkeypatch.setattr(panel, '_filtered_holder_namespace', lambda: 1)
+            monkeypatch.setattr(panel, '_compose_launch_prefix', lambda *a, **kw: ['/usr/bin/bwrap'])
+            argv = ['agy', '--print']
+            with panel.seat_profile(harness='gemini', executable=str(fixture.subject),
+                                    env={'HOME': str(home)}, cwd=cwd, dependency=session.dependency,
+                                    agy_stream_argv=argv) as (provider, profile):
+                monkeypatch.setattr(panel.subprocess, 'Popen', spawn)
+                with pytest.raises(panel._ReviewOperationCancelled if cancelled else Spawned):
+                    panel.launch_owned(
+                        [provider, '--print'], role=panel.SeatLaunchRole.PROVIDER_REVIEW,
+                        profile=profile, cwd=str(cwd), preflight_cancel=cancel,
+                        **({'supervisor': lambda command, fds: command} if supervised else {}))
+            assert (not verified) if cancelled else (verified and not any(verified))
+    finally:
+        fixture.close()
+
+
 @pytest.mark.parametrize('timeout_seconds', [None, 800])
 def test_required_gemini_review_launch_refuses_short_login_without_waiting(tmp_path, monkeypatch, timeout_seconds):
     fixture = build_fixture(tmp_path / 'fixture', provider='gemini')

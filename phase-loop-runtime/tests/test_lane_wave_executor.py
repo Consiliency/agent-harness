@@ -198,6 +198,8 @@ def test_refused_ownership_preserves_generation_without_parent_write(repository,
     assert result.reason == 'lane_transport_refused'
     assert not (repo / 'foreign.txt').exists()
     assert all(Path(record['worktree']).exists() for record in result.metadata['lanes'].values())
+    refused = [record['transport'] for record in result.metadata['lanes'].values() if record.get('transport')]
+    assert [(t['applied'], t['unowned_paths']) for t in refused] == [(False, ['foreign.txt'])]
     assert lanes.lane_recovery_blocker(repo, 'P')
 
 

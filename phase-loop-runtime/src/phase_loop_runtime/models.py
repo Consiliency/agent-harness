@@ -23,7 +23,7 @@ PHASE_STATUSES = (
 EVENT_STATUSES = PHASE_STATUSES + ("plan_skipped",)
 
 COMMANDS = ("run", "resume", "status", "dry-run", "maintain-skills", "monitor", "hotfix")
-MODEL_PROFILES = ("roadmap", "plan", "execute", "repair", "review", "skill-maintenance")
+MODEL_PROFILES = ("roadmap", "plan", "execute", "repair", "review", "skill-maintenance", "skill-edit")
 EXECUTORS = ("codex", "claude", "gemini", "grok", "opencode", "pi", "command", "manual")
 # agent-harness#2051: executors whose name is a router, not a model vendor. Governed runs
 # refuse to select one (``governed_review.governed_executor_refusal``) until its routed
@@ -160,6 +160,15 @@ BLOCKER_CLASSES = (
     "consiliency_gate_blocked",
 )
 
+# Only a person can clear these, whatever the blocker's ``human_required`` flag says.
+STICKY_BLOCKER_CLASSES = frozenset({
+    "missing_secret",
+    "account_or_billing_setup",
+    "admin_approval",
+    "product_decision_missing",
+    "destructive_operation",
+})
+
 LANE_IR_DIAGNOSTIC_KINDS = (
     "cycle",
     "overlapping_write_ownership",
@@ -237,6 +246,7 @@ PIPELINE_METADATA_DIAGNOSTIC_KINDS = (
     "mismatched_source_bundle_sha256",
     "malformed_source_bundle",
     "unknown_phase_id",
+    "mismatched_roadmap_sha256",
     "missing_protected_source_entries",
     "missing_protected_source_file",
     "mismatched_protected_source_sha256",
@@ -925,6 +935,12 @@ class PhaseSourceBundle:
         if not self.phase_alias.strip():
             raise ValueError("source bundle phase_alias must not be empty")
         require_literal(self.pipeline_mode, PIPELINE_MODE_LITERALS, "pipeline mode")
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> "PhaseSourceBundle":
+        """Read back what ``to_json`` wrote."""
+        sources = tuple(PipelineProtectedSource(**source) for source in data["protected_sources"])
+        return cls(**{**data, "protected_sources": sources, "source_files": tuple(data.get("source_files") or ())})
 
     def plan_metadata(self) -> PipelinePlanMetadata:
         return PipelinePlanMetadata(

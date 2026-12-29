@@ -117,6 +117,16 @@ class MaintenanceOptions:
     improvement_plan: Path | None = None
 
 
+def default_maintenance_profile(apply_skill_edits: bool) -> str:
+    """The model profile ``maintain-skills`` uses when the operator names none.
+
+    Planning judges the reflection corpus, so it keeps the heavy ``skill-maintenance``
+    profile. Applying an approved plan makes edits that are already decided, so it uses
+    the implementer profile.
+    """
+    return "skill-edit" if apply_skill_edits else "skill-maintenance"
+
+
 @dataclass(frozen=True)
 class SyncSkillsOptions:
     harnesses: tuple[str, ...] = ("codex", "claude", "gemini", "opencode")
@@ -689,8 +699,10 @@ def run_maintenance(
     quiet_blocker_seconds: int = 1800,
     heartbeat_enabled: bool = True,
 ) -> tuple[StateSnapshot, list[LaunchResult]]:
-    phases = reconcile(repo, roadmap).phases
-    selection = resolve_profile(model_profile or "skill-maintenance", model=model, effort=effort)
+    phases = reconcile(repo, roadmap, read_only=dry_run).phases
+    selection = resolve_profile(
+        model_profile or default_maintenance_profile(options.apply_skill_edits), model=model, effort=effort
+    )
     blocker = validate_maintenance_options(options) or active_loop_blocker(repo, desired_mode="skill-maintenance")
     stop = stop_requested(repo)
     corpus_ctx = (

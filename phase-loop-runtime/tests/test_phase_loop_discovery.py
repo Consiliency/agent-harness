@@ -447,8 +447,8 @@ class PhaseLoopDiscoveryTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             repo = make_repo(Path(td))
             roadmap = repo / "specs" / "phase-plans-v1.md"
-            _write_protected_source(repo)
-            bundle = _write_bundle(repo)
+            source = _write_protected_source(repo)
+            bundle = _write_bundle(repo, protected_sha=hashlib.sha256(source.read_bytes()).hexdigest())
             bundle_hash = hashlib.sha256(bundle.read_bytes()).hexdigest()
             plan = write_phase_plan(
                 repo,

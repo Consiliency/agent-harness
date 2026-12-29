@@ -1299,3 +1299,23 @@ def test_reap_fallback_kills_adopted_descendants_when_reap_descendants_raises(mo
     executor = lease_supervisor._ForkedExecutor(777)
     assert lease_supervisor._reap(executor) == 1
     assert called == [(int(signal.SIGKILL), 777)]
+
+
+def test_adopted_descendants_reads_a_name_that_is_not_utf8(monkeypatch, tmp_path):
+    """agent-harness#1146: an undecodable process name must not hide its subtree.
+
+    Files stand in for ``/proc``: a live process with such a name is visible to every other
+    reader on the host.
+    """
+    from phase_loop_runtime import lease_supervisor
+
+    # The name also holds ") ", so only a split on the last parenthesis finds the fields.
+    for pid, ppid, name in ((2001, os.getpid(), b"\xff\xfe) S 1"), (2002, 2001, b"child")):
+        stat = tmp_path / str(pid) / "stat"
+        stat.parent.mkdir()
+        stat.write_bytes(b"%d (%s) S %d %d %d %s 10001" % (
+            pid, name, ppid, pid, pid, b" ".join([b"0"] * 16)))
+    monkeypatch.setattr(lease_supervisor, "Path", lambda root, *parts: tmp_path.joinpath(*parts))
+    monkeypatch.setattr(lease_supervisor.os, "listdir", lambda path: ["self", "2001", "2002"])
+
+    assert lease_supervisor.LeaseSupervisor._adopted_descendants() == (2001, 2002)

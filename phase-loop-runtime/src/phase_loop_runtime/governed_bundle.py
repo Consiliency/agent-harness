@@ -43,7 +43,7 @@ def staged_index_diff(repo: Path, paths: Sequence[str]) -> str:
     if not paths:
         return "(no staged paths)"
     try:
-        out = host_git(repo, "diff", "--cached", "--", *paths,
+        out = host_git(repo, "diff", "--ignore-submodules=none", "--cached", "--", *paths,
             capture_output=True, text=True, timeout=30, offline=True,
         )
     except Exception:
@@ -81,7 +81,7 @@ def committed_range_diff(repo: Path, base_sha: str, head_sha: str) -> str:
         out = host_git(repo,
             # `--` after the (pre-validated) revs terminates option parsing as a
             # second layer over the regex validation, which is the primary defense.
-            "diff", base_sha, head_sha, "--",
+            "diff", "--ignore-submodules=none", base_sha, head_sha, "--",
             capture_output=True, text=True, timeout=30, offline=True,
         )
     except Exception:

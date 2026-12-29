@@ -74,6 +74,7 @@ import time
 
 from . import launcher, panel_invoker, review_stage, sandbox_egress, sandbox_policy
 from .models import ModelSelection
+from .seat_provider_compatibility import CompatibilityUnavailable
 from .seat_tool_evidence import launcher_diagnostic_in
 from .skill_eval_access import AccessObserver
 
@@ -164,6 +165,8 @@ def staged(command, files, parent):
 
 
 def verify_executable(spec):
+    """The experiment's pinned executable, for reproducible results. Its exact version is part
+    of the pin, not a statement of what the CLI can do, which the launch checks itself."""
     from .skill_eval import digest
     path = Path(spec.executable.path)
     if path.is_symlink() or not path.is_file() or not os.access(path, os.X_OK):
@@ -265,7 +268,7 @@ def run_trial(experiment, frozen, spec, trial):
     status = "invalid"
     reason = "not_started"
     begin = time.monotonic()
-    interrupted = None
+    interrupted = fatal = None
     try:
         os.environ["LC_ALL"] = "C"
         verify_executable(spec)
@@ -281,7 +284,8 @@ def run_trial(experiment, frozen, spec, trial):
                 token = panel_invoker._EGRESS_LAUNCH_PREFIX.set(tuple(prefix))
                 stack.callback(panel_invoker._EGRESS_LAUNCH_PREFIX.reset, token)
                 owned, profile = stack.enter_context(panel_invoker._seat_command_profile(
-                    resolved, env={**os.environ, "LC_ALL": "C"}, cwd=root, readonly_paths=(root,)))
+                    resolved, env={**os.environ, "LC_ALL": "C"}, cwd=root, readonly_paths=(root,),
+                    executable_sha256=spec.executable.sha256))
                 launched.update(command=resolved, owned_executable=owned[0], stage=str(root))
                 # The profile can inspect/copy files. Measure only after it and the probe.
                 probe_sandbox(resolved, owned, profile, root)
@@ -310,23 +314,31 @@ def run_trial(experiment, frozen, spec, trial):
                 status, reason = "completed", None
     except BaseException as exc:
         # Terminal evidence survives cancellation; no exception text can leak credentials.
-        reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+        if isinstance(exc, CompatibilityUnavailable):  # Our own fixed reason and action.
+            reason = panel_invoker._typed_refusal_code(exc) or type(exc).__name__
+        else:
+            reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+        # A subject that may still be running ends the evaluation, not only its trial.
+        fatal = panel_invoker.unproven_teardown(exc)
         if isinstance(exc, (KeyboardInterrupt, SystemExit)):
             interrupted = exc
     finally:
-        if not transcript and (directory / "subject.log").is_file():
-            transcript = (directory / "subject.log").read_text()
-        joined = {**bound, "output_digest": digest(output.encode())}
-        launched.update(binding=joined, elapsed_seconds=time.monotonic() - begin,
-                        transcript_digest=digest(transcript.encode()))
-        access["binding"] = joined
-        (directory / "transcript.txt").write_text(transcript)
-        write_new(directory / "launch.json", launched)
-        write_new(directory / "access.json", access)
-        write_new(directory / "terminal.json", {
-            "binding": bound, "status": status, "reason": reason, "output": output,
-            "interrupted": interrupted is not None,
-            "output_digest": joined["output_digest"], "launch_digest": digest(launched),
-            "access_digest": digest(access)})
+        with panel_invoker.teardown_outranks(fatal):
+            if not transcript and (directory / "subject.log").is_file():
+                transcript = (directory / "subject.log").read_text()
+            joined = {**bound, "output_digest": digest(output.encode())}
+            launched.update(binding=joined, elapsed_seconds=time.monotonic() - begin,
+                            transcript_digest=digest(transcript.encode()))
+            access["binding"] = joined
+            (directory / "transcript.txt").write_text(transcript)
+            write_new(directory / "launch.json", launched)
+            write_new(directory / "access.json", access)
+            write_new(directory / "terminal.json", {
+                "binding": bound, "status": status, "reason": reason, "output": output,
+                "interrupted": interrupted is not None,
+                "output_digest": joined["output_digest"], "launch_digest": digest(launched),
+                "access_digest": digest(access)})
+    if fatal is not None:
+        raise fatal
     if interrupted is not None:
         raise interrupted

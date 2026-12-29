@@ -211,6 +211,23 @@ class PopulatedRegistryTests(unittest.TestCase):
             },
         )
 
+    def test_haiku_snapshots_are_explicit_claude_seats_not_defaults(self) -> None:
+        from phase_loop_runtime import capability_registry
+        from phase_loop_runtime.advisor_board import DEFAULT_MODEL_REGISTRY, UnknownModelError
+        from phase_loop_runtime.advisor_board.harness_mapping import render_seat_invocation
+        from phase_loop_runtime.advisor_board.presets import PRESETS
+
+        self.assertEqual(capability_registry.CLAUDE_LITE_MODEL, "claude-haiku-5-5")
+        seated = {s.model for board in PRESETS.values() for s in board.seats}
+        for model in ("claude-haiku-5-5", "claude-haiku-4-5-20251001"):
+            with self.subTest(model=model):
+                spec = DEFAULT_MODEL_REGISTRY.get(model)
+                self.assertEqual((spec.default_lane, spec.runnable_by), ("claude", ("claude",)))
+                self.assertEqual(render_seat_invocation("claude", model, "high").model, model)
+                self.assertNotIn(model, seated)
+        with self.assertRaises(UnknownModelError):
+            DEFAULT_MODEL_REGISTRY.get("claude-haiku-4-5")  # floating alias
+
     def test_unknown_model_raises_with_known_list(self) -> None:
         from phase_loop_runtime.advisor_board import DEFAULT_MODEL_REGISTRY, UnknownModelError
 

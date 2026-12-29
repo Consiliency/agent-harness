@@ -112,6 +112,10 @@ INVENTORY: dict[tuple[str, str], tuple[str, str]] = {
     # env object).
     ("panel_invoker.py", "_require_jailed_seat_identity"): (
         RELOCATED, "panel_invoker.py:_jail_launch_env:child_scratch_env"),
+    # Consiliency/agent-harness#2622 SL-3: the bounded Claude compatibility probe decides
+    # private scratch itself unless its caller (the jailed helper chain) already did.
+    ("panel_invoker.py", "_capture_compatibility_command"): (
+        RELOCATED, "panel_invoker.py:_capture_compatibility_command:child_scratch_env"),
     ("seat_jail_qualification.py", "_run_probe_in_jail"): (
         RELOCATED, "panel_invoker.py:_jail_launch_env:child_scratch_env"),
     ("claude_bakeoff.py", "launch_capture_twin"): (
@@ -160,6 +164,7 @@ INVENTORY: dict[tuple[str, str], tuple[str, str]] = {
         NOT_AGENT, "the owned seat's final link: execs the chain `launch_owned` hands it, "
                    "with that launch's decided env"),
     ("panel_invoker.py", "_require_seat_identity"): (NOT_AGENT, "/bin/sh namespace probe"),
+    ("panel_invoker.py", "_run_identity_probe"): (NOT_AGENT, "/bin/sh namespace probe"),
     ("sandbox_placement.py", "openshell_route_state"): (
         NOT_AGENT, "imports this package's own panel_invoker module to read a flag; starts no program"),
     ("lane_wave_executor.py", "_verify_laneexec_worktree"): (
@@ -168,6 +173,7 @@ INVENTORY: dict[tuple[str, str], tuple[str, str]] = {
         NOT_AGENT, "fixed python probe in the HARDEN broker jail"),
     ("agy_canary_evidence.py", "_uv_tool_dir"): (NOT_AGENT, "uv"),
     ("agy_canary_evidence.py", "_git_run"): (NOT_AGENT, "git"),
+    ("git_ops.py", "read_git_status"): (NOT_AGENT, "git status"),
     ("agy_canary_evidence.py", "_github_run"): (NOT_AGENT, "gh"),
     ("conformance/outside_agent_conform_evidence.py", "_validate_chronology._run_git"): (
         NOT_AGENT, "git"),
@@ -215,6 +221,8 @@ INVENTORY: dict[tuple[str, str], tuple[str, str]] = {
         NOT_AGENT, "runner default for the GitHub adapter: gh / git"),
     ("convergence/broker/live.py", "build_github_broker_client"): (
         NOT_AGENT, "runner default for the GitHub adapter: gh / git"),
+    ("pr_review_packet.py", "_requested_pr"): (
+        NOT_AGENT, "runner passed to resolve_broker_repo_identity for git remote get-url origin"),
     ("train_runner.py", "_gh_repo_binding"): (NOT_AGENT, "runner handed to git origin resolution"),
     ("train_runner.py", "_live_post_merge_prune"): (
         NOT_AGENT, "bash running the generated post-merge git prune script"),
