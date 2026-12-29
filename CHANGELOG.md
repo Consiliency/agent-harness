@@ -13,6 +13,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   value and a path in a home folder.
 - The text a review seat returns now also leaves out the seat's own login values when they
   appear JSON-escaped, percent-encoded, in base64 or in hex.
+- A review seat is now refused with `seat_output_inside_readonly_input` when one of its
+  read-only inputs contains the staging root, also if the seat has no output file of its
+  own. This includes the `review` action of the executor. If your repository contains the
+  staging root (by default `~/.cache/phase-loop/sandboxes`), set
+  `PHASE_LOOP_SANDBOX_STAGING_DIR` to a folder outside it.
 
 ## [0.7.65] - 2026-12-30
 

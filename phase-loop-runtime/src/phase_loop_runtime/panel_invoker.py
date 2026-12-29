@@ -10457,7 +10457,8 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
     stays in place. A replaceable output whose directory cannot be private -- it is (inside)
     a read-only input or a system mount -- is refused before any transcript, output file
     or holder is created and before anything is launched
-    (``seat_output_inside_readonly_input``), and an unusable staging root is refused
+    (``seat_output_inside_readonly_input``). So is every launch, with or without such an
+    output, whose inputs contain the staging root. An unusable staging root is refused
     before any transcript or output file is created or emptied
     (``seat_output_staging_unavailable``). Once the output's placement and staging root
     are accepted the host file is this launch's: content an earlier launch left in it is
@@ -10480,17 +10481,22 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
     private: dict[str, str] = {}  # the seat's directory path -> its private host directory
     if delivered:
         _require_replaceable_placement(layers, (*readonly, *readonly_files), delivered)
-        try:
-            raw_staging = _sandbox_policy.staging_root()
-        except OSError as exc:
+    # The staging root holds the files of every round, so no seat's inputs may contain it.
+    try:
+        staging = Path(os.path.realpath(_sandbox_policy.staging_root()))
+    except (OSError, _sandbox_policy.SandboxSpaceError) as exc:
+        # Only a seat with a replaceable output needs a usable one.
+        if delivered:
+            if not isinstance(exc, OSError):
+                raise
             logging.getLogger(__name__).warning(
                 "the staging root for replaceable seat outputs could not be resolved: %s", exc)
             raise _sandbox_egress.SeatIdentityUnverified("seat_output_staging_unavailable") from exc
-        staging = Path(os.path.realpath(raw_staging))
-        if _seat_host_exposed(layers, staging):
-            logging.getLogger(__name__).warning(
-                "the staging root %s is inside a read-only input of this seat", staging)
-            raise _sandbox_egress.SeatIdentityUnverified("seat_output_inside_readonly_input")
+    if staging is not None and _seat_host_exposed(layers, staging):
+        logging.getLogger(__name__).warning(
+            "the staging root %s is inside a read-only input of this seat", staging)
+        raise _sandbox_egress.SeatIdentityUnverified("seat_output_inside_readonly_input")
+    if delivered:
         holder = _seat_output_holder(staging)
         try:
             for directory in dict.fromkeys(str(path.parent) for path in delivered):
