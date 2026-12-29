@@ -66,8 +66,9 @@ without replacing existing paths; on macOS, Xcode Command Line Tools `xcode-sele
 supplies both `git` and `python3`), and your harness CLI already installed (Claude Code /
 Codex / Gemini / OpenCode). The installer brings everything else (it installs `uv` if you
 don't have it).
-Claude advisor-board seats run headless `claude -p` by default, which needs Claude Code
-2.1.259 or newer; `PHASE_LOOP_PANEL_CLAUDE_ROUTE=tui` restores the PTY adapter. A jailed Claude
+Claude advisor-board seats run headless `claude -p` by default. The runtime checks the installed
+Claude Code's own help for the options this needs, such as `--permission-prompts` (first in
+2.1.259); `PHASE_LOOP_PANEL_CLAUDE_ROUTE=tui` restores the PTY adapter. A jailed Claude
 seat stays on the TUI by default; `PHASE_LOOP_PANEL_CLAUDE_ROUTE=print` selects its jailed print
 transport, which is experimental and unqualified and runs on open egress until CLAUDENET.
 
@@ -90,8 +91,18 @@ An update also refuses checkout if the new ref would overwrite an ignored local
 file. Installation is not transactional: after any failure, check the runtime
 version and skills again before use; a package install may already have succeeded.
 
-Skills are **copies**, expanded for the selected harness. Reruns replace the managed
-skill directories, including edits inside them; back up local customizations first.
+Skills are **copies**, expanded for the selected harness. A refresh keeps each
+installed skill's top-level `reflections/` in place and replaces the rest of its
+contents. Back up local edits first. Installers up to 0.7.63 also replace
+reflections. Save them separately before using an installer that lacks this fix.
+
+Use a clean source bundle. If a legacy linked install wrote reflections into
+the source, save the notes outside both trees and move them out of the source
+before retrying. After installing, restore them under the location printed by
+`phase-loop skill-paths reflection-root --harness claude --skill claude-execute-phase`
+for that skill, adjusting both names for other skills. Replacing a link to an
+entire skill leaves its old target alone and does not migrate its notes.
+
 To inspect those destinations before applying, use an already installed runtime:
 
 ```sh

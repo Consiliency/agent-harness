@@ -17,6 +17,8 @@ from importlib import resources
 import json
 import math
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import PurePosixPath
 
 
@@ -121,6 +123,33 @@ _F_SEAL_WRITE = 0x8
 _IMMUTABLE_SEALS = _F_SEAL_SEAL | _F_SEAL_SHRINK | _F_SEAL_GROW | _F_SEAL_WRITE
 _HEX = frozenset("0123456789abcdef")
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$")
+
+
+_READ_CHECK: ContextVar[Any] = ContextVar("executable_dependency_read_check", default=None)
+
+
+@contextmanager
+def checked_reads(check):
+    """Call ``check`` before each verification inside and between the chunks it reads. A
+    projection can hold gigabytes and is verified several times for one launch, so a caller
+    with a budget raises from ``check`` to stop. An outer ``check`` still applies."""
+    outer = _READ_CHECK.get()
+
+    def both():
+        outer()
+        check()
+
+    token = _READ_CHECK.set(check if outer is None else both)
+    try:
+        yield
+    finally:
+        _READ_CHECK.reset(token)
+
+
+def check_reads() -> None:
+    check = _READ_CHECK.get()
+    if check is not None:
+        check()
 
 
 class ExecutableDependencyError(RuntimeError):
@@ -1222,6 +1251,7 @@ def _read_stable_fd(fd: int, limit: int, code: str, *, exact_size: bool = False)
     raw = bytearray()
     offset = 0
     while offset < before.st_size:
+        check_reads()
         chunk = os.pread(fd, min(1024 * 1024, before.st_size - offset), offset)
         if not chunk:
             break

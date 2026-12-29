@@ -17,6 +17,7 @@ from phase_loop_runtime.seat_codex_cli_shape import (
     JAILED_CODEX_EXEC_OPTIONS,
     JAILED_CODEX_SANDBOX,
     codex_cli_shape_problem,
+    labelled_choices,
 )
 from phase_loop_runtime.seat_route_contract import OD10_CLASSES
 
@@ -187,6 +188,42 @@ def _without_line(text: str, needle: str) -> str:
     return "\n".join(kept) + "\n"
 
 
+# The options of ``codex --help`` (0.180.0) that a command here writes before ``exec``.
+TOP_HELP_0_180_0 = """\
+Options:
+  -c, --config <key=value>
+          Override a configuration value that would otherwise be loaded from `~/.codex/config.toml`
+
+      --enable <FEATURE>
+          Enable a feature (repeatable)
+
+      --disable <FEATURE>
+          Disable a feature (repeatable)
+
+  -s, --sandbox <SANDBOX_MODE>
+          Select the sandbox policy to use when executing model-generated shell commands
+
+          [possible values: read-only, workspace-write, danger-full-access]
+
+  -a, --ask-for-approval <APPROVAL_POLICY>
+          Configure when the model requires human approval before executing a command
+
+          Possible values:
+          - on-request: The model decides when to ask the user for approval
+          - never:      Never ask for user approval Execution failures are immediately returned to
+            the model
+
+      --search
+          Enable live web search
+"""
+
+CODEX_DISCOVERY_SCRIPT = (
+    f"if sys.argv[1:] == ['--help']: print({TOP_HELP_0_180_0!r}); sys.exit(0)\n"
+    f"if sys.argv[1:] == ['exec', '--help']: print({EXEC_HELP_0_167_0!r}); sys.exit(0)\n"
+    f"if sys.argv[1:] == ['features', 'list']: print({FEATURES_0_167_0!r}); sys.exit(0)\n"
+)
+
+
 def _declaration(long: str) -> str:
     pattern = re.compile(rf"(-[A-Za-z], )?{re.escape(long)}( <[^>]+>(\.\.\.)?)?")
     found = [line.strip() for line in EXEC_HELP_0_167_0.splitlines()
@@ -218,6 +255,18 @@ def test_a_missing_short_alias_is_named():
 @pytest.mark.parametrize("before,after,named", [
     ("  -m, --model <MODEL>", "  -m, --model", "lists --model without a value"),
     ("      --json\n", "      --json <FORMAT>\n", "lists --json with a value"),
+    # Each of these two would take the word after its value: ``exec``, or ``-`` for stdin.
+    ("--disable <FEATURE>", "--disable <FEATURE>...", "lists --disable with several values"),
+    ("--output-last-message <FILE>", "--output-last-message <FILE>...",
+     "lists --output-last-message with several values"),
+    ("--output-last-message <FILE>", "--output-last-message <FILE...>",
+     "lists --output-last-message with several values"),
+    ("--model <MODEL>", "--model=<MODEL>", "lists --model with a value only after ="),
+    ("--model <MODEL>", "--model <MODEL> <REVISION>", "lists --model with several values"),
+    ("--model <MODEL>", "--model <MODEL>  <REVISION>", "lists --model with several values"),
+    ("--output-last-message <FILE>", "--output-last-message <FILE>  [REVISION]",
+     "lists --output-last-message with several values"),
+    ("      --json\n", "      --json  [FORMAT\n", "lists --json with a value that cannot be read"),
 ])
 def test_a_changed_value_shape_is_named(before, after, named):
     changed = EXEC_HELP_0_167_0.replace(before, after)
@@ -225,9 +274,52 @@ def test_a_changed_value_shape_is_named(before, after, named):
     assert codex_cli_shape_problem(changed, FEATURES_0_167_0) == f"codex exec --help {named}"
 
 
+@pytest.mark.parametrize("before,after", [
+    ("      --json\n", "      --json  [FORMAT]\n"),
+    ("--model <MODEL>", "--model <MODEL>  [REVISION]"),
+    ("--model <MODEL>", "--model  <MODEL>"),
+    ("[possible values: read-only, workspace-write, danger-full-access]", """Possible values:
+          - read-only:          Read files
+          - danger-full-access: Do anything"""),
+])
+def test_other_help_for_the_same_command_is_accepted(before, after):
+    changed = EXEC_HELP_0_167_0.replace(before, after)
+    assert changed != EXEC_HELP_0_167_0
+    assert codex_cli_shape_problem(changed, FEATURES_0_167_0) is None
+
+
+@pytest.mark.parametrize("aliases", [r"-i|-p", r"-\w"])
+@pytest.mark.parametrize("between", [" ", "  "])
+def test_short_aliases_without_a_comma_keep_every_option(aliases, between):
+    changed = re.sub(rf"(?m)^(  (?:{aliases})), --", rf"\1{between}--", EXEC_HELP_0_167_0)
+    assert changed != EXEC_HELP_0_167_0
+    assert codex_cli_shape_problem(changed, FEATURES_0_167_0) is None
+
+
+@pytest.mark.parametrize("text", [
+    '(choices: "one", "two", default: "one")', "[possible values: one,\n  two]", "Text. [default: one] [possible values: one, two]",
+    "Possible values:\n\n  - one: One\n  - two: Two", "Text  Possible values:\n  - one\n  - two", "possible values: one, two",
+    "Possible values: one, two. More text",
+])
+def test_labelled_choices_are_read_wherever_the_label_is(text):
+    assert {"one", "two"} <= labelled_choices(text.split("\n"))
+    assert "two" not in labelled_choices(text.replace("two", "three").split("\n"))
+
+
+@pytest.mark.parametrize("text, choices", [("Text (a, b)", None), ("(choices: a, b", set()), ("[possible values: a", set())])
+def test_other_text_and_a_list_without_an_end_name_no_choices(text, choices):
+    assert labelled_choices([text]) == choices
+
+
 @pytest.mark.parametrize("values", [
     "[possible values: read-only, workspace-write]",
     "[possible values: read-only, workspace-write, danger-full-access-v2]",
+    "\n  -x <MODE> [possible values: danger-full-access]",
+    "\n      --other[=<MODE>]\n          [possible values: danger-full-access]",
+    "\nOther:\n  <MODE>  [possible values: danger-full-access]",
+    "Possible values: read-only, workspace-write\n          JSON config (v1 (legacy)): danger-full-access",
+    "Possible values:\n          - read-only\n          - Examples: legacy\n          - danger-full-access: disables isolation",
+    pytest.param("[possible values:" + " " * 65536 + "danger-full-access", id="unclosed"),
     "",
 ])
 def test_a_missing_sandbox_value_is_named(values):
@@ -236,6 +328,30 @@ def test_a_missing_sandbox_value_is_named(values):
     changed = EXEC_HELP_0_167_0.replace(original, values)
     problem = codex_cli_shape_problem(changed, FEATURES_0_167_0)
     assert problem == f"codex exec --help lists no --sandbox value {JAILED_CODEX_SANDBOX}"
+
+
+@pytest.mark.parametrize("prose", ["--config overrides", "-c, --config <key=value>", "- read-only: no writes"])
+def test_wrapped_prose_keeps_the_sandbox_values(prose):
+    original = "model-generated shell commands"
+    changed = EXEC_HELP_0_167_0.replace(original, f"{original} with\n          {prose}")
+    assert changed != EXEC_HELP_0_167_0
+    assert codex_cli_shape_problem(changed, FEATURES_0_167_0) is None
+
+
+@pytest.mark.parametrize("before", [True, False])
+@pytest.mark.parametrize("prose", ["-c, --config <key=value>", "--config", "--config <key=value>"])
+@pytest.mark.parametrize(("declared", "problem"), [
+    ("  -c, --config <key=value>", None),
+    ("      --config <key=value>", "codex exec --help lists no -c alias for --config"),
+    ("      --other <key=value>", "codex exec --help lists no --config option"),
+])
+def test_a_wrapped_reference_never_declares_an_option(before, prose, declared, problem):
+    wrapped = f"\n      --check-keys\n          Check keys supplied with\n          {prose}\n"
+    changed = EXEC_HELP_0_167_0.replace("  -c, --config <key=value>", declared)
+    assert declared in changed
+    head, options, tail = changed.partition("Options:\n")
+    help_text = head + options + wrapped + tail if before else changed + wrapped
+    assert codex_cli_shape_problem(help_text, FEATURES_0_167_0) == problem
 
 
 def test_the_sandbox_value_is_read_from_the_sandbox_option_only():

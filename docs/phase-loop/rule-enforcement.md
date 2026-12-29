@@ -23,8 +23,8 @@ Until now nothing showed which of our prose rules had a mechanism behind them.
 
 Every row quotes its rule. `quote` must appear in every shipped harness copy of the skill;
 use `harness_quotes` where a harness words it differently. Enforcers are either
-`module` (`phase_loop_runtime.<mod>:<symbol>`) or `skill_script` (a path inside each
-shipped copy of the skill).
+`module` (`phase_loop_runtime.<mod>:<symbol>`) or `skill_script` (a `path` inside each
+shipped copy of the skill, plus the `symbol` defined there).
 
 A `negative_control` is an exact pytest node id under `phase-loop-runtime/`
 (`tests/<file>.py::<Class>::<test>` or `tests/<file>.py::<test>`). It must call every
@@ -60,7 +60,7 @@ For each enforcer of each `enforced` row, the test then runs the row's control w
 that one enforcer replaced by a stub that refuses nothing. It fails unless the stub is
 reached and the control fails its own assertion. A `skill_script` stub must also be
 reached with the script's `main()` on the stack. Each `skill_script` check is also run
-demoted: its findings are kept but marked `WARN: `, so `main()` warns instead of
+demoted: its findings are kept but marked `(X) WARN: `, so `main()` warns instead of
 refusing. The control must fail its own assertion then too.
 
 What it does not prove: that the enforcer covers the whole rule. The negative control is
@@ -77,8 +77,8 @@ the evidence for the part it covers; read it before trusting a row.
   demotion tests refuse a control that still passes without a check, or with it warning.
 - When a correction repeats on an `unenforced`/`gap` row, escalate it to a mechanism.
   Adding more prose does not fix it. The skill-improvement aggregator applies that rule:
-  `reflection_corpus collect` writes this registry as `rule_enforcement.md` beside the
-  bundle, and the aggregator's structural-mechanism gate routes a theme matching an
+  `reflection_corpus collect --out-dir <dir>` writes this registry as
+  `rule_enforcement.md` beside the bundle, and the aggregator's structural-mechanism gate routes a theme matching an
   `enforced` or `unenforced/gap` row to a mechanism candidate instead of prose
   (agent-harness#1321, REPORT 1.14/1.15).
 - Coverage is partial on purpose. The seed lists rules that already had enforcers, plus

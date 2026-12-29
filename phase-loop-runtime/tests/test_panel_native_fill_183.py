@@ -102,7 +102,7 @@ class DeferredSeatSurfacesNativeFillRequest(unittest.TestCase):
 
     def test_under_claude_code_defers_with_a_fill_request_even_without_local_cli(self):
         result = self._board_with_support(
-            (False, "claude_code_version_below_minimum:2.1.196"),
+            (False, "missing_claude_cli"),
             {"CLAUDECODE": "1", "PATH": os.environ.get("PATH", "")},
         )
         (leg,) = result.legs
@@ -118,7 +118,7 @@ class DeferredSeatSurfacesNativeFillRequest(unittest.TestCase):
         # UNAVAILABLE with NON-empty detail) is not a deferred seat: no native-fill
         # request (the runtime would have RUN it if the CLI were present).
         result = self._board_with_support(
-            (False, "claude_code_version_below_minimum:2.1.196"),
+            (False, "missing_claude_cli"),
             {"PATH": os.environ.get("PATH", "")},  # no CLAUDECODE
         )
         (leg,) = result.legs

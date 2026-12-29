@@ -1,8 +1,8 @@
 # The publish-pypi build timeout is per path, and each number is measured
 
 `publish-pypi.yml`'s `build + verify wheel + sdist` job runs with
-`timeout-minutes: 55` on a pull request and `210` on a tag push or a manual
-dispatch (it was `140` until agent-harness#2191). The pull-request bound was 25 until agent-harness#1993; see
+`timeout-minutes: 55` on a pull request and `300` on a tag push or a manual
+dispatch (it was `140` until agent-harness#2191 and `210` until 0.7.63). The pull-request bound was 25 until agent-harness#1993; see
 "The pull-request bound must outlast the gate's own bounds" below. The two paths run different work (see below). On pull requests, over
 the 18 completed runs sampled on 2026-09-04 the job
 averaged **7.7 minutes** and peaked at **12**, so 25 is roughly twice the worst
@@ -24,15 +24,15 @@ verdict can change*, and agent-harness#753 *pull requests defer the chronology n
 60-minute runs were branches that had not picked them up yet — the same branch
 went from 62 minutes to 7 with no change to its own content.
 
-At 100 minutes a recurrence would burn 90 minutes before failing. At 25 it fails
-in under half that.
+At 100 minutes a recurrence would burn 90 minutes before failing. At 25 it failed
+in under half that; at today's 55 it fails in a little over half the time.
 
 ## What was deliberately left alone
 
 - `test.yml`'s `offload` job (the CI offload job) keeps **120**. It genuinely runs long when
   the chronology node is retained, and its own comment records **7:45** when the
   node is deselected. 120 is the right headroom for the retained case.
-- `test.yml` `pytest` and `clean-room` were left at **100**: at the time both were
+- `test.yml` `pytest` and `clean-room` were left at **100** (now **150** and **300**): at the time both were
   skipped on pull requests, so the sampled runs carried no timing for them, and any
   tighter number would have been a guess. Since then `pytest` runs on pull requests
   (currently its py3.12 lane), because the offload path is disabled in `test.yml`
@@ -43,14 +43,14 @@ in under half that.
   **114–118 min** (`45767391324` through `45894848795`) and the `v0.7.47` landing
   push (`45908344224`, `74aca23e`) was **cancelled at 150 min** with Gate A 88% done
   and zero failures (~170 min projected; agent-harness#766). `test.yml` `clean-room`
-  now uses **210**, matching `publish-pypi.yml`'s tag/dispatch bound (agent-harness#2191,
+  then moved to **210** and later to **300**, matching `publish-pypi.yml`'s tag/dispatch bound (agent-harness#2191,
   agent-harness#2192); agent-harness#1345 still tracks restoring it to 100 once Gate A is
   reliably under ~70 min.
 
 ## The tag and dispatch path runs the full suite, and it is measured too
 
-Gate A deselects the chronology node **only** on `pull_request` runs
-(`GATE_A_DESELECT_CHRONOLOGY`). A tag push or a `workflow_dispatch` runs the
+On `pull_request` runs Gate A skips the whole standalone suite
+(`PHASE_LOOP_SKIP_GATE_A_SUITE`, agent-harness#1029) and only installs and probes the built wheel. A tag push or a `workflow_dispatch` runs the
 full standalone suite from the exact wheel, which is the point of the release
 gate. The 2026-09-04 sample contained no tag run, so the 25-minute bound was set
 against pull-request timings only, and the first tag after it hit the cap:
@@ -67,20 +67,35 @@ maximum). The full suite then grew. Tag runs `v0.7.38` through `v0.7.44` took
 **97–110 min** each (`v0.7.43` about 108, `v0.7.44` 107), and the `v0.7.45` tag run
 (workflow `45566194929`) was **cancelled at 140 min** with the Gate A suite 88% done
 after 137.8 min, which projects to about 157 min for the suite and 160 for the job; no
-test had failed and nothing reached PyPI. The bound is now **210**
+test had failed and nothing reached PyPI. The bound became **210**
 (agent-harness#2191): about twice a typical run and about 1.3x that projection, and well
 under GitHub's 360-minute job maximum. It is expressed as
-`${{ github.event_name == 'pull_request' && 55 || 210 }}` — an Actions
+`${{ github.event_name == 'pull_request' && 55 || 300 }}` — an Actions
 value-select, safe because the pull-request operand is non-zero — so the
 pull-request bound stays where the measurement put it. Tighten the tag bound only
 against a sample of tag runs, and record the sample here.
 
+The suite has grown again. Full runs, whole job, in minutes:
+
+| Run | Job | Event | Minutes |
+|---|---|---|---|
+| `48576148951` | `publish-pypi.yml` build | tag `v0.7.61` | 140 |
+| `48783949349` | `publish-pypi.yml` build | tag `v0.7.62` | 201 |
+| `48944469360` | `test.yml` `clean-room` | branch dispatch | 209 (failed in Gate A) |
+| `51646560471` | `test.yml` `clean-room` | branch dispatch | 139 |
+| `51691143716` | `test.yml` `clean-room` | branch dispatch | 206 |
+
+A run that took a few minutes longer would have been cancelled at 210, so the tag
+and dispatch bound is **300**, about 1.43x the slowest of these and under GitHub's
+360-minute job maximum. `test.yml` `clean-room` uses the same number. The
+cause of the slower runs is not known.
+
 **A tag cut before this change cannot be rescued by it.** A tag run executes the
 workflow file at the tagged commit, and a `workflow_dispatch` from a branch makes
 the publish job's `startsWith(github.ref, 'refs/tags/v')` condition false. The
-existing tag-triggered workflow path to PyPI for such a version is to re-point the tag at a head that carries
-this file (maintainer-gated); the version number is unchanged when nothing was
-published, and the release record is completed against the run that publishes.
+existing tag-triggered workflow path therefore cannot publish such a version. Do not move the tag. Follow
+[Release failures and retries](github-release-publication.md#release-failures-and-retries),
+or release the next version from `main`.
 
 Raise a timeout only against a measurement, and record the measurement here.
 
@@ -99,7 +114,7 @@ measured 104-141 s). With five minutes for checkout, Python and the sandbox prer
 these numbers consistent. The five setup minutes are an allowance, not an enforced
 bound: a wedged setup step can still exhaust the job. Measured pull-request runs are unchanged by this: the bound only
 decides when a wedged gate is reported, now with its evidence. The tag and dispatch bound
-(210 since agent-harness#2191) covers the same steps plus the full Gate A suite.
+(300) covers the same steps plus the full Gate A suite.
 
 After Gate A succeeds, the release-evidence steps have separate caps of three minutes
 for evaluator provisioning, one minute for the receipt and release or rehearsal
@@ -134,5 +149,5 @@ the PyPI upload. The GitHub Release recorder has a ten-minute job cap, covering
 one minute of setup, provisioning, one minute each for fetching and verification,
 and four minutes for registry readback and recording. The jobs-API lookup for
 the producer fits at most three ten-second requests and two five-second waits
-inside the one-minute subject preparation step. The first routine tag carrying
-these jobs will supply live timings.
+inside the one-minute subject preparation step. On the `v0.7.61`, `v0.7.62`
+and `v0.7.63` tag runs the attestor took 17-21 seconds, the publish job 31-36 and the recorder 29-42.

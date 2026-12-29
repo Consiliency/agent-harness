@@ -1215,3 +1215,43 @@ def test_private_json_io_strictness_overflow_floats_locks_and_umask_002(tmp_path
         assert nested_ledger.stat().st_mode & 0o777 == 0o600
     finally:
         os.umask(old_umask)
+
+
+@pytest.fixture
+def standalone_grok(tmp_path, monkeypatch):
+    """A ``grok`` command outside the managed releases. It is never run. Yields its path and
+    the paths whose digest was asked for: a real one must belong to root."""
+    stub = tmp_path / "bin" / "grok"
+    stub.parent.mkdir()
+    stub.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    stub.chmod(0o755)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PATH", str(stub.parent))
+    monkeypatch.setattr(lqf, "_normalize_host", lambda host=None: "dev0")
+    asked: list[str] = []
+    monkeypatch.setattr(gjs, "root_owned_digest", lambda path: asked.append(path) or HEX_A)
+    return stub.resolve(), asked
+
+
+def test_the_version_key_of_a_standalone_grok_is_its_digest(standalone_grok, monkeypatch):
+    stub, asked = standalone_grok
+    assert seat_window._resolve_grok_version_key() == f"grok:{HEX_A}"
+    assert asked == [str(stub)]
+
+    def refuse(path):
+        raise gjs.JailRefused("ownership chain")
+
+    monkeypatch.setattr(gjs, "root_owned_digest", refuse)
+    assert seat_window._resolve_grok_version_key() is None
+
+
+@pytest.mark.parametrize("vendor", ["claude", "codex", "grok"])
+def test_a_row_window_beside_a_standalone_grok_ends_in_a_typed_refusal(
+        standalone_grok, monkeypatch, vendor):
+    """Grok is ready as a co-seat, and no standing grant exists."""
+    monkeypatch.setattr(gjs, "precondition_code", lambda: None)
+    result = seat_window.qualify(
+        window="row", monitoring_policy="bounded", repo=str(standalone_grok[0].parent),
+        host_class="standard", attended=True, vendor=vendor)
+    assert result == {"status": "candidate", "code": "live_qualification_grant_disabled"}
+    assert standalone_grok[1] == [str(standalone_grok[0])]

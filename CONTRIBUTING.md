@@ -30,14 +30,16 @@ Leave whole-suite checks to hosted CI (see `AGENTS.md`).
 - `make check` runs the checks your change can affect against `origin/main`. That covers
   ruff with CI's pinned version and config, plus the tests your diff can reach (doc-only
   diffs outside CI-trigger prefixes such as `ci/` and `.github/workflows/` select no
-  tests). They run in a clean environment with a throwaway HOME and only the system PATH,
-  which is how CI-only failures reproduce locally. `make check-full` runs the whole
-  standalone suite. See `phase-loop-runtime/scripts/local_check.py --help` (and
-  `--dry-run` to see what it would run).
+  tests). They run in a clean environment with a throwaway HOME and only the check's
+  own Python and the system directories on PATH, which is how CI-only failures reproduce locally. `make check-full` runs the whole
+  standalone suite, but is refused on shared hosts. Both skip the ~50-minute chronology test
+  unless you call the script with `--with-chronology`. See
+  `phase-loop-runtime/scripts/local_check.py --help` (and `--dry-run` to see what it would
+  run).
 - To run specific tests the way CI does, from the repository root:
 
   ```sh
-  uv sync --python 3.12 --project phase-loop-runtime --group test --extra visual --locked
+  uv sync --python 3.12 --project phase-loop-runtime --group test --extra visual --extra claude-sdk --locked
   PYTHONPATH="$PWD/phase-loop-runtime/src:$PWD/phase-loop-runtime/tests" \
     timeout 300 phase-loop-runtime/.venv/bin/python -m pytest -q phase-loop-runtime/tests/test_entry_doc_check.py
   ```
@@ -72,8 +74,10 @@ Leave whole-suite checks to hosted CI (see `AGENTS.md`).
 
   These also run on pull requests and are worth keeping green, but are not required:
   `entry-point docs verification` (`entry-doc-check.yml`), `skills-parity.yml`,
-  `roadmap ownership (advisory)`, the package build workflows and
-  `qualified-agy-image.yml`.
+  `roadmap ownership (advisory)`, the package build workflows, `qualified-agy-image.yml`,
+  `agy-catalog-provenance.yml`, `claude-sdk-audit.yml`, `per-build-vendor-gate-guard.yml`,
+  `supervised-v2-evidence.yml`, the `supervised v2 source verification` job in `test.yml` and,
+  for some paths, `jevdrill-companion.yml`, `laneexec-mounts.yml` and `seat-caps-gate.yml`.
 - **The Gate A suite (run against a clean-room install of the wheel) does not run on pull requests.**
   It runs on pushes to `main`, nightly and on dispatch (`test.yml`), and in the release
   build on tags (`publish-pypi.yml`). If your change touches
@@ -84,8 +88,12 @@ Leave whole-suite checks to hosted CI (see `AGENTS.md`).
   gh workflow run test.yml --ref <your-branch> -f chronology=false
   ```
 
-- `docs-freshness audit` fails when a release-facing surface changes without a doc change
-  or a recorded decision in `.doc-decisions.json`. Update the docs in the same pull request.
+- `docs-freshness audit` fails when a release surface (`.github/workflows/`, or a root-level
+  release file such as `ruff.toml`) changes without its required doc: `CHANGELOG.md`, or for
+  workflows either `CHANGELOG.md` or a `docs/release*` file. A decision in
+  `.doc-decisions.json` does not satisfy a release surface. Other public surfaces (such as
+  `cli.py` and schemas) need any doc change or a recorded decision. Update the docs in the
+  same pull request.
 - Changing skill text in `skills-src/` can change the recorded launch-spec golden
   (`phase-loop-runtime/tests/data/launchspec_golden/`). Regenerate the bundles and update
   the golden in the same pull request.

@@ -2,12 +2,16 @@
 
 In Consiliency/agent-harness, an autonomous Codex execution lane can use a
 dedicated T3 project on a trusted Linux host. Start the lane interactively and
-keep its T3 UI open. Deny permission escalation requests there. Set a positive
-launch timeout for the lane. The route uses the assigned Git commit and owned
+keep its T3 UI open. Deny permission escalation requests there. The launch
+request must carry a positive whole-number `launch_timeout_seconds`. No
+`phase-loop` option, environment variable or config file sets it today, so a
+lane started by `phase-loop run` is refused with `T3 Codex lane needs a positive
+launch timeout`. Only Python code that builds the launch request can set it. The route uses the assigned Git commit and owned
 paths. Leave LaneExec placement disabled when selecting this route.
 
 Set `PHASE_LOOP_T3_CODEX_CONFIG` to an operator-owned JSON file. List targets in
-preference order. Relative file paths resolve beside that file.
+preference order. A target is skipped when the lane selects a specific model
+other than that target's `model`. Relative file paths resolve beside that file.
 
 ```json
 [
@@ -61,7 +65,10 @@ the project, T3 policy or host tooling. Use the fleet's Codex release channel.
 
 Install the runtime on the target from a reviewed build. Create a mode 0700
 state directory shared by the forced-command keys for this host. The helper
-uses it to serialize admissions and hold a slot through cleanup. Install a
+uses it to serialize admissions and hold a slot through cleanup. It also refuses
+admission while the target has less than 6 GiB of available memory, or a 1-minute
+load average at or above its usable CPU count. The caller reports this only as
+`T3 Git helper refused or failed during prepare`. Install a
 dedicated caller public key with an `authorized_keys` forced command:
 
 ```text

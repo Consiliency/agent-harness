@@ -1604,4 +1604,5 @@ def test_the_projection_names_the_variables_the_offline_confirmation_found():
     assert (seat_egress_proxy.SEAT_PROXY_ENV, seat_egress_proxy.SEAT_CA_ENV) == (
         "HTTPS_PROXY", "SSL_CERT_FILE")
     source = Path(pi.__file__).read_text(encoding="utf-8")
-    assert re.search(r"def seat_profile\(.*egress_proxy=None\)", source, re.S)
+    signature = re.search(r"^def seat_profile\((.*?)\):$", source, re.S | re.M)
+    assert signature and re.search(r"\begress_proxy=None\b", signature.group(1))

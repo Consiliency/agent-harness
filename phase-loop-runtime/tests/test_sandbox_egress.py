@@ -21,12 +21,133 @@ rather than a wall.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 from pathlib import Path
 
 import pytest
 
 from phase_loop_runtime import sandbox_egress, sandbox_policy
+
+#: Public origins with separate operators. The by-name probe needs any ONE of them to
+#: answer, so no single site's outage reads as an egress failure (agent-harness#2704).
+PUBLIC_NAMES = ("github.com", "pypi.org", "example.com")
+PUBLIC_ADDRESS = "https://1.1.1.1"
+PRIVATE_SERVICE = "http://100.84.171.76:6333/collections"
+
+
+def _status_probe(url: str, *, max_time: int = 5) -> str:
+    """Shell that prints the HTTP status ``url`` answered with, or ``000`` for no answer.
+
+    ``--noproxy``: a proxy's own answer would say nothing about the route to ``url``.
+    """
+    return (f"status=$(timeout {max_time + 1} curl -s -o /dev/null -w '%{{http_code}}' "
+            f"--noproxy '*' --max-time {max_time} {url} 2>/dev/null); echo ${{status:-000}}")
+
+
+def _answered(status: str) -> bool:
+    """Did the peer answer at all? This is the egress question; WHAT it answered is not.
+
+    Nothing inside the namespace speaks HTTP, and for ``https`` curl reports a status only
+    after it has verified the peer's certificate, so any status, a 504 included, came back
+    through the uplink. A rejected, dropped, unresolved or timed-out connection is ``000``.
+    """
+    return re.fullmatch(r"[1-5][0-9][0-9]", status.strip()) is not None
+
+
+def _blocked(status: str) -> bool:
+    """The probe ran and nothing answered. No output at all is a broken probe, not a block."""
+    return status.strip() == "000"
+
+
+def _public_name_probe(names=PUBLIC_NAMES) -> str:
+    """Shell that prints ``name <host> <resolved> <status>`` per host, up to the first one
+    that resolves and answers."""
+    return (
+        f"for host in {' '.join(names)}; do "
+        "resolved=NO; timeout 5 getent hosts $host >/dev/null 2>&1 && resolved=yes; "
+        f"status=$({_status_probe('https://$host', max_time=8)}); "
+        "echo \"name $host $resolved $status\"; "
+        "case $resolved$status in yes[1-5][0-9][0-9]) break;; esac; "
+        "done"
+    )
+
+
+def _assert_public_yes_private_no(out: str) -> None:
+    """The policy, judged from the lines the probes printed inside the namespace."""
+    lines = [line.split() for line in out.splitlines()]
+    names = [line[1:] for line in lines if len(line) == 4 and line[0] == "name"]
+    facts = {"public": "", "private": "", **dict(line for line in lines if len(line) == 2)}
+    assert any(resolved == "yes" for _host, resolved, _status in names), (
+        f"NO NAME RESOLVES inside the sandbox; the seat cannot search, read docs or "
+        f"install anything a check needs:\n{out}"
+    )
+    assert any(resolved == "yes" and _answered(status) for _host, resolved, status in names), (
+        f"the internet must be usable BY NAME, not only by raw IP:\n{out}"
+    )
+    assert _answered(facts["public"]), f"internet must work:\n{out}"
+    assert _blocked(facts["private"]), f"private space must NOT be reachable:\n{out}"
+
+
+class TestTheEgressVerdict:
+    """What the real cases below conclude from a probe, checked without any network."""
+
+    @pytest.mark.parametrize("status", ["200", "301", "403", "429", "500", "504"])
+    def test_an_unhealthy_site_that_answers_was_still_reached(self, status):
+        """agent-harness#2704: github.com answered 504 and the policy was reported broken."""
+        _assert_public_yes_private_no(
+            f"name github.com yes {status}\npublic {status}\nprivate 000\n")
+
+    def test_one_dead_site_does_not_decide_it(self):
+        _assert_public_yes_private_no(
+            "name github.com NO 000\nname pypi.org yes 000\nname example.com yes 200\n"
+            "public 301\nprivate 000\n")
+
+    @pytest.mark.parametrize(("out", "why"), [
+        ("name github.com NO 000\nname pypi.org NO 000\npublic 301\nprivate 000", "NO NAME RESOLVES"),
+        ("name github.com yes 000\nname pypi.org yes 000\npublic 301\nprivate 000", "BY NAME"),
+        ("name github.com yes 200\npublic 000\nprivate 000", "internet must work"),
+        ("name github.com yes 200\npublic 301\nprivate 200", "must NOT be reachable"),
+        # A private service that answers with an error was reached all the same.
+        ("name github.com yes 200\npublic 301\nprivate 504", "must NOT be reachable"),
+        # A probe that never ran proves nothing about the private side.
+        ("name github.com yes 200\npublic 301", "must NOT be reachable"),
+    ])
+    def test_a_blocked_public_or_an_open_private_route_fails(self, out, why):
+        with pytest.raises(AssertionError, match=why):
+            _assert_public_yes_private_no(out)
+
+    @pytest.mark.skipif(shutil.which("curl") is None or shutil.which("bash") is None,
+                        reason="needs bash + curl")
+    def test_the_probe_tells_an_error_answer_from_no_connection(self):
+        """The probe's own shell, against loopback: a 504, then the same port closed."""
+        import http.server
+        import subprocess as sp
+        import threading
+
+        class Unhealthy(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_error(504)
+
+            def log_message(self, *_args):
+                pass
+
+        def probe(port):
+            return sp.run(["bash", "-c", _status_probe(f"http://127.0.0.1:{port}/")],
+                          capture_output=True, text=True, timeout=30).stdout.strip()
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Unhealthy)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            assert probe(port) == "504"
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+        refused = probe(port)
+        assert _blocked(refused) and not _answered(refused)
 
 
 class TestRuleGeneration:
@@ -89,13 +210,9 @@ class TestRealEnforcement:
             # no name resolved inside the namespace -- an internet a reviewer cannot
             # actually use. A raw-IP probe measures routing; a name measures the
             # capability the policy claims to grant.
-            'echo "resolved=$(getent hosts github.com >/dev/null 2>&1 && echo yes || echo NO)";'
-            'echo "byname=$(timeout 10 curl -s -o /dev/null -w %{http_code} --max-time 9 '
-            'https://github.com 2>/dev/null || echo NAME_FAILED)";'
-            'echo "public=$(timeout 6 curl -s -o /dev/null -w %{http_code} --max-time 5 '
-            'https://1.1.1.1 2>/dev/null || echo BLOCKED)";'
-            'echo "private=$(timeout 6 curl -s -o /dev/null -w %{http_code} --max-time 5 '
-            'http://100.84.171.76:6333/collections 2>/dev/null || echo BLOCKED)"'
+            f'{_public_name_probe()}; '
+            f'echo "public $({_status_probe(PUBLIC_ADDRESS)})"; '
+            f'echo "private $({_status_probe(PRIVATE_SERVICE)})"'
         )
         # Through `isolated_network` -- the context manager the LAUNCH PATH uses -- not
         # the retired `run_in_isolated_network`, which had no production caller and was
@@ -103,24 +220,14 @@ class TestRealEnforcement:
         # launches through proves the policy, never the product.
         import subprocess as sp
 
-        with sandbox_egress.isolated_network(timeout_s=60.0) as prefix:
+        with sandbox_egress.isolated_network(timeout_s=90.0) as prefix:
             assert prefix, "isolation must be in force for this test to mean anything"
             out = sp.run(
                 [*prefix, "bash", "-c", probe],
-                capture_output=True, text=True, timeout=60,
+                capture_output=True, text=True, timeout=75,
             ).stdout
 
-        assert "resolved=yes" in out, (
-            f"NO NAME RESOLVES inside the sandbox; the seat cannot search, read docs or "
-            f"install anything a check needs:\n{out}"
-        )
-        assert "byname=200" in out or "byname=301" in out, (
-            f"the internet must be usable BY NAME, not only by raw IP:\n{out}"
-        )
-        assert "public=301" in out or "public=200" in out, f"internet must work:\n{out}"
-        assert "private=BLOCKED" in out or "private=000" in out, (
-            f"private space must NOT be reachable:\n{out}"
-        )
+        _assert_public_yes_private_no(out)
 
 
 class TestEvidenceRecording:
@@ -228,20 +335,18 @@ class TestTheLaunchSeamIsActuallyIsolated:
             token = panel_invoker._EGRESS_LAUNCH_PREFIX.set(tuple(prefix))
             try:
                 launched = [*panel_invoker._EGRESS_LAUNCH_PREFIX.get(), "bash", "-c",
-                            'timeout 6 curl -s -o /dev/null -w %{http_code} --max-time 5 '
-                            'http://100.84.171.76:6333/collections || echo BLOCKED']
+                            _status_probe(PRIVATE_SERVICE)]
                 private = sp.run(launched, capture_output=True, text=True, timeout=40).stdout
                 launched_pub = [*panel_invoker._EGRESS_LAUNCH_PREFIX.get(), "bash", "-c",
-                                'timeout 6 curl -s -o /dev/null -w %{http_code} --max-time 5 '
-                                'https://1.1.1.1 || echo BLOCKED']
+                                _status_probe(PUBLIC_ADDRESS)]
                 public = sp.run(launched_pub, capture_output=True, text=True, timeout=40).stdout
             finally:
                 panel_invoker._EGRESS_LAUNCH_PREFIX.reset(token)
 
-        assert "BLOCKED" in private or "000" in private, (
+        assert _blocked(private), (
             f"a launched process reached private space: {private!r}"
         )
-        assert "301" in public or "200" in public, f"the internet must work: {public!r}"
+        assert _answered(public), f"the internet must work: {public!r}"
 
     def test_without_a_held_namespace_the_seam_adds_nothing(self):
         """Byte-identical spawn when no sandbox is in use."""
@@ -558,18 +663,12 @@ class TestTheSeatCannotWithdrawItsOwnFirewall:
             flush = run("iptables -F OUTPUT 2>&1 && echo FLUSHED || echo REFUSED")
             assert "FLUSHED" not in flush, f"the seat withdrew its own firewall: {flush!r}"
 
-            after = run(
-                "timeout 5 curl -s -o /dev/null -w %{http_code} --max-time 4 "
-                "http://100.84.171.76:6333/collections || echo BLOCKED"
-            )
-            assert "BLOCKED" in after or "000" in after, (
+            after = run(_status_probe(PRIVATE_SERVICE, max_time=4))
+            assert _blocked(after), (
                 f"private space reachable after a flush attempt: {after!r}"
             )
-            public = run(
-                "timeout 5 curl -s -o /dev/null -w %{http_code} --max-time 4 "
-                "https://1.1.1.1 || echo BLOCKED"
-            )
-            assert "301" in public or "200" in public, "the internet must still work"
+            public = run(_status_probe(PUBLIC_ADDRESS, max_time=4))
+            assert _answered(public), f"the internet must still work: {public!r}"
 
     def test_the_prefix_drops_the_capability_bounding_set(self):
         from phase_loop_runtime import sandbox_egress as se

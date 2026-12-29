@@ -6,10 +6,7 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
-- Claude roadmap, planning and review now default to Opus 5.6
-  (`claude-opus-5-6`), including the Anthropic review and president seats.
-  Routine implementation and repair use Sonnet 5.6 at medium effort. Existing `fable`
-  policies and explicit model selections remain supported.
+### Added
 
 - `phase-loop train-status --train FILE --json` now exports the train identity,
   roadmap, node dependencies and modes, PR numbers, admitted heads and historical
@@ -18,6 +15,335 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   links and T3 thread groups. Neither integration is required to run a train.
   The train parser now rejects repeated node fields, and both commands reject
   blank train file stems (Consiliency/agent-harness#2722).
+
+## [0.7.64] - 2026-12-29
+
+### Before you update
+
+- **Jailed Claude seat.** Install this release before 2027-01-03T00:00Z. Older installs refuse
+  that seat from then on.
+- **Saved skill notes.** `phase-loop install --apply` now keeps each skill's top-level
+  `reflections/`, and still replaces everything else in the skill's folder, `plans/` and
+  `applied-plans.log` included. `sync-skills --apply` still replaces the
+  `<harness>-phase-loop` skill with its notes. Copy what you want to keep first
+  (agent-harness#2795).
+- **Git.** The closeout needs Git 2.25 or later. Set `user.name` and `user.email` before you
+  publish. Publishing stops before the commit if Git has no usable author or committer, or if
+  one uses a reserved address. If you set nothing, Git may build an address from your login and
+  host name, and that address may be published.
+- **Claude Channel sidecar.** Restart a running sidecar after the update. If it has a bearer
+  token, every client must send it, also for reads: a Channel plugin that polls without the
+  header receives no messages. The sidecar also refuses requests that call it by
+  another name than `localhost` or a loopback address, for example `host.docker.internal`,
+  and requests with an `Origin` header.
+- **Governed review of OpenCode phases.** If the recorded model is missing or names no
+  recognised vendor, the review holds with `author_provider_unknown`, and the message says
+  how to go on.
+- **Pi phases on OpenShell.** If the lanes cannot start, the phase stops and asks a person.
+- **Thin OpenShell Pi lanes.** Update the agent-toolkit sandbox files together with this
+  package.
+
+### Added
+
+- Add `phase-loop skill-closeout`, which checks and writes a skill run's reflection,
+  handoff and `latest.md` from text the session already wrote. The Claude detailed
+  planner, skill editor and skill improvement planner use it instead of launching a
+  frontier agent for close-out. Their handoffs now start with frontmatter and carry
+  the repo, branch and run fields. A failed write keeps the previous `latest.md`.
+- Apply already-decided skill edits on the implementer tier. The Claude skill editor
+  makes one pass per target skill and escalates unresolved edits at most once per
+  skill. `maintain-skills --apply-skill-edits` defaults to `gpt-6.2-sol` at medium
+  effort through the new `skill-edit` profile. Skill planning stays on
+  `gpt-6.3-astra` at high effort, and explicit model options still win. The Codex
+  skill editor leaves out edits the plan did not settle, writes them to an
+  `unresolved-*.md` plan, and reports the `--model-profile skill-maintenance`
+  command that retries them.
+- Fix `maintain-skills --allow-skill`, which crashed during argument parsing.
+- Default the Claude lite tier to Haiku 5.5 (`claude-haiku-5-5`). The dated Haiku 4.5
+  model remains available as an explicit selection.
+- Add `phase-loop review-packet <PR> --since <sha>` to prepare a review of
+  changes since a previous commit. It checks the PR identity and records the
+  full PR inventory separately from the delta. Use `--pr-metadata FILE` offline.
+  The packet grants no approval.
+
+### Changed
+
+- On 2026-12-26 the owner approved a second renewal of the jailed Claude seat's
+  open-egress exception, through 2027-02-02T00:00Z (exclusive), ending sooner when
+  the allowlist is registered. Installs older than this release refuse that seat from
+  2027-01-03T00:00Z with `seat_route_exception_expired`. The CLAUDENET allowlist
+  remains the permanent fix (agent-harness#1804).
+- Governed planning, closeout and train-delta reviews now run on the authorized
+  review board instead of a route whose seats were refused at launch. **Governed
+  runs in a repository without the tier policy start real reviewer sessions for
+  these gates**, up to three rounds per run, phase and stage. One round can use the
+  board twice: the seats asked again, then the full board. Autonomous runs are
+  unchanged, and a governed dry run no longer starts a planning review.
+- Each of those reviews is bound to one exact base and candidate. A governed
+  closeout now holds on a binary change, an unrelated dirty or untracked file, or
+  a missing plan, and a plan edited after its approval is not executed.
+- In governed mode, direct lanes, delegated children and resumed work units launch only
+  a plan with a recorded approval. An approved plan is not reviewed again when a run
+  stops before launch.
+- Review diffs and patch digests include submodule pointer changes whatever the
+  repository's submodule display settings are.
+- Where the tier policy is in force, these gates hold before launch when the
+  policy cannot be met: a docs-only or tests-only change, or a phase authored by
+  codex, claude, gemini or grok. Holds report a typed reason such as
+  `governed_tier_lineup_unavailable`. See GOVROUND in
+  `advisor_board/CONTRACTS.md`.
+
+- A president-tier review board with no seat that counts toward landing is now blocked
+  with `no_usable_review` and no president is asked. Every seat result, dissent and
+  pending native request is kept.
+- Resuming a native president request restores each seat's admission, monitoring and
+  pending native request, so a Gemini review that did not count toward landing cannot
+  become a vote. Run the board again if an older request cannot establish whether a
+  Gemini or custom seat's dissent counted.
+- President findings keep a heading with the text it introduces, and a review that is only
+  a typed `FINDINGS:` block and a bare `AGREE` is read item by item.
+- President rulings with formatting slips that cannot change their meaning are repaired
+  locally instead of using the one re-ask. A formatted line that contradicts the plain
+  ruling lines is refused.
+- An enabled Tier 3 evidence audit that never sends its judgment request, for example
+  because the endpoint is invalid or a placeholder, now records
+  `tier3_status: not_evaluated` and blocks the closeout. A connection failure counts as a
+  sent request: it uses the budget and stays `uncertain`. To close out without Tier 3,
+  list the phase in `phase_aliases_exclude_tier3`, or both omit `--enable-tier-3` and
+  leave `tier3_enabled` false for that phase. A per-phase value overrides the top-level one.
+
+- Thin OpenShell Pi OAuth lanes now pin the agent-toolkit sandbox files at
+  `a02153a805a11ee41ccbd88715633ac0f4664bdf`. `plan.mjs` and `writer-consumer.mjs`
+  changed. A toolkit copy that still has the earlier versions is refused before
+  launch, so update it together with this package.
+
+- The workflow skills of all four harnesses are corrected against the current code: handoff
+  templates, publishing, lane merge and cleanup, new roadmaps, release plans and release
+  trains. `phase-loop install --apply` replaces the installed skills (agent-harness#2818).
+
+- Publishing now commits with your configured Git author and committer instead of a fixed
+  placeholder, and stops before committing if either is missing or uses a reserved address.
+  The message names the settings to fix. Git may build an address from your login and host
+  name when none is set, and that address may be accepted, so set `user.name` and
+  `user.email` to be sure. `PHASE_LOOP_ALLOW_SYNTHETIC_GIT_IDENTITY=1` still permits a configured test
+  identity (agent-harness#2759).
+
+### Fixed
+
+- `phase-loop install --apply` keeps each skill's top-level `reflections/` and rejects
+  source bundles containing runtime notes in that location. `sync-skills --apply` still
+  replaces the `<harness>-phase-loop` skill with its notes (Consiliency/agent-harness#2685).
+- Block the phase when the executor's CLI is not installed, instead of ending `phase-loop run`
+  with a traceback. The blocker names the missing program and is handled like a failed sign-in,
+  also for a repair, a review, a delegated child and a lane, and when the program disappears
+  between the check and the launch. The next action names the commands that clear the block after
+  an install. If the program is there but could not be started, the check says that instead
+  (agent-harness#2811).
+- Record a `git push` that fails in the closeout as `push_refused` with the reason `push_failed`,
+  instead of ending the run with a traceback and no closeout event. The commit is kept and the
+  phase is blocked for a person, while independent phases still run with the concurrent scheduler.
+  `status` and the handoff give the first step and no longer list the committed files as dirty.
+  After the remote branch is integrated, the next run in `push` mode only pushes; it does not
+  commit again. The output of Git is not recorded, because it can
+  name a URL with a login (agent-harness#2824).
+- Fix a row window (`seat-window qualify`) ending in an `AttributeError` when `grok`
+  is installed outside the managed releases. It could also stop another vendor's
+  window with a ready Grok beside it. The window now ends in its typed refusal
+  unless a live-qualification grant applies.
+- Claude W0 records can be verified on any host and after a later jail change. `claude_bakeoff
+  validate` reads the jail digest of each W0 head from a reviewed table beside the records, with
+  the system paths of the host that ran it. `claude_bakeoff tui-digests` prints that table
+  (agent-harness#1820).
+- A jailed Claude review leg keeps its own result on `print` and `sdk` when the broker's deadline
+  or a cancellation ends the wait first, as it does on the interactive transport
+  (agent-harness#1820).
+- The Claude transport audit lists the runtime from the repository root, also when `--repo` names
+  a subdirectory (agent-harness#1820).
+- The Claude W0 measurement kit reads the CLI version of an npm install, whose image sits in
+  the package's `bin` directory. It refused to start there with "the Claude CLI version cannot
+  be observed". A manifest counts only when it names a Claude Code package that ships the image
+  (agent-harness#1820).
+- The Claude Channel sidecar answers local clients only: `Host` must be `localhost`, an address
+  in `127.0.0.0/8` or `[::1]`, with any port, and there must be no `Origin` header. Other requests
+  get 403. A client that calls it by another name, such as `host.docker.internal`, needs a port
+  forward to a loopback address on its own side.
+- `python -m phase_loop_runtime.claude_channel_sidecar` can take a bearer token with
+  `--bearer-token-file`. With a token configured, the Claude Channel sidecar asks for it on
+  every request, reads and hook events included. Every client must then send it: a Channel
+  plugin that polls without the header receives no messages. Without a token nothing changes.
+- A blocked phase keeps its own blocker when another phase records an event, or when the
+  runner only notes an operator stop, a coordinator step, a `--max-phases` hint or a dry
+  run. Before, the next run could start a repair on a phase that needs a person.
+  `run --phase X` and `dry-run --phase X` now report and exit by X's own state: exit 1 if a
+  launch failed, otherwise 5 if X is blocked, but not because another phase is. `run --phase X` can also repair X while an
+  earlier phase is blocked, and closes X out with X's own files (agent-harness#2744).
+- Commit both sides of a rename in the closeout, and files whose names Git quotes: names with
+  quotes, line breaks or letters outside ASCII. A staged move without a change of content now
+  follows the documented rule for moves, like an unstaged one. If a side of another rename that
+  Git recognizes is outside the plan, the closeout commits nothing and asks a person. A phase
+  that runs in its own worktree can now hand over a staged rename; if it has new files that Git
+  ignores, it hands over nothing, and the blocker names them and the place of the work. The other
+  side of a rename is added only for an exact move, a staged rename or files that the phase
+  reported. A deletion or rename that a person committed after a manual closeout finishes the
+  phase. The blockers for files outside the plan name the steps that lead on. A name with `*`,
+  `?` or `[` stands for that file only. Events that hold the old spelling of a name still work.
+  The closeout now needs Git 2.25 or later (agent-harness#2834).
+- When a stale blocker is cleared and another phase becomes current, that phase keeps its
+  recorded files and summaries, so its closeout no longer stops with
+  `missing_phase_owned_dirty_paths`.
+- A blocker recorded as needing a person (`human_required: true`) stays when a run cannot
+  start because of another phase's dirty files, a second runner, invalid rotation options or
+  unfinished lane recovery. Ledgers that already hold such a refusal are read correctly too.
+  The start gate names the phase that recorded the dirty file, so two phases no longer
+  refuse each other over one file (agent-harness#2743, agent-harness#2760).
+- The start gate protects files left by failed or finished lanes: other phases wait until
+  those files are committed or the gate is bypassed. Repeated refusals no longer make it
+  forget which phase owns a file. A blocker recorded as needing a person also survives a
+  stale Pipeline plan and an active maintenance loop (agent-harness#2760).
+- `outside-agent-validate` and `outside-agent-preflight` end with exit code 3 and the blocker
+  `secret_like_value_present` if a text or path of the submission holds a complete token or
+  private key of a known shape. The verdict names the field, not the value. Words such as
+  "task-list" and example prefixes pass.
+- `phase-loop attest` checks the checkout before it loads any other module of this package, as
+  the verification evidence contract says.
+- The verification evidence contract describes what `verification.log`, `verification.json` and
+  `phase-test-outcomes.json` hold, all three without redaction, and which short flag the
+  redaction of persisted copies knows (`-t`).
+- The JSON that `phase-loop monitor --notify-command` sends to its command shows `<redacted>` in
+  its text in place of tokens of several known issuers, private keys and other values in the form
+  of a credential. Matching is by pattern and is no guarantee. Fields and the values of path
+  fields are unchanged.
+- A failed launch is reported as an account or billing problem only when its output shows a
+  login, quota or billing failure. A child killed by a signal is reported by that signal. If
+  the phase has no plan yet, it stays blocked and the message names the `phase-loop reopen`
+  command that clears it (agent-harness#2746).
+- `--phase-scheduler concurrent` no longer starts the dependents of a blocked phase, and no
+  longer relaunches a blocked phase that needs a person. Independent phases can run while
+  another phase waits for a person, one at a time if their files overlap
+  (agent-harness#2737).
+- The runner's own check decides a phase's closeout. If the verification command failed on the
+  newest launch, the phase is committed and marked complete once it passes: then `phase-loop
+  run` finishes the phase. The write boundary is checked again as well, also in a later run and
+  after a repair. A repair finishes the files that the phase's own launches left; an owned file
+  that was there before, or was changed since, needs a person.
+- A repair, and the closeout of the files that a phase left, use the write limits of the source
+  bundle that the phase was executed with, also in a later run that is given another bundle or
+  none. If a phase starts with a repair, the bundle of that repair counts. A phase whose start
+  was refused for its bundle is not repaired by a run whose own bundle gives no limits for it,
+  such as another phase's or an unreadable one. A run without any bundle repairs it, without
+  limits. For new limits, change the bundle, commit it, run `phase-loop reopen` and run the
+  phase again. A file outside the limits stops the phase with the write-boundary blocker, which
+  now says what to do. If the file was already changed before the launch, the stop asks for a
+  person.
+- The closeout gate for files that the phase does not own knows more names. The class `secrets`,
+  which a closeout never commits, also with `--closeout-allow-unowned`, covers `.npmrc`,
+  `.pypirc`, `.netrc`, `.git-credentials`, `pip.conf`, `pip.ini`, every `.env*` and `*.env` file,
+  `credentials` and `secrets` data files, SSH private keys and `*.kdbx`. List such a file in the
+  plan's owned files, or commit it by hand and reconcile. Env templates such as `.env.example`
+  need a reason in every directory. Of the `.ini` and `.cfg` files, the settings of common
+  development tools, such as `tox.ini`, join a closeout without one.
+- With `--phase-scheduler concurrent`, a run that finds every unfinished phase blocked now
+  tries to repair them in roadmap order, each at most once, until one stays blocked. Before,
+  it started nothing. A phase that needs a person is still not relaunched
+  (agent-harness#2783).
+- Governed review takes the author vendor of an OpenCode phase from the model recorded for
+  the launch. Phases on the shipped OpenAI models are reviewed as before. A recorded model
+  that is missing or names no recognised vendor holds the review with
+  `author_provider_unknown`; a person then reviews and commits the work and records the
+  phase with `phase-loop reconcile --phase <alias> --verification-status passed`. Lane
+  launch records now carry the launched model.
+- Governed review reads the author vendor of a Gemini phase from its recorded model in the
+  same way. Gemini's own models, short names, the runtime's policy aliases and a missing
+  model stay Gemini; a model of another vendor counts as that vendor, and an unknown name
+  holds. A reviewer seat on OpenCode or Gemini counts as independent when its model names a
+  recognised vendor other than the authors'.
+- With `--phase-scheduler concurrent`, a blocked phase is repaired at most once per run, also
+  while other phases wait for it. If its repair corrects only the plan, the phase is executed
+  in the same run only when another phase waits for it. A blocker that only a person can
+  clear, such as a failed sign-in, now holds its phase when the phase's plan also has lane
+  errors, in serial and concurrent runs. A refused start or an older `planned` event no longer
+  replaces it either. Once the cause is resolved, `phase-loop reopen --phase <ALIAS>
+  --reason <text>` or `phase-loop reconcile --phase <ALIAS> --to-status planned --force
+  --reason <text>` clears it, also when the roadmap changes elsewhere and the
+  phase's plan is renewed afterwards (agent-harness#2785).
+- An old report "verified, files left to commit" no longer finishes a later failed repair of the
+  same phase. Before, the half-done files were committed, the phase was marked `complete` and its
+  dependents were started. Now only the phase's newest report counts, and only if the phase was
+  not launched again, completed or reopened since. One exception stays as before: a repair that is
+  killed together with the runner leaves no record, so an older report can still count. Reports of
+  another roadmap with the same phase name are ignored (agent-harness#2789).
+- Name the packaging fault when the `grok` on `PATH` is npm's launcher script. The isolated
+  availability probe holds only that one file, so the launcher cannot load the files beside
+  it. The seat is still left out, now with `board_seat_cli_needs_companion_files` and the
+  remedy: put the directory of the self-contained `grok` binary first on `PATH`. Before, it
+  said `board_seat_probe_failed` and to run the probe by hand, which succeeds
+  (agent-harness#2725).
+- `phase-loop dry-run` and `maintain-skills --dry-run` no longer rewrite
+  `plans/manifest.json` (agent-harness#2747).
+- Errors about which roadmap is active, or about `specs/roadmap-status.json` not matching
+  the tracked roadmaps and their banners, now say how to fix them (agent-harness#2757).
+- A `pipeline_required` run compares the source bundle's `roadmap.sha256` with the content of
+  the selected roadmap. If they differ, a planning, execute, review or repair launch and a work
+  unit stop before they start, with `mismatched_roadmap_sha256`. This covers a bundle from the
+  command line, the environment or the phase plan. A renamed roadmap keeps its bundle; after an
+  amendment, make the bundle again. In this mode a protected file without a bare SHA-256 hash is
+  a `malformed_source_bundle`.
+- A stop for a source bundle names the problem in full and the ways on, in the blocker, the next
+  action and the closeout. A phase whose plan requires a source bundle that cannot be used stops
+  in every state. It is planned again if the run brings a bundle that fits, or with
+  `--force-replan`; without a bundle, the new plan has none. The run and `phase-loop status` say
+  why a phase is planned again, and whether the new plan has a source bundle.
+- The source bundle of another roadmap's phase plan no longer stops a phase of the same name in
+  the selected roadmap. This applies to every pipeline mode.
+- A `pi-runner` launch on OpenShell whose egress grant does not match its reservation now
+  returns the documented refusal, `sandbox_launch_admission_refused` with diagnostic
+  `launch_input_unbound`, and exits 10. It exited 70 with `response_invalid`. Nothing was
+  launched in either case. Shipped defaults refuse earlier, with
+  `sandbox_launch_image_refused`, or with `sandbox_launch_route_disabled` once the image is
+  allowlisted (agent-harness#2816).
+- Autonomous Pi lanes with `PHASE_LOOP_THIN_OPENSHELL_CONFIG` set are refused while the
+  runner's environment also sets `PI_SANDBOX_PLACEMENT`. The refusal names both variables, and
+  no lane starts. Unset the one you do not want; an empty `PI_SANDBOX_PLACEMENT` counts as unset.
+- With `PHASE_LOOP_THIN_OPENSHELL_CONFIG` set, all lanes of an autonomous Pi phase run in
+  OpenShell. With one sandbox they run one after another.
+  - If the lanes cannot start, the phase stops and asks a person. That includes a plan without
+    usable lanes, `phase-loop execute` without a current plan, and placement settings that
+    cannot be read.
+  - A repair of a phase whose lanes ran in OpenShell, or that another executor ran, stops too.
+    Correct the problem, commit it, and run the `phase-loop reopen` command that the blocker
+    shows. If the lanes have yet to run, the next run starts them instead of a repair.
+  - After such a `reopen`, the lanes run again. If they all finish without a change, the check
+    passes and nothing is uncommitted, the phase closes without a commit of its own. Without a
+    `reopen` it is refused, as before.
+  - `--phase-scheduler concurrent` runs all phases one after another while this route is on,
+    also those of other executors. A blocked phase then holds back the later ones.
+  - The blocker of a failed or interrupted lane names its record and how to settle it. After a
+    halt between two lanes the next run goes on with the lanes that are left, within the write
+    limits of the first run.
+  - `--max-parallel-lanes 1` and `--lane-scheduler off` run the whole phase on the host, and the
+    run prints a line that says so.
+- OpenShell namespace verification works on Python builds without `os.PIDFD_NONBLOCK`
+  (agent-harness#2740).
+- OpenShell no longer occasionally refuses a valid time limit with `worker_mapping_invalid`
+  because of rounding (agent-harness#2735).
+- The guides to outside-agent submissions, lane execution and Pi in OpenShell describe the
+  present exit codes, stops and host runs.
+- A plan or roadmap policy with `unsupported=inherit_default` no longer starts the Gemini
+  executor with an internal name such as `phase-loop-execute-medium`, which `agy` rejects.
+  The policy's own model, or the default model (`PHASE_LOOP_GEMINI_MODEL` if set), is kept,
+  as an explicit `--model` already was (agent-harness#671). An unknown `phase-loop-*` name
+  now inherits the default model, and a named fallback replaces only such a name. A policy that names one of the
+  internal aliases itself still passes it through. The sample policy in `protocol.md` now
+  names a real model (agent-harness#2812).
+
+## [0.7.63] - 2026-12-25
+
+- Claude roadmap, planning and review now default to Opus 5.6
+  (`claude-opus-5-6`), including the Anthropic review and president seats.
+  Routine implementation and repair use Sonnet 5.6 at medium effort. Existing `fable`
+  policies and explicit model selections remain supported
+  (Consiliency/agent-harness#2723).
+
 - While offline Pi plan publication is pending, the `phase-loop` commands
   `status`, `state`, `handoff` and `monitor` exit 2 with inspection guidance.
   JSON callers receive `pi_plan_publication_pending` and no provisional phase
@@ -30,7 +356,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   ordinary rate limits unless the provider requests a wait longer than 60
   seconds (Consiliency/agent-harness#2666).
 - The `skills-parity` workflow runs all four test files in one serial pytest
-  session and still fails if any file collects no tests.
+  session and still fails if any file collects no tests
+  (Consiliency/agent-harness#2707).
 
 - Default OpenAI heavy, planner, reviewer and board seats to `gpt-6.3-astra`.
   Codex implementation continues to use `gpt-6.2-sol`, and explicit
@@ -39,13 +366,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   The validator verdict vector, agy profile, and seat QCI retain their existing
   identities, so current qualification records and receipts remain valid.
 
-- Check active manifest frozen-input seals against live files, preserve
-  explicitly marked historical seals, and align the HOLD seal with its roadmap
+- Plan manifest lifecycle updates accept a frozen-input seal marked
+  `"historical": true` and keep it. A repository test checks this repository's
+  other active seals against live files, and the HOLD seal matches its roadmap
   (Consiliency/agent-harness#2656).
 
 - The per-seat resource caps notice names missing delegated cgroup controllers
   and points operators to the user manager's `Delegate=` setting in a
-  `user@.service` drop-in (agent-harness#2647).
+  `user@.service` drop-in (Consiliency/agent-harness#2647).
 
 ### Changed
 
@@ -53,10 +381,57 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   each launch. Registered jails retain their boundary passes and can be warmed
   with `phase-loop seat-sandbox qualify` (Consiliency/agent-harness#2622).
 
+- Claude seats no longer require a minimum Claude Code version. The version is
+  diagnostic, and the installed CLI's own help decides. The details
+  `claude_version_unparseable` and `claude_code_version_below_minimum` are gone
+  (Consiliency/agent-harness#2657).
+
+- A skill evaluation trial is refused when the private copy of its Codex
+  executable does not have the pinned digest (Consiliency/agent-harness#2657).
+
+- Claude SDK admission requires a fresh boundary proof, because its recorded
+  inputs changed (Consiliency/agent-harness#2657).
+
+### Added
+
+- Discover local Claude, Codex and Gemini review transport capabilities against
+  the admitted executable with bounded output and a shared probe deadline.
+  An incompatible transport degrades its own seat. A check that runs out of time
+  is reported as `provider_compatibility_timed_out`. The options the runtime
+  writes in a Claude or `codex exec` review command, whether they take a value,
+  the framing, permission and effort values the help lists, and the Codex
+  features the command names must match the CLI's own help and feature list.
+  Other options and other Codex commands go to the CLI unchecked. The check does
+  not cover every value a CLI may reject, a Gemini review without stream input,
+  or, for a jailed Codex seat, the top-level Codex help
+  (Consiliency/agent-harness#2622, EC-JAILCORE-4).
+
+- A Claude, Codex or jailed Gemini review that uses the CLI from its installed
+  path makes one private copy and runs it. The Claude and Codex checks run that
+  copy too. The Gemini check runs the admitted image, and the copy must match it.
+  A CLI update during startup cannot make the review run a different build from
+  the one checked. A seat that already runs a verified projection of its CLI,
+  such as a jailed Codex seat, needs no copy. Allow up to about 380 MB for each
+  copy while its seat runs. The copy is on disk, or in memory when no disk folder
+  can run programs. If no private folder can hold and run the copy, the seat is
+  refused with `provider_compatibility_staging`, which names
+  `PHASE_LOOP_SANDBOX_STAGING_DIR` (Consiliency/agent-harness#2657).
+
 ### Fixed
 
-- Hosted CI installs sandbox prerequisites from Ubuntu archives so third-party
-  apt outages no longer interrupt setup (Consiliency/agent-harness#2672).
+- Owned Gemini heartbeat, review profile and concrete jail launches qualify a
+  cold agy image automatically. Credential refresh and launch use the admitted
+  image identity, and a failed image qualification can leave other board seats
+  running (Consiliency/agent-harness#2622).
+
+- The `test.yml` jobs that need sandbox prerequisites install them from Ubuntu
+  archives, so third-party apt outages no longer interrupt their setup.
+  `publish-pypi.yml`, `seat-caps-gate.yml` and `seat-portable-qualify.yml` still
+  use every configured apt source (Consiliency/agent-harness#2672).
+
+- The release build and the clean-room test may run for 300 minutes instead of
+  210, because recent full runs came within minutes of the old limit
+  (Consiliency/agent-harness#2671).
 
 - Default Gemini worker execution to Neon High (`gemini-4-neon-high`).
   Explicit model selections retain their existing precedence
@@ -81,11 +456,6 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   passes remain available to historical readers and require first use in the new store.
 
 ### Fixed
-
-- Owned Gemini heartbeat, review profile and concrete jail launches qualify a
-  cold agy image automatically. Credential refresh and launch use the admitted
-  image identity, and a failed image qualification can leave other board seats
-  running (Consiliency/agent-harness#2622).
 
 - Gemini executor and canary launches automatically qualify a newly installed agy
   image on first use and refuse an image that fails qualification
@@ -142,9 +512,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   forced-command helper, so the helper can use a dedicated OpenSSH listener
   beside Tailscale SSH.
 - Supervised autonomous Pi lanes can opt into ChatGPT or Grok OAuth with
-  stock OpenShell v0.1.12. In `PHASE_LOOP_THIN_OPENSHELL_CONFIG`, replace
-  `provider` with `oauth_route` (`openai` or `xai`) and set `supervised` to
-  true. The caller holds and refreshes OAuth credentials, and the guest
+  stock OpenShell v0.1.12. With LaneExec placement disabled, point
+  `PHASE_LOOP_THIN_OPENSHELL_CONFIG` at an operator JSON file keyed by OpenShell
+  profile. Each entry sets `supervised` to true, `oauth_route` (`openai` or
+  `xai`), `max_sandboxes`, a digest-pinned `image`, `policy`, `toolkit_sandbox`,
+  `pi_package_root` and `pi_agent_dir`. The caller holds and refreshes OAuth credentials, and the guest
   uses placeholders and an authenticated service relay. The ChatGPT route
   supports Pi's `openai-codex` and `openai` OAuth logins. A full
   gateway queues lanes within their time budgets, and an unavailable OAuth
@@ -343,8 +715,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
-- **Complete Option A strict RFC 8259 JSON and cross-version nesting depth hardening across all non-frozen runtime modules (`Consiliency/agent-harness#2504` through `Consiliency/agent-harness#2515` and `Consiliency/agent-harness#2517` through `Consiliency/agent-harness#2528`, Refs `Consiliency/agent-harness#2103`, `Consiliency/agent-harness#2107`).**
-  - Enforce strict RFC 8259 finite JSON parsing (rejecting duplicate object keys, non-finite constants/floats `NaN`/`Infinity`/`-Infinity`/`1e500`, and nesting depth `> 128` deterministically across Python 3.12–3.14), explicit UTF-8 decoding, and `allow_nan=False` serialization across every non-frozen module in `phase-loop-runtime/src/phase_loop_runtime/` (CLI, runner, broker/convergence, observability, evidence/verdicts, qualification/seat helpers, agy watch/canary, BAML/jevdrill/advisor-board, conformance, docs/fleet/roadmap, openshell/placement, and state/retention modules) while leaving all frozen/sealed proof and contract surfaces untouched.
+- **Extend Option A strict RFC 8259 JSON and cross-version nesting depth hardening across most runtime modules (`Consiliency/agent-harness#2504` through `Consiliency/agent-harness#2515` and `Consiliency/agent-harness#2517` through `Consiliency/agent-harness#2528`, Refs `Consiliency/agent-harness#2103`, `Consiliency/agent-harness#2107`).**
+  - Enforce strict RFC 8259 finite JSON parsing (rejecting duplicate object keys, non-finite constants/floats `NaN`/`Infinity`/`-Infinity`/`1e500`, and nesting depth `> 128` deterministically across Python 3.12–3.14), explicit UTF-8 decoding, and `allow_nan=False` serialization across most modules in `phase-loop-runtime/src/phase_loop_runtime/` (CLI, runner, broker/convergence, observability, evidence/verdicts, qualification/seat helpers, agy watch/canary, BAML/jevdrill/advisor-board, conformance, docs/fleet/roadmap, openshell/placement, and state/retention modules) while leaving frozen/sealed proof and contract surfaces untouched. Some modules are not fully covered. For example, `task_message_broker.py`, `seat_preflight.py`, `seat_host_admin.py` and `gemini_heartbeat.py` have no nesting limit, and `cli.py` does not pass `allow_nan=False`.
 
 ## [0.7.51] - 2026-12-02
 
@@ -354,13 +726,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 - **Clean-room Gate A sparse checkout (`Consiliency/agent-harness#2502`, Refs `Consiliency/agent-harness#2107`, `Consiliency/agent-harness#2473`).** Include `/plans/artifacts/v13-PLACECLI-contract-v1.schema.json` in `phase-loop-runtime/scripts/gate_a_cleanroom.sh`'s `sparse-checkout set` list and pin it in `test_gate_a_wheel_isolation.py`, resolving the two `test_activate_readiness.py` failures seen in unpublished `v0.7.50` Gate A run `46946732159`.
 - **Strict RFC 8259 finite JSON, cross-version nesting depth bounds (`<= 128`), and HTTP framing hardening (`Consiliency/agent-harness#2499`, `Consiliency/agent-harness#2500`, `Consiliency/agent-harness#2501`, Refs `Consiliency/agent-harness#2103`, `Consiliency/agent-harness#2107`).**
-  - Reject duplicate JSON keys, non-finite JSON constants/floats (`NaN`, `Infinity`, `1e500`), and deep nesting (`> 128`) deterministically across Python 3.11–3.14 and enforce `allow_nan=False` on JSON serialization across `claude_agent_view.py`, `claude_channel_sidecar.py`, `panel_reply.py`, `vendor_access_publication_journal.py`, `train_review_packet.py`, `train_ledger.py`, `worker_pool.py`, `tdd_receipts.py`, and `state_ops.py`.
+  - Reject duplicate JSON keys, non-finite JSON constants/floats (`NaN`, `Infinity`, `1e500`), and deep nesting (`> 128`) deterministically across Python 3.12–3.14 and enforce `allow_nan=False` on JSON serialization across `claude_agent_view.py`, `claude_channel_sidecar.py`, `panel_reply.py`, `vendor_access_publication_journal.py`, `train_review_packet.py`, `train_ledger.py`, `worker_pool.py`, `tdd_receipts.py`, and `state_ops.py`.
   - Bound `claude_channel_sidecar.py` HTTP JSON bodies to `2 MiB`, reject negative/duplicate `Content-Length` and `Transfer-Encoding` headers, and add session-scoped `GET /sessions/<id>/events?event_id=<id>` polling so accumulated session history exceeding `2 MiB` never disables polling.
   - Reject non-object JSON lines/receipts cleanly in `train_ledger.read_ledger` and `tdd_receipts._load_receipt`, guard against `bool`-as-`int` PIDs in `state_ops._active_loop_file_is_live`, and handle `FileNotFoundError` races cleanly in `worker_pool.read_worker_summary`.
 
 ### Changed
 
-- **Fourth `4(b)` per-build vendor gate allowlist shrinkage (`9 -> 8`) (`Consiliency/agent-harness#2498`, Refs `Consiliency/agent-harness#2103`, `Consiliency/agent-harness#2107`).** Retired the satisfied `G2` (`agy_integrity.py:def check(`) allowlist entry now that `agy` release admission operates via stream-json feature probes.
+- **Fourth `4(b)` per-build vendor gate allowlist shrinkage (`9 -> 8`) (`Consiliency/agent-harness#2498`, Refs `Consiliency/agent-harness#2103`, `Consiliency/agent-harness#2107`).** Retired the satisfied `G2` (`agy_integrity.py:def check(`) allowlist entry now that executor and canary checks pass an explicit context and can admit a verified `seat_qualification_receipt.v1` result or a `locally_qualified` record without wheel catalog membership.
 
 ## [0.7.50] - 2026-12-02
 
@@ -373,9 +745,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   canonical JCS qualification receipts with monotonic revocation watermark and durable
   outbox, fleet-wide durable spend ledger with cross-midnight resume and sign-in expiry
   deduplication, pre-activation telemetry and verifiable board-route POST accounting,
-  `agy` stream-json feature probes and receipt admission, and the shrink-only `4(b)`
-  per-build vendor gate guard (`Consiliency/agent-harness#2421` through
-  `Consiliency/agent-harness#2439`, `Consiliency/agent-harness#2469`,
+  `agy` stream-json feature probes and receipt admission, the shrink-only `4(b)`
+  per-build vendor gate guard, an alarm for vendor harness releases left unqualified for 4
+  hours that can open a GitHub issue (only with `--live`), and a revocation-list refresh
+  workflow scheduled every 2 hours that skips until the `SEAT_REVOCATION_SIGNING_KEY`
+  secret is set (`Consiliency/agent-harness#2415`, `Consiliency/agent-harness#2416`,
+  `Consiliency/agent-harness#2421`, `Consiliency/agent-harness#2424` through
+  `Consiliency/agent-harness#2453`,
+  `Consiliency/agent-harness#2469`,
   `Consiliency/agent-harness#2475`, `Consiliency/agent-harness#2481`).
 - **v13 LANEEXEC & offline ACTIVATE preparation (remote placement remains disabled,
   `_NONLOCAL_EXECUTION_DRIVER = False`).** Added SL-4 lane placement site and E2-3 wave
@@ -383,6 +760,7 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   (`Consiliency/agent-harness#2407`, `Consiliency/agent-harness#2410`), and offline v13
   ACTIVATE SL-0–SL-3 readiness, pin enforcement, Pi shim canary, and three-part cutover
   validators (`Consiliency/agent-harness#2417` through
+  `Consiliency/agent-harness#2420`, `Consiliency/agent-harness#2422`,
   `Consiliency/agent-harness#2423`; Refs `Consiliency/agent-harness#2103`,
   `Consiliency/agent-harness#2107`).
 
@@ -411,9 +789,16 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `grok-egress-ns` workflow job now runs `BA-J1` and `BA-J5` under
   `PHASE_LOOP_REQUIRE_GROK_JAIL_NS=1` and `PHASE_LOOP_REQUIRE_LIVE_JAIL=1` with zero skips,
   validates the generated JUnit XML through `grok_tool_surface._check_boundary_junit`, and
-  uploads the `grok-jail-boundary` artifact required by
-  `phase-loop seat-window measure-tools --hosted-check`
-  (`Consiliency/agent-harness#2413`).
+  uploads the `grok-jail-boundary` artifact (`Consiliency/agent-harness#2413`).
+- **Retired `seat-window` operator inputs.** `phase-loop seat-window` no longer accepts
+  `--attended`; passing it exits 2 (`Consiliency/agent-harness#2469`).
+  `measure-tools --hosted-check` without `--new-grant`, which imported the hosted boundary
+  result, now refuses with `hosted_boundary_retired`, and `GROK_INSTALLED_HEAD` is no longer
+  read (`Consiliency/agent-harness#2475`). Boundary records are now written by
+  `grok_jail_surface.record_option_a_boundary()` from a signed CI proof bundle. A jailed Grok grant no longer reads
+  `GROK_SLOT_END_EPOCH` (`Consiliency/agent-harness#2443`), and confirmation records that use
+  the manual `approval_id` / `approved_on` form are refused
+  (`Consiliency/agent-harness#2481`).
 
 ## [0.7.49] - 2026-12-01
 
@@ -471,6 +856,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   reaping, and V3d coverage in `tests/test_launch_openshell.py`, `tests/test_placement_lease.py`,
   `tests/test_openshell_backend.py`, and `tests/test_laneexec_contract_errata.py`
   (Refs Consiliency/agent-harness#2099).
+- Add LaneExec `SL-5`: the console command
+  `agent-harness-launch --client agent-harness|agent-toolkit prepare|launch|status|cancel|version`.
+  It reads one JSON request on stdin (`version` reads empty stdin) and writes one JSON
+  response line on stdout. It exits `0` (settled), `10` (nothing started by this call), `20`
+  (an effect may remain) or `70` (internal or protocol failure, no stdout)
+  (Consiliency/agent-harness#2406; Refs Consiliency/agent-harness#2099).
 - Add public SEATS resource-caps APIs for LaneExec (`CappedSpawnPhase`,
   `CappedSpawnEvidence`, `spawn_evidence_of`, `ParentCollectionResult`,
   `capped_parent_unit`, `kill_and_collect_capped_parent`, and
@@ -620,6 +1011,16 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Report review-seat failures more precisely:
+  - when a native fill is refused, `phase-loop advisor-board --json` prints
+    `status: "native_fill_refused"`, with a `board_wide_failure` summary if every seat
+    failed, and the leg logs it refers to are kept (Consiliency/agent-harness#1183);
+  - a failed `claude auth status` is retried once after 0.25 s, and failed probes leave a
+    private `auth_probe_diag.v1` record (Consiliency/agent-harness#1585);
+  - a Grok CLI "Not signed in" exit is reported as `grok_seat_credential_missing`
+    (Consiliency/agent-harness#1821);
+  - agy's `--print-timeout` expiry is reported as `Gemini broker native print timeout`
+    (Consiliency/agent-harness#1929).
 - Harden FABPUB v2 container partition-receipt loading and authority checks in
   `convergence/broker/live.py`: validate `cutover_id` before any path join, bind
   `target_namespace` to `store_root`, derive expected container journal paths via
@@ -1088,7 +1489,7 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   (and wrapped-bullet) granularity rather than discarding the whole section, so generic
   sibling proposals still reach the aggregator while pure repo-specific sections without
   friction remain excluded and unarchived (agent-harness#1654).
-- Fix remaining `skills-src/` prose/path drift (`docs/phase-loop/branchgov-preflight.md`
+- Correct wrong paths left in `skills-src/` prose (`docs/phase-loop/branchgov-preflight.md`
   in all four `*-phase-loop/SKILL.md` skills, `docs/phase-loop/runtime-boundary.md` in
   `codex-phase-loop/SKILL.md`, and `scripts/install-agent-harness.sh` in
   `claude-phase-roadmap-builder/SKILL.md` and `scripts/validate_roadmap.py`), regenerate
@@ -1316,7 +1717,7 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `uv sync --python 3.12` to match CI's PR-lane interpreter (agent-harness#1618).
 - Harden host-side git invocations (`review_stage.host_git` / `host_git_env`) against
   hostile repository-local configuration on staged review trees: always set
-  `GIT_TERMINAL_PROMPT=0`, disable `--no-pager`, `core.pager`, `core.sshCommand`,
+  `GIT_TERMINAL_PROMPT=0`, pass `--no-pager`, disable `core.pager`, `core.sshCommand`,
   `core.editor`, `core.askPass`, `core.gitProxy`, `core.alternateRefsCommand`,
   `credential.helper`, `gpg.program`, `gpg.openpgp.program`, `gpg.ssh.program`,
   `gpg.x509.program`, `log.showSignature` (`--no-show-signature`), and
@@ -1640,7 +2041,7 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   operation budget, so loaded clean-room runners no longer flake
   (agent-harness#2198).
 
-## [0.7.46] - 2026-11-25
+## [0.7.46] - 2026-11-26
 
 ### Added
 
@@ -1665,14 +2066,15 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 - Reopening a stopped capped seat slice now replaces its old I/O limits when the
   scratch device changes, instead of keeping the previous device's rows (a
   long-standing bug, newly exercised by release CI). Finalizing seat memory
-  telemetry no longer rejects capped launches (agent-harness#2193).
+  telemetry no longer rejects capped launches (agent-harness#2200; the telemetry was added
+  in agent-harness#2193).
 - Gemini self-qualification and jailed agy seats now classify failed native exits
   from bounded stdout and stderr, retaining only the allowlisted failure class and
   existing metadata (agent-harness#2195).
 - The `publish-pypi` tag and dispatch build job now allows 210 minutes instead of 140.
   The full clean-room suite took 97-110 minutes for recent tags, and the v0.7.45 tag run
   was cancelled at 140 with the suite 88% done, before anything was published
-  (agent-harness#2191).
+  (agent-harness#2191). 0.7.45 was published later the same day.
 
 ## [0.7.45] - 2026-11-25
 
@@ -2212,8 +2614,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   Each is a typed notice with what, why and a fix line, and an exact literal of the closed
   leg-detail vocabulary. All five are terminal: none descends, offloads or falls back. No fix
   line names a key variable, a key credential, or a sealed or inline route; the operator signs
-  in with `grok login`, and a seat never renews that login. Nothing emits the codes yet; the
-  credential and launch lanes do. Existing notices and classifications are unchanged.
+  in with `grok login`, and a seat never renews that login. The credential and launch
+  lanes (below) emit them. Existing notices and classifications are unchanged.
   Pins: `seat_window.runtime_digest()` and the whole-file SDK proof binding of
   `seat_route_contract.py` move. No SDK proof region, jail profile digest, agy validator
   closure or QCI moves.
@@ -2224,8 +2626,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   retires Grok's `unconfined` exception: the readiness matrix's `vendor:grok` row reads
   `jailed` with no exception and no expiry, and `vendor:grok` and `remote:grok` carry the
   `grok-review` allow-list. Every Grok launch still stops at L6 with
-  `grok_tool_surface_unverified`, whatever tool-probe receipts exist, until the jailed
-  launch lane installs `grok_jail_surface`; earlier refusals (no staged tree, the host
+  `grok_tool_surface_unverified`, whatever unjailed tool-probe receipts exist, until the
+  conditions and jailed receipt that `grok_jail_surface` (the launch lane, below) requires
+  are met; earlier refusals (no staged tree, the host
   checks, `grok_seat_credential_missing`) keep their codes, and nothing starts a proxy, a
   qualification or a provider. The profile's mounts are the contract's ordered list: the
   staged `grok-config/` directory bound read-only at `.grok`, `logs` and `sessions` as
@@ -2282,7 +2685,7 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `grok_seat_credential_after` reports `grok_seat_token_refreshed_in_jail` when a
   credential-shaped file appears in the seat's home, or an entry there cannot be inspected
   completely (unreadable, over the read bound, a repeated member name, or too deep).
-  Nothing calls the module yet; the profile and launch lanes will. Offline tests run the
+  The profile and launch lanes (above) call the module. Offline tests run the
   `grok-review` adoption through the real `proxy.mjs`. The inference row is allowed.
   Unlisted hosts, Gemini, Codex and sign-in hosts, an unlisted path and direct connections
   are refused. No allow-list file or digest changes.
@@ -2329,8 +2732,7 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   - **Pins.** `runtime_digest()` and the Claude SDK proof-input binding move
     (`_prepare_jailed_claude`, `launch_provider` and the `seat_profiles.py` input). No jail
     profile, allow-list, agy QCI, containment contract or W1 grant digest moves.
-- Codex's window supplier (FIRSTSEAT amendment K-1, lane SL-6; contract r5.2 §10.B). SL-9
-  finalizes this entry.
+- Codex's window supplier (FIRSTSEAT amendment K-1, lane SL-6; contract r5.2 §10.B).
   - `seat_window_supply_codex` registers Codex's window data. It supplies:
     - the A-C1 surface: kinds, argv, stream facts, `terminal` and `expired_access_copy`. The
       expired copy changes only the access token's `exp`, setting it an hour into the past;
@@ -2420,8 +2822,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
     and removes the host record unless every result and the passed rehearsal carry the
     running runtime and context.
   - **Rehearsal observations.** Each carries its `cause`. A raw path is kept only as the
-    record's own image's entry. A diagnostic label (from `seat_egress_proxy.DIAGNOSTIC_LABELS`,
-    lane E8-C) is kept only with its fixed method and host on a `rules` denial.
+    record's own image's entry. No diagnostic label is kept until lane E8-C
+    defines `seat_egress_proxy.DIAGNOSTIC_LABELS`; one is then kept only with its fixed
+    method and host on a `rules` denial.
   - **New tests** run a stand-in through the real launches. Its copies of a token suffix
     reach only a failed launch's private provider log.
   - **Pins.** `seat_window.runtime_digest()` moves for every qualification that uses it,
@@ -2574,9 +2977,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   tool-discovery path visible in the view the launch composes, where any overlap whose
   absence cannot be proved refuses, the `grok-review` egress and the launch-owner review
   composition) and marked it, and the launch's argv and cwd are the
-  ones it checked. The jailed route launches grok only on a legacy or listing receipt. No caller
-  does that yet, the catalog is empty and the `grok-review` allow-list does not ship, so
-  every grok route stays `grok_tool_surface_unverified`. `seat-window probe-tools` rows
+  ones it checked. The jailed route launches grok only on a legacy or listing receipt. The board
+  review leg (below) makes that check. The catalog is empty and no host-local record exists
+  yet, so every grok route stays `grok_tool_surface_unverified`. `seat-window probe-tools` rows
   gain `basis` and, for the frozen basis, `source` and `shadowed`. Legacy and listing
   receipts keep their meaning. Pins: `seat_window.runtime_digest()` moves, so window
   records on the previous key no longer match and affected windows need requalifying
@@ -2588,7 +2991,7 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   contract `plans/artifacts/grok-tool-surface-contract-v1.md` sections 5.2 and 5.3). A new
   `grok-review` seat egress allowlist carries only the statically known inference request
   (`POST https://cli-chat-proxy.grok.com/v1/chat/completions`) and refuses the sign-in hosts
-  `accounts.x.ai` and `auth.x.ai`. The measurement and the board review leg will share it;
+  `accounts.x.ai` and `auth.x.ai`. The measurement and the board review leg share it;
   the `grok` allowlist id stays reserved for the jailed seat (SEATS GROK SL-1).
   `start_proxy` takes `request_budget=N`, which can only narrow: the proxy charges each
   allowed `POST` before forwarding it, refuses every request once the budget is spent,
@@ -2601,8 +3004,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `SSL_CERT_FILE` in the private home and the proxy token as a redaction, and nothing else.
   The shared helper holds the existing proxy-only namespace; `sandbox_egress` is unchanged.
   A proxy started without a budget keeps its configuration, stream and decisions, and the
-  `codex` and `gemini` allowlist digests do not move. Nothing launches grok through this yet;
-  the measurement and the board leg are later lanes.
+  `codex` and `gemini` allowlist digests do not move. The measurement and the
+  board review leg (both below) launch grok through it.
   Pins: `seat_window.runtime_digest()` moves, because `proxy.mjs`, `seat_egress_proxy.py`,
   `panel_invoker.py` and the new allowlist file are in its hash, so window
   `qualification_keys` on the previous key no longer match, existing W1 records included.
@@ -2861,7 +3264,7 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   configuration parsing has no depth limit and ignores the setting, so an opaque `launch`
   object of any accepted depth still loads; nesting too deep to decode or walk is refused as invalid instead of
   raising. The protocol schema, vectors and CLI fixtures are unchanged; the PLACECLI receipt
-  pins the changed source and test and needs re-stamping (agent-harness#2018). See
+  pins the changed source and test and is re-stamped for them (agent-harness#2018). See
   `docs/placement-process-cli.md`.
 
 ## [0.7.38] - 2026-11-21
@@ -3146,11 +3549,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 - Create a GitHub Release with the verified wheel, sdist and checksums after
   successful PyPI trusted publication, keeping both publication surfaces aligned.
 
-- Execute-phase and plan-phase skills in all four trees describe the runner's
-  verified concurrent lane default (ceiling four, provisional 2 GiB per-lane memory
-  clamp) and its serial controls. `--parallel` is an accepted no-op; direct sessions
-  run lanes serially or hand the phase to the runner, with no direct lane-wave
-  command. Claude `--serial` dispatches one lane per wave; its ceiling stays four.
+- Execute-phase skills in all four trees describe the runner's verified concurrent
+  lane default (ceiling four, provisional 2 GiB per-lane memory clamp) and its serial
+  controls. The Codex, Gemini and OpenCode plan-phase skills name the default only. In
+  those three trees' execute-phase skills, `--parallel` is an accepted no-op, and direct
+  sessions run lanes serially or hand the phase to the runner. No direct-session command
+  runs a runner lane wave. Direct Claude sessions keep their own teammate waves, with a
+  ceiling of four; `--serial` dispatches one lane per wave.
   Adaptive capacity admission remains tracked in agent-harness#1979.
 
 - Enforce shared automation closeouts for Pi execution, and preserve typed BAML
@@ -3172,7 +3577,7 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 - CI: honour the org-wide `CI_OFFLOAD_PAUSED` switch in the CI-offload eligibility
   job. `true` diverts runs to the existing hosted path (GitHub compares
-  case-insensitively, so `TRUE` does too), and the job logs `offload paused (CI_OFFLOAD_PAUSED): <value>`. Unset or any other value
+  case-insensitively, so `TRUE` does too), and the job logs `offload paused (CI_OFFLOAD_PAUSED): true` when paused and `false` otherwise. Unset or any other value
   leaves behaviour unchanged. Fail-closed offload, tailnet logic and pins are
   untouched.
 
@@ -3514,8 +3919,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `sdk` still refuses `panel_claude_transport_not_admitted`.
 
 - `sdk` stays refused on the jailed seat (SEATS CLAUDE, agent-harness#1820), and the jailed default
-  stays the TUI. Its host-side worker (EC-CLAUDE-3) is a later landing, and it needs the ratified
-  OD-3a amendment first.
+  stays the TUI. Its host-side worker (EC-CLAUDE-3) ships unadmitted in this release (above);
+  admitting it needs the ratified OD-3a amendment first.
 
 - The W0 bake-off kit (SEATS CLAUDE, agent-harness#1820): `python -m
   phase_loop_runtime.claude_bakeoff` writes one closed, metadata-only
@@ -3567,7 +3972,7 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `apiKeySource` (agent-harness#1532). `seat_preflight.republish_seat_mode` replaces one seat's
   row in `seat-modes.json` (agent-harness#1255); seats that republish at once are serialized.
 
-- Complete the seat-window qualification orchestrator and reducer-backed matrix (agent-harness#1820). The attended path follows frozen I-15, gives the board the measured qualification input, records the complete delivered-turn digest, derives containment only from `reduce_containment`, and retains E5 owner-summary lookup counts. Live W1 remains hard-disabled until a reviewed owner-approval source change; offline verification and reviewed export accept only complete three-context retained evidence. Grok probes report each runtime argv form separately.
+- Complete the seat-window qualification orchestrator and reducer-backed matrix (agent-harness#1820). The attended path follows frozen I-15, gives the board the measured qualification input, records the complete delivered-turn digest, derives containment only from `reduce_containment`, and retains E5 owner-summary lookup counts. Live W1 remains hard-disabled until a reviewed owner-approval source change; offline verification and reviewed export accept only complete retained evidence with exactly one `standard` context (OD-12, above). Grok probes report each runtime argv form separately.
 
 - Retain closed-field leg execution records and require Grok tool probe receipts (agent-harness#1823, agent-harness#1821).
 
@@ -3580,6 +3985,15 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   non-contract changes. Byte-pin authority stays withheld until the v2 launch
   envelope is published and identity, lifecycle and evidence obligations are
   reconciled.
+
+- Supervised-worker local admission seam (v12 ENVELOPE, agent-harness#1818):
+  `phase_loop_runtime.supervised_launch` adds an admitted-launch envelope with an injected
+  validator and a single-use admission bound to one launch digest. It launches no process,
+  has no CLI command, and no runtime route uses it yet. See `docs/supervised-worker.md`.
+
+- Publish the nine `codex_seat_*` notice codes for the planned jailed Codex seat, each with a
+  fix line (SEATS CODEX SL-0, agent-harness#1820; PR agent-harness#1905). The Codex seat is
+  not jailed in this release.
 
 - Return typed review composition policy outcomes (agent-harness#1729).
 - Persist president attempt lifecycle and validate bounded monitoring (agent-harness#1822).
@@ -3631,16 +4045,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `BAML_TELEMETRY=off` and `BOUNDARY_API_KEY=local` before importing the bridge, so 0.23's
   telemetry never records call data or reads saved Boundary login credentials.
 
-- Add a disabled-model source staging RPC adapter on the original cancellation
-  lease, with fixed transfer bounds, verified wire digests and no uncertain replay.
-  Qualify candidate server bindings separately from production activation.
-
-- Refuse SDK qualification with changed, untracked or ignored files anywhere in
-  the runtime tree, including sourceless bytecode planted during generation;
-  bound pytest configuration, conftest discovery and package import paths.
-
-- Bind bounded SDK qualification receipts to the complete installed file inventory
-  and use fresh per-command bytecode cache locations.
+- A disabled source staging RPC adapter and an OpenShell SDK qualification recipe were
+  added after 0.7.27 and retired before this release by OSCOORD2 (above). Neither ships in
+  0.7.29.
 
 ### Placement driver bounds and settings (agent-harness#1504)
 
@@ -3817,8 +4224,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   members passed completion, cancellation and owner-loss checks in one current-source
   batch (36 operations), with all 245 source pins verified. Earlier successful
   batches and retained staging failures remain separate historical evidence.
-  Package and compatibility verification passed for the revised package; final I1,
-  CI and review remain release-cut gates. Historical
+  Package and compatibility verification, the full I1 run, CI and the tag's release
+  build passed before publication. Historical
   real-CLI smoke failures and unverified runtime panel behavior remain disclosed in
   the release handoff; they are not a runtime PASS.
 - **The Claude jail pass carries forward from 0.7.26.** The seat jail's falsifier-run layout
@@ -3852,10 +4259,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   subscription, so the Claude executor and Claude seats were refused on a subscription login
   too. 0.7.27 admits the Claude executor, Claude seats and the president's Fable rung again
   when the login proves a subscription, and refuses them only in the cases above.
-- **Claude board seats run headless `claude -p` by default (agent-harness#1391; PR
-  agent-harness#1446).** This needs Claude Code 2.1.259 or newer.
-  `PHASE_LOOP_PANEL_CLAUDE_ROUTE=tui` restores the PTY adapter; any other value than `print`
-  or `tui` refuses the seat (`panel_claude_route_invalid`). The same route, the same 2.1.259
+- **Claude seats that are not jailed run headless `claude -p` by default (agent-harness#1391;
+  PR agent-harness#1446).** This covers direct seats and `--advisory` runs, and needs Claude
+  Code 2.1.259 or newer. A jailed Claude seat, which is what an ordinary board review uses,
+  still runs the TUI and does not read this setting; capture and research seats also stay on
+  the TUI. `PHASE_LOOP_PANEL_CLAUDE_ROUTE=tui` restores the PTY adapter. `sdk` refuses the
+  seat with `panel_claude_transport_not_admitted`, and any other value than `print` or `tui`
+  refuses it with `panel_claude_route_invalid`. The same route, the same 2.1.259
   minimum and the same caller-environment check also apply to the president's Fable rung off
   Claude Code: a refusal there fails the president's run, and the ladder does not walk past
   it. On the default print route a direct (non-brokered) Claude seat has Read only, where it
@@ -4027,8 +4437,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   fail-closed front that refuses any tunnel it cannot inspect as an allowed request, so the
   proxy answers only the requests agy needs (measured, pinned as config). It holds no
   credential, and the seat cannot reconfigure it.
-- The config directory's read-only parent is a mount the seat cannot rename, so the config
-  stays read-only (only its cache, log and the shell tool's bin are writable).
+- The config directory's read-only parent is a mount the seat cannot rename, so the
+  credential config (`.gemini/antigravity-cli`) stays read-only (only its cache, log and the
+  shell tool's bin are writable). `.gemini/config`, agy's own project and runtime state, is
+  also writable.
 - Both credentials the seat is given -- the model bearer and the proxy's session credential --
   are scanned out of the returned review.
 - Install it once per user: `phase-loop seat-egress install` (needs node 22.12+ and npm);
@@ -4329,8 +4741,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   receipt carries it as completed. Sealed generations are checked against the bytes their
   successor receipts sealed; the active generation is still checked under the admissions
   lock. A disposition therefore authorizes at most one re-admission.
-- The recovery record now names `disposing_generation`, `readmitting_generation` and
-  `intervening_rotations`. Its `generation`, and the record's file name, is the
+- When a rotation intervened, the recovery record names `disposing_generation`,
+  `readmitting_generation` and `intervening_rotations`; without one it omits them
+  (agent-harness#1576, above). Its `generation`, and the record's file name, is the
   re-admitting generation.
 
 ### FABPUB: a refused admission leaves no owner, and a live writer is not made ambiguous (agent-harness#1314, agent-harness#1313, agent-harness#1311)
@@ -4406,7 +4819,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   API keys, the Agent SDK, direct HTTP and gateways stay excluded. The capabilities card,
   `advisor_board/CONTRACTS.md` and the advisor-board skills say so.
 - **The route (PR agent-harness#1446).** `PHASE_LOOP_PANEL_CLAUDE_ROUTE` selects `print`
-  (the default) or `tui`; any other value fails closed as `panel_claude_route_invalid`.
+  (the default) or `tui`; `sdk` is refused as `panel_claude_transport_not_admitted`, and any
+  other value fails closed as `panel_claude_route_invalid`.
   Jailed, capture and research seats stay on the TUI.
   - The first `system/init` event must report `apiKeySource == "none"`, and a
     `system/api_retry` carrying an auth, billing or organisation error stops the run. Either
@@ -4560,7 +4974,7 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   - A sandboxed board's staged tree (measured with codex 0.162 and bubblewrap): since
     0.7.25 the seat's view shows the tree read only, and codex's `workspace-write` sandbox
     cannot create its mount points in it. A tree that already contains those directories
-    starts.
+    starts. agent-harness#1470 (above) repaired this cause in the same release.
   - A host that refuses the nested namespace codex's sandbox needs (agent-harness#1335,
     measured on such a host).
 - **What a board does.** It runs on without the codex seat. The floor is 3 usable seats of
@@ -4568,8 +4982,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   where before it exited 0 with a codex seat that had read nothing. On the plan and
   production_code tiers the composition cannot omit or replace the codex seat; the
   president still rules and receives it as `unusable (DEGRADED)`. The runtime accepts no
-  native fill for a codex seat, so that lens is covered only outside the board run. This
-  holds until the staged tree's presentation to the seat is changed by a separate change.
+  native fill for a codex seat, so that lens is covered only outside the board run. Since
+  agent-harness#1470 (above) changed how the staged tree is presented, this applies only where
+  the command sandbox still cannot start, such as a host that refuses the nested namespace.
 - A board cancel during the probe kills it at once and the leg ends cancelled. The probe is
   one more launch per codex leg, bounded at 30 seconds; its time is not charged to a bounded
   leg's deadline.
@@ -4836,7 +5251,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 - New `docs/branch-and-publication-flow.md`: runner-managed and interactive publication,
   the closeout modes, the merge-target safety gate, per-lane worktrees and their
   reclamation, and what a draft pull request signals. README and `docs/TEAM-ONBOARDING.md`
-  point to it. agent-harness#1432 (above) then closed the gap it recorded.
+  point to it. agent-harness#1392 (above; PR
+  agent-harness#1432) then closed the gap it recorded.
 
 ### Plans: non-local seat placement (PR agent-harness#1463)
 
@@ -5091,9 +5507,10 @@ contract.
   and its mode line shows `jailed (qualified now)`. To requalify ahead of time, run
   `phase-loop seat-sandbox qualify`.
 - **Ubuntu 24.04+/26.04 hosts** also need the narrow AppArmor override from
-  agent-harness#1281 (entry below) before the jail can qualify. Install it before upgrading
-  to 0.7.25: without it, the automatic jail requalification fails with `uid_switch_denied`,
-  and the jailed seats stay degraded until the override is installed.
+  agent-harness#1281 (entry below) before the jail can qualify. The command that prints it is
+  new in 0.7.25, so install it right after upgrading, before the first jailed review, and then
+  run `phase-loop seat-sandbox qualify`: without it, the automatic jail requalification fails
+  with `uid_switch_denied`, and the jailed seats stay degraded until the override is installed.
 - **Seat credentials are narrower.** Each CLI runs with the narrowest credential it needs,
   and no seat receives a refresh token (`advisor_board/CONTRACTS.md`, "Credentials").
 - **agy requalification:** this release requalifies agy (see the agy entry above).
@@ -5101,8 +5518,9 @@ contract.
 ### agy login expiry parsed correctly on Python 3.10 (PR agent-harness#1308)
 
 - The Gemini seat now reads agy's login-token expiry, which carries nanosecond precision, on
-  Python 3.10 as well. Before, such an expiry did not parse there, so the brokered Gemini
-  seat was refused as near expiry (`gemini_credential_near_expiry`) and did not start.
+  Python 3.10 as well. The expiry check is new in this release (agent-harness#1282). Without
+  this fix it would have refused the brokered Gemini seat there as near expiry
+  (`gemini_credential_near_expiry`); no earlier release has the check.
 
 ### CI: the Gate A clean-room job gets a 150-minute cap as a stopgap (agent-harness#1297; PR agent-harness#1326)
 
@@ -5133,7 +5551,8 @@ contract.
   generation's bytes are unchanged.
 - Any other already-admitted current-head transaction is refused with
   `PublicationRecoveryRequired` before any write. The human route returns
-  `publication_recovery_required` with the rotation as its next step. The broker now checks
+  `publication_recovery_required`, and the refusal message names the next step for that case;
+  a rotation applies only while the key is blocked in the active generation. The broker now checks
   the transaction-state precondition before it writes the adapter-start owner, so a refusal
   of that precondition leaves no owner behind. When no rotation can dispose the key (a later
   rotation superseded the disposing one, agent-harness#1310), the refusal says so instead of
@@ -5180,8 +5599,8 @@ contract.
   turned `findings: "none"` into an empty list, and took the first of two JSON objects. A
   verifier must reject those, so verification is a strict Python extraction plus a strict
   pydantic model; nothing here touches the BAML worker or `baml_src`.
-- Nothing calls it yet: wiring it to a seat (an opt-in `--reply-format json`) waits for the
-  unified seat-launch owner (agent-harness#1282).
+- Nothing calls it yet: wiring it to a seat (an opt-in `--reply-format json`) is not part of
+  this release, although the unified seat-launch owner it waited for (agent-harness#1282) is.
 
 ### Finished Claude Agent View sessions are stopped once their closeout is verified (PR agent-harness#1285)
 
@@ -5409,8 +5828,8 @@ contract.
   `agy_cli_linux_x64.tar.gz` asset SHA256 `d4247430…`). Its help digest equals 1.2.15's
   (`8fcf4022…`). The set is now 1.2.11, 1.2.12, 1.2.14, 1.2.15 and 1.2.16.
 - All five members were requalified on the release tree (completion, cancel and
-  owner-loss each, then `--validate`), because agent-harness#1160, agent-harness#1161 and
-  agent-harness#1246 changed `phase_loop_runtime/**/*.py`. Each member has its own regenerated record.
+  owner-loss each, then `--validate`), because agent-harness#1160, agent-harness#1161,
+  agent-harness#1246 and agent-harness#1247 changed `phase_loop_runtime/**/*.py`. Each member has its own regenerated record.
 
 ### Gate A clean-room: the scratch audit hook judges an installed runtime (PR agent-harness#1247)
 
@@ -5569,16 +5988,18 @@ contract.
   After the retry budget the closeout parse and the Tier-3 gate record a `blocked` /
   `unretryable_external_outage` "NOT evaluated" outcome, never a verdict and never a skip, and a
   launch fails typed. A fault that persists through the retry budget can therefore abort
-  `phase-loop run` before launch (#22, #24). `worker_fault_log()` is a new public diagnostic.
+  `phase-loop run` before launch (items 22 and 24 of the divergence
+  register in `.consiliency/plans/detailed-baml-v1-migration-20260928-0436.md`). `worker_fault_log()` is a new public diagnostic.
 - **Closeout prompt text changed (D1).** v1 renders the EmitPhaseCloseout prompt; the request
   envelope, the D1a schema description (`schema_sha256` unchanged) and the Tier-3 evidence
   request are byte-identical to v0.
 - **`injection.py` no longer launches with a fallback instruction** when the closeout contract
-  cannot be rendered (#22).
+  cannot be rendered (register item 22).
 - **Behaviour fixes and limits.** A backslash in a closeout list value no longer crashes the
-  render (#10). A closeout integer beyond i64 now parses as `null` where v0 clamped it (#12). A
+  render (register item 10). A closeout integer beyond i64 now parses as `null` where v0
+  clamped it (register item 12). A
   serialized request over 4 MiB is refused with a plain `BamlValidationError` before anything
-  is sent; the 17 MiB response cap is derived from it (#27).
+  is sent; the 17 MiB response cap is derived from it (register item 27).
 - **No runtime profiling.** The worker disables the v1 runtime's profiling (`BAML_PROFILE=0`,
   forced), so no call data is written to disk.
 - **Message redaction.** Correct the redaction character class and replacement template used
@@ -5587,10 +6008,10 @@ contract.
   keeps a redacted, bounded tail of its stderr (`stderr_tail`).
 - **Not usable in a forked child that has not exec'd.** Call BAML from the parent or from a
   spawn- or exec-started process; a non-exec fork child gets `BamlWorkerError(kind="forked")`
-  (#30). Nothing in-tree forks without exec (agent-harness#1140).
+  (register item 30). Nothing in-tree forks without exec (agent-harness#1140).
 - **Sources.** The `.baml` files move to v1 syntax and gain `phase_loop_bridge.baml` (host glue,
   excluded from adoption-bundle schema refs). The raw digests of the 8 schema files change, so
-  **vendoring repos must run `phase-loop adoption-bundle refresh` after upgrading** (#26). CI
+  **vendoring repos must run `phase-loop adoption-bundle refresh` after upgrading** (register item 26). CI
   gains a blocking `baml-sources` job (sha-verified `baml-cli 0.20.1`, fmt round-trip, `check` on
   raw and rendered sources); C-8 of the 2026-09-01 codebase review is covered by the D3 field
   regex, the schema-dump test and that fmt round-trip.
@@ -5625,7 +6046,7 @@ contract.
   Consiliency/ci-actions#5) mints a fresh ephemeral, pre-approved key per run. Offload
   eligibility now keys on `TS_OAUTH_SECRET`; fork PRs still never receive it.
 
-## [0.7.22] - 2026-10-03
+## [0.7.22] - 2026-10-04
 
 ### Qualified agy set is now 1.2.11, 1.2.12, 1.2.14 and 1.2.15 (agent-harness#1236; PR agent-harness#1238)
 
@@ -5639,8 +6060,8 @@ contract.
 - Each member has its own redacted record under `plans/evidence/agy-<version>-linux-x64-qualification.json`
   and an entry in `qualified-provider-images.json`. All four were qualified live on the release
   tree.
-- agy 1.2.13 is not in the set. The 0.7.21 notes said it would be qualified in this release
-  (agent-harness#1157); 1.2.14 and 1.2.15 supersede it upstream. A host still running 1.2.13 is
+- agy 1.2.13 is not in the set. agent-harness#1157 tracked adding it; 1.2.14 and 1.2.15
+  supersede it upstream. A host still running 1.2.13 is
   admitted by first-use self-qualification (agent-harness#1076) as `locally_qualified`, as before.
 - **Caveat:** agy 1.2.16 has been the upstream-latest release since 2026-10-03T03:56Z, after
   this cut was qualified, and it is not a qualified member in 0.7.22. So
@@ -5989,7 +6410,7 @@ contract.
 - `[agy] self_qualification = false` in the user board config restores the hard refusal.
 - New `phase-loop agy-qualification {status,run,clear,watch}`. The qualification driver
   moved into the package (`phase_loop_runtime.agy_qualification`);
-  `scripts/qualify_gemini_heartbeat.py` is a shim. The `--route-core` set is the packaged
+  `phase-loop-runtime/scripts/qualify_gemini_heartbeat.py` is a shim. The `--route-core` set is the packaged
   `ROUTE_CORE` (`gemini_heartbeat.py`, `agy_qualification.py`, `agy_provenance.py`).
 
 ### v10 roadmap: EXECFIND seat clauses scoped to the sealed route (agent-harness#1132; PR agent-harness#1134)
@@ -6501,14 +6922,14 @@ contract.
   no longer needs a live Gemini requalification per PR.
 - The full pin set (every package source) blocks publication (`publish-pypi.yml`, before
   the build), blocks a release-cut PR (merging it changes `RELEASE_PIN`) or a PR that
-  changes the qualification evidence (`scripts/agy_full_pin_scope.sh`, judged on the merge
+  changes the qualification evidence (`phase-loop-runtime/scripts/agy_full_pin_scope.sh`, judged on the merge
   commit), and is reported as a non-blocking warning nightly. The latest-upstream-release
   check moves to its own nightly/manual job.
 
 ### The agy requalification observer follows the nested provider namespace (agent-harness#1066; PR agent-harness#1067)
 
 - Since agent-harness#1052, an ordinary owned provider runs in a nested user namespace with no
-  capabilities. The release requalification (`scripts/qualify_gemini_heartbeat.py`) entered the
+  capabilities. The release requalification (`phase-loop-runtime/scripts/qualify_gemini_heartbeat.py`) entered the
   PROVIDER's user namespace to read the egress rules, so every operation failed at "network rule
   observation". The observer now enters the provider's network namespace with the user
   namespace that owns it. The qualified 1.2.10 route was then requalified on the 0.7.18 tree:
@@ -6667,7 +7088,7 @@ contract.
 - **Ladder reordered by seat alias** (EC-PRESROUTE-3): `sol`, `fable`, `grok`, `gemini` (amended
   to `fable` first in this release, above), each
   resolving to its registry PIN. `sol`/`grok`/`gemini` launch through the single provider
-  launch site (`launch_provider` only); agent-harness#1009 (above) later adds the heartbeat
+  launch site (`launch_provider` only); agent-harness#1001 (above) later adds the heartbeat
   monitor and the parent Unix broker / egress isolation to those launches. `fable` is filled natively by the driving Claude Code session
   (deferred, then resumed with `native_president_fill`, both digests checked against the
   persisted pending request) and through the self-PTY session elsewhere.
@@ -6769,7 +7190,7 @@ contract.
 - This was blocked by the lease-guard SIGIO production bug (agent-harness#950): under
   parallelism `test_clean_settings_detects_a_conflicting_open_lease_break` crashed its
   worker. That fix landed separately (agent-harness#953); this change depends on it.
-- The clean-room/binding Gate A job is NOT in scope here: `scripts/gate_a_cleanroom.sh` is
+- The clean-room/binding Gate A job is NOT in scope here: `phase-loop-runtime/scripts/gate_a_cleanroom.sh` is
   unchanged and is invoked as its own shell command with no `-n auto`.
 
 ### The native-fill hint names the seat's model (agent-harness#994)
@@ -6813,11 +7234,12 @@ contract.
   fail-closed and rejected the whole config file, `compose_review_board()` exposes no
   model override, and `GROK_DEFAULT_MODEL` is upstream. It is now a registered model in
   `advisor_board.registries` and `panel_invoker`'s model->vendor map.
-- The three independent grok defaults move to it: `profiles.GROK_DEFAULT_MODEL` (executor
-  path SSOT), `panel_invoker.DEFAULT_LEG_MODELS["grok"]` (board seat path), and
-  `panel_invoker.PRESIDENT_LADDER`. `advisor_board.composition` and the golden fixtures in
-  `advisor_board.fixtures` follow. There are three of these, not one -- a "simple default
-  change" touches all of them or the paths silently disagree.
+- The independent grok defaults move to it: `profiles.GROK_DEFAULT_MODEL` (executor path
+  SSOT) and `panel_invoker.DEFAULT_LEG_MODELS["grok"]` (board seat path).
+  `advisor_board.composition` and the golden fixtures in `advisor_board.fixtures` follow. A
+  "simple default change" touches all of them or the paths silently disagree.
+  `panel_invoker.PRESIDENT_LADDER` named the model too when this change merged; as released it
+  names the seat alias `grok` (PRESROUTE, above).
 - `grok-4.6` and `grok-4.5` remain REGISTERED and valid as explicit seats; only the
   defaults moved. `CANONICAL_VALID_PAIRS` gains `grok-4.7` and keeps `grok-4.6`.
 - Launch-falsified per consumer (the ah#777 rule: a bumped id must be LAUNCHED by every
@@ -7408,8 +7830,8 @@ contract.
 - Workstream D, Lane D5 of Consiliency/agent-harness#789, preparation only — the
   omniagent-plus partition is **not** rotated by this landing. New
   `docs/fabpub-partition-rotation-runbook.md`: the fleet host gate, the runtime re-pin
-  by commit (no release tag carries the ceremony yet, and the version string cannot
-  distinguish a v3-aware install), the attestation build, the read-only preflight, a
+  (0.7.15 is the first release that carries the ceremony; earlier builds from `main` that
+  carry it still report 0.7.14, so probe those), the attestation build, the read-only preflight, a
   rehearsal technique that runs the real verb over byte copies bind-mounted at the real
   paths in an unprivileged mount namespace, and the state-changing steps each gated on
   the maintainer's go. Clearing a stale writer-generation lease is authorised by a
@@ -7564,7 +7986,7 @@ contract.
   --model openai/gpt-6-astra` fails with `ProviderModelNotFoundError` on 1.18.27 and
   1.18.28 (measured 2026-09-04; `openai/gpt-5.6-sol` launches). The constant carries the
   bump condition; the opencode executor's plan/review/roadmap lane keeps launching.
-- `scripts/check_model_id_sources.py` now recognises the `-astra` suffix so the new id is
+- `phase-loop-runtime/scripts/check_model_id_sources.py` now recognises the `-astra` suffix so the new id is
   guarded like the others.
 - Board-review catch (round 1): `docs/advisor-board-capabilities-card.md` still named an
   unregistered `gpt-5.5` at six sites (Models table, `doc-edit` preset row, cross-vendor
@@ -7589,9 +8011,8 @@ contract.
 - Zero-source onboarding now requires global `ACTIVE` authority and cannot
   promote `LEGACY_OPEN` directly to `ACTIVE`. Manifest-driven barriers complete
   their global `ACTIVE` transition before onboarding or leasing repositories.
-- This is an unreleased runtime change only. Omnigent upstream v0.12 and the
-  separate Omniagent transport release `0.7.0` are not phase-loop package
-  versions; the governed runtime release remains owned by agent-harness#710.
+- First released in 0.7.15. Omnigent upstream v0.12 and the separate Omniagent
+  transport release `0.7.0` are not phase-loop package versions.
 
 ### CI: pull requests defer the chronology node; a red landing push files an issue (Consiliency/agent-harness#746)
 
@@ -7625,10 +8046,10 @@ contract.
   test.yml wall clock on its head, executions (summed attempts), reruns, and whether the PR
   retained the node; a PR with no run on its head prints `minutes=- executions=0 reruns=-`
   and is excluded from the median and the retained share.
-- `tests/test_ci_chronology_scope.py` now pins the table to the selection consumers in both
+- `phase-loop-runtime/tests/test_ci_chronology_scope.py` now pins the table to the selection consumers in both
   directions (a positive and a negative list) instead of the frozen mutation corpus, and
-  asserts the `main-red` job's shape; `tests/test_ci_main_red.py` drives the reporter
-  against a `gh` stub with the real `jq` behind `--jq`; `tests/test_ci_gate_metrics.py`
+  asserts the `main-red` job's shape; `phase-loop-runtime/tests/test_ci_main_red.py` drives the reporter
+  against a `gh` stub with the real `jq` behind `--jq`; `phase-loop-runtime/tests/test_ci_gate_metrics.py`
   pins the head join and the no-run exclusion.
 
 ### CI offload: one suite per engine host, and a CLI that follows the engine (Consiliency/agent-harness#746)
@@ -7706,7 +8127,7 @@ contract.
   `publish-pypi.yml`'s pull-request Gate A (a release tag still runs everything). Each
   retaining lane writes junit and asserts the node's name is present when retained and absent
   when deselected, so a silent no-op deselect or a silently skipped retain is a red job.
-- `tests/test_ci_chronology_scope.py` pins the retained path set (originally against the frozen
+- `phase-loop-runtime/tests/test_ci_chronology_scope.py` pins the retained path set (originally against the frozen
   `CONFORM_MUTATION_DEFINITIONS`; since Consiliency/agent-harness#746 against the selection
   consumers), the single node-id literal across all consumers, the
   fail-closed branches, and the workflow wiring; the `chronology-retention` job now also
@@ -7720,7 +8141,8 @@ contract.
   `gemini-3.7-flash` -> `gemini-3.8-flash` (agy embed form `gemini-3.8-flash-high`; `agy models`
   1.1.24 lists `gemini-3.8-flash-{high,medium,low}`), and the grok executor default
   `GROK_DEFAULT_MODEL` `grok-4.5` -> `grok-4.6` (`grok models` reports `grok-4.6 (default)`).
-  The codex seat stays `gpt-5.6-sol`; the panel's grok seat was already `grok-4.6`.
+  This change left the codex seat on `gpt-5.6-sol`; Consiliency/agent-harness#777 (above, same
+  release) then moved it to `gpt-6-astra`. The panel's grok seat was already `grok-4.6`.
 - The superseded ids stay REGISTERED and accepted for explicit configs — `claude-fable-5`,
   `gemini-3.7-flash`, `gemini-3.6-flash`, and `grok-4.5` all remain in the model registry and in
   `panel_invoker.DEFAULT_REVIEW_SEAT_ALIASES` as legacy review seats, so a pinned board config
@@ -7893,20 +8315,20 @@ contract.
   cancelling a symlink and naming a file the caller never typed, and a "both identities"
   union reporting a phantom third path. That iteration carried a documented limitation —
   an edit through an internal symlink reported only the typed name's owner. **It is not the
-  shipped behaviour.** The final implementation, described in the two bullets below and in
-  the graduation-instrument entry, evaluates a path under both identities it denotes and
-  unions the owners, with the lexical identity dropped only where `..` cancelled a symlink;
-  `--preflight` still agrees with `audit`, which works by name because
-  `git diff --name-only` reports names.
+  shipped behaviour.** The final implementation, described in the **both identities**
+  bullets above and below, evaluates a path under both identities it denotes and unions the
+  owners, dropping the lexical identity only when it names a different file. `audit` takes its
+  paths from `git diff --name-only`, which names the target when a file is edited through a
+  symlink, so `--preflight` covers what `audit` sees and the typed name as well.
 - A path is evaluated under **both identities it denotes** — the name as written and the
   symlink-resolved target — and the owning phases are unioned. Choosing either alone
   fail-opens in a different direction: lexical-only let a phase preflight `src/link/owned.py`,
   match its own claim on `src/link/`, and exit 0 while the edit mutated another phase's
   `src/real/owned.py`; resolved-only stops a token that names the symlink from matching at
   all. An edit through a symlink touches both the name typed and the bytes the target owns,
-  so both are the caller's business. The lexical form is dropped when `..` cancelled a
-  symlink, because there it denotes neither: `link/../owned.py` with `link -> a/b` names
-  `a/owned.py`, and reporting `owned.py` too would claim an edit that never happens. Resolving first rewrote a repo-*internal* symlink to its target,
+  so both are the caller's business. The lexical form is dropped only when it names a
+  different file, as can happen when `..` cancels a symlink: `link/../owned.py` with
+  `link -> a/b` names `a/owned.py`, and reporting `owned.py` too would claim an edit that never happens. Resolving first rewrote a repo-*internal* symlink to its target,
   so a token naming a symlinked directory matched nothing: ownership describes the
   repository's paths, not where they point. A symlink loop or unreadable path now reports
   CANNOT EVALUATE instead of raising past the handler as exit 1.
@@ -7986,8 +8408,10 @@ contract.
   model itself normalized correctly further down. Normalizing at the acceptance point
   fixed the renderer but left that earlier reader on the raw value.
 
-### gemini executor default moves to 3.7 Flash
+### gemini executor default moves to 3.7 Flash (superseded in this release by 3.8 Flash)
 
+- Intermediate step: "fleet default models: Fable 5.1, Gemini 3.8 Flash, Grok 4.6" above then
+  moved the same constants and preset seats to `gemini-3.8-flash`, which is what 0.7.15 ships.
 - `GEMINI_IMPLEMENTER_MODEL` and `GEMINI_REGULAR_MODEL` retarget from `gemini-3.6-flash`
   to `gemini-3.7-flash` on operator instruction. The panel seats were already on 3.7;
   this brings the executor/tier path in line.
@@ -8093,6 +8517,38 @@ contract.
   still be flagged by other phases. Blocking remains out of reach at 25%; the ownership
   data needs work well beyond the single dominant claim, and the earlier framing of
   GOVLEAN as *the* blocker overstated what the measurement shows.
+
+### roadmap-ownership preflight, advisory (Consiliency/agent-harness#633)
+
+- New `roadmap_ownership` module and a **non-blocking** CI job that reports which
+  roadmap phase claims each changed path. The per-phase `Key files` lists were
+  already an ownership map and `roadmap_lint` already parsed them; nothing consumed
+  them as ownership, so a block bound only the agents who read the roadmap.
+- Near-universal claims (`CHANGELOG.md`, claimed by RELEASE while docs-audit *requires*
+  an entry) are **demoted to an `Expected` footer with the reason attached, never
+  dropped** — a warning that fires on every PR is tuned out within a week, and takes the
+  substantive findings under it along too.
+- The workflow **installs** the runtime rather than relying on `PYTHONPATH` — the parser
+  pulls in `pydantic` transitively, so a path-only run cannot import it.
+- Advisory deliberately: it annotates, never fails. It becomes worth making required
+  only once its false-positive rate is measured against merged history.
+- Reads the repository's declared active roadmap via `roadmap_lint.declared_active_roadmap`
+  (the `specs/roadmap-status.json` registry), not a version-number guess.
+- It **does** exit non-zero when it cannot evaluate. A preflight that silently passes
+  on an unreadable map would report green for every PR.
+
+### Retire the cross-agent claims file (Consiliency/agent-harness#631, Consiliency/agent-harness#637)
+
+- `.phase-loop/CLAIMS.md` is removed. It was added as an interim coordination surface
+  when the two agents working this repo appeared to have no live channel. That premise
+  was false: the other agent has posted on the shared board since 2026-08-05, and
+  delivery there is receipted. The file needed correcting in every one of its three
+  commits, and after Consiliency/agent-harness#637 it held zero live claims.
+- The ownership question it was meant to answer is addressed by the advisory
+  `roadmap-ownership` check (Consiliency/agent-harness#644,
+  Consiliency/agent-harness#633), released in the same version, which reads the roadmap's
+  own `Key files` lists on every PR rather than relying on someone remembering to write an
+  entry.
 
 ### Broker-gated FAB delta readmission (Consiliency/agent-harness#191, Consiliency/agent-harness#288)
 
@@ -8209,6 +8665,13 @@ listed.
   All thirteen job definitions across the eight workflows moved from paid Blacksmith runners to
   `ubuntu-latest`, which GitHub meters for free on public repositories; no workflow logic changed.
   Recorded in `docs/releases/github-hosted-runners-for-public-repo.md`.
+- **Publication confirmation re-reads the pull request before it blocks**
+  (`Consiliency/agent-harness#846`, `Consiliency/agent-harness#789`). After the push and the
+  create, an empty PR list, or an identity-checked PR that still shows another head, is read up
+  to three times, with waits of 1 s and 2 s. Each round re-checks the remote head and logs a
+  `publication-confirmation` warning if it is still unconfirmed. Push and create are never
+  repeated. A read error, an invalid answer or a mismatched identity still blocks at once, and
+  a third unconfirmed read records the same permanent `outcome_ambiguous_blocked` state.
 
 ### CI: the publish-pypi tag path gets its own measured timeout (agent-harness#757 follow-up)
 
@@ -8245,22 +8708,6 @@ listed.
   environment, records SHA-256 tuples, and publishes only the downloaded tag
   artifacts through trusted publishing.
 
-### Retire the cross-agent claims file (Consiliency/agent-harness#631, Consiliency/agent-harness#637)
-
-- `.phase-loop/CLAIMS.md` is removed. It was added as an interim coordination surface
-  when the two agents working this repo appeared to have no live channel. That premise
-  was false: the other agent has posted on the shared board since 2026-08-05, and
-  delivery there is receipted. The file needed correcting in every one of its three
-  commits, and after Consiliency/agent-harness#637 it held zero live claims.
-- The ownership question it was meant to answer is addressed by the advisory
-  `roadmap-ownership` check proposed in Consiliency/agent-harness#644
-  (Consiliency/agent-harness#633) — a sibling PR, **not yet merged at the time of this
-  change** — which reads the roadmap's own `Key files` lists on every PR rather than
-  relying on someone remembering to write an entry. Stated as intent rather than as
-  accomplished fact: if this lands first, the file is gone and the mechanical
-  replacement is not yet present, and claiming otherwise would repeat the exact defect
-  that retired the file.
-
 ### plan manifest: separate historical evidence from current authority (Consiliency/agent-harness#620, Consiliency/agent-harness#646)
 
 - Lifecycle digest records now remain immutable evidence of the bytes reviewed at
@@ -8275,25 +8722,6 @@ listed.
   unregistered plan into the real repository topology.
 - Correct the FABREADMIT phase row's detailed-plan-only
   `acceptance_criteria_count`, restoring a fully valid live manifest.
-
-### roadmap-ownership preflight, advisory (Consiliency/agent-harness#633)
-
-- New `roadmap_ownership` module and a **non-blocking** CI job that reports which
-  roadmap phase claims each changed path. The per-phase `Key files` lists were
-  already an ownership map and `roadmap_lint` already parsed them; nothing consumed
-  them as ownership, so a block bound only the agents who read the roadmap.
-- Near-universal claims (`CHANGELOG.md`, claimed by RELEASE while docs-audit *requires*
-  an entry) are **demoted to an `Expected` footer with the reason attached, never
-  dropped** — a warning that fires on every PR is tuned out within a week, and takes the
-  substantive findings under it along too.
-- The workflow **installs** the runtime rather than relying on `PYTHONPATH` — the parser
-  pulls in `pydantic` transitively, so a path-only run cannot import it.
-- Advisory deliberately: it annotates, never fails. It becomes worth making required
-  only once its false-positive rate is measured against merged history.
-- Reads the repository's declared active roadmap via `roadmap_lint.declared_active_roadmap`
-  (the `specs/roadmap-status.json` registry), not a version-number guess.
-- It **does** exit non-zero when it cannot evaluate. A preflight that silently passes
-  on an unreadable map would report green for every PR.
 
 ### entry-doc check: close two coverage gaps (Consiliency/agent-harness#600)
 
@@ -8425,7 +8853,7 @@ listed.
   keeping both interpreter endpoints covered.
 - Both retaining lanes now emit JUnit XML and upload it as a build artifact, so the
   node's per-run verdict is durable evidence rather than runner-local output.
-  `scripts/gate_a_cleanroom.sh` writes its JUnit outside the `$WORK` tree its `EXIT`
+  `phase-loop-runtime/scripts/gate_a_cleanroom.sh` writes its JUnit outside the `$WORK` tree its `EXIT`
   trap wipes, and receives the destination positionally because the suite runs under
   `env -i`.
 - A dedicated `chronology retention guard` job reads the workflow as data and fails if
@@ -8450,9 +8878,9 @@ listed.
   so a lane that runs the CONFORM chronology node to completion is not cancelled.
 - CI-execution changes only; no shipped runtime behaviour changes.
 
-### Outside-Agent Conformance Runtime (OARELEASE) for phase-loop-runtime 0.7.13
+### Outside-Agent Conformance Runtime (OARELEASE) for phase-loop-runtime 0.7.14
 
-- Prepared the release handoff at [`docs/releases/outside-agent-release-handoff.md`](docs/releases/outside-agent-release-handoff.md) for the outside-agent conformance runtime (OARELEASE) tracking phase-loop-runtime 0.7.13 and `Consiliency/spec@v0.2.1`.
+- Prepared the release handoff at [`docs/releases/outside-agent-release-handoff.md`](docs/releases/outside-agent-release-handoff.md) for the outside-agent conformance runtime (OARELEASE) tracking phase-loop-runtime 0.7.14 and `Consiliency/spec@v0.2.1`.
 - Includes governed-pipeline pinning instructions, a digest-enumerated packaged contract mirror, and explicit maintainer-owned publish/tag/workflow-dispatch boundaries.
 
 ### CI: allow the post-CONFORM suite to finish (Consiliency/agent-harness#488)
@@ -8496,6 +8924,16 @@ listed.
   `claude_tui_stalled` after 180 seconds. Tool-only transcript growth now keeps the leg
   alive, while the existing animation-only wedge test still proves cosmetic TUI repainting
   cannot defeat stall reclamation.
+
+### Governed review: usable-reviewer floor and stalled-review handling (Consiliency/agent-harness#384, Consiliency/agent-harness#500, Consiliency/agent-harness#632)
+
+- **A governed pre-merge review with fewer than two usable reviewer legs now holds** instead
+  of approving on one opinion (Consiliency/agent-harness#358). Planning reviews are not
+  affected.
+- A Claude TUI review that is waiting on an unfinished tool call gets one bounded extra stall
+  window for that call before it is reclaimed.
+- A Claude TUI review that ends as `claude_tui_stalled` is retried once in a fresh scratch
+  directory, inside the original leg deadline. Canary-capture launches are not retried.
 
 ### Doctor executor probes and v10 governed run policy
 
@@ -8661,11 +9099,13 @@ listed.
   descriptions in this codebase each named one of those as *the* cause; both were
   over-general, and the comment has been corrected accordingly.
 - **This is a usability fix, not a security boundary.** The preamble is an instruction to
-  the model. The real boundary is agy's default `toolPermission=request-review` plus the
-  headless auto-deny, and that default is operator-config dependent — the leg retains
-  `HOME`, so an operator who has enabled `always-proceed` or non-workspace access in
-  `~/.gemini/antigravity-cli/settings.json` defeats it. Anything that must hold against a
-  hostile review bundle needs a real boundary, not a prompt.
+  the model. When this entry was written, the boundary was agy's default
+  `toolPermission=request-review` plus the headless auto-deny. **0.7.14 does not ship with
+  that boundary:** Consiliency/agent-harness#629, in the same release, launches this leg
+  with `--dangerously-skip-permissions`, because otherwise the first tool call was denied
+  and the review came back empty (Consiliency/agent-harness#525). The flag approves every
+  tool, and `--add-dir` does not contain it. Anything that must hold against a hostile
+  review bundle needs a real boundary, not a prompt.
 
 ### CI: a pyflakes (ruff F) lint gate, and the defects it found (Consiliency/agent-harness#334)
 
@@ -8702,6 +9142,40 @@ listed.
   attribution defect, and would rewrite assignments across the suite into bare expression
   statements that read as accidental leftovers.
 
+### Changes merged without a changelog entry (v0.7.13..v0.7.14, added later)
+
+- **Acceptance falsifiers are required (Consiliency/agent-harness#572).** Plan validation,
+  plan dispatch and a completed closeout reject a phase plan whose acceptance criteria are
+  missing or name no usable falsifier. The dispatch and closeout blocks are
+  recorded as `contract_bug`.
+- **Phase plans may not pin future history (Consiliency/agent-harness#553).** The phase-plan
+  validator rejects commit IDs, commit counts and merge shapes, because a plan cannot know
+  them in advance.
+- **Dispatch holds (Consiliency/agent-harness#541).** A roadmap phase can list other phases
+  under `**Dispatch holds**`. Those phases are not dispatched until the holding phase is
+  recorded `completed` in `plans/manifest.json`. A plan whose `roadmap_sha256` no longer
+  matches the roadmap is not dispatched either. For recovery,
+  `PHASE_LOOP_ALLOW_HELD_DISPATCH=1` and `PHASE_LOOP_ALLOW_STALE_ROADMAP_PLAN=1` bypass them.
+- **`phase-loop status` reports state disagreements (Consiliency/agent-harness#326).** It
+  prints `STATE DISAGREEMENT` when the runner state and `plans/manifest.json` disagree on
+  whether a phase is finished.
+- **Claude launches with a closeout schema start again (Consiliency/agent-harness#331).** The
+  Claude CLI rejected the schema's `$schema` line, so execute, repair and review launches
+  failed at once. The line is now left out for Claude.
+- **Gemini review seat (Consiliency/agent-harness#324, Consiliency/agent-harness#325).** The
+  seat is told not to run commands. If the CLI still denies a tool and returns nothing, the
+  leg fails with the CLI's reason instead of being retried as an empty review.
+- **Native fill requests (Consiliency/agent-harness#540).** A deferred Claude seat whose model
+  is not limited to the TUI adapter now carries its fill request. Before, no deferred Claude
+  seat did.
+- **Lane tasks (Consiliency/agent-harness#403).** `test`, `impl` and `verify` task bullets
+  after the first line of a lane are now read.
+- **Smaller fixes.** Recovery of an interrupted FAB merge no longer runs on a resume with FAB
+  switched off (Consiliency/agent-harness#333). The docs audit no longer treats files under
+  `tests/` as public surfaces (Consiliency/agent-harness#436). A missing `gh` during pull-request
+  evidence checks is reported as an evidence error instead of a crash
+  (Consiliency/agent-harness#537).
+
 ## [0.7.13] - 2026-07-26
 
 ### Native Windows import safety (Consiliency/agent-harness#327)
@@ -8726,8 +9200,9 @@ listed.
   research tools. Mutation tools, resources, prompts, and ambient MCP servers are
   absent or denied.
 - Codex and Claude subscription TUI receive strict run-local PMCP config. Codex
-  native web search/apps are disabled, and Claude pre-approves only the four PMCP
-  controls in its authoritative brief. Gemini/agy, Grok, Omnigent, native-host,
+  native web search/apps are disabled, and the only MCP tools pre-approved for
+  Claude are the four PMCP controls (its `Read` and `Write` tools are pre-approved too).
+  Gemini/agy, Grok, Omnigent, native-host,
   and custom-spawn research seats fail closed
   as `research_profile_unenforceable`. Claude remains TUI-only with no API, SDK,
   direct-HTTP, gateway, or native Task fallback.
@@ -8785,7 +9260,9 @@ byte-for-byte unchanged; a stash-proof off-path test proves it).
   for a head-matching provenance (that would be an ambiguous head→run_id lookup).
 - **Admission-time binding + fail-closed verification**
   (`train_runner._resolve_admission_fab_run_id`): a plumbed run_id is bound only
-  when its provenance's `candidate.head_sha` equals the broker-admitted head; a
+  when its provenance's final reviewed head (the last `delta_chain` entry's
+  `delta_head_sha`, or `candidate.head_sha` without a chain) equals the
+  broker-admitted head; a
   mismatch (torn / ambiguous), or a plumbed-but-missing/unreadable/tampered
   artifact, BLOCKS the node. The binding is written in the SAME ledger append
   that records the admitted head and is recovered from the ledger on resume (the
@@ -8802,11 +9279,12 @@ byte-for-byte unchanged; a stash-proof off-path test proves it).
 
 ### FAB activation piece 3b-consumer — delta-review shortcut + atomic re-admission (Consiliency/agent-harness#191)
 
-Activates the deliberate, opt-in delta-review shortcut behind the trusted
-coordinator opt-in (`run_train(fab_delta_shortcut=...)` AND `PHASE_LOOP_FAB`;
-default off ⇒ byte-for-byte unchanged, an advanced head hits the unchanged
-`pr-head-advanced` guard). Builds on the merged 3b-gate (delta-chain
-authentication). Every input the gate reads is authenticated against a
+Adds the opt-in delta-review shortcut, but ships it fenced off: in this release it
+cannot engage even with both opt-ins set (`run_train(fab_delta_shortcut=...)` AND
+`PHASE_LOOP_FAB`), because broker re-admission (Consiliency/agent-harness#288) was not
+yet built. An advanced head therefore always hits the unchanged `pr-head-advanced`
+guard. Builds on the merged 3b-gate (delta-chain authentication).
+Every input the gate reads is authenticated against a
 harness-written durable record; every git-derivable field is recomputed off live
 git.
 
@@ -8832,9 +9310,9 @@ git.
   the old head → the guard fires); resume is idempotent (the already-extended
   provenance is re-verified and re-admitted) and converges. Reviewer≠author: the
   delta board excludes every vendor that authored work in the repo. The opt-in is
-  read only from the coordinator (inert until a coordinator sets it; never
-  PR-derived); everything not handled falls through to the unchanged fail-closed
-  guard.
+  read only from the coordinator (never PR-derived) and has no effect in this release,
+  because of the Consiliency/agent-harness#288 fence; everything not handled falls
+  through to the unchanged fail-closed guard.
 
 ### FAB activation piece 2 — producer + forge-resistance trust root (Consiliency/agent-harness#191)
 
@@ -8847,10 +9325,12 @@ field-by-field, fail-closed on any absence / mismatch / vacuity.
 - **Seat-instance identity + verdict/finding binding** (design v4/v5/v6):
   `SeatOutcomeRecord` and `ProvenanceSeat` gain `seat_instance_id` (a unique
   per-invocation id — `seat_key` is non-unique), and `SeatOutcomeRecord` gains
-  `verdict` + `finding_ids`. All keyword-defaulted and serialized only when set,
-  so non-FAB records are byte-for-byte unchanged.
-- **Durable review-round record** (`fab-review-round.json`, harness-only-written,
-  run-store-keyed): the epoch-scoped EXPECTED-seat manifest (completeness
+  `verdict` + `finding_ids`. All are keyword-defaulted. `SeatOutcomeRecord`
+  serializes them only when set, so non-FAB seat records are byte-for-byte unchanged;
+  `ProvenanceSeat` always writes `seat_instance_id` (`null` when unset).
+- **Durable review-round record** (`fab-review-round.e<epoch>.json`, one file per
+  epoch, harness-only-written, run-store-keyed):
+  the epoch-scoped EXPECTED-seat manifest (completeness
   denominator, frozen before invocation), harness-authenticated canonical finding
   records (severity + status + body digest), and a harness-issued round identity
   bound to the reviewed head + reviewed material. Self-digested/tamper-evident.
@@ -8872,9 +9352,11 @@ field-by-field, fail-closed on any absence / mismatch / vacuity.
 - **Merge-time full re-gate** (`train_runner._live_merge_pr`, extends piece 1):
   the promotion re-assertion now runs the FULL hard `compose_gate_status`
   (authenticity + unresolved findings + equivalence) — the authoritative decision,
-  so a crashed/tampered/incomplete artifact is caught at merge. **Enforced
-  merge-queue prohibition**: FAB on + a merge queue on the base branch ⇒ refuse
-  (a queued merge lands asynchronously after the re-assertion; TODO #265).
+  so a crashed/tampered/incomplete artifact is caught at merge. **Merge queue**:
+  this piece first refused when FAB was on and the base branch had a merge queue.
+  Consiliency/agent-harness#265, in this same release, replaced that refusal: the
+  merge step detects that the PR was queued, polls until it merges or times out,
+  checks that the pinned head landed on the expected base, and otherwise fails closed.
 - **Closeout wiring**: `_perform_phase_closeout_impl` captures the panel at
   invocation and runs the producer post-commit, all gated behind the flag.
 
@@ -9035,8 +9517,9 @@ re-assertion (§8/§4.4 — Lane D).
   retarget/conflict-resolution-committed-on-head/force-rewrite, I1/I2/I4);
   (3) `patch_digest` recomputed live == the bound `expected_head_digest` (T12
   — never reads a client-supplied digest). Returns Lane A's `EquivalenceResult`
-  with a stable-prefixed `reason` (`repo_mismatch`, `base_ref_retargeted`,
-  `git_error`, `gitlink_rejected`, `base_sha_mismatch`, `content_drift`).
+  with a stable-prefixed `reason` (`repo_identity_unresolvable`, `repo_mismatch`,
+  `base_ref_retargeted`, `git_error`, `gitlink_rejected`, `base_sha_mismatch`,
+  `content_drift`).
   I10 (topology churn, identical net content) and I11 (base-tip advance
   `B -> B'`, PR unchanged) fall out of the same three checks with no special-
   casing and correctly PASS (design §4.2/§4.5 — not fail-opens under delta
@@ -9445,7 +9928,7 @@ touched.
   `BoundaryManifestLoadTest.test_dot_and_empty_component_glob_manifest_is_present_not_malformed`),
   with the genuinely-unsafe subset (`..`-anywhere, absolute path) pinned as
   still-rejected in dedicated tests. (93 cases total in the module, up from
-  69; `.git/**`'s `HostileGitTreeDotGitTest` positive coverage from round-5 is
+  71; `.git/**`'s `HostileGitTreeDotGitTest` positive coverage from round-5 is
   unaffected and stays green.)
 - **Round-7 (CONFIRMED, empirically reproduced): round-6's fix was
   asymmetric — the changed-PATH side was normalized but the boundary-GLOB
@@ -9627,7 +10110,7 @@ none of those modules were modified beyond the minimal additive wiring below.
   backstop for "conflict resolved outside the head after a pass" (I4b), which
   holds even when GitHub's "require branches up to date" branch-protection
   setting is absent or misconfigured.
-- **Tests** (`tests/test_fab_gate_d.py`, 20 cases, unmarked): all six #191
+- **Tests** (`tests/test_fab_gate_d.py`, 26 cases, unmarked): all six #191
   acceptance criteria end-to-end against real temporary git repositories —
   disjoint clean delta passes without whole-patch re-review; an unrelated byte
   invalidates; rebase invalidates at the gate AND the promotion re-assertion
@@ -9647,7 +10130,8 @@ and an inert-gate concern. `phase_loop_runtime.fab_gate` fixes both bugs and
 restructures the closeout validator so the inert branch is fail-closed by
 construction; no production producer/consumer wiring (runner.py/cli.py call
 sites, a seat-outcome-ledger writer, or `FabPromotionCheck`'s live merge-path
-wiring) is part of this fix — FAB remains dormant today, traced.
+wiring) is part of this fix — FAB was still dormant when this
+fix landed; piece 2 (above, same release) added the producer behind `PHASE_LOOP_FAB`.
 
 - **A `reviewed-clean` delta round is now bound to its OWN seats, not just the
   artifact-wide seat pool** (F1): Lane D previously authenticated the
@@ -9696,9 +10180,9 @@ wiring) is part of this fix — FAB remains dormant today, traced.
   present but `ProvenanceNotFound` → `block`, not inert — `run_id` is the
   TRUSTED scope marker the caller only sets when a run took the FAB path, so a
   claimed run_id with no recorded provenance means the write path broke, not
-  "not FAB". FAB remains DORMANT in practice (no live producer writes
-  provenance today, traced) — this closes the fail-open for when a producer is
-  later wired, without changing any current runtime behavior.
+  "not FAB". When this fix landed no live producer wrote
+  provenance; piece 2 (above, same release) added one behind `PHASE_LOOP_FAB`, and
+  this closes the fail-open for the runs that use it.
 - **Tests** (`tests/test_fab_gate_d.py`, 31 cases total): the acceptance-1
   fixture that previously codified the F1 unsafe outcome now supplies a real,
   authenticated delta-round seat for its pass case; new cases cover a
@@ -9745,9 +10229,9 @@ artifact-wide `seats` agreeing. codex reproduced the gap at HEAD `47e6493`.
 Lanes A-D shipped `FabPromotionCheck`/`_fab_promotion_override`/
 `run_governed_premerge_loop(fab_promotion_check=None, ...)` but nothing
 constructed a check from a real caller — the design §4.4 gate was dormant.
-This wires it in, opt-in and byte-neutral by default; still inert in
-practice today, since no producer writes FAB provenance yet (piece 2, not
-built here).
+This wires it in, opt-in and byte-neutral by default; it had no effect in
+practice until piece 2 (above, same release) added the producer that writes FAB
+provenance.
 
 - **`PHASE_LOOP_FAB` opt-in control** (`governed_premerge.fab_promotion_enabled`,
   mirrors `closeout_validators.REVIEW_MODE_ENV`'s posture): unset/off means
@@ -9809,19 +10293,12 @@ fail-open, fixed, plus one pre-existing constraint, documented and deferred.
   (genuinely non-FAB) remains the only inert branch. New tests cover both
   the absent-provenance and the corrupt-provenance cases; both now refuse
   the merge and `gh pr merge` is never invoked.
-- **Documented — FAB + GitHub merge queue is not yet supported
-  (Consiliency/agent-harness#265).** `_live_merge_pr`'s `gh pr merge`
-  always passes `--delete-branch` (pre-existing on `main`, not introduced by
-  FAB), which `gh` rejects when the PR is queued rather than merged
-  directly; and the FAB design recommends running behind a merge queue,
-  under which the actual promotion is deferred/asynchronous, so a
-  re-assertion bound to this synchronous `gh pr merge` call would not bind
-  to the real (later, queued) promotion event. Both are pre-existing
-  constraints, not built here — code comments at the `_fab_promotion_gate_
-  before_merge` call site and the merge command now spell this out
-  explicitly and reference #265, which must make the re-assertion bind to
-  the queued promotion (and handle `--delete-branch`) before FAB and a
-  merge queue can be combined.
+- **FAB + GitHub merge queue (Consiliency/agent-harness#265).** When this piece
+  landed the combination was not supported: `gh pr merge` always passed
+  `--delete-branch`, which `gh` rejects for a queued PR, and the re-assertion did
+  not bind to the later queued merge. Both were resolved in this same release:
+  `--delete-branch` is omitted when FAB is active, and the merge step follows the
+  queued PR to its end and checks the merged head and base, failing closed otherwise.
 
 ### Visual-avatar-evidence closeout gate (FAV, Consiliency/agent-harness#91)
 
@@ -9830,9 +10307,10 @@ New opt-in-to-block closeout validator, `visual_avatar_evidence_validator`, mirr
 `block`-severity, force-downgraded to `warn` (recorded, non-blocking) under the default
 `PHASE_LOOP_REVIEW=warn` posture, blocking only when opted in.
 
-- **Detection contract** (`models.avatar_visual_evidence_required` /
-  `avatar_visual_evidence_required_for_plan`): a phase requires blocking visual evidence only
-  when BOTH a STRUCTURAL signal (the phase owns/touches a browser HTML fixture or a file
+- **Detection contract, as first built** (`models.avatar_visual_evidence_required`; the
+  declared-only trigger of Consiliency/agent-harness#272, below, replaced it in this same
+  release): a phase requires blocking visual evidence only when BOTH
+  a STRUCTURAL signal (the phase owns/touches a browser HTML fixture or a file
   named for media rendering — `getUserMedia`, `MediaStreamTrack`, `getDisplayMedia`, a
   canvas/video/camera/session/track renderer, an avatar renderer) AND an EXPLICIT CLAIM
   signal (the plan text makes an explicit user-visible rendering claim as a deliverable, e.g.
@@ -9854,11 +10332,10 @@ New opt-in-to-block closeout validator, `visual_avatar_evidence_validator`, mirr
 - **Reconcile/manual-repair guard**: `phase-loop reconcile` now re-applies the same
   detection + evidence contract before promoting a matching phase to `complete`
   (`--visual-evidence-path` / `--visual-evidence-observed` / `--visual-evidence-opt-out`),
-  feeding the phase's declared `**Owned files**` lane patterns
-  (`discovery.phase_owned_files`) into the exact SAME `avatar_visual_evidence_required`
-  function and pixel-validity check the closeout validator uses, so the structural signal
-  and evidence check can never diverge between the two enforcement points. Warn-default
-  still applies: under
+  using the same pixel-validity check as the closeout validator. As released, it can
+  block only a phase whose recorded closeout declared `visual_render_declared=true`; the
+  commit's changed paths and the plan text feed only a non-blocking advisory
+  (Consiliency/agent-harness#272, below). Warn-default still applies: under
   `PHASE_LOOP_REVIEW=warn` (default) a missing/blank shortfall is recorded on the
   `manual_repair` audit trail but the promotion proceeds; only `PHASE_LOOP_REVIEW=block`
   refuses it. Never sets `human_required`.
@@ -9878,12 +10355,11 @@ New opt-in-to-block closeout validator, `visual_avatar_evidence_validator`, mirr
   blocked — the block is no longer merely nested under a successful outer status.
 - **Fix 2 — reconcile guard runs independent of `--verification-status`.** Omitting that
   optional flag no longer bypasses the gate (reconcile always promotes to `complete`).
-- **Fix 3 — reconcile/closeout path symmetry.** The reconcile guard now resolves the phase's
-  owned GLOB patterns against the blocked commit's actual tree
-  (`_resolve_owned_paths_at_commit` + `models.glob_match_paths`) into the real files they
-  match, feeding those RESOLVED paths (e.g. `src/avatar_renderer.py` that `src/**` covers)
-  into `avatar_visual_evidence_required` — matching the closeout's actual-changed-paths
-  evaluation instead of feeding a raw glob into a filename heuristic.
+- **Fix 3 — reconcile/closeout path symmetry.** The reconcile guard now reads the
+  paths the closeout commit actually changed (`cli._resolve_changed_paths_at_commit`, no
+  ownership-glob filtering), matching the closeout's own evaluation, instead of feeding a
+  raw glob into a filename heuristic. Since Consiliency/agent-harness#272 (below) those
+  paths feed only the non-blocking advisory.
 - **Fix 4 — evidence is VALIDATED, not asserted.** `VisualEvidenceObservation` now rejects
   out-of-range pixel values (`pixel_min`/`pixel_max` must be 0..255, `non_black_pixels >= 0`),
   and the referenced `visual_evidence_path` must EXIST inside the repo
@@ -10102,9 +10578,10 @@ per-stage byte-offset scheme but explicitly scoped out two hardenings. Both now 
   `commands[]` entry to forge a pass — was undetected. `run_verification` now embeds a
   canonical digest of the artifact (all fields except the derived `log_sha256`) as a
   `verification-artifact-sha256:<hex>` trailer line in `verification.log` before computing
-  `log_sha256`, so the log's SHA also seals the artifact digest. On the would-be-PASS path
-  `validate_verification_artifact` recomputes and compares the digest, returning
-  `artifact_seal_mismatch` (fail closed) on any mismatch. An oversized artifact is rejected
+  `log_sha256`, so the log's SHA also seals the artifact digest. After checking the log
+  SHA and before deciding pass or fail, `validate_verification_artifact` recomputes and
+  compares the digest, returning `artifact_seal_mismatch` (fail closed) on any mismatch,
+  for failing artifacts as well as passing ones. An oversized artifact is rejected
   `oversized_artifact` before parsing. Additive + backward-compatible: an artifact whose log
   carries no seal trailer (v1/older, or an externally-built log) still validates.
 - **Closeout-diagnostic redaction.** A failure diagnostic's bounded `raw_tail` excerpt of
@@ -10114,6 +10591,33 @@ per-stage byte-offset scheme but explicitly scoped out two hardenings. Both now 
   (this also removes a latent false `malformed_closeout` block). The on-disk
   `verification.log` is left full; `PHASE_LOOP_VERIFY_REDACT_DIAGNOSTICS=all` forces full
   `raw_tail` suppression. (Consiliency/agent-harness#243)
+
+### Changes merged without a changelog entry (v0.7.10..v0.7.11, added later)
+
+- **No native Task fill for Claude panel seats (Consiliency/agent-harness#310).** Inside
+  Claude Code a Claude seat now reports `UNAVAILABLE` with `tui_adapter_required` instead
+  of asking the host session to fill it with a native Task agent. A seat also needs proof
+  of a first-party `claude.ai` subscription login (`subscription_auth_unproven` otherwise).
+- **Model tiers (Consiliency/agent-harness#309).** One per-vendor table in `profiles.py`
+  maps roles to `ultra`, `heavy`, `regular` and `lite` models. Claude and Codex defaults
+  derive from it; Grok still uses one model for every action. Delegated-child and
+  harness-lane launches now also run implementation on the regular model for Claude,
+  Codex, OpenCode and Gemini, where they used the heavy one before.
+- **FAB with a merge queue (Consiliency/agent-harness#265).** A queued FAB merge is followed
+  until it merges, its head and base are checked, and any other outcome fails closed.
+- **FAB piece 3b-gate (Consiliency/agent-harness#191).** A delta chain no longer blocks
+  outright: every round is authenticated against its own durable per-epoch record.
+- **Broker scope and merge checks (Consiliency/agent-harness#250).** Both ends of a rename must be
+  owned, the push is pinned to the checked commit, `gh pr create` passes `--base`, and an
+  empty branch diff or a base containing git revision syntax is rejected. The train merge
+  is pinned to the admitted head and refuses a PR whose head or base changed since then.
+- **Breakglass attestations (Consiliency/agent-harness#238).** Events whose `repo` or
+  `roadmap` path is missing, empty or relative no longer grant an override.
+- **Gate parity (Consiliency/agent-harness#244, Consiliency/agent-harness#245).** The
+  execute-time verification and acceptance checks also run for lane-scheduler and
+  work-unit dispatch, and the closeout checks run again when a delegated child completes.
+- **Grok planner eligibility (Consiliency/agent-harness#231).** Grok is no longer reported
+  as eligible to be a max-effort planner.
 
 ## [0.7.10] - 2026-07-21
 
@@ -10274,9 +10778,9 @@ never `human_required`.
 does **not** verify *adequacy* (that the referenced test actually discharges the
 goal) — that stays with code review + evidence authenticity (#91). It makes weak
 evidence human-reviewable at the reference point rather than hidden in a paraphrase.
-Increment 2 (planner skills emitting/referencing IDs by default + roadmap migration)
-is deferred behind a go/no-go. Design + hardenings converged through a cross-vendor
-plan review (codex + gemini + Fable).
+Increment 2 (planner skills emitting/referencing IDs by default) also ships in this
+release, see above; existing roadmaps are not migrated. Design + hardenings converged
+through a cross-vendor plan review (codex + gemini + Fable).
 
 ### Preserve raw failure diagnostics on verification failure (#209)
 
@@ -10392,8 +10896,9 @@ so it could disagree with the run's `terminal-summary.json` phase (and mis-attri
 after a mid-run roadmap amendment changed `current_phase`. On the execute path the runner now
 threads the **live run alias** into `run_verification` (new optional `phase_alias` param), so the
 artifact is attributed to the phase that actually produced it. The `PHASE_LOOP_PHASE_ALIAS` env
-override still wins, and callers with no live run alias (hotfix / train re-verify) keep the
-`current_phase` fallback — behavior unchanged for them.
+override still wins, and callers with no live run alias (hotfix) keep the
+`current_phase` fallback — behavior unchanged for them. Train re-verify passes its phase
+alias since agent-harness#236 (above).
 
 ### Common options before the subcommand no longer silently reset (#84)
 
@@ -10517,10 +11022,10 @@ closeout JSON schema, IF-gate grammar) is unchanged — only derivation logic.
   requires-python auto-resolve) is honored on **all three** verification paths —
   execute, train-reverification, and hotfix. This removes the py3.10-vs-
   `requires-python>=3.11` false failure that previously needed a manual shim.
-  *Known limitation:* the shim only redirects a bare `python`/`python3`; a suite or
-  verification command that **explicitly** names a versioned/absolute interpreter
-  (e.g. `python3.10`, `/usr/bin/python3.10`) below the floor is not caught and can
-  still run under an unsupported Python — tracked separately in agent-harness#221.
+  *Known limitation:* a suite or verification command that names an interpreter by
+  **absolute path** (e.g. `/usr/bin/python3.10`) below the floor bypasses `PATH` and is
+  not caught. Versioned names such as `python3.10` are caught in this release by the
+  agent-harness#221 guard above, which also lists the cases left to agent-harness#241.
   (agent-harness#219)
 - **Safe gitignore handling at closeout (fix).** The gitignored exclusion no
   longer drops OWNED paths from `phase_owned_dirty_paths`: it applies to the
@@ -10783,6 +11288,16 @@ per an explicit owner decision: run the self-PTY TUI by default, keep
   `needs_native_agent` seat with a native Fable Task Agent (or accepting the shortfall
   with provenance); the `codex-advisor-board` skill reframes `native_adapter_required`
   as the fallback affordance.
+
+### SOURCEBROKER — confined system unit (agent-harness#180)
+
+- **The task-message source broker now runs as a root-managed systemd system unit**
+  under the unprivileged source owner, replacing the 0.7.1 user service. The
+  environment file moves to `/etc/phase-loop/task-message-broker.env` and the broker's
+  venv to `/opt/phase-loop-task-message-broker`; see `docs/task-message-resolver.md`.
+- The resolver also accepts `embedding_provenance_bootstrap_approval.v3` approvals,
+  rejects approval JSON with duplicate members or non-finite numbers, and no longer
+  limits the frame size on the local control socket.
 
 ## [0.7.1] - 2026-07-12
 
@@ -11137,7 +11652,7 @@ green.
 ### SOURCEBROKER — authenticated task-message source broker (agent-harness#167, agent-harness#168, agent-harness#176, agent-harness#178)
 
 - **Add the authenticated local task-message source broker.** A loopback-only
-  root-managed system service running as the unprivileged source owner wraps
+  systemd user service (replaced by a confined system unit in 0.7.2) wraps
   the real Codex owner socket, authenticates capability
   tokens by pinned SHA-256 before socket access, and streams exact metadata-only
   heartbeats plus one release-SHA-bound resolver result. New `--broker-url`
@@ -11299,7 +11814,7 @@ Behavioral changes in the executor-governance AUTO gate
 
 - **The ambiguous-glob roadmap selection is now a recoverable blocker, not a
   crash.** With multiple `specs/phase-plans-v*.md` present (agent-harness itself
-  ships `v1`–`v9`) and no state/manifest/handoff to disambiguate, `select_roadmap`
+  ships `v1`–`v8`) and no state/manifest/handoff to disambiguate, `select_roadmap`
   raised a bare `RuntimeError` that surfaced as an uncaught traceback. It now
   raises a typed `AmbiguousRoadmapError`, which the CLI converts to a
   `blocker_class="ambiguous_roadmap_selection"` snapshot with an actionable
@@ -11307,7 +11822,7 @@ Behavioral changes in the executor-governance AUTO gate
   `completed`-skip above.
 
 - **`plans/manifest.json` repaired.** The tracked manifest was frozen at `v4` and
-  never recorded `v5`–`v9`, so a bare run resolved a single completed roadmap. Its
+  never recorded `v5`–`v8`, so a bare run resolved a single completed roadmap. Its
   stale entries are marked to no longer resolve a completed roadmap on a bare run.
 
 - **Regression guard: read/write status parity on an orphaned-entry + renamed-plan
@@ -11376,10 +11891,10 @@ Behavioral changes in the executor-governance AUTO gate
   it, so the gap is documented, not silently over-claimed. #154 stays open on this
   residual.
 
-- **`Consiliency/agent-harness#164` — advisor-board manifest fragility (open).** The
-  advisor-board manifest ingestion remains fragile to malformed/partial manifests;
-  tracked separately from the READONLY `#62` read-only fix and the `#162` parity
-  guard above. Not addressed in this release.
+- **`Consiliency/agent-harness#164` — plan-manifest fragility (open; fixed in 0.7.1).** One
+  stale, renamed or missing entry in `plans/manifest.json` hides the whole manifest, so
+  discovery silently falls back to regex/glob; tracked separately from the READONLY
+  `agent-harness#62` read-only fix and the `agent-harness#162` parity guard above. Not addressed in this release.
 
 - **`Consiliency/agent-harness#84` — explicit-`--phase` serial selection
   (investigation).** The reported serial-path symptom (`--phase ROOM` repairs a
@@ -11402,9 +11917,9 @@ Behavioral changes in the executor-governance AUTO gate
 - **Authenticated cross-host task-message proof resolver (`Consiliency/agent-harness#155`).**
   Added neutral `task-message-probe` and `task-message-resolve` commands backed by
   the Codex app-server's authenticated WebSocket `thread/read` protocol. The
-  resolver accepts only an exact, pre-identified two-message envelope (source
-  message plus JSON approval body), binds the body's source identity and
-  SHA-256 claim to the exact source-message UTF-8 bytes,
+  resolver accepts only an exact, pre-identified user-message item with a fixed
+  two-text-input envelope (source message plus JSON approval body), binds the
+  body's source identity and SHA-256 claim to the exact first-input UTF-8 bytes,
   computes the RFC 8785 canonical approval digest, enforces freshness, and fails
   closed with a frozen typed error set. Probe/failure output is metadata-only;
   raw bytes are returned as base64 only on successful exact resolution. No
@@ -11545,7 +12060,7 @@ IF-0-AHADOPT-1 + IF-0-AHADOPT-2).
   heuristic, not the kill.
   - **An EXPLICIT per-leg timeout override is honored as the hard deadline** (frozen
     contract): `timeouts_by_leg` / `timeout_seconds_by_leg` still bound a leg exactly
-    (`{"gemini": 300}` kills at 300s). *[Superseded 2026-09-01 by the Unreleased entry for
+    (`{"gemini": 300}` kills at 300s). *[Superseded 2026-09-01 by the 0.7.15 entry for
     Consiliency/agent-harness#727: the override is per ATTEMPT on the print routes and leg-wide
     only on the Claude TUI route; see the advisor-board skill § "Bounding A Slow Leg".]* Only the
     input-scaled DEFAULT is raised to the
@@ -11650,7 +12165,7 @@ IF-0-AHADOPT-1 + IF-0-AHADOPT-2).
   gap that let sibling worktrees accumulate without bound under the shared
   workspace volume.
 - **CI guard against hardcoded model IDs (`model-id-source` convention).** Adds
-  `scripts/check_model_id_sources.py`, wired into CI, enforcing "reference the
+  `phase-loop-runtime/scripts/check_model_id_sources.py`, wired into CI, enforcing "reference the
   central constant, don't inline" for concrete model IDs in
   `src/phase_loop_runtime/**`. A quoted model-ID literal fails the build unless
   the file is a sanctioned *registry* file (the advisor-board matrix/presets/
@@ -11707,10 +12222,17 @@ IF-0-AHADOPT-1 + IF-0-AHADOPT-2).
   registry's `fine_subtypes` is a soft reference set only). `malformed_source_bundle`
   / `malformed_closeout` no longer fire for a category that is valid per the
   contract coarse enum, including `governance_contracts`.
-- **Advisor panel `context_refs` maturity (#114–#118).** The `context_refs`
-  path now keeps referenced artifacts out-of-line, carries stable metadata and
-  hashes, preserves bounded per-leg timeouts, retries the Gemini leg correctly,
-  and has release-gate proof for focused regressions, standalone tests, skill
+- **Advisor panel by-reference mode: `context_refs` (agent-harness#114–agent-harness#118).** `invoke_panel`,
+  `invoke_board` and `PanelRequest` accept `context_refs`, a third way to pass
+  material besides `artifact` and `artifact_ref`. The runtime stages only a path and metadata manifest (path, size,
+  SHA-256, MIME/extension hints, PDF page count when cheap), never the file contents,
+  and tells each leg to open the files with its own tools. Pathnames and hashes can
+  disclose sensitive metadata, and a leg may disclose file contents after inspecting
+  them; a remote or sandboxed backing may not have access to the caller's local files.
+  A missing or unreadable path fails closed (`ValueError`) unless
+  `context_refs_soft_warn=True`, which logs a warning and marks the entry in the
+  manifest. This release also bounds each leg's timeout, retries the Gemini leg
+  correctly, and has release-gate proof for focused regressions, standalone tests, skill
   parity, clean-room install, and worktree hygiene.
 - **Claude Code native-agent review leg (#120, fixes #92).** The advisor-panel
   Claude leg now defers to a native Agent under Claude Code instead of spawning
@@ -11770,29 +12292,21 @@ The **spec-integration** release: the harness now consumes the published
   `premerge-review` → derives `review`, so the review path — mode derivation AND
   prompt — is **byte-for-byte unchanged** and the golden byte-identity proof still
   holds.
-- **Advisor Board ingestion modes (`artifact`, `artifact_ref` / `brief_ref`,
-  `context_refs`).** `invoke_panel` / `invoke_board` / `invoke_panel_request` now
-  distinguish three caller choices. `artifact` is small inline text. `artifact_ref`
-  (a path or ordered list of paths) and `brief_ref` (a path) are read-file-and-stage
-  conveniences: the runtime reads local files and stages their bytes into
-  `review-bundle.md` / `review-instructions.md`, so a caller no longer has to inline
-  a 20k+ token bundle into its own context to invoke a board. `context_refs` is the
-  true by-reference path/metadata mode: the runtime stages pathnames, hashes, size,
-  MIME/extension hints, and optional PDF page-count metadata instead of file bytes,
-  then instructs each leg to intentionally inspect the referenced local file with its
-  own tools. Pathnames and hashes can disclose sensitive metadata, and a leg may
-  disclose file contents after inspection unless an output policy forbids disclosure;
-  remote providers, sandboxed backings, or service-backed harnesses may not share the
-  caller host's local file access. A missing `artifact_ref` / `brief_ref` path fails
-  **closed** (`ValueError` naming the path, never a silent-empty review); hard
-  `context_refs` also fail closed unless `context_refs_soft_warn=True` records a
-  manifest warning. An oversized **inline** artifact (> 16 KB) logs a one-line
-  steering warning pointing to `artifact_ref` — **warn, never refuse, never mutate**.
-  `artifact: str` back-compat is untouched (no ref ⇒ identical staged bytes ⇒
-  identical per-leg argv / env / timeout — the golden byte-identity proof still
-  holds). Adds a best-effort, age-gated GC of crash-residual `pl-panel-*` scratch
-  dirs that can never affect a run, and rewrites the `advisor-board` skill to lead
-  with the three ingestion modes.
+- **Advisor Board "reference, don't inline" ingestion (`artifact_ref` / `brief_ref`).**
+  `invoke_panel` / `invoke_board` / `invoke_panel_request` now accept an
+  `artifact_ref` (a path or list of paths) and a `brief_ref` (a path): the runtime
+  reads them off disk and stages `review-bundle.md` / `review-instructions.md`, so a
+  caller no longer has to inline a 20k+ token bundle into its own context to invoke a
+  board. A single `artifact_ref` path is used verbatim; multiple paths concatenate
+  deterministically under per-file headers. A missing ref path fails **closed**
+  (`ValueError` naming the path, never a silent-empty review), and an oversized
+  **inline** artifact (> 16 KB) logs a one-line steering warning pointing to
+  `artifact_ref` — **warn, never refuse, never mutate**. `artifact: str` back-compat
+  is untouched (no ref ⇒ identical staged bytes ⇒ identical per-leg argv / env /
+  timeout — the golden byte-identity proof still holds). Adds a best-effort,
+  age-gated GC of crash-residual `pl-panel-*` scratch dirs that can never affect a
+  run, and rewrites the `advisor-board` skill to lead with passing artifacts/briefs
+  by path.
 
 ## [0.2.0] — 2026-07-06
 
@@ -11974,7 +12488,7 @@ public); the Consiliency governance layer is opt-in._
 - **Self-ingest: agent-harness adopts its own `.consiliency/`.** First governed repo — archetype `tooling-meta` + `public` modifier, adopted scope `[layout, gates]`, vendoring `@consiliency/contract` 0.3.0. Additive (`.phase-loop/` untouched); all L0 gates pass (presence/local-integrity/layout/version-skew). Docs are L0 presence-stubs to be filled at L1.
 
 - Bumped the vendored `consiliency-contract` pin from `>=0.2.1,<0.3.0` to
-  `>=0.3.0,<0.4.0`. 0.3.0 rebalances the required-documents registry: the
+  `>=0.3.0,<0.5.0`. 0.3.0 rebalances the required-documents registry: the
   baseline shrinks from ~13 governed docs down to 6 universal ones (`readme`,
   `doc-contract-index`, `contract-version-status`, `glossary`,
   `interface-declaration`, `codeowners`); `service-catalog-ownership`, `sbom`,
@@ -11992,6 +12506,20 @@ public); the Consiliency governance layer is opt-in._
   and `test_consiliency_ingest.py`'s second-verify-pass test now asserts a
   genuinely clean (`passed`) gate scan instead of the LICENSE-driven `warn`
   it exercised under the old, larger baseline.
+
+- **Harness-neutral repo-validation contract.** `phase-loop repo-validate
+  <target>` resolves and runs a repo's *explicit* local-first validation contract
+  (`fast`/`gate`/`full`/`fix`/`affected`/`doctor`) so coding agents run the same
+  checks locally, in worktrees, and in CI before opening PRs — GitHub stays the
+  authoritative merge gate. Discovery is `just agent::<t>` (via `mod agent` +
+  `agent.just`) then `package.json` `agent:<t>`; unmigrated repos **fail closed**
+  (exit 20) rather than guessing `npm test`/`pytest`/`make test`. Frozen exit
+  codes: 0 ok · 2 usage · 10 not-a-worktree · 20 no-contract · 21 runner-missing ·
+  30 command-failed. The resolver (`phase_loop_runtime.repo_validation`) is
+  stdlib-only with a pure `resolve()` split from `run_plan()`; Dagger is an
+  optional, repo-owned posture (open-source Engine, no Dagger Cloud). Contract
+  spec: `docs/repo-validation-contract.md`. Scope is the contract + neutral
+  resolver + tests; per-repo checks and Dagger modules belong to consuming repos.
 
 ## v0.1.13
 
@@ -12090,26 +12618,14 @@ public); the Consiliency governance layer is opt-in._
 ## v0.1.12
 
 - **CS-0.4 release floor.** Bumped `phase-loop-runtime` to `0.1.12` for the
-  Consiliency standardization release floor. No bridge-contract or behavior
-  changes; `phaseLoopBridgeContract.v1` remains unchanged.
+  Consiliency standardization release floor. The version bump itself changes no
+  behavior and `phaseLoopBridgeContract.v1` remains unchanged; this tag is also the
+  first to ship the runtime changes listed below and the agent-harness#46 fix, which
+  stops `reconcile` from importing a second manifest row for a phase plan that a
+  planner entry already covers.
 - Updated the public `install-agent-harness.sh` default ref to `v0.1.12` so
   off-tailnet installs resolve the same release by default.
 
-## v0.1.11
-
-- **Harness-neutral repo-validation contract.** `phase-loop repo-validate
-  <target>` resolves and runs a repo's *explicit* local-first validation contract
-  (`fast`/`gate`/`full`/`fix`/`affected`/`doctor`) so coding agents run the same
-  checks locally, in worktrees, and in CI before opening PRs — GitHub stays the
-  authoritative merge gate. Discovery is `just agent::<t>` (via `mod agent` +
-  `agent.just`) then `package.json` `agent:<t>`; unmigrated repos **fail closed**
-  (exit 20) rather than guessing `npm test`/`pytest`/`make test`. Frozen exit
-  codes: 0 ok · 2 usage · 10 not-a-worktree · 20 no-contract · 21 runner-missing ·
-  30 command-failed. The resolver (`phase_loop_runtime.repo_validation`) is
-  stdlib-only with a pure `resolve()` split from `run_plan()`; Dagger is an
-  optional, repo-owned posture (open-source Engine, no Dagger Cloud). Contract
-  spec: `docs/repo-validation-contract.md`. Scope is the contract + neutral
-  resolver + tests; per-repo checks and Dagger modules belong to consuming repos.
 - **#66 — advisor-panel per-leg model override.** Each leg's model was hardcoded (`CLAUDE_IMPLEMENTER_MODEL`, `gpt-5.5`, `Gemini 3.1 Pro (High)`), so running e.g. the Claude leg on
   `claude-fable-5` required monkeypatching a module constant. `invoke_panel(..., models={"claude":
   "claude-fable-5"})` now overrides any subset per leg; unset legs use `DEFAULT_LEG_MODELS`.
@@ -12157,6 +12673,9 @@ public); the Consiliency governance layer is opt-in._
   default ledger path as `run-train` and prints per-node status/branch/PR/merge-order/merged-SHA
   in topo order (pending nodes surfaced). Also corrects the stale `run-train --help` (the P4
   governed review + sequential merge path is implemented behind `--governed`).
+
+## v0.1.11
+
 - **#36 / dotfiles #135 — Advisor panel ownership and staged review packets.**
   `agent-harness` now owns the advisor-panel runtime primitive and harness-prefixed
   skill source. Codex and Gemini receive compact prompts that point to staged
@@ -12220,7 +12739,7 @@ public); the Consiliency governance layer is opt-in._
 
 ## v0.1.9
 
-- **Canonical in-repo skill sources + hard parity gate (#25 → #27).** `skills-src/<harness>/` is now the authored canonical source; `build_bundle.DEFAULT_SOURCES` points at it, so the bundle builds entirely from the agent-harness tree with **no dotfiles checkout**. Added `scripts/regenerate_skills_bundle.py` (the one-command regenerate) and a hard parity gate (`tests/test_skills_canon_parity.py` + `.github/workflows/skills-parity.yml`) asserting the committed `phase-loop-skills/` equals `build_bundle(skills-src/)`. The fleet `bootstrap.sh --source <dotfiles-root>` path is unchanged.
+- **Canonical in-repo skill sources + hard parity gate (agent-harness#25 → agent-harness#27).** `skills-src/<harness>/` is now the authored canonical source; `build_bundle.DEFAULT_SOURCES` points at it, so the bundle builds entirely from the agent-harness tree with **no dotfiles checkout**. Added `phase-loop-runtime/scripts/regenerate_skills_bundle.py` (the one-command regenerate) and a hard parity gate (`phase-loop-runtime/tests/test_skills_canon_parity.py` + `.github/workflows/skills-parity.yml`) asserting the committed `phase-loop-skills/` equals `build_bundle(skills-src/)`. The fleet `bootstrap.sh --source <dotfiles-root>` path is unchanged.
 
 ## v0.1.8
 
@@ -12478,7 +12997,7 @@ Packaging and documentation polish — no runtime behavior change.
 - `phase-loop-runtime` package `version` now tracks the release tag (was reporting
   `0.1.0` on the `v0.1.1` tag).
 - Public package metadata: harness-neutral `description` (no longer "vendored for
-  dotfiles"), `[project.urls]`, license classifier, Python-version classifiers, author.
+  dotfiles"), `[project.urls]`, Python-version classifiers, author.
 - Rewrote `phase-loop-runtime/README.md` for the public install flow (the prior copy
   referenced private `vendor/...` paths and "not published").
 - Added this CHANGELOG, a `phase-loop-skills/` bundle README, and a

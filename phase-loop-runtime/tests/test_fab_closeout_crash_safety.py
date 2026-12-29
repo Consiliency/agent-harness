@@ -10,7 +10,7 @@ post-commit crash-safety machinery (pending record / cleared marker / phase-scop
 anchor / noop re-gate) is gone.
 
 Deliberately UNMARKED so CI runs it. Uses REAL git repos + a real bare origin;
-the panel is injected only at the real spawn boundary.
+the board is injected only at the composer and invoker seams.
 """
 
 from __future__ import annotations
@@ -22,11 +22,11 @@ import pytest
 
 from phase_loop_runtime import fab_producer as prod
 from phase_loop_runtime import fab_provenance as fp
-from phase_loop_runtime import panel_invoker as pi
 from phase_loop_runtime import runner as R
 from phase_loop_runtime.models import StateSnapshot, utc_now
 from phase_loop_runtime.profiles import resolve_profile
 from phase_loop_runtime.provenance import snapshot_provenance
+from governed_round_fixtures import ignore_runtime_state, synthetic_round_patches
 from phase_loop_test_utils import make_repo, write_phase_plan
 
 
@@ -38,6 +38,7 @@ def _git(repo: Path, *args: str) -> str:
 
 def _setup_repo(tmp_path: Path):
     repo = make_repo(tmp_path)
+    ignore_runtime_state(repo)
     # Publish-enabled closeout tests need an externally attributable identity
     # (Consiliency/agent-harness#401) rather than make_repo's example.com stub.
     subprocess.run(["git", "-C", str(repo), "config", "user.email", "dev@consiliency.ai"], check=True)
@@ -75,11 +76,10 @@ def _snapshot(repo: Path, roadmap: Path) -> StateSnapshot:
 
 
 def _install_governed_panel(monkeypatch):
-    """Real governed path, no CLI spawn, disjoint pool; point the FAB honesty
-    gate's fetch at the local bare remote."""
-    monkeypatch.setattr(
-        pi, "_default_spawn_via_provider", lambda leg, artifact, **kw: ("OK", "Reviewed.\n\nAGREE")
-    )
+    """Real governed path with a synthetic author-disjoint board, no CLI spawn; point the
+    FAB honesty gate's fetch at the local bare remote."""
+    for target, name, value in synthetic_round_patches():
+        monkeypatch.setattr(target, name, value)
     monkeypatch.setattr(R, "available_panel_legs", lambda *a, **k: ("codex", "gemini"))
     monkeypatch.setattr(R, "_phase_author_vendors", lambda *a, **k: ("claude",))
     orig = R._fab_closeout_producer

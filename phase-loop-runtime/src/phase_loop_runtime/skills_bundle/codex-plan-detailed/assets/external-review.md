@@ -17,7 +17,7 @@ all four harnesses. If the rubric is absent, stop and repair the bundle rather
 than silently dropping it or substituting the whole-feature code-review brief.
 
 The CLI takes one artifact file, not a separate charter flag. Following
-`ADVISORY_CONTRACT` in `advisor_board/advisory_contract.py`, include the rubric
+`ADVISORY_CONTRACT` in `phase_loop_runtime/advisor_board/advisory_contract.py`, include the rubric
 verbatim as the bundle's own charter, alongside the document being reviewed:
 
 ```text

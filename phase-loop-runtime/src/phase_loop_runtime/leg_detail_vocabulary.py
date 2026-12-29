@@ -38,7 +38,7 @@ HARNESS_DETAIL_CODES: frozenset[str] = frozenset({
     "claude_seat_delivery_refused",
     "claude_agent_session_id_missing", "brokered_claude_session_collision",
     "brokered_claude_transcript_cleanup_failed", "missing_claude_cli",
-    "claude_version_probe_timeout", "claude_version_probe_failed", "claude_version_unparseable",
+    "claude_version_probe_timeout", "claude_version_probe_failed",
     "subscription_auth_unproven", "tui_adapter_required", "tui_backing_required",
     "under_claude_code", "native_adapter_required", "native_fill", "unavailable",
     # the headless print route (Stage 1b)

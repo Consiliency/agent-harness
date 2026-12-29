@@ -487,7 +487,7 @@ class ClaudeChannelSidecarTest(unittest.TestCase):
             req = request.Request(
                 f"{base}/sessions/s1/permission/request",
                 data=request_payload,
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "Authorization": "Bearer local-token"},
                 method="POST",
             )
             permission_request = json.loads(request.urlopen(req, timeout=5).read().decode("utf-8"))
@@ -511,7 +511,8 @@ class ClaudeChannelSidecarTest(unittest.TestCase):
             self.assertEqual(audit_entry["request_id"], permission_request["request_id"])
             self.assertEqual(audit_entry["session_id"], "s1")
 
-            audit = json.loads(request.urlopen(f"{base}/sessions/s1/permission/audit", timeout=5).read().decode("utf-8"))["audit"]
+            req = request.Request(f"{base}/sessions/s1/permission/audit", headers={"Authorization": "Bearer local-token"})
+            audit = json.loads(request.urlopen(req, timeout=5).read().decode("utf-8"))["audit"]
             self.assertEqual(audit[0]["verdict"], "deny")
         finally:
             server.shutdown()

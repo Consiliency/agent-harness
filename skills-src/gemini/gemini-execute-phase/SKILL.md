@@ -36,8 +36,9 @@ contract: execute only the selected `lane_id`, write only the listed
 `automation:` closeout for that work unit. Installed-skill drift is
 warning-only when the repo-injected context is present.
 
-Gemini thinking control must use runner-supported aliases such as
-`phase-loop-execute-medium` or `phase-loop-review-high`. Review, reducer,
+The runner sets Gemini thinking by adding the effort, at most `high`, to the
+`agy` model ID (for example `gemini-4-neon-high`). `phase-loop-*` aliases are
+not `agy` model IDs; do not select them. Review, reducer,
 verify, and closeout prompts are distinct from implementation prompts. If the
 selected policy is unsupported by the active harness, stop with a typed
 non-human blocker instead of silently downgrading.
@@ -53,7 +54,7 @@ Interactive only: before execution read [references/interactive-path.md](referen
 ## Preflight
 
 1. Resolve repo root and plan path.
-2. Run `git status --short`.
+2. Run `git status --short` and `git branch --show-current`.
 3. Run `git status --short -- <plan_path>` and warn if the plan is untracked.
 4. If the tree has unrelated dirty files, leave them alone and scope edits around them.
 5. Parse:
@@ -70,6 +71,8 @@ Interactive only: before execution read [references/interactive-path.md](referen
    - any lane that writes a synthesized artifact must be downstream of every producer lane it summarizes;
    - if dependencies are missing, stop and require a plan correction before execution.
 7. For `--dry-run`, report the topological lane order and stop.
+8. Merge-target safety gate: in a direct session on `main` or a protected branch, STOP before
+   any lane work and ask the user which branch to use.
 
 ## Execution Workflow
 
@@ -103,7 +106,7 @@ Under the runner (`phase-loop run`), after its ordinary execute gates, ready lan
 
 - Serial runner execution: `--lane-scheduler off`, `PHASE_LOOP_LANE_SCHEDULER=off` or `--max-parallel-lanes 1`; `serialized` is record-only. Unreadable capacity records `capacity_unknown` and authorizes no heavy work.
 - A lane child executes only its assignment and never publishes or closes the phase; the parent verifies the combined tree and closes out.
-- A direct session runs lanes serially or hands the phase to the runner; no direct-session command executes a lane wave. Worker subagents also need explicit user authorization and scheduler-owned worktree assignments, which no direct-session command provides. Brief them as [references/worker-fanout.md](references/worker-fanout.md) says. The main thread owns integration, diff review, final verification and conflicts.
+- A direct session runs lanes serially or hands the phase to the runner with `--closeout-mode manual` unless the user chooses another mode; no direct-session command executes a lane wave. Worker subagents also need explicit user authorization and scheduler-owned worktree assignments, which no direct-session command provides. Brief them as [references/worker-fanout.md](references/worker-fanout.md) says. The main thread owns integration, diff review, final verification and conflicts.
 - Lane concurrency adds no test capacity: heavy verification stays one admitted run. Adaptive admission is not implemented.
 
 ## Failure Policy
@@ -138,7 +141,7 @@ After plan validation and before lane execution, perform a best-effort Python li
 A `completed` phase update must also include explicit `issue_inventory` and matching `issue_dispositions` arrays, including explicit empty arrays when no issues were enrolled. `if_gates_produced` must list only the IF gates the active phase produces per its own plan; never carry a prior phase's gate forward into this phase's closeout.
 Manifest lifecycle failures are non-fatal during the dual-mode window: emit a ledger warning, mention the warning in the mandatory reflection, and preserve the existing phase closeout JSON, verification, active-session file-editing tool language, and dirty-worktree behavior.
 
-Before final closeout, run `git status --short -- <plan_path> <roadmap_path>` for every consumed or updated planning artifact. If any planning artifact is untracked or modified and the user did not explicitly forbid staging, run `git add <path>` for each artifact. Rerun status and report `Artifact state: staged|tracked|modified|unstaged|blocked` for each artifact. Do not commit unless requested. Repo-local handoff files are operational state: do not `git add` an ignored handoff alongside the plan artifact unless the plan's owned-files/allowlist explicitly includes the handoff directory; leave ignored handoffs ignored and exclude them from artifact-state reporting.
+Before final closeout, run `git status --short -- <plan_path> <roadmap_path>` for every consumed or updated planning artifact. If any planning artifact is untracked or modified and the user did not explicitly forbid staging, run `git add <path>` for each artifact, with one exception: in a repo that has the registry `specs/roadmap-status.json`, leave an untracked file that matches `specs/phase-plans-*.md` (`*` also matches `/`) untracked unless the registry lists it, because tracking it makes the runner refuse every roadmap in the repo. Rerun status and report `Artifact state: staged|tracked|modified|unstaged|untracked|blocked` for each artifact. Do not commit unless requested. Repo-local handoff files are operational state: do not `git add` an ignored handoff alongside the plan artifact unless the plan's owned-files/allowlist explicitly includes the handoff directory; leave ignored handoffs ignored and exclude them from artifact-state reporting.
 
 Also run a whole-tree `git status --short` dirty-path classification. Classify every dirty path as phase-owned, planning/control, pre-existing unrelated, or unowned. For ignored phase-owned outputs that must be preserved, verify an explicit plan/source-bundle allowlist or staging policy before using `git add -f`; otherwise report a repairable `dirty_worktree_conflict`.
 
@@ -183,7 +186,7 @@ Resolve closeout writes through `phase-loop skill-paths` (backed by `phase_loop_
 - Handoff: `$(phase-loop skill-paths handoff-root --repo .)/gemini-execute-phase/<run_id>.md`
 - Latest handoff pointer: `$(phase-loop skill-paths handoff-root --repo .)/gemini-execute-phase/latest.md`
 
-Handoff frontmatter must include `from: gemini-execute-phase`, `timestamp:`, `repo:`, `repo_root:`, `branch:`, `branch_slug:`, `commit:`, `run_id:`, `artifact:`, `artifact_state:`, `next_skill:`, `next_command:`, and `next_phase:`. Put open follow-up items in the body, and update `latest.md` with the same handoff content.
+Handoff frontmatter must include `from: gemini-execute-phase`, `timestamp:`, `repo:`, `repo_root:`, `branch:`, `branch_slug:`, `commit:`, `run_id:`, `artifact:`, `artifact_state:`, `next_skill:`, `next_command:`, and `next_phase:`. Put every value except `from` in double quotes, and write any double quote inside a value as `\"` and any backslash as `\\`: an unquoted branch such as `#12` reads as empty, and an unquoted reason that contains a colon followed by a space makes the frontmatter invalid. Put open follow-up items in the body, and update `latest.md` with the same handoff content.
 
 
 ## Publication mode
@@ -194,7 +197,8 @@ clear interactive signal is present** — a run missing BOTH the adapter prompt 
 
 - (a) Runner-managed closeout (incl. governed mode), OR ambiguous mode. If this is the
   phase-loop adapter (the prompt begins with `<harness>-execute-phase <plan>` from a
-  pipeline run dir), or `PHASE_LOOP_RUN_MODE` is set (autonomous/governed), OR neither
+  pipeline run dir), or `PHASE_LOOP_RUN_MODE` is set (the `phase-loop` CLI ignores it;
+  here it only means that you must not publish), OR neither
   interactive signal is clearly present, the RUNNER owns closeout and commit. Do NOT
   independently publish — defer entirely to runner closeout (`awaiting_phase_closeout` /
   runner commit). Publishing here would bypass the governed pre-merge review panel.

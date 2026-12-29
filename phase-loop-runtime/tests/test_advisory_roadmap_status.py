@@ -377,7 +377,7 @@ def test_no_sole_active_refusal_has_no_absolute_path(tmp_path):
     _write_banner_roadmap(repo, B, ADVISORY)
     with pytest.raises(lint.NonActiveSelectionError) as error:
         lint.declared_active_roadmap(repo)
-    assert str(error.value) == "cannot determine the sole active roadmap in specs/"
+    assert str(error.value).startswith("cannot determine the sole active roadmap in specs/. Fix: ")
     assert str(repo) not in str(error.value)
 
 

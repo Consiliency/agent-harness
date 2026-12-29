@@ -26,12 +26,13 @@ jobs:
     # workflow_dispatch run executes the FULL standalone suite in Gate A. Tag runs
     # v0.7.38-v0.7.44 took 97-110 minutes; v0.7.45 was cancelled at the old 140-minute
     # bound with Gate A 88% done (about 160 minutes projected; agent-harness#2191). The
-    # tag bound is about twice a typical run and 1.3x that projection: 210. The pull_request bound
+    # tag bound was then 210. The v0.7.62 tag run took 201 of those minutes, so it is now
+    # 300: about 1.43x the slowest full run (209 minutes). The pull_request bound
     # must outlast the agy gate's own step bound plus the always-run scratch teardown
     # and evidence upload, so a slow gate is reported with its evidence instead of the
     # job being killed first (agent-harness#1993): 5 (setup) + 40 + 3 + 5 = 53 <= 55.
     # (`a && b || c` is a value-select; it is safe because 55 != 0.)
-    timeout-minutes: ${{ github.event_name == 'pull_request' && 55 || 210 }}
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 55 || 300 }}
     outputs:
       producer: ${{ steps.binding.outputs.producer }}
     steps:

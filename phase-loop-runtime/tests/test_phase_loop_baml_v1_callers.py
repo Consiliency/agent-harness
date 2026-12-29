@@ -257,16 +257,15 @@ def test_tier3_blocks_on_post_reply_client_machinery_failure(tmp_path):
         client.stop(graceful=False, timeout=3)
 
 
-def test_tier3_over_cap_sample_takes_the_v0_uncertain_path():
+def test_tier3_over_cap_sample_is_not_evaluated():
     finding = evidence_audit.LooseUniformFinding(
         json_artifact="evidence.json", json_pointer="$.scores", array_length=4, mean=1.0, stdev=0.0, coefficient_of_variation=0.0
     )
     with tempfile.TemporaryDirectory() as td:
         sample = Path(td) / "evidence.json"
         sample.write_text("x" * 20000, encoding="utf-8")
-        with _lowered_cap(8192):
-            judgment = evidence_audit.evaluate_suspected_fake_evidence(finding, sample, "expected", max_sample_bytes=16384)
-    assert judgment.verdict == "uncertain"
+        with _lowered_cap(8192), pytest.raises(evidence_audit.Tier3NotEvaluated):
+            evidence_audit.evaluate_suspected_fake_evidence(finding, sample, "expected", max_sample_bytes=16384)
 
 
 def test_tier3_cli_path_propagates_the_worker_error():

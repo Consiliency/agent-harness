@@ -17,6 +17,7 @@ import pytest
 
 from phase_loop_runtime import panel_invoker as pi
 from phase_loop_runtime import president_adapter, seat_resource_caps
+from phase_loop_runtime.seat_provider_compatibility import CompatibilityUnavailable
 
 VENDORS = ("claude", "codex", "gemini", "grok")
 # Assembled at import time so no credential-shaped literal sits in the repository:
@@ -147,6 +148,11 @@ def test_returned_reason_reads_typed_details_never_free_text():
     assert pi._exec_returned_reason(
         (1, "", pi._LegFailure(template="leg_execution_failed", raw=SECRET, unknown=True, rc=1))
     ) is None
+    refused = pi._typed_refusal_code(CompatibilityUnavailable("capability"))
+    assert pi._exec_returned_reason((1, "", refused)) == refused
+    assert pi._exec_returned_reason((1, "", pi._LegFailure(template=refused))) == refused
+    assert pi._exec_refusal_valid(str(refused))
+    assert pi._exec_returned_reason((1, "", pi._ProviderCompatibilityDetail(SECRET))) is None
     assert pi._exec_returned_reason((1, "", "stderr: " + SECRET)) is None
     assert pi._exec_returned_reason((1, "")) is None
     assert pi._exec_returned_reason(None) is None

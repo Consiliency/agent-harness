@@ -69,10 +69,11 @@ class SameVendorAcrossLanesExcludedTests(unittest.TestCase):
         self.assertEqual(pool, ())                    # both project to the codex family
         self.assertEqual(reason, "author_vendor_only")
 
-    def test_two_same_vendor_board_is_a_valid_pool_for_a_disjoint_vendor(self) -> None:
+    def test_a_disjoint_vendor_keeps_only_the_leg_whose_name_gives_a_vendor(self) -> None:
         legs = tuple(s.harness for s in TWO_SAME_VENDOR_BOARD.seats)
         pool, reason = select_reviewer_pool("claude", legs)
-        self.assertEqual(pool, ("codex", "opencode"))  # both disjoint from claude
+        # OpenCode runs models of any vendor, so its leg name alone shows no independence.
+        self.assertEqual(pool, ("codex",))
         self.assertIsNone(reason)
 
 
@@ -97,11 +98,11 @@ class GovernedGateEndToEndTests(unittest.TestCase):
         self.assertFalse(result.promoted)
         self.assertEqual(result.reason, "author_vendor_only")
 
-    def test_disjoint_vendor_author_runs_the_same_vendor_pool(self) -> None:
-        # A claude author over the two-codex-family board: both lanes are valid
-        # reviewers; a usable AGREE panel promotes.
+    def test_disjoint_vendor_author_runs_the_leg_whose_name_gives_a_vendor(self) -> None:
+        # A claude author over the two-codex-family board: the codex lane is a valid
+        # reviewer; a usable AGREE panel promotes.
         def _invoke(artifact, pool, **k):
-            self.assertEqual(tuple(pool), ("codex", "opencode"))
+            self.assertEqual(tuple(pool), ("codex",))
             return PanelResult(legs=tuple(
                 PanelLegResult(leg=leg, status="OK", text="AGREE") for leg in pool
             ))

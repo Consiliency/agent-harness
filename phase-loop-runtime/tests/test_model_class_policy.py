@@ -40,9 +40,8 @@ class ModelClassResolutionTest(unittest.TestCase):
         self.assertEqual(resolve_model_class("claude", "planner"), "claude-opus-5-6")
         self.assertEqual(resolve_model_class("claude", "reviewer"), "claude-opus-5-6")
         self.assertEqual(resolve_model_class("claude", "implementer"), "claude-sonnet-5-6")
-        # design-model-tier-taxonomy.md: worker class → the lite tier's DATED pin
-        # (was the undated claude-haiku-4-5, a floating-alias shape).
-        self.assertEqual(resolve_model_class("claude", "worker"), "claude-haiku-4-5-20251001")
+        # design-model-tier-taxonomy.md: worker class → the lite tier's snapshot pin.
+        self.assertEqual(resolve_model_class("claude", "worker"), "claude-haiku-5-5")
         self.assertEqual(resolve_model_class("codex", "implementer"), "gpt-6.2-sol")
         # The Gemini worker default carries its effort in the agy model id.
         self.assertEqual(resolve_model_class("gemini", "planner"), "gemini-4-neon")

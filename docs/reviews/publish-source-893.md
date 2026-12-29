@@ -2,6 +2,10 @@
 
 Tracks Consiliency/agent-harness#893. Base: `8954c9fe`.
 
+> **Status: review record for the Python exception only.** The publisher now also accepts qualifying
+> TypeScript files under `src`, `test` or `tests`, including new ones; see
+> `typescript-source-publication-1765.md`.
+
 ## Scope
 
 Normal FABPUB publication gains a bounded exception for existing, owned, regular
