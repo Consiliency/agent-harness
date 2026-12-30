@@ -13,6 +13,29 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   also on an unknown path. The body is then read and dropped, so that a client that is still
   sending receives the answer.
 
+### Fixed
+
+- **Source bundles that a phase plan names.** The write limits of the bundle that a phase plan
+  names in `source_bundle` count like those of a bundle given to the run, for an execution, its
+  repairs and the closeout. A phase can newly stop if its plan owns a protected file or a
+  pipeline file that the bundle does not allow. The stop names the bundle and says how to go on:
+  undo the change, or allow the file in the bundle, record the bundle's new SHA-256 in the plan
+  and run `phase-loop reopen`. A repair also stops if the plan's bundle is gone or changed, no
+  earlier start recorded its limits, and the run is given none that fits.
+- A start that ends at the check of the executor's sign-in and quota records the write limits of
+  its source bundle, until the phase is complete or reopened. If a phase has a record of its
+  limits that cannot be read, it stops until it is reopened, also in a run without a bundle.
+- If the bundle that a phase plan names is a folder or cannot be read, the phase stops and says
+  how to go on. The printed command for a new plan with another bundle now has
+  `--force-replan`.
+- **One comparison before every commit of a phase.** The runner compares the files that it
+  has staged with the phase plan and the write limits of the source bundle. If they do not both
+  allow a protected file or a pipeline file, nothing is committed. The phase stops, names the file
+  and says how to go on. This also holds while the plan is out of date, for a plan step, for work
+  that an earlier run or release left waiting for its closeout, and with
+  `--closeout-allow-unowned`. A plan step may always write its own plan. A Git commit hook can
+  still add files after the comparison.
+
 ## [0.7.64] - 2026-12-29
 
 ### Before you update

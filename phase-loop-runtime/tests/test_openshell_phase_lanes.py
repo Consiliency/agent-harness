@@ -951,6 +951,19 @@ def test_lanes_that_go_on_keep_the_limits_of_their_execution(route, limits, caus
 
 
 @PAUSED
+@pytest.mark.parametrize("given", ["looser", "none"])
+def test_lanes_keep_their_limits_after_a_run_that_ended_at_the_quota_check(route, limits, monkeypatch, cause, given):
+    limits.give("same")
+    limits.pause(cause)
+    limits.give("looser")
+    _early_block(route, monkeypatch)
+    limits.give(given)
+    for _again in range(2):
+        limits.run()  # its status is not asked: equal events of one second count once in the ledger
+        assert limits.committed() == "protected"
+
+
+@PAUSED
 def test_lanes_do_not_go_on_with_the_bundle_of_another_phase(route, limits, cause):
     limits.give("same")
     limits.pause(cause)

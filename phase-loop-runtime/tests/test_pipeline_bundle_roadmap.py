@@ -396,8 +396,8 @@ def _follow(loop, actions, advice, roadmap=None, *, way="force", **options):
     assert main(["reopen", "--repo", str(loop.repo), *commands[0][1:]]) == 0
     if commands[1:] in ([], [["run", *place]]):
         return _run(loop, actions, roadmap, **options)
-    assert commands[1:] == [["run", *place, "--source-bundle", "<file>"], ["run", *place, "--force-replan"]]
-    return _run(loop, actions, roadmap, **options, **(_right_bundle(loop) if way == "bundle" else {"force_replan": True}))
+    assert commands[1:] == [["run", *place, "--source-bundle", "<file>", "--force-replan"], ["run", *place, "--force-replan"]]
+    return _run(loop, actions, roadmap, force_replan=True, **options, **(_right_bundle(loop) if way == "bundle" else {}))
 
 
 def _set_state(loop, state):
@@ -475,6 +475,17 @@ def test_a_right_bundle_of_this_run_plans_the_phase_again(loop, other, actions, 
     snapshot = runner.status_snapshot(loop.repo, loop.roadmap)
     assert render_status(snapshot).splitlines().count(note) == 1
     assert json.loads(render_status(snapshot, as_json=True))["replanned_for_source_bundle"] == [note]
+
+
+@pytest.mark.parametrize("way", ["bundle", "force"])
+@pytest.mark.parametrize("fault", ["no file", "overwritten"])
+@pytest.mark.parametrize("mode", ["standalone", "pipeline_optional", REQUIRED])
+def test_the_printed_runs_plan_a_phase_again_that_waits_for_a_repair(loop, other, actions, mode, fault, way):
+    """Also if the plan does not require its bundle, and so stays current without it."""
+    _spoil(loop, other, fault, mode)
+    _set_state(loop, "blocked")
+    assert _run(loop, actions) == []
+    assert _follow(loop, actions, _advice(loop), way=way)[:1] == ["plan"]
 
 
 def _leave_files(loop, monkeypatch, change=None, *, other=None):

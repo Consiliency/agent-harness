@@ -430,8 +430,8 @@ def test_a_plan_step_recorded_by_an_earlier_release_holds_no_failed_work(
 def _bounded(tmp_path, monkeypatch, start="execution"):
     made = _checked(tmp_path, monkeypatch, start, owns=".pipeline/state.json")
     (tmp_path / "passes").touch()
-    bundle = SimpleNamespace(
-        protected_sources=(), delegated_write_policy={}, artifact_target_root="", to_json=dict)
+    bundle = SimpleNamespace(  # it leaves no record: one that cannot be read would stop the phase
+        protected_sources=(), delegated_write_policy={}, artifact_target_root="", to_json=lambda: None)
     monkeypatch.setattr(runner, "load_phase_source_bundle", lambda *_args, **_kwargs: bundle)
     return made
 
