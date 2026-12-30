@@ -34,11 +34,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   plan's bundle is gone or changed, no earlier start recorded its limits, and the run is given
   none that fits.
 - An execution or a repair that ends at the check of the executor's sign-in and quota records
-  the write limits of its source bundle, until the phase is complete or reopened. If a phase has a record of its
-  limits that cannot be read, it stops until it is reopened, also in a run without a bundle.
+  the write limits of its source bundle, until the phase is complete or reopened. If a phase has
+  a record of its limits that cannot be read, it stops until it is reopened, also in a run
+  without a bundle.
 - If the phase needs the bundle that its plan names, and that is a folder or cannot be read, the
-  phase stops and says how to go on. The printed command for a new plan with another bundle now has
-  `--force-replan`.
+  phase stops and says how to go on. The printed command for a new plan with another bundle now
+  has `--force-replan`.
 - **One comparison before every commit of a phase.** The runner compares the files that it
   has staged with the phase plan and the write limits of the source bundle. If they do not both
   allow a protected file or a pipeline file, nothing is committed. The phase stops, names the file
