@@ -375,11 +375,16 @@ phase-loop train-status --train ./add-feature-x.md --ledger-dir /srv/train-ledge
 `train-status` reads the roadmap and the ledger at
 `<ledger-dir>/train-<train_id>.ledger.jsonl`. The default ledger directory is
 `.train-ledger/` beside the train file, the same one `run-train` uses. It writes
-nothing, opens no PR and contacts no remote. The human text is unchanged.
+nothing, opens no PR and contacts no remote. For a valid roadmap the human text is
+unchanged.
+
+If the roadmap cannot be parsed, for example because a node repeats a field or its
+heading has no name, both outputs show only what the ledger holds. With a readable ledger
+the command still exits 0. A train file whose name is blank without its extension is refused with exit 1.
 
 The JSON output keeps `ledger_path` and `nodes` first, and each row keeps the six
 legacy keys `node_id`, `status`, `branch`, `pr_url`, `merge_order` and
-`merged_sha` with their old values and order. Rows use the roadmap's topo order,
+`merged_sha`. For a valid roadmap their values and order are the old ones. Rows use the roadmap's topo order,
 then any ledger entries the roadmap does not declare. The export appends these
 top-level fields.
 
@@ -402,7 +407,8 @@ Each row then gains these fields.
 | `admitted_head_sha` | Head on the node's latest ledger record, if that record is `pr_open` or `merged` and the head is not blank. `null` otherwise. |
 | `pr_number` | Integer from a canonical `https://github.com/<owner>/<repo>/pull/<n>` URL, with or without a final slash and with at most 18 digits. `null` for any other value. |
 
-On the `train_review` row every field except `kind` is `null`, whatever its record contains.
+On the `train_review` row every one of these new fields except `kind` is `null`, whatever its
+record contains. The six legacy keys keep the recorded values.
 
 A `null` value means the data is unavailable or does not apply. Consumers treat
 it as unknown. The legacy `status` still reports `pending` for a declared node

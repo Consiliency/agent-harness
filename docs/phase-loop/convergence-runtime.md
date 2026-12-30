@@ -196,9 +196,10 @@ qualified by node, so two nodes sharing an attempt id stay distinguishable.
 Ambiguity is retained and reported rather than treated as success, and an
 **absent log fails closed** — unknown state is not an empty successful train.
 
-The legacy `phase-loop train-status --train FILE` human text is unchanged in
-both bytes and semantics. Its `--json` output keeps every legacy key, value and
-order and appends read-only fields after them. The field reference is in
+For a train file with a valid roadmap, the legacy `phase-loop train-status --train FILE`
+human text is unchanged in both bytes and semantics. Its `--json` output keeps every
+legacy key, value and order and appends read-only fields after them. The field reference,
+and what happens with an invalid roadmap or file name, is in
 `docs/phase-loop/cross-repo-train-authoring.md`. Use this ledger view for a train
 run by `phase-loop run-train`: that command writes the train ledger and no
 convergence event log.
