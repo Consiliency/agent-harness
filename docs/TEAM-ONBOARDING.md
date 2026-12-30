@@ -67,14 +67,14 @@ supplies both `git` and `python3`), and your harness CLI already installed (Clau
 Codex / Gemini / OpenCode). For Gemini, the runtime drives the Antigravity CLI `agy`, not the
 standalone `gemini` CLI. The installer brings everything else (it installs `uv` if you
 don't have it).
-Claude advisor-board seats run headless `claude -p` by default. Inside a Claude Code session the
-runtime launches no Claude seat: it reports `under_claude_code` and leaves the seat for that
-session to fill (`phase-loop advisor-board --emit-native-request`, then `--native-leg`). The
-runtime checks the installed Claude Code's own help for the options this needs, such as
-`--permission-prompts` (first in 2.1.259); `PHASE_LOOP_PANEL_CLAUDE_ROUTE=tui` restores the PTY
-adapter. A jailed Claude seat stays on the TUI by default; `PHASE_LOOP_PANEL_CLAUDE_ROUTE=print`
-selects its jailed print transport, which is experimental and unqualified and runs on open
-egress until CLAUDENET.
+Claude advisor-board seats run headless `claude -p` by default. The runtime checks the installed
+Claude Code's own help for the options this needs, such as `--permission-prompts` (first in
+2.1.259); `PHASE_LOOP_PANEL_CLAUDE_ROUTE=tui` restores the PTY adapter. A jailed Claude
+seat stays on the TUI by default; `PHASE_LOOP_PANEL_CLAUDE_ROUTE=print` selects its jailed print
+transport, which is experimental and unqualified and runs on open egress until CLAUDENET.
+Inside a Claude Code session the runtime launches no Claude seat. That session can fill a seat
+that reports `under_claude_code`; the commands are in the
+[capabilities card](./advisor-board-capabilities-card.md#invoking-a-board).
 
 Run the chosen provider's own login and a small health check before real execution.
 `doctor` reports tool/credential discovery; it does not prove a working provider login.
@@ -241,8 +241,8 @@ for the two authority refusals below; the runtime prints the required root actio
 applies them.
 
 - `seat_jail_prerequisites[]` reports each host and runtime prerequisite as `present`,
-  `missing` or `unknown`. Every row carries its LA-1 checklist id; a missing row also has one
-  fix sentence.
+  `missing` or `unknown`. In `phase-loop doctor --json`, every row carries its LA-1 checklist id;
+  a missing row also has one fix sentence.
 - `seat_cli_qualification[]` reports each registered seat as `admits`, `refuses` or `unknown`.
   `admits` means the provider-free admission checks passed. `refuses` includes a refusal
   `code`, and a `fix` when one is defined for that code. `unknown` is never an admission pass;
@@ -327,9 +327,10 @@ In your harness, invoke the skills like any other slash-command/skill, e.g. in C
 (Codex/Gemini/OpenCode use their own prefixes.) Since v0.7.49, installed skills resolve
 their own state and helper paths with `phase-loop skill-paths` for their own harness. If an
 older installed skill names a Codex path for its own state or helpers, update the runtime and
-rerun the installer instead of creating a parallel Codex skill root. Mentions of the legacy
-`.codex/phase-loop/` state directory are expected in every harness. Remaining portability work
-is tracked in [agent-harness#927](https://github.com/Consiliency/agent-harness/issues/927).
+rerun the installer instead of creating a parallel Codex skill root. The skills of every
+harness still mention the legacy Codex state directory; that is expected. Remaining
+portability work is tracked in
+[agent-harness#927](https://github.com/Consiliency/agent-harness/issues/927).
 
 For a small one-off change, use `…-plan-detailed`. The runtime orchestrates the
 selected executor; that executor and review providers make external calls.
