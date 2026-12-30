@@ -168,6 +168,14 @@ def test_repeated_field_names_node_and_label(label, first, second):
     assert "client/plan.md" in message and f"repeats field '{label}'" in message
 
 
+@pytest.mark.parametrize("label, folded", [("Work\u017fpace", "Workspace"), ("Depend\u017f on", "Depends on")])
+def test_repeated_field_is_found_with_a_long_s(label, folded):
+    """The label pattern ignores case for all of Unicode, so the comparison does too."""
+    text = f"# Release Train: repeat\n### Node: client / plan.md\n**{label}:** (none)\n**{folded.upper()}:** (none)"
+    with pytest.raises(ValueError, match=f"repeats field '{folded}'"):
+        parse_train_roadmap(text)
+
+
 @pytest.mark.parametrize("heading", ["### Node:", "### Node: \t", "### Node:\u00a0", "### Node:\r", "###  Node:\n"])
 @pytest.mark.parametrize("rest", [
     "\n**Depends on:** a / p.md\n**Depends on:** (none)", "\nb / p.md", "\n\n### Node: b / p.md", "\n", "",

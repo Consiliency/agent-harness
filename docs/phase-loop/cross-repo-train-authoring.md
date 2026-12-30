@@ -398,9 +398,11 @@ Each row then gains these fields.
 | `kind` | `"node"` for a declared node, `"train_review"` for the `_train_review_` ledger record, `"ledger_only"` for any other ledger entry. |
 | `repo`, `plan_path`, `mode` | The node's declared repo, plan path and mode. `null` on other rows. |
 | `depends_on` | Direct upstream node IDs in first-seen order without duplicates. `[]` for a root and `null` on other rows. |
-| `ledger_status` | Status of the latest ledger record. `null` when the node has no record and on the `train_review` row. |
+| `ledger_status` | Status of the latest ledger record. `null` when the node has no record. |
 | `admitted_head_sha` | Head on the node's latest ledger record, if that record is `pr_open` or `merged` and the head is not blank. `null` otherwise. |
-| `pr_number` | Integer from a canonical `https://github.com/<owner>/<repo>/pull/<n>` URL, with or without a final slash. `null` for any other value. |
+| `pr_number` | Integer from a canonical `https://github.com/<owner>/<repo>/pull/<n>` URL, with or without a final slash and with at most 18 digits. `null` for any other value. |
+
+On the `train_review` row every field except `kind` is `null`, whatever its record contains.
 
 A `null` value means the data is unavailable or does not apply. Consumers treat
 it as unknown. The legacy `status` still reports `pending` for a declared node
@@ -417,8 +419,10 @@ later `blocked` record leaves the field `null`. `pr_url` stays untouched.
 The `review` object has `ledger_node_id` (`"_train_review_"`), `scope`
 (`"train"`), `recorded_status`, `evaluated_against_current_heads` (always
 `false`), `review_packet_sha256`, `usable_reviewers`, `review_policy_version` and
-`recorded_at`. A missing, blank, wrongly typed or malformed value is `null`. It records the
-last train-level review only. A readmission can leave that packet stale, and the
+`recorded_at`. `recorded_status` is the status as recorded. The digest is `null` unless it is
+64 lowercase hexadecimal digits, and the reviewer count unless it is a nonnegative integer.
+`review_policy_version` and `recorded_at` are `null` unless they are nonblank text; their
+content is not checked. The object records the last train-level review only. A readmission can leave that packet stale, and the
 export infers no approval, floor or quorum. Only the coordinator evaluates packet
 identity and reviewer evidence when resuming a governed train.
 

@@ -211,7 +211,8 @@ def parse_train_roadmap(text: str) -> TrainRoadmap:
         # Check labels independently because a value can start on the next line.
         seen = set()
         for match in _FIELD_LABEL_RE.finditer(body):
-            label = match.group("label").lower()
+            # casefold: the pattern ignores case for all of Unicode, so 'ſ' is an 's'.
+            label = match.group("label").casefold()
             if label in seen:
                 raise ValueError(f"(T-H) node '{base.node_id}' repeats field '{label.capitalize()}'")
             seen.add(label)
