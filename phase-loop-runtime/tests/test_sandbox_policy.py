@@ -174,18 +174,17 @@ class TestEgress:
     def test_private_space_is_denied_and_public_internet_is_allowed(self):
         policy = sandbox_policy.egress_allowlist()
         for private in ("10.0.0.5", "192.168.1.10", "172.17.0.1",
-                        "127.0.0.1", "169.254.169.254", "100.84.171.76"):
+                        "127.0.0.1", "169.254.169.254", "100.64.0.1"):
             assert not policy.allows(private, 443), f"{private} must be denied"
         assert policy.allows("140.82.121.4", 443), "public internet must be reachable"
 
-    def test_the_inference_router_is_allowlisted_by_host_and_port(self):
-        """Allowlist PORTS, not the host: the same machine serves qdrant and file_browser."""
-        policy = sandbox_policy.egress_allowlist()
-        assert policy.allows("100.84.171.76", 8020), "ai_router must be reachable"
-        assert policy.allows("100.84.171.76", 3131), "service discovery must be reachable"
+    def test_a_named_endpoint_is_allowed_by_host_and_port(self):
+        """Allow PORTS, not the host: one machine often serves a model beside its databases."""
+        policy = sandbox_policy.EgressPolicy((("100.64.0.1", 8080),))
+        assert policy.allows("100.64.0.1", 8080)
         for denied in (2049, 111, 22, 5434):
-            assert not policy.allows("100.84.171.76", denied), (
-                f"ai:{denied} must stay denied (NFS/rpcbind/ssh/db on the same host)"
+            assert not policy.allows("100.64.0.1", denied), (
+                f"port {denied} must stay denied (NFS/rpcbind/ssh/db on the same host)"
             )
 
     def test_cloud_metadata_is_denied(self):

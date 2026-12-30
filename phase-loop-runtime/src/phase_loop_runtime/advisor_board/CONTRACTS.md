@@ -442,13 +442,24 @@ the caller passes a PATH and the runtime reads it.
     fields. `declaration()` names the backend's egress residuals (closed kinds, each with
     `closed_in_guest`), the control-plane variables it injects into the guest (values
     redacted), and `max_lifetime_s`.
+  - **Private endpoints.** A review launch in the filtered network namespace reaches no
+    private address, unless the user config names it in `[sandbox] allow_private_endpoints`
+    (default empty). Each entry is one exact `address:port` in `10.0.0.0/8`,
+    `172.16.0.0/12`, `192.168.0.0/16` or `100.64.0.0/10`, outside the sandbox's own uplink
+    subnet `10.0.2.0/24`. Names, ranges, wildcards and other addresses are malformed. There
+    is no environment variable for it, a repository file cannot carry it, and a setting found
+    through a relative `$XDG_CONFIG_HOME` is refused. A malformed setting refuses the launch
+    in every egress mode, with `sandbox_policy.SETTINGS_REFUSAL` as the leg detail; the
+    configured value is never echoed. The host's own addresses stay denied even when listed.
+    A proxy-only namespace has no uplink, so the setting opens nothing there.
+    `phase-loop doctor` reports `review_seat_private_endpoints`: status and count, no address.
   - **Roots.** `PHASE_LOOP_SANDBOX_ROOT` is the single-root form. Otherwise the user
     config's `[sandbox]` table in `advisor-boards.toml` names one root per remote backend
     (`roots.self-hosted = "https://…"`, `roots.e2b = "e2b://…"`) and the order to try them
     (`order`, default `["self-hosted", "e2b"]`; named roots it omits follow in file order).
     The single root is an alias for one backend and, when set, the only candidate. A
     malformed table or unknown key raises `sandbox_config_invalid`; a repository file cannot
-    carry roots or order. Its only sandbox permission is `[sandbox.driver]`, with
+    carry roots, order or endpoints. Its only sandbox permission is `[sandbox.driver]`, with
     `admit_wait_s`, `transfer_allowance_s`, `max_live_workers`,
     `local_min_memory_bytes`, `local_max_load_per_cpu_percent`,
     `local_max_live_sandboxes`, and `capacity_max_age_s`; unknown keys and malformed
