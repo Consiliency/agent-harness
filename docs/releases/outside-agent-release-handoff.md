@@ -34,7 +34,7 @@ It retains `baml-bridge` 0.23.0 and `protobuf` 7.36.2.
 Changes since `v0.7.65`:
 
 - Consiliency/agent-harness#2722 adds the train identity, roadmap, node dependencies and train review evidence to `phase-loop train-status --train FILE --json`, and refuses a train roadmap that repeats a node field or has a node heading without a name.
-- Consiliency/agent-harness#2873 moves the exact `tree-sitter` pin to 0.26.1. An unfinished publication of a TypeScript file with a secret-like name that an earlier release left open is refused.
+- Consiliency/agent-harness#2873 moves the exact `tree-sitter` pin to 0.26.1. An unfinished normal (not prebuilt) publication of a TypeScript file with a secret-like name that an earlier release left open is refused.
 - Consiliency/agent-harness#2870 removes the two private endpoints that were built into the network filter of the review seats. The operator can name endpoints with `[sandbox] allow_private_endpoints`, which is empty by default.
 - Consiliency/agent-harness#2869 extends the redaction of error and seat texts, and refuses a review seat when one of its read-only inputs contains the staging root.
 - Consiliency/agent-harness#2844 makes the merged-worktree cleanup helper prove more before it deletes. It asks `origin` for the commit of `main` and needs Git 2.36 or later.

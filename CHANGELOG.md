@@ -20,12 +20,16 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   ```
 
   Older releases refuse a `[sandbox]` table with this key. Remove it before you downgrade.
-- **Unfinished publications of TypeScript files.** Before you update, finish every publication that
-  contains a TypeScript file with a secret-like name, such as `credentials.ts`. This release refuses
-  one that an earlier release left open, and also a repeat of a finished one while its branch has
-  not moved. The earlier release can still continue them.
+- **Unfinished publications of TypeScript files.** Before you update, finish every normal (not
+  prebuilt) publication that contains a TypeScript file with a secret-like name, such as
+  `credentials.ts`. This release refuses one that an earlier release left open, and also a repeat of
+  a finished one while its branch has not moved. The earlier release can still continue them.
+  Prebuilt publications are not affected.
 - **Train roadmaps.** A roadmap that repeats a field of a node, or has a `### Node:` heading without
   a name, is now refused. Correct it before you run that train.
+- **Staging root.** If your repository contains the staging root (by default
+  `~/.cache/phase-loop/sandboxes`), review seats that ran before can now be refused. See
+  `seat_output_inside_readonly_input` under "Fixed".
 
 ### Added
 
