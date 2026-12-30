@@ -6,6 +6,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+## [0.7.66] - 2026-12-31
+
 ### Before you update
 
 - **Private endpoints for review seats.** Review seats no longer reach any address in a private
@@ -22,6 +24,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   contains a TypeScript file with a secret-like name, such as `credentials.ts`. This release refuses
   one that an earlier release left open, and also a repeat of a finished one while its branch has
   not moved. The earlier release can still continue them.
+- **Train roadmaps.** A roadmap that repeats a field of a node, or has a `### Node:` heading without
+  a name, is now refused. Correct it before you run that train.
 
 ### Added
 
