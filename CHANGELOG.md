@@ -20,11 +20,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   ```
 
   Older releases refuse a `[sandbox]` table with this key. Remove it before you downgrade.
-- **Unfinished publications of TypeScript files.** Before you update, finish every normal (not
-  prebuilt) publication that contains a TypeScript file with a secret-like name, such as
-  `credentials.ts`. This release refuses one that an earlier release left open, and also a repeat of
-  a finished one while its branch has not moved. The earlier release can still continue them.
-  Prebuilt publications are not affected.
+- **Publications of TypeScript files.** Before you update, finish every normal (not prebuilt)
+  publication that contains a TypeScript file with a secret-like name, such as `credentials.ts`.
+  If a train published such a file, finish the whole train. This release refuses a publication that
+  an earlier release left open, and also a repeat of a finished one while its branch has not moved.
+  The next `phase-loop run-train` for a train in progress can then stop with `preflight_failed`.
+  The earlier release can still continue them. Prebuilt publications are not affected.
 - **Train roadmaps.** A roadmap that repeats a field of a node, or has a `### Node:` heading without
   a name, is now refused. Correct it before you run that train.
 - **Staging root.** If your repository contains the staging root (by default
