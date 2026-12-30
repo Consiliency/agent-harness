@@ -112,7 +112,7 @@ def test_an_old_http_version_needs_the_host_too():
 def test_a_refused_write_still_gets_its_answer():
     """If the body were not read, the connection would close while the client is still sending."""
     with _served(None) as (_call, _state, server):
-        for body in (_body("/sessions/s1/message"), b"not json"):
+        for body in (_body("/sessions/s1/message"), b"not json", b"x" * 5 * 1024 * 1024):
             assert _ask(server, "POST /sessions/s1/message HTTP/1.1", OTHER["origin"], body, pause=0.2)[0] == 403
 
 

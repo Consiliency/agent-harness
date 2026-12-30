@@ -488,10 +488,29 @@ An execution records the source bundle that it was checked with. So does a repai
 no such record, for example because its execution was refused. Later repairs of the phase and the
 closeout of the files that it left keep the write limits of that record, in every later run and
 whatever that run is given, until the phase is complete or reopened. Only a phase without a record
-takes them from the bundle of the run. If its start was refused for its bundle, a run whose own
-bundle gives no limits for it, such as another phase's or an unreadable one, launches no repair:
-give the run the source bundle of that phase. A run without any bundle repairs it, without limits.
-For new limits, change the bundle, commit it, run `phase-loop reopen` and run the phase again.
+takes them from the bundle of the run or, if that gives none for it, from the bundle that its plan
+names. A start that ends at the check of the executor's sign-in and quota leaves such a record too. If
+a record is there but cannot be read, the phase stops until it is reopened.
+
+A bundle that only the phase plan names limits writes like one given to the run, whatever the
+`pipeline_mode` of the plan. An execution uses the bundle of the run if it has one. A repair without
+a record needs the file that the plan recorded: if it is gone or changed, the phase stops, and the
+stop names the file and the ways on.
+
+If the start of a phase was refused for its bundle, and neither the bundle of the run nor one
+that the plan names gives limits for it, no repair is launched: give the run the source bundle of
+that phase. If neither the run nor the plan names a bundle, a repair has no limits.
+Before the runner creates a commit for a phase, it compares the files that it has staged with the plan
+and these limits. This holds for a closeout, for one that has waited since an earlier run or release,
+for a plan step, and for a run with `--closeout-allow-unowned`. A plan step may always write its own
+plan and `plans/manifest.json`. For anything else it has the limits that held when the planning
+started, and those of the bundle that the new plan names. If the plan is out of date, that of the last
+launch counts, and for a plan step the one in `plans/`; if there are several for the roadmap, all of
+them must allow the file. Without any plan, no protected file is allowed. A commit whose push failed is
+only pushed again. A Git commit hook can still add files after the comparison.
+
+For new limits, change the bundle, commit it, run `phase-loop reopen` and run the phase again. If the
+plan names the bundle, also record the new SHA-256 in the plan as `source_bundle_sha256`.
 
 Governed-pipeline owns canonical source-truth refresh, source-bundle emission,
 protected-source freshness, scheduling, closeout ingest, Greenfield reduction,

@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import socket
 import sys
 import threading
 import time
@@ -24,6 +25,7 @@ import ipaddress
 
 ACK_POLICY_TOOL_REQUIRED = "tool_ack_required"
 _MAX_HTTP_JSON_BYTES = 2 * 1024 * 1024
+_DROP_BODY_SECONDS = 5.0
 
 
 class _PayloadTooLargeError(Exception):
@@ -783,9 +785,7 @@ def make_handler(sidecar: ChannelSidecar) -> type[BaseHTTPRequestHandler]:
                 reason = "Host must be a loopback address: call the sidecar as http://127.0.0.1:<port>"
             else:
                 return True
-            with contextlib.suppress(ValueError, _PayloadTooLargeError):
-                self._read_json()  # a body left unread can reset the connection before the answer arrives
-            self._write_json({"error": reason}, HTTPStatus.FORBIDDEN)
+            self._refuse(reason, HTTPStatus.FORBIDDEN)
             return False
 
         def do_POST(self) -> None:  # noqa: N802
@@ -849,13 +849,13 @@ def make_handler(sidecar: ChannelSidecar) -> type[BaseHTTPRequestHandler]:
             return
 
         def _handle_post(self) -> None:
+            if not self._authorized():
+                return
             parts = self._path_parts()
             if len(parts) not in {3, 4} or parts[0] != "sessions":
                 self._write_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
                 return
             payload = self._read_json()
-            if not self._authorized():
-                return
             session_id = parts[1]
             if parts[2] == "register":
                 payload.setdefault("session_id", session_id)
@@ -892,11 +892,22 @@ def make_handler(sidecar: ChannelSidecar) -> type[BaseHTTPRequestHandler]:
             self._write_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
 
         def _authorized(self) -> bool:
-            """One check for every route."""
+            """One check for every route, before anything else in the request is looked at."""
             auth_status = sidecar.authenticate(self.headers.get("Authorization"))
             if auth_status is not None:
-                self._write_json({"error": "authentication required"}, auth_status)
+                self._refuse("authentication required", auth_status)
             return auth_status is None
+
+        def _refuse(self, reason: str, status: HTTPStatus) -> None:
+            """Answer, then read and drop the body: closing with a part unread can reset the connection
+            before the client has the answer. The body changes nothing, not even if it never comes."""
+            self._write_json({"error": reason}, status)
+            deadline = time.monotonic() + _DROP_BODY_SECONDS
+            with contextlib.suppress(OSError):
+                self.connection.settimeout(_DROP_BODY_SECONDS)
+                self.connection.shutdown(socket.SHUT_WR)  # the client sees the end of the answer, and closes
+                while time.monotonic() < deadline and self.rfile.read1(65536):
+                    pass
 
         def _path_parts(self) -> list[str]:
             return [part for part in urlparse(self.path).path.split("/") if part]
