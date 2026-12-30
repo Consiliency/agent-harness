@@ -6437,6 +6437,26 @@ def _fabpub_inspect_exact_pr_command(*, args: argparse.Namespace) -> int:
     return 0
 
 
+def _train_id(train_path: Path) -> str:
+    train_id = train_path.stem
+    if not train_id.strip():
+        raise ValueError("train_id must not be blank (use a nonblank train file stem)")
+    return train_id
+
+
+def _ledger_sort_key(value: object) -> tuple:
+    """Order any JSON value: numbers, then text, lists, objects and null."""
+    if isinstance(value, (int, float)):
+        return (0, value)
+    if isinstance(value, str):
+        return (1, value)
+    if isinstance(value, list):
+        return (2, [_ledger_sort_key(item) for item in value])
+    if isinstance(value, dict):
+        return (3, sorted((key, _ledger_sort_key(item)) for key, item in value.items()))
+    return (4,)
+
+
 def _run_train_command(*, parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     """Handle the 'run-train' subcommand (#29 P3+P4).
 
@@ -6467,6 +6487,7 @@ def _run_train_command(*, parser: argparse.ArgumentParser, args: argparse.Namesp
         return 1
 
     try:
+        train_id = _train_id(train_path)
         roadmap = load_train_roadmap(train_path)
     except ValueError as exc:
         print(f"run-train: failed to parse train roadmap: {exc}", file=sys.stderr)
@@ -6568,7 +6589,7 @@ def _run_train_command(*, parser: argparse.ArgumentParser, args: argparse.Namesp
         ledger_dir = Path(ledger_dir_arg)
     else:
         ledger_dir = train_path.parent / ".train-ledger"
-    ledger_path = default_ledger_path(ledger_dir, train_path.stem)
+    ledger_path = default_ledger_path(ledger_dir, train_id)
 
     as_json = bool(getattr(args, "json", False))
 
@@ -6642,11 +6663,11 @@ def _run_train_command(*, parser: argparse.ArgumentParser, args: argparse.Namesp
         else:
             broker_client = build_routing_broker_client(broker_root=coordinator_root)
         coordinator_runtime = train_runner.CoordinatorRuntime(
-            train_id=train_path.stem,
+            train_id=train_id,
             coordinator_root=coordinator_root,
             roadmap_path=str(train_path),
             roadmap_digest=roadmap_digest,
-            workspace_id=train_path.stem,
+            workspace_id=train_id,
             broker_client=broker_client,
         )
 
@@ -6865,7 +6886,9 @@ def _run_train_status_command(*, parser: argparse.ArgumentParser, args: argparse
 
     Reads the SAME default ledger path as ``run-train`` and prints per-node status
     (status, branch, PR URL, merge order, merged SHA). Never writes — safe to run
-    between draft-PR creation, review, and merge/reverify.
+    between draft-PR creation, review, and merge/reverify. ``--json`` appends the
+    additive export from ``train_status_view`` after the legacy keys; the human
+    text is unchanged.
     """
     import json as _json
 
@@ -6901,10 +6924,15 @@ def _run_train_status_command(*, parser: argparse.ArgumentParser, args: argparse
     if not train_path.exists():
         print(f"train-status: train file not found: {train_path}", file=sys.stderr)
         return 1
+    try:
+        train_id = _train_id(train_path)
+    except ValueError as exc:
+        print(f"train-status: {exc}", file=sys.stderr)
+        return 1
 
     ledger_dir_arg = getattr(args, "ledger_dir", None)
     ledger_dir = Path(ledger_dir_arg) if ledger_dir_arg else train_path.parent / ".train-ledger"
-    ledger_path = default_ledger_path(ledger_dir, train_path.stem)
+    ledger_path = default_ledger_path(ledger_dir, train_id)
 
     try:
         state = read_ledger(ledger_path)
@@ -6913,19 +6941,23 @@ def _run_train_status_command(*, parser: argparse.ArgumentParser, args: argparse
         return 1
 
     # Prefer the train roadmap's topo order (also surfaces not-yet-run nodes as
-    # 'pending'); fall back to ledger order if the train can't be parsed.
+    # 'pending'); fall back to ledger order if the train can't be parsed. The
+    # roadmap is retained for the JSON export only once parse AND topo order
+    # succeed, so a fallback never leaks partially trusted node metadata.
     node_order: list[str] = []
+    roadmap = None
     try:
         from .train_roadmap import parse_train_roadmap
 
-        roadmap = parse_train_roadmap(train_path.read_text(encoding="utf-8"))
-        node_order = [node.node_id for node in roadmap.topo_order()]
+        parsed = parse_train_roadmap(train_path.read_text(encoding="utf-8"))
+        node_order = [node.node_id for node in parsed.topo_order()]
+        roadmap = parsed
     except Exception:
         node_order = sorted(
             state.keys(),
             key=lambda nid: (
-                state[nid].merge_order if state[nid].merge_order is not None else 1 << 30,
-                nid,
+                _ledger_sort_key(state[nid].merge_order if state[nid].merge_order is not None else 1 << 30),
+                _ledger_sort_key(nid),
             ),
         )
     for nid in state:  # defensive: any ledger node absent from the roadmap
@@ -6947,7 +6979,23 @@ def _run_train_status_command(*, parser: argparse.ArgumentParser, args: argparse
         )
 
     if bool(getattr(args, "json", False)):
-        print(_json.dumps({"ledger_path": str(ledger_path), "nodes": rows}, indent=2))
+        from .train_status_view import TRAIN_REVIEW_NODE_ID, direct_dependencies, row_extension, train_fields
+
+        declared = {node.node_id: node for node in roadmap.nodes} if roadmap is not None else {}
+        depends_on = direct_dependencies(roadmap) if roadmap is not None else {}
+        for nid, row in zip(node_order, rows, strict=True):
+            row.update(row_extension(nid, state.get(nid), declared.get(nid), depends_on.get(nid)))
+        payload = {
+            "ledger_path": str(ledger_path),
+            "nodes": rows,
+            **train_fields(
+                train_file=train_file,
+                train_id=train_id,
+                roadmap_parsed=roadmap is not None,
+                review_rec=state.get(TRAIN_REVIEW_NODE_ID),
+            ),
+        }
+        print(_json.dumps(payload, indent=2))
         return 0
 
     print(f"train-status: {ledger_path}")

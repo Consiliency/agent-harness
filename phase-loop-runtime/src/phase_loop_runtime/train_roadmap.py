@@ -130,10 +130,13 @@ class TrainRoadmap:
 # Regex for the train-roadmap headings (new format — NOT the phase-plan regex)
 _TITLE_RE = re.compile(r"^#\s+Release Train:\s*(.+?)\s*$", re.MULTILINE)
 _NODE_HEADING_RE = re.compile(r"^###\s+Node:\s*(.+?)\s*$", re.MULTILINE)
-_FIELD_RE = re.compile(
-    r"^\*\*(?P<label>Depends on|Channel|Mode|Workspace):\*\*\s*(?P<value>.+)$",
+# A heading without a name; `_NODE_HEADING_RE` would take the next line as the name.
+_EMPTY_NODE_HEADING_RE = re.compile(r"^###\s+Node:[^\S\n]*$", re.MULTILINE)
+_FIELD_LABEL_RE = re.compile(
+    r"^\*\*(?P<label>Depends on|Channel|Mode|Workspace):\*\*",
     re.MULTILINE | re.IGNORECASE,
 )
+_FIELD_RE = re.compile(_FIELD_LABEL_RE.pattern + r"\s*(?P<value>.+)$", _FIELD_LABEL_RE.flags)
 
 # Reject in-repo IF-gate tokens used as node / dep references
 _IF_GATE_TOKEN_RE = re.compile(r"\bIF-0-[A-Za-z0-9]+-\d+\b")
@@ -187,6 +190,14 @@ def parse_train_roadmap(text: str) -> TrainRoadmap:
         raise ValueError("missing '# Release Train: <title>' heading")
     title = title_m.group(1)
 
+    empty = _EMPTY_NODE_HEADING_RE.search(text)
+    if empty:
+        line = text.count("\n", 0, empty.start()) + 1
+        raise ValueError(
+            f"(T-I) line {line}: '### Node:' has no name; write "
+            f"'### Node: <repo> / <plan-path>' on one line"
+        )
+
     node_bodies = _extract_node_bodies(text)
     if not node_bodies:
         raise ValueError("no '### Node: <repo> / <roadmap>' blocks found")
@@ -196,6 +207,15 @@ def parse_train_roadmap(text: str) -> TrainRoadmap:
 
     for raw_id, body in node_bodies:
         base = _parse_node_id(raw_id)
+
+        # Check labels independently because a value can start on the next line.
+        seen = set()
+        for match in _FIELD_LABEL_RE.finditer(body):
+            # casefold: the pattern ignores case for all of Unicode, so 'ſ' is an 's'.
+            label = match.group("label").casefold()
+            if label in seen:
+                raise ValueError(f"(T-H) node '{base.node_id}' repeats field '{label.capitalize()}'")
+            seen.add(label)
 
         fields: Dict[str, str] = {}
         for m in _FIELD_RE.finditer(body):

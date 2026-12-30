@@ -29,6 +29,17 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   seats may reach, as exact `address:port` entries. The list is empty by default. A repository
   file cannot set it, and a malformed entry refuses the review launch. `phase-loop doctor`
   shows how many endpoints are set, without the addresses.
+- `phase-loop train-status --train FILE --json` now exports the train identity,
+  roadmap, node dependencies and modes, PR numbers, admitted heads and historical
+  train review evidence. For a valid roadmap the existing fields and the text output
+  stay unchanged; so does `--event-log`. The run-train skills and authoring guide
+  describe optional tracker links and T3 thread groups. Neither integration is
+  required to run a train.
+  The train parser now rejects repeated node fields and `### Node:` headings
+  without a name. `train-status --train` and `run-train` reject blank train file
+  stems. If the roadmap cannot be parsed, `train-status` shows only the ledger's
+  records, as before for other parse errors, and no longer fails to sort a ledger
+  that mixes types in `merge_order` or `node_id` (Consiliency/agent-harness#2722).
 
 ### Changed
 
