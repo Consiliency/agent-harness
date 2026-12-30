@@ -45,6 +45,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   own. This includes the `review` action of the executor. If your repository contains the
   staging root (by default `~/.cache/phase-loop/sandboxes`), set
   `PHASE_LOOP_SANDBOX_STAGING_DIR` to a folder outside it.
+- `prune_merged_worktrees.sh`, the helper that removes merged worktrees, asks `origin` which
+  commit `main` is on and no longer trusts the local `origin/main`. That ref could be wrong
+  after a failed or narrow fetch, and the helper could then remove unmerged work. It also keeps a
+  worktree that contains another checkout, leaves the last clean check to `git worktree remove`
+  instead of forcing it, and keeps the worktree when one of its own checks cannot run. It needs
+  Git 2.36 or later. The "prune after merge" rules in the execute skills now use the helper
+  instead of `git worktree remove --force`, `git branch -D` and `sudo rm -rf` by hand
+  (agent-harness#2827).
 
 ## [0.7.65] - 2026-12-30
 
