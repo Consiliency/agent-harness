@@ -18,6 +18,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   ```
 
   Older releases refuse a `[sandbox]` table with this key. Remove it before you downgrade.
+- **Unfinished publications of TypeScript files.** Before you update, finish every publication that
+  contains a TypeScript file with a secret-like name, such as `credentials.ts`. This release refuses
+  one that an earlier release left open, and also a repeat of a finished one while its branch has
+  not moved. The earlier release can still continue them.
 
 ### Added
 
@@ -32,9 +36,7 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   setting replaces them.
 - **tree-sitter 0.26.1.** The exact pin moves from `tree-sitter==0.26.0` to `tree-sitter==0.26.1`,
   so the runtime can share an environment with tools that need `tree-sitter>=0.26.1,<0.27`.
-  `tree-sitter-typescript` stays `==0.23.2`. Publication evidence for TypeScript files records the
-  parser version, so a TypeScript publication that an earlier release began and did not finish
-  must be started again after the update.
+  `tree-sitter-typescript` stays `==0.23.2`.
 - **Malformed sandbox settings.** A seat that is refused for them now says so, instead of
   `unknown failure; CLI output not retained`.
 
