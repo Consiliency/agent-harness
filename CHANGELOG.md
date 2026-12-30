@@ -6,8 +6,25 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+### Before you update
+
+- **Private endpoints for review seats.** Review seats no longer reach any address in a private
+  range by default. If yours need a service there, add its exact address and port to
+  `~/.config/agent-harness/advisor-boards.toml` after the update:
+
+  ```toml
+  [sandbox]
+  allow_private_endpoints = ["10.1.2.3:8080"]
+  ```
+
+  Older releases refuse a `[sandbox]` table with this key. Remove it before you downgrade.
+
 ### Added
 
+- **`[sandbox] allow_private_endpoints`.** The operator can name private endpoints that review
+  seats may reach, as exact `address:port` entries. The list is empty by default. A repository
+  file cannot set it, and a malformed entry refuses the review launch. `phase-loop doctor`
+  shows how many endpoints are set, without the addresses.
 - `phase-loop train-status --train FILE --json` now exports the train identity,
   roadmap, node dependencies and modes, PR numbers, admitted heads and historical
   train review evidence. Existing fields, text output and `--event-log` stay
@@ -15,6 +32,26 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   links and T3 thread groups. Neither integration is required to run a train.
   The train parser now rejects repeated node fields, and both commands reject
   blank train file stems (Consiliency/agent-harness#2722).
+
+### Changed
+
+- **Seat network filter.** The two endpoints that were built into the filter are gone. The new
+  setting replaces them.
+- **Malformed sandbox settings.** A seat that is refused for them now says so, instead of
+  `unknown failure; CLI output not retained`.
+
+### Fixed
+
+- Error messages of the modular BAML runtime now go through the shared redaction, so they
+  also leave out a cookie, the user part of a URL, a key block, a flag followed by its
+  value and a path in a home folder.
+- The text a review seat returns now also leaves out the seat's own login values when they
+  appear JSON-escaped, percent-encoded, in base64 or in hex.
+- A review seat is now refused with `seat_output_inside_readonly_input` when one of its
+  read-only inputs contains the staging root, also if the seat has no output file of its
+  own. This includes the `review` action of the executor. If your repository contains the
+  staging root (by default `~/.cache/phase-loop/sandboxes`), set
+  `PHASE_LOOP_SANDBOX_STAGING_DIR` to a folder outside it.
 
 ## [0.7.65] - 2026-12-30
 

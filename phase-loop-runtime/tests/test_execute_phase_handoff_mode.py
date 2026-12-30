@@ -39,9 +39,6 @@ class ExecutePhaseHandoffModeTest(unittest.TestCase):
         unquoted = re.sub(r"(?m)^\s*>\s?", " ", cls.text)
         cls.flat = " ".join(unquoted.split())
 
-    def test_skill_source_exists(self):
-        self.assertTrue(SKILL.is_file(), f"missing skill source: {SKILL}")
-
     def test_clear_is_labeled_interactive_only(self):
         # /clear must never appear without an interactive-only qualifier nearby.
         self.assertIn("/clear", self.flat)

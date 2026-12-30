@@ -114,5 +114,6 @@
   "seat_cli_qualification": [
     { "leg": "claude", "status": "admits" },
     { "leg": "gemini", "status": "unknown", "reason": "launch_measurement" }
-  ]
+  ],
+  "review_seat_private_endpoints": { "status": "none", "count": 0 }
 }

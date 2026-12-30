@@ -6993,6 +6993,8 @@ def _exception_failure(exc: BaseException) -> object:
         # A full disk is an operator-actionable environment failure (board round 8 of
         # agent-harness#908); its message names paths, so it gets our own template.
         return "env_failure: staging filesystem below its free-space floor"
+    if isinstance(exc, _sandbox_policy.SandboxConfigError):
+        return _sandbox_policy.SETTINGS_REFUSAL
     code = _caused_refusal_code(exc)
     if code is not None:
         return code
@@ -8663,9 +8665,31 @@ _SEAT_OUTPUT_IDENTITIES = ContextVar("seat_output_identities", default=None)
 
 
 def _redact_seat_credentials(text):
-    for secret in _SEAT_REDACTIONS.get():
-        text = text.replace(secret, "[credential redacted]")
+    for form in _SEAT_REDACTIONS.get():
+        text = text.replace(form, "[credential redacted]")
     return text
+
+
+def _escaped_forms(secret: bytes) -> set[bytes]:
+    """``secret`` as a JSON string and as a part of a URL spell it."""
+    percent = {quoted.encode() for quoted in (urllib.parse.quote(secret, safe=""), urllib.parse.quote(secret))}
+    forms = percent | {re.sub(rb"%[0-9A-F]{2}", lambda code: code[0].lower(), form) for form in percent}
+    try:
+        written = json.dumps(secret.decode())[1:-1].encode()
+    except UnicodeDecodeError:
+        return forms
+    return forms | {written, written.replace(b"/", rb"\/")}
+
+
+def _seat_redaction_forms(secrets: Sequence[str]) -> tuple[str, ...]:
+    """What :func:`_redact_seat_credentials` removes: each secret and its encoded forms, the
+    longest first. A short value is removed only as it is: its hex can be an ordinary number."""
+    forms = {secret for secret in secrets if secret}
+    for secret in tuple(forms):
+        if len(secret) >= 8:
+            raw = secret.encode("utf-8", "replace")
+            forms |= {form.decode() for form in {*_seat_jail.secret_encodings(raw), *_escaped_forms(raw)}}
+    return tuple(sorted(forms, key=lambda form: (-len(form), form)))
 
 
 def _seat_credential(home: Path, relative: str) -> bytes:
@@ -9884,7 +9908,7 @@ def seat_profile(*, harness, executable, env, cwd, readonly_paths=(), readonly_f
             if research_runtime.needs_bin_on_path:
                 base_path = profile_env.get("PATH", "/usr/bin:/bin")
                 profile_env["PATH"] = f"{_research_runtime.RESEARCH_RUNTIME_BIN}:{base_path}"
-        token = _SEAT_REDACTIONS.set(tuple(redactions))
+        token = _SEAT_REDACTIONS.set(_seat_redaction_forms(redactions))
         stack.callback(_SEAT_REDACTIONS.reset, token)
         check_compatibility = None
         if agy_stream_argv is not None:
@@ -10435,7 +10459,8 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
     stays in place. A replaceable output whose directory cannot be private -- it is (inside)
     a read-only input or a system mount -- is refused before any transcript, output file
     or holder is created and before anything is launched
-    (``seat_output_inside_readonly_input``), and an unusable staging root is refused
+    (``seat_output_inside_readonly_input``). So is every launch, with or without such an
+    output, whose inputs contain the staging root. An unusable staging root is refused
     before any transcript or output file is created or emptied
     (``seat_output_staging_unavailable``). Once the output's placement and staging root
     are accepted the host file is this launch's: content an earlier launch left in it is
@@ -10458,17 +10483,22 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
     private: dict[str, str] = {}  # the seat's directory path -> its private host directory
     if delivered:
         _require_replaceable_placement(layers, (*readonly, *readonly_files), delivered)
-        try:
-            raw_staging = _sandbox_policy.staging_root()
-        except OSError as exc:
+    # The staging root holds the files of every round, so no seat's inputs may contain it.
+    try:
+        staging = Path(os.path.realpath(_sandbox_policy.staging_root()))
+    except (OSError, _sandbox_policy.SandboxSpaceError) as exc:
+        # Only a seat with a replaceable output needs a usable one.
+        if delivered:
+            if not isinstance(exc, OSError):
+                raise
             logging.getLogger(__name__).warning(
                 "the staging root for replaceable seat outputs could not be resolved: %s", exc)
             raise _sandbox_egress.SeatIdentityUnverified("seat_output_staging_unavailable") from exc
-        staging = Path(os.path.realpath(raw_staging))
-        if _seat_host_exposed(layers, staging):
-            logging.getLogger(__name__).warning(
-                "the staging root %s is inside a read-only input of this seat", staging)
-            raise _sandbox_egress.SeatIdentityUnverified("seat_output_inside_readonly_input")
+    if staging is not None and _seat_host_exposed(layers, staging):
+        logging.getLogger(__name__).warning(
+            "the staging root %s is inside a read-only input of this seat", staging)
+        raise _sandbox_egress.SeatIdentityUnverified("seat_output_inside_readonly_input")
+    if delivered:
         holder = _seat_output_holder(staging)
         try:
             for directory in dict.fromkeys(str(path.parent) for path in delivered):
