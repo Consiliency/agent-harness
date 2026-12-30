@@ -30,6 +30,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 - **Seat network filter.** The two endpoints that were built into the filter are gone. The new
   setting replaces them.
+- **tree-sitter 0.26.1.** The exact pin moves from `tree-sitter==0.26.0` to `tree-sitter==0.26.1`,
+  so the runtime can share an environment with tools that need `tree-sitter>=0.26.1,<0.27`.
+  `tree-sitter-typescript` stays `==0.23.2`. Publication evidence for TypeScript files records the
+  parser version, so a TypeScript publication that an earlier release began and did not finish
+  must be started again after the update.
 - **Malformed sandbox settings.** A seat that is refused for them now says so, instead of
   `unknown failure; CLI output not retained`.
 

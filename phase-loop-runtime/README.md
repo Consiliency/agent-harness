@@ -193,7 +193,7 @@ recovery against the frozen Git objects. The existing FABPUB tree binding and
 transaction identity are unchanged. Legacy and prebuilt publication do not gain
 the source exception; there is no caller-controlled path allowlist.
 
-The TypeScript parser pins are `tree-sitter==0.26.0` and
+The TypeScript parser pins are `tree-sitter==0.26.1` and
 `tree-sitter-typescript==0.23.2`. Its flat JSON evidence records both versions and
 a null parent blob only for a proven addition. Python evidence is unchanged.
 
