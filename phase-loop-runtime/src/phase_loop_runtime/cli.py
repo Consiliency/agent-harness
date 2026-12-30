@@ -6444,6 +6444,19 @@ def _train_id(train_path: Path) -> str:
     return train_id
 
 
+def _ledger_sort_key(value: object) -> tuple:
+    """Order any JSON value: numbers, then text, lists, objects and null."""
+    if isinstance(value, (int, float)):
+        return (0, value)
+    if isinstance(value, str):
+        return (1, value)
+    if isinstance(value, list):
+        return (2, [_ledger_sort_key(item) for item in value])
+    if isinstance(value, dict):
+        return (3, sorted((key, _ledger_sort_key(item)) for key, item in value.items()))
+    return (4,)
+
+
 def _run_train_command(*, parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     """Handle the 'run-train' subcommand (#29 P3+P4).
 
@@ -6943,8 +6956,8 @@ def _run_train_status_command(*, parser: argparse.ArgumentParser, args: argparse
         node_order = sorted(
             state.keys(),
             key=lambda nid: (
-                state[nid].merge_order if state[nid].merge_order is not None else 1 << 30,
-                nid,
+                _ledger_sort_key(state[nid].merge_order if state[nid].merge_order is not None else 1 << 30),
+                _ledger_sort_key(nid),
             ),
         )
     for nid in state:  # defensive: any ledger node absent from the roadmap

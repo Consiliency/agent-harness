@@ -130,6 +130,8 @@ class TrainRoadmap:
 # Regex for the train-roadmap headings (new format — NOT the phase-plan regex)
 _TITLE_RE = re.compile(r"^#\s+Release Train:\s*(.+?)\s*$", re.MULTILINE)
 _NODE_HEADING_RE = re.compile(r"^###\s+Node:\s*(.+?)\s*$", re.MULTILINE)
+# A heading without a name; `_NODE_HEADING_RE` would take the next line as the name.
+_EMPTY_NODE_HEADING_RE = re.compile(r"^###\s+Node:[^\S\n]*$", re.MULTILINE)
 _FIELD_LABEL_RE = re.compile(
     r"^\*\*(?P<label>Depends on|Channel|Mode|Workspace):\*\*",
     re.MULTILINE | re.IGNORECASE,
@@ -187,6 +189,14 @@ def parse_train_roadmap(text: str) -> TrainRoadmap:
     if not title_m:
         raise ValueError("missing '# Release Train: <title>' heading")
     title = title_m.group(1)
+
+    empty = _EMPTY_NODE_HEADING_RE.search(text)
+    if empty:
+        line = text.count("\n", 0, empty.start()) + 1
+        raise ValueError(
+            f"(T-I) line {line}: '### Node:' has no name; write "
+            f"'### Node: <repo> / <plan-path>' on one line"
+        )
 
     node_bodies = _extract_node_bodies(text)
     if not node_bodies:

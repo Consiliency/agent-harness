@@ -51,6 +51,10 @@ per node, regardless of capitalization. A repeated field makes the roadmap inval
 even if both values are identical. The block continues until the next node heading
 or the end of the file.
 
+A `### Node:` heading without a name on its own line also makes the roadmap invalid.
+A field without a value on its own line takes the next nonblank line as its value, even
+if that line is another field, which is then not read. Write `(none)` or remove the line.
+
 ### Optional node attributes
 
 | Attribute | Values | Default | Meaning |
@@ -384,7 +388,7 @@ top-level fields.
 | `train_status_schema` | `"1"`. |
 | `train_id` | The train file stem, the same name `run-train` uses for the ledger. |
 | `roadmap_path` | The `--train` argument exactly as given, including any `./` prefix. |
-| `roadmap_status` | `"parsed"` when the roadmap parses and topo-sorts. Otherwise `"unparseable"`, rows use ledger order, and no roadmap metadata is exported. |
+| `roadmap_status` | `"parsed"` when the roadmap parses and topo-sorts. Otherwise `"unparseable"`, rows are sorted by `merge_order` and then `node_id`, and no roadmap metadata is exported. |
 | `review` | Historical train-level review evidence, or `null` when the ledger has no review record. |
 
 Each row then gains these fields.
@@ -395,8 +399,8 @@ Each row then gains these fields.
 | `repo`, `plan_path`, `mode` | The node's declared repo, plan path and mode. `null` on other rows. |
 | `depends_on` | Direct upstream node IDs in first-seen order without duplicates. `[]` for a root and `null` on other rows. |
 | `ledger_status` | Status of the latest ledger record. `null` when the node has no record and on the `train_review` row. |
-| `admitted_head_sha` | Latest nonblank admitted head on a `pr_open` or `merged` record. `null` otherwise. |
-| `pr_number` | Integer from a canonical `https://github.com/<owner>/<repo>/pull/<n>` URL. `null` for any other value. |
+| `admitted_head_sha` | Head on the node's latest ledger record, if that record is `pr_open` or `merged` and the head is not blank. `null` otherwise. |
+| `pr_number` | Integer from a canonical `https://github.com/<owner>/<repo>/pull/<n>` URL, with or without a final slash. `null` for any other value. |
 
 A `null` value means the data is unavailable or does not apply. Consumers treat
 it as unknown. The legacy `status` still reports `pending` for a declared node
@@ -413,7 +417,7 @@ later `blocked` record leaves the field `null`. `pr_url` stays untouched.
 The `review` object has `ledger_node_id` (`"_train_review_"`), `scope`
 (`"train"`), `recorded_status`, `evaluated_against_current_heads` (always
 `false`), `review_packet_sha256`, `usable_reviewers`, `review_policy_version` and
-`recorded_at`. A missing, blank or wrongly typed value is `null`. It records the
+`recorded_at`. A missing, blank, wrongly typed or malformed value is `null`. It records the
 last train-level review only. A readmission can leave that packet stale, and the
 export infers no approval, floor or quorum. Only the coordinator evaluates packet
 identity and reviewer evidence when resuming a governed train.
@@ -479,11 +483,11 @@ It shows the consumer and the review row, omitting the upstream row.
 
 ## Optional tracker mirroring
 
-These conventions are optional external documentation. The runtime has no
-tracker, T3, agent or database dependency, and `run-train` never reads tracker
-state. Broker admission, SHA-pinned review, coordinator checks and sequential
-merge with downstream re-verification stay authoritative under `run-train`. A
-tracker status or a grouped thread grants no approval or merge authority.
+These conventions are optional external documentation. No train needs them, and
+`run-train` never reads tracker state. Broker admission, SHA-pinned review,
+coordinator checks and sequential merge with downstream re-verification stay
+authoritative under `run-train`. A tracker status or a grouped thread grants no
+approval or merge authority.
 
 ### Identity
 

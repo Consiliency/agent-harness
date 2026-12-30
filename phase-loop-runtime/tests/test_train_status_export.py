@@ -207,6 +207,52 @@ def test_repeated_dependency_uses_ledger_only_in_plain_status(tmp_path, capsys):
     assert capsys.readouterr().out == f"train-status: {ledger}\n  [pending] {A}\n"
 
 
+def test_run_train_and_status_refuse_an_empty_node_heading(tmp_path, capsys, monkeypatch):
+    train = _train(tmp_path, TRAIN_MD + "\n### Node:\n" + f"**Depends on:** {A}\n**Depends on:** {B}\n")
+    monkeypatch.setattr("phase_loop_runtime.train_runner.run_train",
+                        lambda *a, **kw: pytest.fail("invalid train reached execution"))
+    assert cli_main(["run-train", "--train", str(train)]) == 1
+    assert "'### Node:' has no name" in capsys.readouterr().err
+    payload = _export(capsys, "--train", str(train))
+    assert (payload["roadmap_status"], payload["nodes"]) == ("unparseable", [])
+
+
+ODD_ORDER = [
+    ({"merge_order": 5}, {"merge_order": "text"}), ({"merge_order": None}, {"merge_order": "1"}),
+    ({"merge_order": 1.5}, {"merge_order": [1]}), ({"merge_order": "z"}, {"merge_order": ["a"]}),
+    ({"merge_order": [1]}, {"merge_order": ["a"]}), ({"merge_order": [2]}, {"merge_order": {}}),
+    ({"merge_order": {"a": 1}}, {"merge_order": {"a": "b"}}), ({"merge_order": [{}]}, {"merge_order": [None]}),
+    ({"node_id": 3}, {"node_id": "a"}), ({"node_id": "a"}, {"node_id": None}),
+]
+
+
+@pytest.mark.parametrize("first, second", ODD_ORDER)
+@pytest.mark.parametrize("as_json", [False, True], ids=["text", "json"])
+def test_fallback_orders_ledger_values_of_any_type(tmp_path, capsys, first, second, as_json):
+    train = _train(tmp_path, "no title heading\n")
+    records = [{"node_id": "z", "status": "merged", "ts": "t", **first},
+               {"node_id": "y", "status": "blocked", "ts": "t", **second}]
+    outputs = []
+    for order in (records, records[::-1]):
+        _ledger(train, *order)
+        assert cli_main(["train-status", "--train", str(train), *(["--json"] if as_json else [])]) == 0
+        outputs.append(capsys.readouterr().out)
+    assert outputs[0] == outputs[1]
+    assert outputs[0].index("merged") < outputs[0].index("blocked")
+
+
+@pytest.mark.parametrize("values, expected", [
+    ([None, 1 << 31, 1 << 29, -1, 1.5], [-1, 1.5, 1 << 29, None, 1 << 31]),
+    (["9", "10", ""], ["", "10", "9"]),
+    ([[10], [9, 1], [9]], [[9], [9, 1], [10]]),
+])
+def test_fallback_order_of_one_type_is_unchanged(tmp_path, capsys, values, expected):
+    train = _train(tmp_path, "no title heading\n")
+    _ledger(train, *({"node_id": f"n{i}", "status": "running", "merge_order": v, "ts": "t"}
+                     for i, v in enumerate(values)))
+    assert [row["merge_order"] for row in _export(capsys, "--train", str(train))["nodes"]] == expected
+
+
 @pytest.mark.parametrize("text", ["no title heading\n", DUPLICATE_MD, REPEATED_FIELD_MD],
                          ids=["malformed", "duplicate-node", "repeated-field"])
 def test_fallback_discards_roadmap_metadata(tmp_path, capsys, text):

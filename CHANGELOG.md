@@ -30,8 +30,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   train review evidence. Existing fields, text output and `--event-log` stay
   unchanged. The run-train skills and authoring guide describe optional tracker
   links and T3 thread groups. Neither integration is required to run a train.
-  The train parser now rejects repeated node fields, and both commands reject
-  blank train file stems (Consiliency/agent-harness#2722).
+  The train parser now rejects repeated node fields and `### Node:` headings
+  without a name. `train-status --train` and `run-train` reject blank train file
+  stems. If the roadmap cannot be parsed, `train-status` no longer fails to sort
+  a ledger that mixes types in `merge_order` or `node_id`
+  (Consiliency/agent-harness#2722).
 
 ### Changed
 
