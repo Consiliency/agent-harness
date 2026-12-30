@@ -6,7 +6,7 @@ not publish a package, create a tag, dispatch a workflow, edit governed-pipeline
 or make production merge enforcement live.
 
 The "preparation" sections were written before each tag and keep that wording,
-including "unpublished" and "candidate only". Of the versions from 0.7.29 to 0.7.63, all
+including "unpublished" and "candidate only". Of the versions from 0.7.29 to 0.7.64, all
 were published to PyPI except 0.7.32, 0.7.50 and 0.7.52. 0.7.28 was never published either.
 
 ## agy catalog members
@@ -24,7 +24,37 @@ publication. The qualification host installs the released
 `phase-loop-runtime[agy-watch]`, since the job signs its App token with the extra's
 `cryptography`.
 
+## 0.7.65 release preparation
+
+Expected unpublished artifacts are `phase_loop_runtime-0.7.65-py3-none-any.whl`
+and `phase_loop_runtime-0.7.65.tar.gz`. The runtime requires Python 3.12 or newer.
+The lockfile changes only the package version. It retains `baml-bridge` 0.23.0
+and `protobuf` 7.36.2.
+
+Changes since `v0.7.64`:
+
+- Consiliency/agent-harness#2867 compares the files that the runner has staged with the phase plan and the write limits of the source bundle before every commit of a phase, whether the run or only the plan names that bundle, and stops if they do not both allow a protected file or a pipeline file. A plan step may always write its own plan and `plans/manifest.json`.
+- Consiliency/agent-harness#2866 gives a refused request to the Claude Channel sidecar the same answer whatever its body is.
+
+Compared with `v0.7.64`, all 11 `JAIL_PROFILE_SOURCES` are identical. All eight jail
+profile digests match across the four seats on x86_64 and aarch64, computed with
+the same host mounts.
+
+Claude's `sdk_proof_bindings` still has 132 inputs, of which 131 match. Only
+`uv.lock` changed, by the package version. Claude SDK admission requires a fresh
+boundary proof.
+
+The 150-entry `agy_validator_v1` source closure, the agy profile and the seat QCI are
+unchanged. The release workflow still verifies catalog provenance and strict
+conformance.
+
+The seat-window runtime digest, release identity and
+`seat_launch_references.json` changed.
+
 ## 0.7.64 release preparation
+
+Status: published to PyPI and GitHub Releases on 2026-12-29 (`publish-pypi` run
+`52424587452`). The text below was written before the tag.
 
 Expected unpublished artifacts are `phase_loop_runtime-0.7.64-py3-none-any.whl`
 and `phase_loop_runtime-0.7.64.tar.gz`. The runtime requires Python 3.12 or newer.
