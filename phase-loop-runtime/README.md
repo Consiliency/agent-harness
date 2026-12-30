@@ -24,11 +24,12 @@ git clone https://github.com/Consiliency/agent-harness
 agent-harness/install-agent-harness.sh --harness claude
 ```
 
-To install just this runtime package directly:
+To install just this runtime package directly
+(the exact pin works once that version is on PyPI):
 
 ```sh
 pip install phase-loop-runtime              # latest compatible release
-pip install phase-loop-runtime==0.7.63      # exact pin
+pip install phase-loop-runtime==0.7.65      # exact pin
 ```
 
 To pin a specific tag from source instead, substitute a tag from
@@ -411,7 +412,8 @@ owned-files globs, the **graduated closeout gate** classifies the beyond-ownersh
 remainder (`closeout_classifier.classify_unowned_path`):
 
 - SAFE classes (`docs`, `plans`, `handoffs`, `config_nonsource`) auto-commit as a
-  recorded `soft` exception.
+  recorded `soft` exception. `config_nonsource` is a list of names, such as `.gitignore`,
+  `setup.cfg` and `tox.ini`; other `.ini` and `.cfg` files count as `source`.
 - UNSAFE classes (`source`, `ci`, `secrets`, `lockfile`) block with
   `closeout_scope_violation`.
 
@@ -419,8 +421,30 @@ The operator escape is `phase-loop run --phase <P> --closeout-allow-unowned "<re
 (also valid on `resume`/`dry-run`; reason required and non-empty; `--phase` required,
 bounding the override to a single phase). It folds the `source`/`ci`/`lockfile`
 remainder into the closeout commit as a recorded `break_glass` exception carrying the
-reason. **`secrets` are never break-glassable** — a `.env*`/`*.pem`/`secrets/**` path
-blocks regardless of the reason. See `protocol.md` → "Closeout Exceptions".
+reason. **`secrets` are never break-glassable**: these paths block regardless of the
+reason, in any directory and letter case:
+
+- `.env*` and `*.env`, but not templates such as `.env.example` or `.env.schema`, which
+  count as `source`
+- `.npmrc`, `.pypirc`, `.netrc`, `_netrc`, `.git-credentials`, `pip.conf`, `pip.ini`
+- data files named `credentials` or `secrets` (such as `credentials.json`), `secrets/**`
+- SSH private keys (`id_rsa`, `id_ed25519`, …), `*.pem`, `*.key`, `*.p12`, `*.pfx`,
+  `*.kdbx`, `*.crt`, `*.keystore`, `*.jks`
+
+The gate looks at names, not at content, and only at files the phase does not own. A copy
+with a backup ending such as `.bak` counts like the original. The list is not complete, so
+check files with other names yourself, also under `docs/` and `plans/`.
+
+- **The file holds a secret:** remove it or add it to `.gitignore`, and commit that
+  change.
+- **It holds none**, for example an `.npmrc` with only a registry address: list it in the
+  plan's **Owned files** before the run, or commit it by hand after the refusal.
+
+After a refusal, record the phase from a clean working tree with `phase-loop reconcile
+--phase <P> --verification-status passed`; a phase that requires runner verification also
+needs `--verification-log <path>`. Changing the plan alone is not enough then: rerun with
+the changed plan and a `--closeout-allow-unowned` reason. See `protocol.md` → "Closeout
+Exceptions".
 
 The closeout verdict is runner-authoritative: when the runner rejects a child's
 closeout, the persisted `terminal-summary.json` reflects the runner's blocking verdict

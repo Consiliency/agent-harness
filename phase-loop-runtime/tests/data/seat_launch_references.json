@@ -1870,6 +1870,13 @@
   },
   {
     "count": 1,
+    "function": "main",
+    "module": "claude_channel_sidecar",
+    "primitive": "io.read_text",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
     "function": "_checkout_reader.read",
     "module": "claude_seat_sdk",
     "primitive": "io.read_bytes",
@@ -4152,6 +4159,13 @@
   },
   {
     "count": 1,
+    "function": "_needs_companion_files",
+    "module": "executor_availability",
+    "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
     "function": "_run_probe",
     "module": "executor_availability",
     "primitive": "run_provider",
@@ -4670,16 +4684,9 @@
   },
   {
     "count": 1,
-    "function": "_dir_member_paths",
+    "function": "read_git_status",
     "module": "git_ops",
-    "primitive": "subprocess.check_output",
-    "role": "operator-out-of-scope"
-  },
-  {
-    "count": 1,
-    "function": "snapshot_git_dirty_paths",
-    "module": "git_ops",
-    "primitive": "subprocess.check_output",
+    "primitive": "subprocess.run",
     "role": "operator-out-of-scope"
   },
   {
@@ -8486,13 +8493,6 @@
   },
   {
     "count": 1,
-    "function": "_dirty_release_affecting_paths",
-    "module": "release_guard",
-    "primitive": "subprocess.check_output",
-    "role": "operator-out-of-scope"
-  },
-  {
-    "count": 1,
     "function": "_git",
     "module": "release_guard",
     "primitive": "subprocess.check_output",
@@ -9256,6 +9256,27 @@
   },
   {
     "count": 1,
+    "function": "_closeout_nothing_staged",
+    "module": "runner",
+    "primitive": "subprocess.run",
+    "role": "operator-out-of-scope"
+  },
+  {
+    "count": 1,
+    "function": "_complete_renames",
+    "module": "runner",
+    "primitive": "io.stat",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_content_id",
+    "module": "runner",
+    "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
     "function": "_current_branch",
     "module": "runner",
     "primitive": "subprocess.check_output",
@@ -9276,25 +9297,18 @@
     "role": "host-io"
   },
   {
-    "count": 3,
-    "function": "_detect_dirty_renames",
-    "module": "runner",
-    "primitive": "subprocess.check_output",
-    "role": "operator-out-of-scope"
-  },
-  {
-    "count": 1,
-    "function": "_dirty_paths",
-    "module": "runner",
-    "primitive": "subprocess.check_output",
-    "role": "operator-out-of-scope"
-  },
-  {
     "count": 1,
     "function": "_dispatch_hold_blocker",
     "module": "runner",
     "primitive": "io.read_text",
     "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_exact_moves.git",
+    "module": "runner",
+    "primitive": "subprocess.run",
+    "role": "operator-out-of-scope"
   },
   {
     "count": 1,
@@ -9473,6 +9487,13 @@
   },
   {
     "count": 1,
+    "function": "_overwritten_bundle_sha256",
+    "module": "runner",
+    "primitive": "io.read_bytes",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
     "function": "_parsed_artifact_automation",
     "module": "runner",
     "primitive": "io.read_text",
@@ -9483,6 +9504,13 @@
     "function": "_phase_recorded_completed",
     "module": "runner",
     "primitive": "io.read_text",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_plans_in_the_folder",
+    "module": "runner",
+    "primitive": "io.glob",
     "role": "host-io"
   },
   {
@@ -9502,6 +9530,13 @@
   {
     "count": 1,
     "function": "_recover_legible_pr_transition",
+    "module": "runner",
+    "primitive": "subprocess.run",
+    "role": "operator-out-of-scope"
+  },
+  {
+    "count": 1,
+    "function": "_refuse_a_commit_outside_the_limits",
     "module": "runner",
     "primitive": "subprocess.run",
     "role": "operator-out-of-scope"
@@ -9645,6 +9680,13 @@
     "module": "runner",
     "primitive": "io.read_bytes",
     "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_similar_renames.git",
+    "module": "runner",
+    "primitive": "subprocess.run",
+    "role": "operator-out-of-scope"
   },
   {
     "count": 1,
@@ -12099,6 +12141,13 @@
   },
   {
     "count": 1,
+    "function": "_remove_payload",
+    "module": "skill_install",
+    "primitive": "io.lstat",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
     "function": "_rewrite_skill_name",
     "module": "skill_install",
     "primitive": "io.read_text",
@@ -13019,6 +13068,13 @@
     "function": "_no_follow_open",
     "module": "thin_openshell_runner",
     "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_placement_fault",
+    "module": "thin_openshell_runner",
+    "primitive": "io.lstat",
     "role": "host-io"
   },
   {

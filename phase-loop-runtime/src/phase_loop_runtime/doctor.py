@@ -550,6 +550,22 @@ def _seat_cli_qualification() -> list[dict[str, Any]]:
     return rows
 
 
+def _review_seat_private_endpoints() -> dict[str, Any]:
+    """The state of ``[sandbox] allow_private_endpoints``: how many, never which."""
+    from .advisor_board import config as board_config
+
+    try:
+        count = len(board_config.load_private_endpoints())
+    except (board_config.BoardConfigError, OSError):
+        return {
+            "status": "malformed",
+            "fix": "Correct advisor-boards.toml in your user config: [sandbox] "
+                   "allow_private_endpoints takes entries like \"10.1.2.3:8080\". "
+                   "Review seats are refused until it is valid.",
+        }
+    return {"status": "set" if count else "none", "count": count}
+
+
 def build_doctor_report(
     repo: Path,
     *,
@@ -584,6 +600,7 @@ def build_doctor_report(
         # environment and the provider-independent admission verdicts.
         "seat_jail_prerequisites": seat_jail_prerequisites.check(),
         "seat_cli_qualification": _seat_cli_qualification(),
+        "review_seat_private_endpoints": _review_seat_private_endpoints(),
     }
     # Metadata-only guarantee: no absolute paths, no secrets. Reuses the same
     # redaction contract as phase-loop-install-status.v1.
@@ -651,6 +668,13 @@ def _print_doctor(report: dict[str, Any]) -> None:
             print(f"  {item['leg']:<10} {item['status']}   → {detail}")
             if item.get("fix"):
                 print(f"    fix: {item['fix']}")
+    endpoints = report.get("review_seat_private_endpoints")
+    if endpoints:
+        print("")
+        print("Private endpoints open to review seats:")
+        print(f"  {endpoints['status']}" + (f" ({endpoints['count']})" if endpoints.get("count") else ""))
+        if endpoints.get("fix"):
+            print(f"    fix: {endpoints['fix']}")
     div = report.get("worktree_divergence")
     if div:
         print("")

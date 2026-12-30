@@ -6,7 +6,7 @@ not publish a package, create a tag, dispatch a workflow, edit governed-pipeline
 or make production merge enforcement live.
 
 The "preparation" sections were written before each tag and keep that wording,
-including "unpublished" and "candidate only". Of the versions from 0.7.29 to 0.7.63, all
+including "unpublished" and "candidate only". Of the versions from 0.7.29 to 0.7.64, all
 were published to PyPI except 0.7.32, 0.7.50 and 0.7.52. 0.7.28 was never published either.
 
 ## agy catalog members
@@ -23,6 +23,89 @@ hermetic agy release gate still verifies every member's vendor archive at
 publication. The qualification host installs the released
 `phase-loop-runtime[agy-watch]`, since the job signs its App token with the extra's
 `cryptography`.
+
+## 0.7.65 release preparation
+
+Expected unpublished artifacts are `phase_loop_runtime-0.7.65-py3-none-any.whl`
+and `phase_loop_runtime-0.7.65.tar.gz`. The runtime requires Python 3.12 or newer.
+The lockfile changes only the package version. It retains `baml-bridge` 0.23.0
+and `protobuf` 7.36.2.
+
+Changes since `v0.7.64`:
+
+- Consiliency/agent-harness#2867 compares the files that the runner has staged with the phase plan and the write limits of the source bundle before every commit of a phase, whether the run or only the plan names that bundle, and stops if they do not both allow a protected file or a pipeline file. A plan step may always write its own plan and `plans/manifest.json`.
+- Consiliency/agent-harness#2866 gives a refused request to the Claude Channel sidecar the same answer whatever its body is.
+
+Compared with `v0.7.64`, all 11 `JAIL_PROFILE_SOURCES` are identical. All eight jail
+profile digests match across the four seats on x86_64 and aarch64, computed with
+the same host mounts.
+
+Claude's `sdk_proof_bindings` still has 132 inputs, of which 131 match. Only
+`uv.lock` changed, by the package version. Claude SDK admission requires a fresh
+boundary proof.
+
+The 150-entry `agy_validator_v1` source closure, the agy profile and the seat QCI are
+unchanged. The release workflow still verifies catalog provenance and strict
+conformance.
+
+The seat-window runtime digest, release identity and
+`seat_launch_references.json` changed.
+
+## 0.7.64 release preparation
+
+Status: published to PyPI and GitHub Releases on 2026-12-29 (`publish-pypi` run
+`52424587452`). The text below was written before the tag.
+
+Expected unpublished artifacts are `phase_loop_runtime-0.7.64-py3-none-any.whl`
+and `phase_loop_runtime-0.7.64.tar.gz`. The runtime requires Python 3.12 or newer.
+The lockfile changes only the package version. It retains `baml-bridge` 0.23.0
+and `protobuf` 7.36.2.
+
+Changes since `v0.7.63`:
+
+- Consiliency/agent-harness#2794 renews the jailed Claude seat's open-egress exception through 2027-02-02T00:00Z (exclusive). Installs older than this release refuse that seat from 2027-01-03T00:00Z.
+- Consiliency/agent-harness#2728 runs governed planning, closeout and train-delta reviews on the authorized review board and binds each to one exact base and candidate.
+- Consiliency/agent-harness#2727 blocks a president-tier board without a usable review, and records a Tier 3 audit that never sent its request as `not_evaluated`.
+- Consiliency/agent-harness#2726 adds `phase-loop skill-closeout` and `phase-loop review-packet`, the `skill-edit` profile and the Haiku 5.5 lite default.
+- Consiliency/agent-harness#2860 reads the author and reviewer vendors of OpenCode and Gemini from the recorded model. An author model that is missing or names no recognised vendor holds the review with `author_provider_unknown`; a missing Gemini model still counts as Gemini. A reviewer seat whose model names no recognised vendor is left out.
+- Consiliency/agent-harness#2859 checks every request to the Claude Channel sidecar in one place, reads included.
+- Consiliency/agent-harness#2855 and Consiliency/agent-harness#2846 settle closeouts by the runner's own check, write limits and file classes, and read whole names and both sides of a rename from Git. The closeout needs Git 2.25 or later.
+- Consiliency/agent-harness#2856 holds a `pipeline_required` source bundle to the selected roadmap.
+- Consiliency/agent-harness#2857 and Consiliency/agent-harness#2835 finish the OpenShell route for Pi phases and return the documented refusal for an egress grant that does not match.
+- Consiliency/agent-harness#2842 blocks a phase when its executor CLI is missing, and records a failed closeout push.
+- Consiliency/agent-harness#2744, Consiliency/agent-harness#2760 and Consiliency/agent-harness#2784 keep each blocked phase's own blocker and the ones that need a person.
+- Consiliency/agent-harness#2742, Consiliency/agent-harness#2786, Consiliency/agent-harness#2790 and Consiliency/agent-harness#2793 change how the concurrent scheduler holds and repairs blocked phases, and which report can finish a phase.
+- Consiliency/agent-harness#2746 reports a launch as an account problem only on evidence in its output.
+- Consiliency/agent-harness#2849 masks known token shapes in monitor notifications and refuses outside-agent submissions that hold one.
+- Consiliency/agent-harness#2759 publishes with the operator's configured Git identity.
+- Consiliency/agent-harness#2686 keeps each skill's `reflections/` in `phase-loop install --apply`.
+- Consiliency/agent-harness#2847 and Consiliency/agent-harness#2833 name the packaging fault of npm's `grok` launcher and resolve a standalone Grok in the seat window.
+- Consiliency/agent-harness#2850 and Consiliency/agent-harness#2822 keep a jailed Claude leg's own result when the broker ends first, and make Claude W0 records verifiable on any host.
+- Consiliency/agent-harness#2836 keeps a real Gemini model under an `inherit_default` policy.
+- Consiliency/agent-harness#2778 pins the agent-toolkit sandbox files at `a02153a805a11ee41ccbd88715633ac0f4664bdf`.
+- Consiliency/agent-harness#2735 and Consiliency/agent-harness#2740 correct a rounding error in OpenShell time limits and support Python builds without `os.PIDFD_NONBLOCK`.
+- Consiliency/agent-harness#2747 and Consiliency/agent-harness#2757 stop a dry run from rewriting the plan manifest, and add fix lines to roadmap errors.
+- Consiliency/agent-harness#2818 corrects the workflow skills of all four harnesses against the code. No script logic changes.
+- Consiliency/agent-harness#2796, Consiliency/agent-harness#2814, Consiliency/agent-harness#2820, Consiliency/agent-harness#2828, Consiliency/agent-harness#2829, Consiliency/agent-harness#2830 and Consiliency/agent-harness#2858 correct the documentation.
+- Consiliency/agent-harness#2821 amends the CLAUDENET plan. The allowlist is not in this release.
+- Consiliency/agent-harness#2734, Consiliency/agent-harness#2739, Consiliency/agent-harness#2752, Consiliency/agent-harness#2756, Consiliency/agent-harness#2787, Consiliency/agent-harness#2791, Consiliency/agent-harness#2792, Consiliency/agent-harness#2819 and Consiliency/agent-harness#2832 change tests only.
+
+Compared with `v0.7.63`, nine of 11 `JAIL_PROFILE_SOURCES` are identical.
+`seat_jail.py` and `executable_dependency_startup.py` changed. All eight jail
+profile digests match across the four seats on x86_64 and aarch64, computed with
+the same host mounts.
+
+Claude's `sdk_proof_bindings` still has 132 inputs, of which 129 match. The three
+that changed are `claude_seat_transport.py`, `executable_dependency_startup.py`
+and `uv.lock`. Claude SDK admission requires a fresh boundary proof.
+
+Two bindings in the 150-entry `agy_validator_v1` source closure changed:
+`advisor_board.registries:_MODEL_DEFS` and `review_stage:host_git`. The agy profile
+and seat QCI are unchanged. The release workflow still verifies catalog provenance
+and strict conformance.
+
+The seat-window runtime digest, release identity and
+`seat_launch_references.json` also changed.
 
 ## 0.7.63 release preparation
 

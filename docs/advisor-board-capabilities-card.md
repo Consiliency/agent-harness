@@ -326,7 +326,10 @@ keeps its `composition` seat list and carries the exclusions as `composition_exc
 raised a typed refusal of ours (a `seat_jail.NOTICES` key such as `agy_image_unqualified`, with
 that table's text and fix), otherwise `board_seat_cli_not_on_path`, `board_seat_probe_failed`,
 `board_seat_probe_timed_out`, `board_seat_scratch_unavailable`, `board_seat_not_logged_in` or
-`board_seat_unauthenticated`.
+`board_seat_unauthenticated`. `board_seat_cli_needs_companion_files` means the `grok` on `PATH`
+is a launcher script, such as npm's: the isolated probe holds only that one file, so put the
+directory of the self-contained `grok` binary first on `PATH`. npm usually installs that binary
+in `~/.grok/bin`.
 
 With `--landing-tier`, the tier's policy is checked on the composed board at composition. A
 `plan` or `production_code` board needs one seat of each of the four vendors, so a board with
@@ -856,7 +859,8 @@ release cannot establish its own authority.
 `seat_jail_prerequisites[]` list with `present`, `missing` or `unknown`, plus a checklist id and
 one fix sentence where applicable. Its `seat_cli_qualification[]` rows say `admits`, `refuses`
 or `unknown`: `unknown` records a provider or launch measurement the provider-free doctor did
-not perform, never a pass. The checks follow launch order—host, credential, egress, subject and
+not perform, never a pass. `review_seat_private_endpoints` says `none`, `set` or `malformed`
+for the operator's `[sandbox] allow_private_endpoints`, with a count and no address. The checks follow launch order—host, credential, egress, subject and
 authority, jail pass, then vendor admission. `authority_missing` and `authority_invalid` are
 doctor refinements that select LA1-AUTHORITY-PIN; the corresponding seat launch refuses
 `seat_dependency_authority_missing` for missing authority and `seat_sandbox_refused:identity`

@@ -315,3 +315,22 @@ sys.stdin.buffer.read(1)
         if process.poll() is None:
             process.kill()
             process.wait()
+
+
+def test_a_path_socket_under_run_is_not_in_the_default_view(tmp_path):
+    """The view starts empty, so a daemon's socket is there only if an input names it or a
+    folder above it. No option of the owner does, by its own path or through a link."""
+    host = [str(path) for path in Path("/run").glob("*") if path.is_socket()]
+    host += [f"/run/{name}" for name in ("docker.sock", "dbus/system_bus_socket", f"user/{os.getuid()}/bus")]
+    with panel_invoker._seat_command_profile(
+            ["/usr/bin/python3", "-c", "pass"], env={"PATH": "/usr/bin:/bin"}, cwd=tmp_path) as (_argv, profile):
+        view = panel_invoker._seat_filesystem_view(
+            tmp_path, readonly_paths=profile.readonly_paths, outputs=profile.outputs,
+            profile_mounts=profile.mount_args)
+    sources = [os.path.realpath(view[index + 1]) for index, option in enumerate(view)
+               if option in {"--bind", "--bind-try", "--ro-bind", "--ro-bind-try", "--dev-bind", "--dev-bind-try"}]
+    assert "/usr" in sources
+    for socket_path in host:
+        shown = [source for source in sources
+                 if (os.path.realpath(socket_path) + "/").startswith(source.rstrip("/") + "/")]
+        assert shown == [], socket_path

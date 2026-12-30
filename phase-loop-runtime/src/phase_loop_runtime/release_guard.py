@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Mapping
 
 from .discovery import plan_metadata
+from .git_ops import read_git_status
 
 if TYPE_CHECKING:  # annotations only — no hard runtime dependency on the policy module
     from .ratification_policy import BoardFacts, RatificationPolicy
@@ -138,27 +139,11 @@ def _release_base_ref(metadata: dict[str, str]) -> tuple[str, bool]:
 
 def _dirty_release_affecting_paths(repo: Path) -> list[str]:
     try:
-        status = subprocess.check_output(
-            ["git", "-C", str(repo), "status", "--porcelain", "--untracked-files=all"],
-            text=True,
-        )
+        entries = read_git_status(repo)
     except Exception:
         return []
-    paths: list[str] = []
-    for line in status.splitlines():
-        if not line:
-            continue
-        path = _status_path(line)
-        if path and _is_release_affecting_path(path):
-            paths.append(path)
-    return sorted(dict.fromkeys(paths))
-
-
-def _status_path(line: str) -> str:
-    path = line[3:] if len(line) > 3 else ""
-    if " -> " in path:
-        path = path.split(" -> ", 1)[1]
-    return path.strip().strip('"')
+    # The new name of a rename only.
+    return sorted({entry.path for entry in entries if _is_release_affecting_path(entry.path)})
 
 
 def _is_release_affecting_path(path: str) -> bool:

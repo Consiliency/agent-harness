@@ -8,8 +8,8 @@ metadata.
 Measured on this host before building it, so the design is not theoretical:
 
     public 1.1.1.1    -> 301      reachable
-    ai:8020 router    -> 200      reachable (allowlisted by host AND port)
-    ai:6333 qdrant    -> BLOCKED  ~69 GB of user data on the same machine
+    private model     -> 200      reachable only when the operator names host AND port
+    private database  -> BLOCKED  user data on the same machine
     169.254.169.254   -> BLOCKED  cloud metadata / credential theft target
 
 The enforcement is a user namespace: inside one we hold NET_ADMIN, so the rules are real
@@ -33,7 +33,9 @@ from phase_loop_runtime import sandbox_egress, sandbox_policy
 #: answer, so no single site's outage reads as an egress failure (agent-harness#2704).
 PUBLIC_NAMES = ("github.com", "pypi.org", "example.com")
 PUBLIC_ADDRESS = "https://1.1.1.1"
-PRIVATE_SERVICE = "http://100.84.171.76:6333/collections"
+#: A service in a private range. The default address answers nowhere, so on its own it proves
+#: only that the filter lets nothing through; name a live one to prove that it blocks.
+PRIVATE_SERVICE = os.environ.get("PHASE_LOOP_TEST_PRIVATE_SERVICE", "http://100.64.0.1:6333/")
 
 
 def _status_probe(url: str, *, max_time: int = 5) -> str:
@@ -152,9 +154,9 @@ class TestTheEgressVerdict:
 
 class TestRuleGeneration:
     def test_the_allowlist_precedes_the_denies(self):
-        """Order is the whole policy: a deny for 100.64/10 would otherwise eat ai:8020."""
-        rules = sandbox_egress.egress_rules(sandbox_policy.egress_allowlist())
-        first_allow = next(i for i, r in enumerate(rules) if "8020" in r)
+        """Order is the whole policy: a deny for 100.64/10 would otherwise eat the endpoint."""
+        rules = sandbox_egress.egress_rules(sandbox_policy.EgressPolicy((("100.64.0.1", 8080),)))
+        first_allow = next(i for i, r in enumerate(rules) if "8080" in r)
         first_private_deny = next(i for i, r in enumerate(rules) if "100.64.0.0/10" in r)
         assert first_allow < first_private_deny
 
@@ -172,10 +174,11 @@ class TestRuleGeneration:
         assert uplink and uplink[0] < deny_10, "the uplink must be allowed before 10/8 is denied"
 
     def test_allowlisted_endpoints_are_bound_to_a_port(self):
-        """Allowlisting the HOST would expose qdrant, file_browser, NFS and ssh with it."""
-        for rule in sandbox_egress.egress_rules(sandbox_policy.egress_allowlist()):
-            if "ACCEPT" in rule and "100.84.171.76" in rule:
-                assert "--dport" in rule, f"host-wide allow: {rule}"
+        """Allowlisting the HOST would expose its databases, NFS and ssh with it."""
+        policy = sandbox_policy.EgressPolicy((("100.64.0.1", 8080),))
+        allows = [rule for rule in sandbox_egress.egress_rules(policy)
+                  if "ACCEPT" in rule and "100.64.0.1" in rule]
+        assert allows == ["-A OUTPUT -d 100.64.0.1 -p tcp --dport 8080 -j ACCEPT"]
 
 
 class TestCapabilityDeclaration:

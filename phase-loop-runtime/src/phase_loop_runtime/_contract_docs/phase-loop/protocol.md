@@ -452,10 +452,66 @@ entries, and protected-source hash checks before execution. When
 `freshness.source_bundle_hash` is a SHA-256 digest, it must match the source
 bundle bytes. Protected-source entries must cite one of
 `PIPELINE_PROTECTED_SOURCE_CATEGORIES`, and protected-source files must exist
-with matching SHA-256 hashes.
+with matching SHA-256 hashes. A protected file without a SHA-256 hash is a
+`malformed_source_bundle`; a protected directory needs none.
+
+A pipeline-required run uses only a bundle made for the selected roadmap:
+`roadmap.sha256` in the bundle must be the SHA-256 of that roadmap's bytes. It is
+compared by content, so a renamed or moved roadmap still matches, and an amended
+roadmap needs a new bundle. Otherwise a planning, execute, review or repair launch and a
+work unit stop before they start, with `mismatched_roadmap_sha256`, whatever else is wrong
+with the bundle. The rule covers a bundle from the command line, from the environment or
+from the phase plan, and the plan's own `pipeline_mode` does not relax it. A plan that says
+`pipeline_required` in a run of another mode covers only the bundle that it names, not one
+given to the run.
+A `repair` launch and a work unit continue a phase whose own work may have changed
+protected files, so of the checks on a bundle given to the run only this one stops them.
+A bundle without a roadmap hash is a `malformed_source_bundle` and does not stop them.
+
+A phase whose plan says `pipeline_required` does not lose its source bundle unasked. If the
+plan's bundle cannot be used, the phase stops, whether it was planned, executed or not started.
+It is planned again only if the run brings a bundle that fits the selected roadmap, which is
+held to `pipeline_required` in every mode of the run, or if a person asks for a new plan with
+`--force-replan`. Without a bundle, that new plan has none and requires none. The run says so,
+the planning event keeps the text in `replanned_for_source_bundle`, and `status` shows it until
+the phase is complete.
+
+A stop names its ways out: a new plan with or without a bundle, both after `phase-loop reopen`,
+or the old plan with a bundle made again. If the bundle file is no longer the one that the plan
+was made with, putting that file back is enough. A plan of another roadmap never stops the
+selected one.
 
 Governed Pipeline owns adoption, source-bundle emission, canonical refresh,
 replan, closeout ingest, Greenfield reduction, and Portal projection.
+
+An execution records the source bundle that it was checked with. So does a repair of a phase that has
+no such record, for example because its execution was refused. Later repairs of the phase and the
+closeout of the files that it left keep the write limits of that record, in every later run and
+whatever that run is given, until the phase is complete or reopened. Only a phase without a record
+takes them from the bundle of the run or, if that gives none for it, from the bundle that its plan
+names. A start that ends at the check of the executor's sign-in and quota leaves such a record too. If
+a record is there but cannot be read, the phase stops until it is reopened.
+
+A bundle that only the phase plan names limits writes like one given to the run, whatever the
+`pipeline_mode` of the plan. An execution uses the bundle of the run if it has one. A repair without
+a record needs the file that the plan recorded: if it is gone or changed, the phase stops, and the
+stop names the file and the ways on.
+
+If the start of a phase was refused for its bundle, and neither the bundle of the run nor one
+that the plan names gives limits for it, no repair is launched: give the run the source bundle of
+that phase. If neither the run nor the plan names a bundle, a repair has no limits.
+Before the runner creates a commit for a phase, it compares the files that it has staged with the plan
+and these limits. This holds for a closeout, for one that has waited since an earlier run or release,
+for a plan step, and for a run with `--closeout-allow-unowned`. A plan step may always write its own
+plan and `plans/manifest.json`. For anything else it has the limits that held when the planning
+started, and those of the bundle that the new plan names. If the plan is out of date, that of the last
+launch counts, and for a plan step the one in `plans/`; if there are several for the roadmap, all of
+them must allow the file. Without any plan, no protected file is allowed. A commit whose push failed is
+only pushed again. A Git commit hook can still add files after the comparison.
+
+For new limits, change the bundle, commit it, run `phase-loop reopen` and run the phase again. If the
+plan names the bundle, also record the new SHA-256 in the plan as `source_bundle_sha256`.
+
 Governed-pipeline owns canonical source-truth refresh, source-bundle emission,
 protected-source freshness, scheduling, closeout ingest, Greenfield reduction,
 and Portal projection. Dotfiles consumes those inputs and emits redacted
@@ -860,6 +916,27 @@ that hard-requires runner verification (RG / `IF-0-RG-1`). The recorded
 `phase-loop status` surfaces it (`Closeout verification: passed (recovery
 evidence: tracked_closeout_artifact)`) so consumers can distinguish a recovery
 from a runner pass.
+
+When a phase's own verification command failed on its newest launch, the runner
+does not close the phase out, also when the executor reported its checks as
+passed. Once the command passes, start `phase-loop run` again: the phase is
+repaired, the command runs again, and a completed repair is closed out, also
+when it reports that it left the files uncommitted. A Pi phase whose lanes ran in
+OpenShell is not repaired by a run: it stops and asks a person.
+
+Such a report closes out only files that the plan owns and that the phase's own
+launches left. If an owned file was there before the first launch, or was changed
+by somebody after the last one, the phase stops with `dirty_worktree_conflict`
+and needs a person. The same holds for files that an earlier release left, and
+after a launch that ended with an error the runner does not recognize: the next
+run then executes the phase again instead of repairing it. After a launch that
+was killed, timed out or went silent, the files still count as the phase's own.
+
+After two repairs that failed in the same way, a run starts no further repair;
+a later run can start one again. Then, after a stop for a person, or if the work
+needs no other launch, commit it by hand. Either record it with the completion
+reconcile above, or `reopen` the phase and run it, which runs the command once
+more.
 
 Blocked-state recovery:
 
@@ -1907,6 +1984,22 @@ Shared event semantics include:
   no provider is recorded as an author overlap instead of holding. When a producer ships,
   it must take the value from the trusted launcher's route record, never from executor
   output
+- on OpenCode records reviewed in governed mode: OpenCode runs models of any vendor, so its
+  author vendor is every vendor its recorded model names. A dispatch event records the
+  model as the top-level `model` and as `metadata.launch.selected_model`; a work-unit
+  launch records it as `launched_model` in its launch policy, taken from the built launch
+  spec. A policy's `model` is the phase's selection and is not evidence. A missing model,
+  or one that names no recognised vendor, holds (`author_provider_unknown`), and a later
+  dispatch cannot clear it: a person reviews the work, commits it, and records the phase
+  with `phase-loop reconcile --phase <alias> --verification-status passed`. OpenCode work
+  units that the serialized scheduler or work-unit rotation records carry no launched
+  model, so they hold
+- on Gemini records reviewed in governed mode: the Gemini executor passes a model name that
+  is not a Gemini name on unchanged, so the same rule reads its recorded model. No model,
+  one of its short names (`auto`, `pro`, `flash`), or a registered policy alias of the
+  runtime (`phase-loop-execute-medium`), is Gemini; a name of no recognised vendor holds
+- a reviewer seat on OpenCode or Gemini is independent only when its model names a
+  recognised vendor other than the authors'
 - model provenance and executor metadata when available
 - dispatch metadata when selection occurs: `selected_executor`, `source`,
   `selected_via`, `considered_executors`, `fallback_applied`,
@@ -2401,12 +2494,16 @@ otherwise the executor must report a repairable `dirty_worktree_conflict`.
 File-rename pairs in the dirty tree — both the `R src -> dst` form that git
 emits when both sides are staged, and the unpaired `D src` + `?? dst` form
 that arises when an executor performs a filesystem-only `mv` — are detected by
-exact blob-hash equality between the deleted HEAD blob and the untracked
-working-tree file. When the destination is phase-owned, the source path is
+exact blob-hash equality between the deleted HEAD blob and the staged or
+untracked working-tree file. When the destination is phase-owned, the source path is
 added to `phase_owned_dirty_paths` automatically so a "sensible refactor
 instinct" move does not fire as `unowned_dirty_paths`. Detection is exact,
 not similarity-based: a move that also rewrites content is not paired, and
-must be declared in the plan's owned-file contract explicitly.
+must be declared in the plan's owned-file contract explicitly. If one side of
+such a move is outside the plan, the closeout commits nothing and asks a person.
+The runner reads the names from `git status -z`, so spaces, quotes, line breaks
+and letters outside ASCII are part of a name. A name that is not valid UTF-8
+keeps Git's escaped spelling and cannot be committed by the closeout.
 
 ## Parallel Plan Safety
 
@@ -2769,6 +2866,8 @@ Unsupported direct invocation must fail closed with a typed diagnostic. The foll
 - Invalid or unsupported `--mode`.
 - Stale `freshness.source_bundle_hash` when it is a SHA-256 digest.
 - Unknown phase IDs or aliases in the source bundle.
+- In `pipeline_required` mode, a source bundle made for another roadmap or another
+  version of it.
 - Missing or stale protected source entries.
 - Malformed `phase_loop_closeout.v1` payloads.
 - Missing or incompatible runner for the requested phase.
@@ -2869,8 +2968,10 @@ count. `soft` and `break_glass` exceptions share the tally, distinguished by
 Classifier precedence is load-bearing: UNSAFE-specific patterns (`secrets`,
 `lockfile`, `ci`) are matched before any broad SAFE rule, then `tests` → `source`
 (UNSAFE), then the narrow SAFE rules, then deny-by-default → `source`.
-`config_nonsource` is a filename allowlist plus every `.cfg` and `.ini` file (there is
-no `.toml`/`.yaml`/`.json` suffix rule), and a bare `.txt` is docs only under `docs/`.
+`config_nonsource` is a tight filename allowlist, without a suffix rule:
+`.gitignore`, `.gitattributes`, `.editorconfig`, `.dockerignore`, `.prettierrc`,
+`setup.cfg`, `tox.ini`, `pytest.ini`, `.pytest.ini`, `mypy.ini`, `.mypy.ini`,
+`.isort.cfg` and `.bumpversion.cfg`. A bare `.txt` is docs only under `docs/`.
 
 **`tests` are UNSAFE.** The taxonomy has no `tests` class; test paths only earn
 owned status via structural sibling matching upstream (`_runtime_relaxation_evidence`,
@@ -2890,10 +2991,27 @@ the UNSAFE remainder is folded into the same closeout commit as `break_glass`
 post-commit scope block does not fire. No amend, no second commit.
 
 - **`secrets` are NEVER break-glassable.** A path whose `classify_unowned_path`
-  class is `secrets` (`.env*`, `*.pem`, `secrets/**`) is held back regardless of
-  the reason and still blocks with `closeout_scope_violation` — a one-line reason
-  must not commit a secret into history (irreversible). Break-glass folds only
-  `source`/`ci`/`lockfile`.
+  class is `secrets` is held back regardless of the reason and still blocks with
+  `closeout_scope_violation` — a one-line reason must not commit a secret into
+  history (irreversible). Break-glass folds only `source`/`ci`/`lockfile`. The
+  class covers, in any directory and letter case, also with a backup ending
+  such as `.bak`: `.env*` and `*.env` except templates, whose name ends in
+  `example`, `sample`, `template`, `dist`, `schema` or `defaults`, such as
+  `.env.example`, and `example.env` (class `source`); `.npmrc`, `.pypirc`,
+  `.netrc`, `_netrc`, `.git-credentials`, `pip.conf`, `pip.ini`; data files named
+  `credentials` or `secrets`, and `secrets/**`; SSH private keys (`id_rsa`,
+  `id_ed25519`, …); `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.kdbx`, `*.crt`,
+  `*.keystore`, `*.jks`.
+- **A file with such a name.** Only names are checked, and only for files the
+  phase does not own: a file that matches the plan's owned files joins the
+  closeout whatever its name. If the file holds a secret, remove it or add it to
+  `.gitignore`, and commit that change. If it holds none, such as an `.npmrc`
+  without a token, list it in the plan's **Owned files** before the run, or commit
+  it by hand after the refusal. After a refusal, record the phase from a clean
+  working tree with `phase-loop reconcile --phase <ALIAS> --verification-status
+  passed`, with `--verification-log <path>` where the phase requires runner
+  verification. Changing the plan alone is not enough then: rerun with the
+  changed plan and a `--closeout-allow-unowned` reason.
 - **Empty reason.** The CLI rejects a blank reason before `run_loop`. For
   programmatic callers, an explicitly-empty reason reaching closeout emits the
   `operator_override_missing_reason` blocker and does NOT commit the unsafe paths.

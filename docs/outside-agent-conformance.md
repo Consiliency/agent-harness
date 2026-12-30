@@ -38,11 +38,14 @@ repo-relative provenance refs, metadata-only evidence refs, and
 
 The core fails closed on unsupported schema versions, unsupported submission
 kinds, unknown fields, incomplete metadata, absolute paths, path traversal,
-missing digests, digest mismatches, raw payload fields, provider response
-bodies, raw logs, copied vector bodies, local environment values, and
-secret-shaped fields or values. Verdict output is limited to metadata, digests,
-repo-relative refs, typed failure information, contract pin metadata, and
-metadata-only vector result evidence.
+missing digests, and source-bundle digest mismatches. The closed schema has no
+field for raw payloads, provider responses, logs, copied vectors, environment
+values or secrets, so a submission with such a field is refused. A submission
+that satisfies the schema is also refused if one of its texts or paths holds a
+complete token or private key of a known shape. That search goes by pattern and
+is not a guarantee: do not put secrets or logs into a submission. Verdict output
+is limited to metadata, digests, repo-relative refs, typed failure information,
+contract pin metadata, and metadata-only vector result evidence.
 
 `outside_agent_vectors.run_outside_agent_vectors()` runs metadata-only vector
 manifests and compares each result with the outcome the manifest expects. By
@@ -74,9 +77,10 @@ input digest, repo-relative provenance refs, and metadata-only evidence refs. It
 does not include `accepted_for_merge`, `merge_verdict`, or any acceptance field.
 
 Exit code `0` means the advisory preflight found no blocker. Exit code `2`
-means the submission is malformed, `3` means it contains redaction-forbidden
-content, `4` means provenance or digest metadata failed, `6` means a source-bundle
-mismatch, and `1` is reserved for unexpected internal failures.
+means the submission is malformed or breaks the schema, which includes forbidden
+fields, unsafe paths and missing digests. `3` means one of its texts or paths holds
+a token or private key of a known shape, `6` means a source-bundle mismatch, and
+`1` is reserved for unexpected internal failures.
 
 Attach the generated advisory JSON as supporting evidence only. It can help
 reviewers and producers find cheap contract mistakes early, but governed-pipeline
@@ -115,9 +119,14 @@ payloads, raw logs, copied schema JSON, copied vector bodies, local environment
 values, secrets, or absolute local paths.
 
 Exit code `0` means the submission conforms. Exit code `2` means malformed
-input, `3` means a redaction violation, `4` means provenance or digest metadata
-failed, `5` means the contract or vector pin failed, `6` means another typed
-conformance blocker, and `1` is reserved for unexpected internal errors.
+input or a broken schema rule, which includes forbidden fields, unsafe paths and
+missing digests. `3` means a text or path of the submission holds a token or
+private key of a known shape, `4` means a `--submitted-ref` is not a safe
+repo-relative path, `5` means the contract or vector pin failed, `6` means another
+typed conformance blocker, such as a source-bundle mismatch, and `1` is reserved
+for unexpected internal errors. Some unsupported schema versions end with `5`
+instead of `2`, and some unsupported kinds and unknown fields with `6`; the
+blocker's `code` names the cause.
 
 Downstream governed-pipeline refresh work should pin the published
 `consiliency-spec` package version or immutable contract git SHA together with

@@ -3,7 +3,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from .discovery import execution_policy_for_action, find_plan_artifact, parse_execution_policy
+from .discovery import (
+    execution_policy_for_action, find_plan_artifact, parse_execution_policy, roadmap_repo_relative_path,
+)
+from .events import read_events
+from .git_ops import shown_paths
 from .git_topology import attach_git_topology
 from .models import StateSnapshot
 
@@ -49,6 +53,8 @@ def render_status(
                 {"phase": phase, "status": snap, "manifest": man}
                 for phase, snap, man in disagreements
             ]
+        if replanned := _replan_notes(snapshot):
+            payload["replanned_for_source_bundle"] = replanned
         if ledger_debug:
             payload["rejected_events"] = [_ledger_debug_record(warning) for warning in snapshot.ledger_warnings]
             payload["duplicates_skipped"] = [
@@ -60,6 +66,7 @@ def render_status(
         marker = "*" if phase == snapshot.current_phase else " "
         lines.append(f"{marker} {phase}: {status}")
     lines.extend(_manifest_disagreement_lines(snapshot))
+    lines.extend(_replan_notes(snapshot))
     if snapshot.current_phase is None and snapshot.phases and all(status == "complete" for status in snapshot.phases.values()):
         lines.append("Roadmap complete: all phases are complete")
     terminal_summary = _current_terminal_summary(snapshot)
@@ -79,16 +86,16 @@ def render_status(
             lines.append(f"Blocker: {requested_blocker['blocker_summary']}")
     lines.extend(_live_git_topology_lines(snapshot.git_topology))
     if snapshot.dirty_paths:
-        lines.append(f"Dirty paths: {', '.join(snapshot.dirty_paths)}")
+        lines.append(f"Dirty paths: {shown_paths(snapshot.dirty_paths)}")
         lines.append(f"Phase-owned dirty: {'yes' if snapshot.phase_owned_dirty else 'no'}")
         if snapshot.phase_owned_dirty_paths:
-            lines.append(f"Phase-owned paths: {', '.join(snapshot.phase_owned_dirty_paths)}")
+            lines.append(f"Phase-owned paths: {shown_paths(snapshot.phase_owned_dirty_paths)}")
         if snapshot.previous_phase_owned_paths:
-            lines.append(f"Previous phase-owned paths: {', '.join(snapshot.previous_phase_owned_paths)}")
+            lines.append(f"Previous phase-owned paths: {shown_paths(snapshot.previous_phase_owned_paths)}")
         if snapshot.unowned_dirty_paths:
-            lines.append(f"Unowned paths: {', '.join(snapshot.unowned_dirty_paths)}")
+            lines.append(f"Unowned paths: {shown_paths(snapshot.unowned_dirty_paths)}")
         if snapshot.pre_existing_dirty_paths:
-            lines.append(f"Pre-existing paths: {', '.join(snapshot.pre_existing_dirty_paths)}")
+            lines.append(f"Pre-existing paths: {shown_paths(snapshot.pre_existing_dirty_paths)}")
     if snapshot.closeout_summary:
         lines.extend(_closeout_summary_lines(snapshot.closeout_summary))
     if snapshot.blocker_class and not snapshot.human_required:
@@ -142,16 +149,16 @@ def render_state_inspection(summary: dict[str, object], as_json: bool = False) -
     if summary.get("metrics_summary"):
         lines.extend(_metrics_summary_lines(summary["metrics_summary"]))
     if summary.get("dirty_paths"):
-        lines.append(f"Dirty paths: {', '.join(summary['dirty_paths'])}")
+        lines.append(f"Dirty paths: {shown_paths(summary['dirty_paths'])}")
         lines.append(f"Phase-owned dirty: {summary.get('phase_owned_dirty', False)}")
         if summary.get("phase_owned_dirty_paths"):
-            lines.append(f"Phase-owned paths: {', '.join(summary['phase_owned_dirty_paths'])}")
+            lines.append(f"Phase-owned paths: {shown_paths(summary['phase_owned_dirty_paths'])}")
         if summary.get("previous_phase_owned_paths"):
-            lines.append(f"Previous phase-owned paths: {', '.join(summary['previous_phase_owned_paths'])}")
+            lines.append(f"Previous phase-owned paths: {shown_paths(summary['previous_phase_owned_paths'])}")
         if summary.get("unowned_dirty_paths"):
-            lines.append(f"Unowned paths: {', '.join(summary['unowned_dirty_paths'])}")
+            lines.append(f"Unowned paths: {shown_paths(summary['unowned_dirty_paths'])}")
         if summary.get("pre_existing_dirty_paths"):
-            lines.append(f"Pre-existing paths: {', '.join(summary['pre_existing_dirty_paths'])}")
+            lines.append(f"Pre-existing paths: {shown_paths(summary['pre_existing_dirty_paths'])}")
     if summary.get("closeout_summary"):
         lines.extend(_closeout_summary_lines(summary["closeout_summary"]))
     return "\n".join(lines)
@@ -270,7 +277,7 @@ def _terminal_summary_lines(summary: dict[str, object]) -> list[str]:
             lines.append(f"Terminal blocker summary: {blocker['blocker_summary']}")
     dirty_paths = summary.get("dirty_paths")
     if dirty_paths:
-        lines.append(f"Terminal dirty paths: {', '.join(dirty_paths)}")
+        lines.append(f"Terminal dirty paths: {shown_paths(dirty_paths)}")
     return lines
 
 
@@ -477,6 +484,29 @@ _INCOMPLETE_NOTE = (
     "INCOMPLETE — a phase may disagree without being listed, and a listed row may be "
     "unconfirmed rather than stale."
 )
+
+
+def _replan_notes(snapshot: StateSnapshot) -> list[str]:
+    """Phases whose newest planning launch replaced a plan with an unusable source bundle."""
+    try:
+        roadmap = roadmap_repo_relative_path(Path(snapshot.repo), Path(snapshot.roadmap))
+        events = read_events(Path(snapshot.repo))
+    except Exception:  # never let a note break `status`
+        return []
+    notes: dict[str, object] = {}
+    for event in events:
+        phase, metadata = event.get("phase"), event.get("metadata")
+        if phase not in snapshot.phases or not isinstance(metadata, dict):
+            continue
+        request, launch = metadata.get("launch_request"), metadata.get("launch")
+        if (
+            not isinstance(request, dict) or request.get("action") != "plan"
+            or (isinstance(launch, dict) and launch.get("dry_run"))
+            or roadmap_repo_relative_path(Path(snapshot.repo), Path(str(event.get("roadmap")))) != roadmap
+        ):
+            continue
+        notes[phase] = metadata.get("replanned_for_source_bundle")
+    return [str(note) for phase, note in notes.items() if note and snapshot.phases[phase] != "complete"]
 
 
 def _manifest_disagreements(snapshot: StateSnapshot) -> list[tuple[str, str, str]]:

@@ -173,6 +173,7 @@ INVENTORY: dict[tuple[str, str], tuple[str, str]] = {
         NOT_AGENT, "fixed python probe in the HARDEN broker jail"),
     ("agy_canary_evidence.py", "_uv_tool_dir"): (NOT_AGENT, "uv"),
     ("agy_canary_evidence.py", "_git_run"): (NOT_AGENT, "git"),
+    ("git_ops.py", "read_git_status"): (NOT_AGENT, "git status"),
     ("agy_canary_evidence.py", "_github_run"): (NOT_AGENT, "gh"),
     ("conformance/outside_agent_conform_evidence.py", "_validate_chronology._run_git"): (
         NOT_AGENT, "git"),

@@ -14,8 +14,6 @@ import sys
 import time
 from pathlib import Path
 
-from .roadmap_lint import RoadmapStatusError
-
 _LOGGER = logging.getLogger("phase_loop_runtime.cli")
 _MAX_JSON_DEPTH = 128
 
@@ -166,6 +164,7 @@ from .docs_freshness import scan_docs_freshness
 from .discovery import AmbiguousRoadmapError, SupersededRoadmapStateError, find_plan_artifact, phase_source_bundle_diagnostic, resolve_python_pin, resolve_repo, resolve_suite_command, select_roadmap
 from .events import append_event, read_events
 from .roadmap_authority import RoadmapAuthorityError, assert_roadmap_authorized
+from .roadmap_lint import RoadmapStatusError
 from .git_topology import collect_git_topology
 from .handoff import handoff_metadata, write_tui_handoff
 from .injection import SkillBundleResolutionError
@@ -2185,12 +2184,18 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
             pipeline_mode=effective_pipeline_mode,
         )
         if bundle_diagnostic is not None:
+            from .runner import _after_a_bundle_stop
+
             return _direct_invocation_blocker(
                 repo=repo,
                 args=args,
                 phase=phase,
                 output_path=Path(output_path),
-                blocker_summary=f"Pipeline source bundle validation failed: {bundle_diagnostic.kind}",
+                blocker_summary=(
+                    f"Pipeline source bundle validation failed: {bundle_diagnostic.kind}. {bundle_diagnostic.message}"
+                ),
+                # This stop leaves no summary to repair from, so the phase must be reopened.
+                next_action=_after_a_bundle_stop(repo, execute_roadmap, phase, bundle_diagnostic, reopen=True),
                 diagnostic_kind=bundle_diagnostic.kind,
                 as_json=as_json,
             )
@@ -2213,13 +2218,17 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
             source = repo / source
         destination = Path(args.destination).expanduser() if args.destination else None
         mode = "copy" if bool(args.copy) else "symlink"
-        actions = install_skills(
-            harness=args.harness,
-            source=source,
-            destination=destination,
-            mode=mode,
-            apply=bool(args.apply),
-        )
+        try:
+            actions = install_skills(
+                harness=args.harness,
+                source=source,
+                destination=destination,
+                mode=mode,
+                apply=bool(args.apply),
+            )
+        except ValueError as exc:
+            print(f"phase-loop install: {exc}", file=sys.stderr)
+            return 2
         if as_json:
             print(actions_to_json(actions))
         else:
@@ -6787,8 +6796,11 @@ def _direct_invocation_blocker(
     blocker_summary: str,
     diagnostic_kind: str,
     as_json: bool,
+    next_action: str = "",
 ) -> int:
     roadmap = select_roadmap(repo, args.roadmap)
+    if next_action:
+        blocker_summary = f"{blocker_summary}. {next_action}"
     blocker = {
         "human_required": False,
         "blocker_class": "contract_bug",

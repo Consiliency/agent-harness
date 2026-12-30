@@ -37,13 +37,35 @@ class SensitivityVerdict:
     safe: bool
 
 
-# Tight allowlists — membership, not broad suffix rules.
+# Tight allowlist — membership, no suffix rule. The `.ini` and `.cfg` names are settings of
+# development tools; other such files, `alembic.ini` for example, count as `source`.
 _CONFIG_NONSOURCE_NAMES = frozenset(
-    {".gitignore", ".gitattributes", ".editorconfig", ".dockerignore", ".npmrc", ".prettierrc"}
+    {
+        ".gitignore", ".gitattributes", ".editorconfig", ".dockerignore", ".prettierrc",
+        "setup.cfg", "tox.ini", "pytest.ini", ".pytest.ini", "mypy.ini", ".mypy.ini",
+        ".isort.cfg", ".bumpversion.cfg",
+    }
 )
-_CONFIG_NONSOURCE_SUFFIXES = frozenset({".cfg", ".ini"})
 
-_SECRET_SUFFIXES = frozenset({".pem", ".key", ".p12", ".pfx", ".crt", ".keystore", ".jks"})
+# Credential files. The names include those that the launch snapshot leaves out
+# (launch_snapshot.DEFAULT_SECRET_MATCHER.names); its patterns differ, `id_*` for example is
+# wider there. Any other file follows the rules below. A file that the phase owns is never
+# asked here.
+_SECRET_SUFFIXES = frozenset({".pem", ".key", ".p12", ".pfx", ".kdbx", ".crt", ".keystore", ".jks"})
+_SECRET_NAMES = frozenset(
+    {".npmrc", ".pypirc", ".netrc", "_netrc", ".git-credentials", "pip.conf", "pip.ini"}
+)
+# `credentials`, `credentials.json`, `secrets.ini`; not `credentials.py` or `credentials.md`.
+_SECRET_DATA_FILE = re.compile(r"\.?(?:credentials|secrets)(?:\.(?:json|ya?ml|toml|ini|cfg|txt))?")
+_SSH_PRIVATE_KEY = re.compile(r"id_(?:rsa|dsa|ecdsa|ed25519)(?:[_-][a-z0-9_-]+)?")
+# Every name that starts with `.env`, such as `.envrc`, `.env.local` or `.env2`, and `prod.env`.
+_ENV_FILE = re.compile(r"\.env.*|.+\.env")
+# `.env.example`, `.env.local.example`, `example.env`: they hold names, not values.
+_ENV_TEMPLATE = re.compile(
+    r"\.env.*[._-](?:example|sample|template|dist|schema|defaults)"
+    r"|(?:.+[._-])?(?:example|sample|template)\.env"
+)
+_BACKUP_SUFFIX = re.compile(r"(?:~|\.(?:bak|old|orig|save|backup))+$")
 _LOCKFILE_NAMES = frozenset(
     {
         "package-lock.json",
@@ -70,6 +92,22 @@ def _verdict(sensitivity_class: str) -> SensitivityVerdict:
     )
 
 
+def _is_env_template(name: str) -> bool:
+    return _ENV_TEMPLATE.fullmatch(_BACKUP_SUFFIX.sub("", name)) is not None
+
+
+def _is_secret_name(name: str) -> bool:
+    name = _BACKUP_SUFFIX.sub("", name)
+    if _ENV_FILE.fullmatch(name):
+        return not _is_env_template(name)
+    return (
+        name in _SECRET_NAMES
+        or PurePosixPath(name).suffix in _SECRET_SUFFIXES
+        or _SECRET_DATA_FILE.fullmatch(name) is not None
+        or _SSH_PRIVATE_KEY.fullmatch(name) is not None
+    )
+
+
 def classify_unowned_path(repo_relpath: str) -> SensitivityVerdict:
     raw = (repo_relpath or "").strip()
     # Normalize: strip leading "./", lowercase for matching.
@@ -83,13 +121,11 @@ def classify_unowned_path(repo_relpath: str) -> SensitivityVerdict:
 
     # --- 1. UNSAFE-specific patterns first (precedence) ---
     # secrets
-    if (
-        name == ".env"
-        or name.startswith(".env.")
-        or suffix in _SECRET_SUFFIXES
-        or "secrets" in parts
-    ):
+    if "secrets" in parts or _is_secret_name(name):
         return _verdict("secrets")
+    # Also under docs/ and plans/.
+    if _is_env_template(name):
+        return _verdict("source")
     # lockfiles
     if name in _LOCKFILE_NAMES or name.endswith(".lock") or name.endswith("-lock.json"):
         return _verdict("lockfile")
@@ -119,7 +155,7 @@ def classify_unowned_path(repo_relpath: str) -> SensitivityVerdict:
         return _verdict("handoffs")
     if "/docs/" in slashed or name == "readme.md" or suffix in _DOC_SUFFIXES:
         return _verdict("docs")
-    if name in _CONFIG_NONSOURCE_NAMES or suffix in _CONFIG_NONSOURCE_SUFFIXES:
+    if name in _CONFIG_NONSOURCE_NAMES:
         return _verdict("config_nonsource")
 
     # --- 3. deny-by-default: everything else (incl. .py/.toml/.yaml/.json/.sh) ---

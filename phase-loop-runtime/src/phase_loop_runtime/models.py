@@ -246,6 +246,7 @@ PIPELINE_METADATA_DIAGNOSTIC_KINDS = (
     "mismatched_source_bundle_sha256",
     "malformed_source_bundle",
     "unknown_phase_id",
+    "mismatched_roadmap_sha256",
     "missing_protected_source_entries",
     "missing_protected_source_file",
     "mismatched_protected_source_sha256",
@@ -934,6 +935,12 @@ class PhaseSourceBundle:
         if not self.phase_alias.strip():
             raise ValueError("source bundle phase_alias must not be empty")
         require_literal(self.pipeline_mode, PIPELINE_MODE_LITERALS, "pipeline mode")
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> "PhaseSourceBundle":
+        """Read back what ``to_json`` wrote."""
+        sources = tuple(PipelineProtectedSource(**source) for source in data["protected_sources"])
+        return cls(**{**data, "protected_sources": sources, "source_files": tuple(data.get("source_files") or ())})
 
     def plan_metadata(self) -> PipelinePlanMetadata:
         return PipelinePlanMetadata(

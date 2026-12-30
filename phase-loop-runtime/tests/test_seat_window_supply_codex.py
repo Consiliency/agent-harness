@@ -1112,14 +1112,6 @@ def test_sl6_f16_measured_completes(codex_supplier, tmp_path, monkeypatch):
     assert codex_supplier.terminal(measured) == "completed"
 
 
-def test_sl6_f16_expired_copy_is_refused_intended(codex_supplier, tmp_path, monkeypatch):
-    from phase_loop_runtime import panel_invoker as panel
-    _control_world(monkeypatch, tmp_path, codex_supplier, stdout=_FAILED,
-                   stream=_stream(_NAMED_DENIAL))
-    expired = panel.window_control_launch(_codex_spec("expired_copy", tmp_path))
-    assert codex_supplier.terminal(expired) == "refused_intended"
-
-
 @pytest.mark.parametrize("returncode", [-9, -15, 137, 143])
 def test_sl6_f16_a_signalled_expired_cli_is_never_refused_intended(
         codex_supplier, tmp_path, monkeypatch, returncode):

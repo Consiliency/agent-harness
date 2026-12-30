@@ -116,6 +116,7 @@ def _seat_for(vendor: str, lens: str, gemini_model: str | None = None) -> Seat:
 
 SEAT_CLI_NOT_ON_PATH = "board_seat_cli_not_on_path"
 SEAT_PROBE_FAILED = "board_seat_probe_failed"
+SEAT_CLI_NEEDS_COMPANION_FILES = "board_seat_cli_needs_companion_files"
 SEAT_PROBE_TIMED_OUT = "board_seat_probe_timed_out"
 SEAT_SCRATCH_UNAVAILABLE = "board_seat_scratch_unavailable"
 SEAT_NOT_LOGGED_IN = "board_seat_not_logged_in"
@@ -129,6 +130,11 @@ _EXCLUSION_TEXT: dict[str, tuple[str, str]] = {
     SEAT_PROBE_FAILED: (
         "the availability probe `{probe}` did not succeed",
         "run `{probe}` yourself and repair what it reports, then re-run"),
+    SEAT_CLI_NEEDS_COMPANION_FILES: (
+        "the `{cli}` on PATH is a launcher script, and the isolated availability probe "
+        "`{probe}` does not have the other files it needs",
+        "put the directory of the self-contained `{cli}` binary first on PATH, ahead of the "
+        "launcher script, then re-run"),
     SEAT_PROBE_TIMED_OUT: (
         "the availability probe `{probe}` did not answer in time",
         "run `{probe}` yourself; when it answers promptly, re-run"),
@@ -272,6 +278,7 @@ def _excluded_seat_from_refusal(vendor: str, refusal: Any) -> ExcludedSeat:
         "timed_out": SEAT_PROBE_TIMED_OUT,
         "not_logged_in": SEAT_NOT_LOGGED_IN,
         "scratch_unavailable": SEAT_SCRATCH_UNAVAILABLE,
+        "needs_companion_files": SEAT_CLI_NEEDS_COMPANION_FILES,
     }.get(refusal.kind, SEAT_PROBE_FAILED)
     excluded = _exclusion(vendor, code, probe=refusal.probe)
     if refusal.kind == "raised" and refusal.exception:

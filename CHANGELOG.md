@@ -6,6 +6,115 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+### Before you update
+
+- **Private endpoints for review seats.** Review seats no longer reach any address in a private
+  range by default. If yours need a service there, add its exact address and port to
+  `~/.config/agent-harness/advisor-boards.toml` after the update:
+
+  ```toml
+  [sandbox]
+  allow_private_endpoints = ["10.1.2.3:8080"]
+  ```
+
+  Older releases refuse a `[sandbox]` table with this key. Remove it before you downgrade.
+
+### Added
+
+- **`[sandbox] allow_private_endpoints`.** The operator can name private endpoints that review
+  seats may reach, as exact `address:port` entries. The list is empty by default. A repository
+  file cannot set it, and a malformed entry refuses the review launch. `phase-loop doctor`
+  shows how many endpoints are set, without the addresses.
+
+### Changed
+
+- **Seat network filter.** The two endpoints that were built into the filter are gone. The new
+  setting replaces them.
+- **Malformed sandbox settings.** A seat that is refused for them now says so, instead of
+  `unknown failure; CLI output not retained`.
+
+### Fixed
+
+- Error messages of the modular BAML runtime now go through the shared redaction, so they
+  also leave out a cookie, the user part of a URL, a key block, a flag followed by its
+  value and a path in a home folder.
+- The text a review seat returns now also leaves out the seat's own login values when they
+  appear JSON-escaped, percent-encoded, in base64 or in hex.
+- A review seat is now refused with `seat_output_inside_readonly_input` when one of its
+  read-only inputs contains the staging root, also if the seat has no output file of its
+  own. This includes the `review` action of the executor. If your repository contains the
+  staging root (by default `~/.cache/phase-loop/sandboxes`), set
+  `PHASE_LOOP_SANDBOX_STAGING_DIR` to a folder outside it.
+
+## [0.7.65] - 2026-12-30
+
+### Before you update
+
+- **Source bundles.** This matters only if a run or a phase plan names a source bundle. If work
+  waits for its closeout, give the next run the same bundle as before, unless the plan names it.
+  A phase can newly stop before a commit if the phase plan and the bundle do not both allow a
+  protected file or a pipeline file. The message names the file and says how to go on.
+- **Claude Channel sidecar.** Restart a running sidecar after the update.
+
+### Changed
+
+- **Claude Channel sidecar.** A request that is refused gets the same answer whatever its body
+  is. A `POST` without the right token is answered with 401 or 403 before the body is read,
+  also on an unknown path. The body is then read and dropped, so that a client that is still
+  sending receives the answer.
+
+### Fixed
+
+- **Source bundles that a phase plan names.** The write limits of the bundle that a phase plan
+  names in `source_bundle` count like those of a bundle given to the run, for an execution, its
+  repairs and the closeout. A phase can newly stop if its plan owns a protected file or a
+  pipeline file that the bundle does not allow. The stop names the bundle and says how to go on:
+  undo the change, or allow the file in the bundle, record the bundle's new SHA-256 in the plan
+  and run `phase-loop reopen`. A repair, or work that waits for its closeout, also stops if the
+  plan's bundle is gone or changed, no earlier start recorded its limits, and the run is given
+  none that fits.
+- An execution or a repair that ends at the check of the executor's sign-in and quota records
+  the write limits of its source bundle, until the phase is complete or reopened. If a phase has
+  a record of its limits that cannot be read, it stops until it is reopened, also in a run
+  without a bundle.
+- If the phase needs the bundle that its plan names, and that is a folder or cannot be read, the
+  phase stops and says how to go on. The printed command for a new plan with another bundle now
+  has `--force-replan`.
+- **One comparison before every commit of a phase.** The runner compares the files that it
+  has staged with the phase plan and the write limits of the source bundle. If they do not both
+  allow a protected file or a pipeline file, nothing is committed. The phase stops, names the file
+  and says how to go on. This also holds while the plan is out of date, for a plan step, for work
+  that an earlier run or release left waiting for its closeout, and with
+  `--closeout-allow-unowned`. A plan step may always write its own plan and
+  `plans/manifest.json`. A Git commit hook can still add files after the comparison.
+
+## [0.7.64] - 2026-12-29
+
+### Before you update
+
+- **Jailed Claude seat.** Install this release before 2027-01-03T00:00Z. Older installs refuse
+  that seat from then on.
+- **Saved skill notes.** `phase-loop install --apply` now keeps each skill's top-level
+  `reflections/`, and still replaces everything else in the skill's folder, `plans/` and
+  `applied-plans.log` included. `sync-skills --apply` still replaces the
+  `<harness>-phase-loop` skill with its notes. Copy what you want to keep first
+  (agent-harness#2795).
+- **Git.** The closeout needs Git 2.25 or later. Set `user.name` and `user.email` before you
+  publish. Publishing stops before the commit if Git has no usable author or committer, or if
+  one uses a reserved address. If you set nothing, Git may build an address from your login and
+  host name, and that address may be published.
+- **Claude Channel sidecar.** Restart a running sidecar after the update. If it has a bearer
+  token, every client must send it, also for reads: a Channel plugin that polls without the
+  header receives no messages. The sidecar also refuses requests that call it by
+  another name than `localhost` or a loopback address, for example `host.docker.internal`,
+  and requests with an `Origin` header.
+- **Governed review of OpenCode phases.** If the recorded model is missing or names no
+  recognised vendor, the review holds with `author_provider_unknown`, and the message says
+  how to go on.
+- **Pi phases on OpenShell.** If the lanes cannot start, the phase stops and asks a person.
+- **Thin OpenShell Pi lanes.** Update the agent-toolkit sandbox files together with this
+  package.
+
 ### Added
 
 - Add `phase-loop skill-closeout`, which checks and writes a skill run's reflection,
@@ -80,6 +189,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   changed. A toolkit copy that still has the earlier versions is refused before
   launch, so update it together with this package.
 
+- The workflow skills of all four harnesses are corrected against the current code: handoff
+  templates, publishing, lane merge and cleanup, new roadmaps, release plans and release
+  trains. `phase-loop install --apply` replaces the installed skills (agent-harness#2818).
+
 - Publishing now commits with your configured Git author and committer instead of a fixed
   placeholder, and stops before committing if either is missing or uses a reserved address.
   The message names the settings to fix. Git may build an address from your login and host
@@ -89,6 +202,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- `phase-loop install --apply` keeps each skill's top-level `reflections/` and rejects
+  source bundles containing runtime notes in that location. `sync-skills --apply` still
+  replaces the `<harness>-phase-loop` skill with its notes (Consiliency/agent-harness#2685).
 - Block the phase when the executor's CLI is not installed, instead of ending `phase-loop run`
   with a traceback. The blocker names the missing program and is handled like a failed sign-in,
   also for a repair, a review, a delegated child and a lane, and when the program disappears
@@ -110,18 +226,40 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   validate` reads the jail digest of each W0 head from a reviewed table beside the records, with
   the system paths of the host that ran it. `claude_bakeoff tui-digests` prints that table
   (agent-harness#1820).
+- A jailed Claude review leg keeps its own result on `print` and `sdk` when the broker's deadline
+  or a cancellation ends the wait first, as it does on the interactive transport
+  (agent-harness#1820).
 - The Claude transport audit lists the runtime from the repository root, also when `--repo` names
   a subdirectory (agent-harness#1820).
 - The Claude W0 measurement kit reads the CLI version of an npm install, whose image sits in
   the package's `bin` directory. It refused to start there with "the Claude CLI version cannot
   be observed". A manifest counts only when it names a Claude Code package that ships the image
   (agent-harness#1820).
+- The Claude Channel sidecar answers local clients only: `Host` must be `localhost`, an address
+  in `127.0.0.0/8` or `[::1]`, with any port, and there must be no `Origin` header. Other requests
+  get 403. A client that calls it by another name, such as `host.docker.internal`, needs a port
+  forward to a loopback address on its own side.
+- `python -m phase_loop_runtime.claude_channel_sidecar` can take a bearer token with
+  `--bearer-token-file`. With a token configured, the Claude Channel sidecar asks for it on
+  every request, reads and hook events included. Every client must then send it: a Channel
+  plugin that polls without the header receives no messages. Without a token nothing changes.
 - A blocked phase keeps its own blocker when another phase records an event, or when the
   runner only notes an operator stop, a coordinator step, a `--max-phases` hint or a dry
   run. Before, the next run could start a repair on a phase that needs a person.
   `run --phase X` and `dry-run --phase X` now report and exit by X's own state: exit 1 if a
   launch failed, otherwise 5 if X is blocked, but not because another phase is. `run --phase X` can also repair X while an
   earlier phase is blocked, and closes X out with X's own files (agent-harness#2744).
+- Commit both sides of a rename in the closeout, and files whose names Git quotes: names with
+  quotes, line breaks or letters outside ASCII. A staged move without a change of content now
+  follows the documented rule for moves, like an unstaged one. If a side of another rename that
+  Git recognizes is outside the plan, the closeout commits nothing and asks a person. A phase
+  that runs in its own worktree can now hand over a staged rename; if it has new files that Git
+  ignores, it hands over nothing, and the blocker names them and the place of the work. The other
+  side of a rename is added only for an exact move, a staged rename or files that the phase
+  reported. A deletion or rename that a person committed after a manual closeout finishes the
+  phase. The blockers for files outside the plan name the steps that lead on. A name with `*`,
+  `?` or `[` stands for that file only. Events that hold the old spelling of a name still work.
+  The closeout now needs Git 2.25 or later (agent-harness#2834).
 - When a stale blocker is cleared and another phase becomes current, that phase keeps its
   recorded files and summaries, so its closeout no longer stops with
   `missing_phase_owned_dirty_paths`.
@@ -134,6 +272,19 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   those files are committed or the gate is bypassed. Repeated refusals no longer make it
   forget which phase owns a file. A blocker recorded as needing a person also survives a
   stale Pipeline plan and an active maintenance loop (agent-harness#2760).
+- `outside-agent-validate` and `outside-agent-preflight` end with exit code 3 and the blocker
+  `secret_like_value_present` if a text or path of the submission holds a complete token or
+  private key of a known shape. The verdict names the field, not the value. Words such as
+  "task-list" and example prefixes pass.
+- `phase-loop attest` checks the checkout before it loads any other module of this package, as
+  the verification evidence contract says.
+- The verification evidence contract describes what `verification.log`, `verification.json` and
+  `phase-test-outcomes.json` hold, all three without redaction, and which short flag the
+  redaction of persisted copies knows (`-t`).
+- The JSON that `phase-loop monitor --notify-command` sends to its command shows `<redacted>` in
+  its text in place of tokens of several known issuers, private keys and other values in the form
+  of a credential. Matching is by pattern and is no guarantee. Fields and the values of path
+  fields are unchanged.
 - A failed launch is reported as an account or billing problem only when its output shows a
   login, quota or billing failure. A child killed by a signal is reported by that signal. If
   the phase has no plan yet, it stays blocked and the message names the `phase-loop reopen`
@@ -142,10 +293,42 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   longer relaunches a blocked phase that needs a person. Independent phases can run while
   another phase waits for a person, one at a time if their files overlap
   (agent-harness#2737).
+- The runner's own check decides a phase's closeout. If the verification command failed on the
+  newest launch, the phase is committed and marked complete once it passes: then `phase-loop
+  run` finishes the phase. The write boundary is checked again as well, also in a later run and
+  after a repair. A repair finishes the files that the phase's own launches left; an owned file
+  that was there before, or was changed since, needs a person.
+- A repair, and the closeout of the files that a phase left, use the write limits of the source
+  bundle that the phase was executed with, also in a later run that is given another bundle or
+  none. If a phase starts with a repair, the bundle of that repair counts. A phase whose start
+  was refused for its bundle is not repaired by a run whose own bundle gives no limits for it,
+  such as another phase's or an unreadable one. A run without any bundle repairs it, without
+  limits. For new limits, change the bundle, commit it, run `phase-loop reopen` and run the
+  phase again. A file outside the limits stops the phase with the write-boundary blocker, which
+  now says what to do. If the file was already changed before the launch, the stop asks for a
+  person.
+- The closeout gate for files that the phase does not own knows more names. The class `secrets`,
+  which a closeout never commits, also with `--closeout-allow-unowned`, covers `.npmrc`,
+  `.pypirc`, `.netrc`, `.git-credentials`, `pip.conf`, `pip.ini`, every `.env*` and `*.env` file,
+  `credentials` and `secrets` data files, SSH private keys and `*.kdbx`. List such a file in the
+  plan's owned files, or commit it by hand and reconcile. Env templates such as `.env.example`
+  need a reason in every directory. Of the `.ini` and `.cfg` files, the settings of common
+  development tools, such as `tox.ini`, join a closeout without one.
 - With `--phase-scheduler concurrent`, a run that finds every unfinished phase blocked now
   tries to repair them in roadmap order, each at most once, until one stays blocked. Before,
   it started nothing. A phase that needs a person is still not relaunched
   (agent-harness#2783).
+- Governed review takes the author vendor of an OpenCode phase from the model recorded for
+  the launch. Phases on the shipped OpenAI models are reviewed as before. A recorded model
+  that is missing or names no recognised vendor holds the review with
+  `author_provider_unknown`; a person then reviews and commits the work and records the
+  phase with `phase-loop reconcile --phase <alias> --verification-status passed`. Lane
+  launch records now carry the launched model.
+- Governed review reads the author vendor of a Gemini phase from its recorded model in the
+  same way. Gemini's own models, short names, the runtime's policy aliases and a missing
+  model stay Gemini; a model of another vendor counts as that vendor, and an unknown name
+  holds. A reviewer seat on OpenCode or Gemini counts as independent when its model names a
+  recognised vendor other than the authors'.
 - With `--phase-scheduler concurrent`, a blocked phase is repaired at most once per run, also
   while other phases wait for it. If its repair corrects only the plan, the phase is executed
   in the same run only when another phase waits for it. A blocker that only a person can
@@ -161,20 +344,62 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   not launched again, completed or reopened since. One exception stays as before: a repair that is
   killed together with the runner leaves no record, so an older report can still count. Reports of
   another roadmap with the same phase name are ignored (agent-harness#2789).
+- Name the packaging fault when the `grok` on `PATH` is npm's launcher script. The isolated
+  availability probe holds only that one file, so the launcher cannot load the files beside
+  it. The seat is still left out, now with `board_seat_cli_needs_companion_files` and the
+  remedy: put the directory of the self-contained `grok` binary first on `PATH`. Before, it
+  said `board_seat_probe_failed` and to run the probe by hand, which succeeds
+  (agent-harness#2725).
 - `phase-loop dry-run` and `maintain-skills --dry-run` no longer rewrite
   `plans/manifest.json` (agent-harness#2747).
 - Errors about which roadmap is active, or about `specs/roadmap-status.json` not matching
   the tracked roadmaps and their banners, now say how to fix them (agent-harness#2757).
+- A `pipeline_required` run compares the source bundle's `roadmap.sha256` with the content of
+  the selected roadmap. If they differ, a planning, execute, review or repair launch and a work
+  unit stop before they start, with `mismatched_roadmap_sha256`. This covers a bundle from the
+  command line, the environment or the phase plan. A renamed roadmap keeps its bundle; after an
+  amendment, make the bundle again. In this mode a protected file without a bare SHA-256 hash is
+  a `malformed_source_bundle`.
+- A stop for a source bundle names the problem in full and the ways on, in the blocker, the next
+  action and the closeout. A phase whose plan requires a source bundle that cannot be used stops
+  in every state. It is planned again if the run brings a bundle that fits, or with
+  `--force-replan`; without a bundle, the new plan has none. The run and `phase-loop status` say
+  why a phase is planned again, and whether the new plan has a source bundle.
+- The source bundle of another roadmap's phase plan no longer stops a phase of the same name in
+  the selected roadmap. This applies to every pipeline mode.
 - A `pi-runner` launch on OpenShell whose egress grant does not match its reservation now
   returns the documented refusal, `sandbox_launch_admission_refused` with diagnostic
   `launch_input_unbound`, and exits 10. It exited 70 with `response_invalid`. Nothing was
   launched in either case. Shipped defaults refuse earlier, with
   `sandbox_launch_image_refused`, or with `sandbox_launch_route_disabled` once the image is
   allowlisted (agent-harness#2816).
+- Autonomous Pi lanes with `PHASE_LOOP_THIN_OPENSHELL_CONFIG` set are refused while the
+  runner's environment also sets `PI_SANDBOX_PLACEMENT`. The refusal names both variables, and
+  no lane starts. Unset the one you do not want; an empty `PI_SANDBOX_PLACEMENT` counts as unset.
+- With `PHASE_LOOP_THIN_OPENSHELL_CONFIG` set, all lanes of an autonomous Pi phase run in
+  OpenShell. With one sandbox they run one after another.
+  - If the lanes cannot start, the phase stops and asks a person. That includes a plan without
+    usable lanes, `phase-loop execute` without a current plan, and placement settings that
+    cannot be read.
+  - A repair of a phase whose lanes ran in OpenShell, or that another executor ran, stops too.
+    Correct the problem, commit it, and run the `phase-loop reopen` command that the blocker
+    shows. If the lanes have yet to run, the next run starts them instead of a repair.
+  - After such a `reopen`, the lanes run again. If they all finish without a change, the check
+    passes and nothing is uncommitted, the phase closes without a commit of its own. Without a
+    `reopen` it is refused, as before.
+  - `--phase-scheduler concurrent` runs all phases one after another while this route is on,
+    also those of other executors. A blocked phase then holds back the later ones.
+  - The blocker of a failed or interrupted lane names its record and how to settle it. After a
+    halt between two lanes the next run goes on with the lanes that are left, within the write
+    limits of the first run.
+  - `--max-parallel-lanes 1` and `--lane-scheduler off` run the whole phase on the host, and the
+    run prints a line that says so.
 - OpenShell namespace verification works on Python builds without `os.PIDFD_NONBLOCK`
   (agent-harness#2740).
 - OpenShell no longer occasionally refuses a valid time limit with `worker_mapping_invalid`
   because of rounding (agent-harness#2735).
+- The guides to outside-agent submissions, lane execution and Pi in OpenShell describe the
+  present exit codes, stops and host runs.
 - A plan or roadmap policy with `unsupported=inherit_default` no longer starts the Gemini
   executor with an internal name such as `phase-loop-execute-medium`, which `agy` rejects.
   The policy's own model, or the default model (`PHASE_LOOP_GEMINI_MODEL` if set), is kept,
