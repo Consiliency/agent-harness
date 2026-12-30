@@ -12,8 +12,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 - **Source bundles.** This matters only if a run or a phase plan names a source bundle. If work
   waits for its closeout, give the next run the same bundle as before, unless the plan names it.
-  A phase can newly stop if its plan owns a protected file or a pipeline file that the bundle
-  does not allow. The message names the file and says how to go on.
+  A phase can newly stop before a commit if the phase plan and the bundle do not both allow a
+  protected file or a pipeline file. The message names the file and says how to go on.
 - **Claude Channel sidecar.** Restart a running sidecar after the update.
 
 ### Changed
@@ -30,21 +30,22 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   repairs and the closeout. A phase can newly stop if its plan owns a protected file or a
   pipeline file that the bundle does not allow. The stop names the bundle and says how to go on:
   undo the change, or allow the file in the bundle, record the bundle's new SHA-256 in the plan
-  and run `phase-loop reopen`. A repair also stops if the plan's bundle is gone or changed, no
-  earlier start recorded its limits, and the run is given none that fits.
-- A start that ends at the check of the executor's sign-in and quota records the write limits of
-  its source bundle, until the phase is complete or reopened. If a phase has a record of its
+  and run `phase-loop reopen`. A repair, or work that waits for its closeout, also stops if the
+  plan's bundle is gone or changed, no earlier start recorded its limits, and the run is given
+  none that fits.
+- An execution or a repair that ends at the check of the executor's sign-in and quota records
+  the write limits of its source bundle, until the phase is complete or reopened. If a phase has a record of its
   limits that cannot be read, it stops until it is reopened, also in a run without a bundle.
-- If the bundle that a phase plan names is a folder or cannot be read, the phase stops and says
-  how to go on. The printed command for a new plan with another bundle now has
+- If the phase needs the bundle that its plan names, and that is a folder or cannot be read, the
+  phase stops and says how to go on. The printed command for a new plan with another bundle now has
   `--force-replan`.
 - **One comparison before every commit of a phase.** The runner compares the files that it
   has staged with the phase plan and the write limits of the source bundle. If they do not both
   allow a protected file or a pipeline file, nothing is committed. The phase stops, names the file
   and says how to go on. This also holds while the plan is out of date, for a plan step, for work
   that an earlier run or release left waiting for its closeout, and with
-  `--closeout-allow-unowned`. A plan step may always write its own plan. A Git commit hook can
-  still add files after the comparison.
+  `--closeout-allow-unowned`. A plan step may always write its own plan and
+  `plans/manifest.json`. A Git commit hook can still add files after the comparison.
 
 ## [0.7.64] - 2026-12-29
 

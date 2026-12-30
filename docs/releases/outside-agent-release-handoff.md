@@ -33,7 +33,7 @@ and `protobuf` 7.36.2.
 
 Changes since `v0.7.64`:
 
-- Consiliency/agent-harness#2867 compares the files that the runner has staged with the phase plan and the write limits of the source bundle before every commit of a phase, whether the run or only the plan names that bundle, and stops if they do not both allow a protected file or a pipeline file.
+- Consiliency/agent-harness#2867 compares the files that the runner has staged with the phase plan and the write limits of the source bundle before every commit of a phase, whether the run or only the plan names that bundle, and stops if they do not both allow a protected file or a pipeline file. A plan step may always write its own plan and `plans/manifest.json`.
 - Consiliency/agent-harness#2866 gives a refused request to the Claude Channel sidecar the same answer whatever its body is.
 
 Compared with `v0.7.64`, all 11 `JAIL_PROFILE_SOURCES` are identical. All eight jail
