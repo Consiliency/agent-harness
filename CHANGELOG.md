@@ -6,6 +6,16 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+## [0.7.65] - 2026-12-30
+
+### Before you update
+
+- **Source bundles.** This matters only if a run or a phase plan names a source bundle. If work
+  waits for its closeout, give the next run the same bundle as before, unless the plan names it.
+  A phase can newly stop if its plan owns a protected file or a pipeline file that the bundle
+  does not allow. The message names the file and says how to go on.
+- **Claude Channel sidecar.** Restart a running sidecar after the update.
+
 ### Changed
 
 - **Claude Channel sidecar.** A request that is refused gets the same answer whatever its body
