@@ -6,7 +6,7 @@ not publish a package, create a tag, dispatch a workflow, edit governed-pipeline
 or make production merge enforcement live.
 
 The "preparation" sections were written before each tag and keep that wording,
-including "unpublished" and "candidate only". Of the versions from 0.7.29 to 0.7.64, all
+including "unpublished" and "candidate only". Of the versions from 0.7.29 to 0.7.65, all
 were published to PyPI except 0.7.32, 0.7.50 and 0.7.52. 0.7.28 was never published either.
 
 ## agy catalog members
@@ -24,7 +24,42 @@ publication. The qualification host installs the released
 `phase-loop-runtime[agy-watch]`, since the job signs its App token with the extra's
 `cryptography`.
 
+## 0.7.66 release preparation
+
+Expected unpublished artifacts are `phase_loop_runtime-0.7.66-py3-none-any.whl`
+and `phase_loop_runtime-0.7.66.tar.gz`. The runtime requires Python 3.12 or newer.
+The lockfile changes the package version and moves `tree-sitter` from 0.26.0 to 0.26.1.
+It retains `baml-bridge` 0.23.0 and `protobuf` 7.36.2.
+
+Changes since `v0.7.65`:
+
+- Consiliency/agent-harness#2722 adds the train identity, roadmap, node dependencies and train review evidence to `phase-loop train-status --train FILE --json`, and refuses a train roadmap that repeats a node field or has a node heading without a name.
+- Consiliency/agent-harness#2873 moves the exact `tree-sitter` pin to 0.26.1. An unfinished normal (not prebuilt) publication of a TypeScript file with a secret-like name that an earlier release left open is refused. So is a repeat of a finished one while its branch has not moved, which can stop a train that is still in progress.
+- Consiliency/agent-harness#2870 removes the two private endpoints that were built into the network filter of the review seats. The operator can name endpoints with `[sandbox] allow_private_endpoints`, which is empty by default.
+- Consiliency/agent-harness#2869 extends the redaction of error and seat texts, and refuses a review seat when one of its read-only inputs contains the staging root.
+- Consiliency/agent-harness#2844 makes the merged-worktree cleanup helper prove more before it deletes. It asks `origin` for the commit of `main` and needs Git 2.36 or later.
+- Consiliency/agent-harness#2872 updates the team onboarding guide.
+- Consiliency/agent-harness#2755 removes 14 redundant test items.
+
+Compared with `v0.7.65`, all 11 `JAIL_PROFILE_SOURCES` are identical. All eight jail
+profile digests match across the four seats on x86_64 and aarch64, computed with
+the same host mounts.
+
+Claude's `sdk_proof_bindings` still has 132 inputs, of which 131 match. Only
+`uv.lock` changed, by the package version and the `tree-sitter` pin. Claude SDK
+admission requires a fresh boundary proof.
+
+The 150-entry `agy_validator_v1` source closure, the agy profile and the seat QCI are
+unchanged. The release workflow still verifies catalog provenance and strict
+conformance.
+
+The seat-window runtime digest and release identity changed.
+`seat_launch_references.json` did not.
+
 ## 0.7.65 release preparation
+
+Status: published to PyPI and GitHub Releases on 2026-12-30 (`publish-pypi` run
+`52682769718`). The text below was written before the tag.
 
 Expected unpublished artifacts are `phase_loop_runtime-0.7.65-py3-none-any.whl`
 and `phase_loop_runtime-0.7.65.tar.gz`. The runtime requires Python 3.12 or newer.

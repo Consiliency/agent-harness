@@ -29,7 +29,7 @@ To install just this runtime package directly
 
 ```sh
 pip install phase-loop-runtime              # latest compatible release
-pip install phase-loop-runtime==0.7.65      # exact pin
+pip install phase-loop-runtime==0.7.66      # exact pin
 ```
 
 To pin a specific tag from source instead, substitute a tag from
