@@ -60,6 +60,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   asks for another `TMPDIR`.
 - The error messages for a train roadmap, and its authoring guide, call the second half of a node
   name `<roadmap-path>`. They said `<plan-path>`, but it is the path of that repository's roadmap.
+- The boards of the W0 kit now run in a repository that requires a landing tier. Before, each
+  one refused with `review_landing_tier_required`. The kit now starts them with the new option
+  `advisor-board --measurement`: exactly the lineup of the run plan, no landing tier, no president
+  and a result labelled non-gating. The option is for the kit only and is refused without
+  the kit's private channel and lineup. The rule for every other board is unchanged. Started
+  inside a Claude Code session, where a board starts no Claude seat, the kit now refuses before
+  its first question (agent-harness#1820).
 
 ## [0.7.66] - 2026-12-31
 
