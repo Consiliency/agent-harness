@@ -1151,12 +1151,15 @@ def _pipeline_boundary_blocker(
     phase: str,
     changed_before: set[str] | frozenset[str] = frozenset(),
     why_a_person: str = "The file was already changed before this launch",
+    in_commit: str = "",
 ) -> dict[str, object] | None:
     """``changed_before``: files that were already changed before the launch, and not by the phase. They
     may be a person's work, so they are judged first, and no repair is asked to undo them.
 
     Without a plan nothing owns a file, so every protected one is refused. A caller whose plan may be out of
-    date, for example because of the changed file itself, gives the plan of the phase's last launch."""
+    date, for example because of the changed file itself, gives the plan of the phase's last launch.
+
+    ``in_commit``: the files are those of this commit, which exists already."""
     if bundle is None:
         return None
     for_person = tuple(path for path in dirty_paths if path in changed_before)
@@ -1178,6 +1181,11 @@ def _pipeline_boundary_blocker(
         source_bundle = f"the plan's source bundle {_path_for_a_message(repo, bundle.path)}"
         record_it = ", record the bundle's new SHA-256 in the plan as `source_bundle_sha256`"
     what_to_do = (
+        f"The file is in commit {in_commit[:12]}, but it was not among the files that the runner staged, so a Git "
+        "hook or somebody else added it. The runner does not push this branch until a person has decided. Keep the "
+        f"commit, and make {source_bundle} again, because it records the file's hash{record_it}. Or take the change "
+        f"out of the branch, for example with `git revert`. Then {again}."
+        if in_commit else
         f"{why_a_person}, so a person must decide. Commit it, stash it or undo it. "
         f"After a commit, make {source_bundle} again, because it records the file's hash{record_it}. Then {again}."
         if by_person else
@@ -1392,13 +1400,17 @@ def _plans_in_the_folder(repo: Path, roadmap: Path, phase: str) -> list[Path]:
 def _refuse_a_commit_outside_the_limits(
     repo: Path, roadmap: Path, phase: str, tree: str, *,
     plan_step: bool, source_bundle_path: str | Path | None, pipeline_mode: str | None,
+    base: str = "HEAD", in_commit: str = "",
 ) -> tuple[dict[str, object], str] | None:
     """Every commit of a phase passes here: the files that ``tree`` changes, held to the write limits of
     the phase. Returns the blocker and the ways on. Raises if Git cannot tell the files.
 
-    A plan step may always write its own plan, also if the bundle protects it, but not the roadmap."""
+    A plan step may always write its own plan, also if the bundle protects it, but not the roadmap.
+
+    ``in_commit``: ``tree`` is this commit, which was made on ``base``. The blocker then has the files that
+    a person must decide about as ``refused_files``."""
     listed = subprocess.run(
-        ["git", "-C", str(repo), "diff-tree", "-r", "--no-renames", "--name-only", "-z", "HEAD", tree],
+        ["git", "-C", str(repo), "diff-tree", "-r", "--no-renames", "--name-only", "-z", base, tree],
         capture_output=True, check=True,
     ).stdout
     paths = {os.fsdecode(name) for name in listed.split(b"\0") if name}
@@ -1421,13 +1433,24 @@ def _refuse_a_commit_outside_the_limits(
         return None
     for plan, _bundle, problem in limits:
         if problem:
-            return _unknown_limits_stop(repo, roadmap, phase, plan, problem, pipeline_mode)
+            stop = _unknown_limits_stop(repo, roadmap, phase, plan, problem, pipeline_mode)
+            if not in_commit:
+                return stop
+            files = sorted(paths)
+            more = f" and {len(files) - 5} more" if len(files) > 5 else ""
+            return {**_look_at_the_commit(repo, roadmap, phase, (
+                f"{stop[0]['blocker_summary']} Nobody can tell whether commit {in_commit[:12]} may have these files: "
+                f"{shown_paths(files[:5])}{more}.")), "refused_files": files}, ""
     for plan, bundle, _problem in limits:
         blocker = _pipeline_boundary_blocker(
             repo, roadmap, plan, bundle, sorted(paths), phase=phase,
-            changed_before=paths - _own_earlier_files(repo, roadmap, phase),
-            why_a_person="Nothing shows that the phase itself left the file like this",
+            changed_before=paths if in_commit else paths - _own_earlier_files(repo, roadmap, phase),
+            in_commit=in_commit, why_a_person="Nothing shows that the phase itself left the file like this",
         )
+        if blocker and in_commit:
+            blocker["refused_files"] = [path for path in sorted(paths) if any(
+                _pipeline_boundary_blocker(repo, roadmap, plan, bundle, [path], phase=phase)
+                for plan, bundle, _problem in limits)]
         if blocker is not None:
             if len(plans) > 1:
                 blocker["blocker_summary"] = (
@@ -1436,6 +1459,106 @@ def _refuse_a_commit_outside_the_limits(
                         repo, roadmap, plan, bundle, blocker["diagnostic"]["path"]))
             return blocker, ""
     return None
+
+
+def _look_at_the_commit(repo: Path, roadmap: Path, phase: str, why: str) -> dict[str, object]:
+    return {
+        "human_required": True, "blocker_class": "dirty_worktree_conflict",
+        "blocker_summary": (
+            f"{why} The runner does not push this branch. Look at the commit, then run "
+            f"`{_reopen_with_new_limits(repo, roadmap, phase)}`."
+        ),
+        "required_human_inputs": ("Look at the files of the last commit, then reopen the phase.",),
+        "access_attempts": (),
+    }
+
+
+#: Why a push waits: the branch has a commit that a person must decide about.
+COMMIT_HELD_BACK_REASON = "commit_waits_for_a_person"
+
+
+def _files_added_to_the_commit(
+    repo: Path, roadmap: Path, phase: str, base: str, checked_tree: str, **options,
+) -> tuple[dict[str, object], dict[str, object]] | None:
+    """The blocker and the closeout's record of the commit, if the commit made on ``base`` is not the checked
+    tree, because a Git hook or somebody else added files that the write limits do not allow. The same if
+    nobody can tell."""
+    commit = _git_output_or_empty(repo, "rev-parse", "HEAD")
+    try:
+        if _git_output(repo, "rev-parse", f"{commit}^{{tree}}") == checked_tree:
+            return None
+        stop = _refuse_a_commit_outside_the_limits(
+            repo, roadmap, phase, commit, base=base, in_commit=commit, **options)
+    except (OSError, subprocess.SubprocessError):
+        return _look_at_the_commit(repo, roadmap, phase, (
+            f"Git cannot tell which files the last commit of phase {phase} changed, so nobody knows whether a hook "
+            "added files that the write limits of its source bundle do not allow.")), {"commit_held_back": commit or base}
+    if stop is None:
+        return None
+    files = stop[0].pop("refused_files")
+    return stop[0], {"commit_held_back": commit, "files_before": {path: _file_in(repo, base, path) for path in files}}
+
+
+def _file_in(repo: Path, commit: str, path: str) -> str | None:
+    """Mode and hash of a file. Empty if ``commit`` does not have it, ``None`` if Git cannot tell."""
+    result = subprocess.run(
+        ["git", "-C", str(repo), "ls-tree", "-z", "--full-tree", commit, "--", path], capture_output=True)
+    return os.fsdecode(result.stdout) if result.returncode == 0 else None
+
+
+#: Diagnostic-only (``reconcile.DIAGNOSTIC_EVENT_ACTIONS``): a person decided about a held commit whose phase
+#: cannot be reopened any more, because the roadmap has changed. It changes no phase.
+HELD_COMMIT_RELEASED_ACTION = "held_commit_released"
+
+
+def held_commits(repo: Path, roadmap: Path | None = None, phase: str = "") -> list[dict[str, object]]:
+    """The closeouts whose commit waits for a person (``_files_added_to_the_commit``), of one phase or of all.
+    The roadmap that is written down with the commit counts, also if its file is gone."""
+    held: list[dict[str, object]] = []
+
+    def belongs(event: dict[str, object], where: object, its_roadmap: object, its_phase: object) -> bool:
+        return str(event["phase"]).upper() == str(its_phase).upper() and roadmap_paths_match(
+            event.get("repo"), event.get("roadmap"), Path(str(where)), Path(str(its_roadmap)))[0]
+
+    for event in read_events(repo):
+        metadata = event.get("metadata")
+        closeout = metadata.get("closeout") if isinstance(metadata, dict) else None
+        if event.get("action") in {"phase_reopen", "manual_recovery", "manual_repair", HELD_COMMIT_RELEASED_ACTION}:
+            held = [other for other in held
+                    if not belongs(other, event.get("repo"), event.get("roadmap"), event.get("phase"))]
+        elif isinstance(closeout, dict) and closeout.get("commit_held_back"):
+            held.append({**event, "closeout": closeout})
+    return held if roadmap is None else [event for event in held if belongs(event, repo, roadmap, phase)]
+
+
+def release_held_commits(repo: Path, roadmap: Path, phase: str, reason: str) -> None:
+    append_payload(repo, {
+        "timestamp": utc_now(), "repo": str(repo), "roadmap": str(roadmap), "phase": phase, "schema_version": 2,
+        "action": HELD_COMMIT_RELEASED_ACTION, "metadata": {HELD_COMMIT_RELEASED_ACTION: {"reason": reason}},
+    }, roadmap=None)
+
+
+def _commits_held_back(repo: Path, source: str, remote: object, push_ref: object) -> list[dict[str, str]]:
+    """The commits of ``held_commits`` that a push of ``source`` would publish. A rebase, an amended message or
+    a squash gives a commit another hash. So its files count too: each must be as it was before the commit, or
+    as the remote branch has it."""
+    there = f"refs/remotes/{remote}/{str(push_ref).removeprefix('refs/heads/')}"
+
+    def published(commit: str, files: dict[str, str | None]) -> bool:
+        if _commit_in_head(repo, commit, source) is not None:
+            return True
+        return any(
+            now is None or now not in (before, _file_in(repo, there, path))
+            for path, before in files.items() for now in [_file_in(repo, source, path)])
+
+    found = []
+    for event in held_commits(repo):
+        closeout, where = event["closeout"], (Path(str(event["repo"])), Path(str(event["roadmap"])))
+        commit, phase = str(closeout["commit_held_back"]), str(event["phase"])
+        if published(commit, closeout.get("files_before") or {}):
+            found.append({"commit": commit, "phase": phase, "roadmap": roadmap_repo_relative_path(*where),
+                          "command": _reopen_with_new_limits(*where, phase)})
+    return found
 
 
 def _stale_pipeline_plan_candidate(repo: Path, roadmap: Path, phase: str):
@@ -16797,6 +16920,7 @@ def _perform_phase_closeout_impl(
                 # commit can prove it is byte-identical (below).
                 reviewed_tree = _git_output(repo, "write-tree")
                 try:
+                    before_the_commit = _git_output(repo, "rev-parse", "HEAD")
                     outside = _refuse_a_commit_outside_the_limits(
                         repo, roadmap, phase, reviewed_tree, plan_step=terminal_status == "planned",
                         source_bundle_path=source_bundle_path, pipeline_mode=pipeline_mode,
@@ -16958,6 +17082,22 @@ def _perform_phase_closeout_impl(
                         returncode=commit_result.returncode,
                         stderr=commit_result.stderr or commit_result.stdout,
                     )
+                elif fab_gated_sha is None and (added := _files_added_to_the_commit(
+                    repo, roadmap, phase, before_the_commit, reviewed_tree, plan_step=terminal_status == "planned",
+                    source_bundle_path=source_bundle_path, pipeline_mode=pipeline_mode,
+                )) is not None:
+                    # The commit stays: a hook may have pushed it, or somebody may have gone on from it.
+                    status = "blocked"
+                    blocker, held_back = added
+                    if closeout_mode == "push":
+                        blocker["blocker_summary"] = (
+                            f"{blocker['blocker_summary']} If the phase then has nothing new to commit, push the "
+                            "branch yourself.")
+                    metadata["closeout"].update({
+                        "closeout_action": "commit_refused", "verification_status": "blocked",
+                        "closeout_refusal_reason": "pipeline_write_boundary", **held_back,
+                    })
+                    return status, _closeout_event()
                 else:
                     # For a FAB object-gate advance, record the GATED candidate SHA
                     # — never re-resolve ambient HEAD (a concurrent branch switch to
@@ -17078,7 +17218,11 @@ def _perform_phase_closeout_impl(
                     eligibility = _fab_pinned_push_eligibility(
                         repo, remote=str(remote), push_ref=str(push_ref), candidate_sha=fab_gated_sha
                     )
-                    if eligibility.get("allowed"):
+                    if eligibility.get("allowed") and (
+                            held := _commits_held_back(repo, fab_gated_sha, remote, push_ref)):
+                        push_failure = {"remote": remote, "push_ref": push_ref, "source": "gated_commit",
+                                        "refusal_reason": COMMIT_HELD_BACK_REASON, "held_back": held}
+                    elif eligibility.get("allowed"):
                         returncode = _push_closeout(repo, remote, fab_gated_sha, push_ref)
                         if returncode:
                             push_failure = {"remote": remote, "push_ref": push_ref, "source": "gated_commit",
@@ -17300,6 +17444,9 @@ def _push_closeout_head(repo: Path, closeout: dict[str, object]) -> dict[str, ob
                 "closeout_refusal_reason": decision.get("refusal_reason"),
             }
         )
+    elif held := _commits_held_back(repo, "HEAD", decision["remote"], decision["push_ref"]):
+        return {"remote": decision["remote"], "push_ref": decision["push_ref"],
+                "source": "head", "refusal_reason": COMMIT_HELD_BACK_REASON, "held_back": held}
     elif returncode := _push_closeout(repo, decision["remote"], "HEAD", decision["push_ref"]):
         return {"remote": decision["remote"], "push_ref": decision["push_ref"],
                 "source": "head", "returncode": returncode}
@@ -17729,6 +17876,18 @@ def _push_failed_blocker(phase: str, closeout: dict[str, object]) -> dict[str, o
             f"If a new commit replaces it, verify and push that one, then run `phase-loop reconcile --phase {phase} "
             "--closeout-commit <sha> --verification-status passed`.",
         )
+    elif failure.get("refusal_reason") == COMMIT_HELD_BACK_REASON:
+        held = failure.get("held_back") or ()
+        why += "".join(
+            f"; commit {item['commit'][:12]} of phase {item['phase']} in {item['roadmap']} waits for a person" for item in held)
+        inputs = (
+            *(f"The write limits of phase {item['phase']} do not allow a file of commit {item['commit']}, or they are "
+              f"unknown. Keep the commit or take it out of the branch, for example with `git revert`. Then run "
+              f"`{item['command']}`, also if that roadmap has changed or its file is gone." for item in held),
+            "A rebase, a squash or a new commit message does not replace the decision. The push also waits if the commit "
+            "is no longer in the branch, but one of its files is neither as before the commit nor as on the remote branch.",
+            f"Then run `phase-loop run` again: it pushes and finishes {phase}.",
+        )
     elif gated:
         inputs = (
             "Run the push by hand to see the cause. If the remote branch has moved, fetch and merge it and push the merge.",
@@ -17825,13 +17984,13 @@ def _has_local_commits(repo: Path, remote: object, *revisions: str) -> bool:
     return found.returncode != 0 or bool(found.stdout.strip())
 
 
-def _commit_in_head(repo: Path, commit: str) -> str | None:
-    """``commit`` if HEAD contains it, else the commit of HEAD that a rebase made of it. A
+def _commit_in_head(repo: Path, commit: str, head: str = "HEAD") -> str | None:
+    """``commit`` if ``head`` contains it, else the commit of ``head`` that a rebase made of it. A
     rebase that changed the patch itself gives ``None``."""
-    if _run_git_closeout(repo, "merge-base", "--is-ancestor", commit, "HEAD").returncode == 0:
+    if _run_git_closeout(repo, "merge-base", "--is-ancestor", commit, head).returncode == 0:
         return commit
     same = _git_output_or_empty(
-        repo, "rev-list", "--cherry-mark", "--right-only", "--no-merges", f"{commit}...HEAD", f"^{commit}^",
+        repo, "rev-list", "--cherry-mark", "--right-only", "--no-merges", f"{commit}...{head}", f"^{commit}^",
     ).splitlines()
     return next((line[1:] for line in same if line.startswith("=")), None)
 
@@ -17844,9 +18003,10 @@ def _push_closeout_again(
     before = earlier["push_failure"]
     assert isinstance(before, dict)
     remote, push_ref = before.get("remote"), before.get("push_ref")
-    failure = {
-        key: value for key, value in before.items() if key not in {"returncode", "refusal_reason", "only_its_commit"}}
+    failure = {key: value for key, value in before.items()
+               if key not in {"returncode", "refusal_reason", "only_its_commit", "held_back"}}
     refusal: object = None
+    held: list[dict[str, str]] = []
     returncode = 0
     if before.get("source") == "gated_commit":
         # Only the gated commit is pushed. A merge that a person made of it is theirs to push.
@@ -17855,6 +18015,8 @@ def _push_closeout_again(
             decision = _fab_pinned_push_eligibility(
                 repo, remote=str(remote), push_ref=str(push_ref), candidate_sha=commit)
             refusal = None if decision.get("allowed") else decision.get("refusal_reason")
+            if refusal is None and (held := _commits_held_back(repo, commit, remote, push_ref)):
+                refusal = COMMIT_HELD_BACK_REASON
             if refusal is None:
                 returncode = _push_closeout(repo, remote, commit, push_ref)
     elif (present := _commit_in_head(repo, commit)) is None:
@@ -17864,6 +18026,8 @@ def _push_closeout_again(
         decision = resolve_closeout_push_target(repo, collect_git_topology(repo))
         remote, push_ref = decision.get("remote") or remote, decision.get("push_ref") or push_ref
         refusal = None if decision.get("allowed") else decision.get("refusal_reason")
+        if refusal is None and (held := _commits_held_back(repo, "HEAD", remote, push_ref)):
+            refusal = COMMIT_HELD_BACK_REASON
         if refusal is None and before.get("only_its_commit") and _has_local_commits(repo, remote, "HEAD", f"^{commit}"):
             refusal = "other_local_commits"
         if refusal is None:
@@ -17877,6 +18041,7 @@ def _push_closeout_again(
         return str(before.get("status_after_push") or "complete"), None, closeout
     failure.update({"remote": remote, "push_ref": push_ref})
     failure.update({"returncode": returncode} if returncode else {"refusal_reason": refusal})
+    failure.update({"held_back": held} if held else {})
     closeout.update({
         "closeout_action": "push_refused", "closeout_push_ref": push_ref,
         "closeout_refusal_reason": PUSH_FAILED_REASON, "push_failure": failure,

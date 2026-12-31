@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from phase_loop_runtime import runner as R
-from phase_loop_runtime.events import read_events
+from phase_loop_runtime.events import event_path, read_events
 from phase_loop_runtime.git_topology import attach_git_topology
 from phase_loop_runtime.handoff import write_tui_handoff
 from phase_loop_runtime.reconcile import reconcile
@@ -325,6 +325,31 @@ def test_a_merge_of_the_gated_commit_is_left_to_the_person(tmp_path, gated, monk
     status, third, _event = closeout(R._failed_closeout_push(repo, roadmap, "CONTRACT"))
     assert (status, third["closeout_action"], third["closeout_commit"]) == ("complete", "push", first["closeout_commit"])
     assert pushes == []
+
+
+def _hold_back(repo, roadmap, commit):
+    """What the runner writes down for a commit to which a Git hook added a file."""
+    event_path(repo).parent.mkdir(exist_ok=True)
+    with event_path(repo).open("a", encoding="utf-8") as file:
+        file.write(json.dumps({
+            "timestamp": "2026-01-01T00:00:00Z", "repo": str(repo), "roadmap": str(roadmap), "phase": "OTHER",
+            "action": "execute", "status": "blocked", "metadata": {"closeout": {"commit_held_back": commit}}}) + "\n")
+
+
+@pytest.mark.parametrize("when", ["first push", "second push"])
+def test_a_gated_commit_is_not_pushed_with_one_that_waits_for_a_person(tmp_path, gated, monkeypatch, when):
+    repo, roadmap, closeout = gated
+    pushes = _spy_pushes(monkeypatch)
+    before = _git(repo, "rev-parse", "HEAD")
+    if when == "second push":
+        hook = _reject(tmp_path)
+        assert closeout()[1]["closeout_refusal_reason"] == "push_failed"
+        hook.unlink()
+        pushes.clear()
+    _hold_back(repo, roadmap, before)
+    status, record, event = closeout(R._failed_closeout_push(repo, roadmap, "CONTRACT"))
+    assert (status, record["push_failure"]["refusal_reason"], pushes) == ("blocked", R.COMMIT_HELD_BACK_REASON, [])
+    assert event.blocker["human_required"]
 
 
 def test_a_refused_second_push_does_not_stop_an_independent_phase(tmp_path, monkeypatch):
