@@ -23,6 +23,7 @@ import pytest
 from phase_loop_runtime import claude_bakeoff as bk
 from phase_loop_runtime import claude_seat_transport as ct
 from phase_loop_runtime import seat_jail, seat_uid
+from phase_loop_runtime.seat_route_contract import OD10_CLASSES
 
 TOKEN = b"fake-w0-credential-" + b"q" * 32
 TUI = "a" * 64
@@ -1452,7 +1453,38 @@ def test_a_security_outcome_stops_the_arm_and_publishes_only_withheld(repo, tmp_
     assert validate(tmp_path / "w0", repo, "--tui-digest", TUI) == 0
 
 
-@pytest.mark.parametrize("code", sorted(c for c in ct.CODES if ct.od10_class(c) == ct.SECURITY))
+CONTRACT_SECURITY = sorted(c for c, klass in OD10_CLASSES.items() if klass == "security")
+WITHHELD = sorted({*CONTRACT_SECURITY, *(c for c in ct.CODES if ct.od10_class(c) == ct.SECURITY)})
+
+
+def test_the_withheld_codes_are_every_security_code_of_the_route_contract():
+    """A new security code joins these cases by itself; none may leave them unnoticed."""
+    assert len(CONTRACT_SECURITY) >= 28
+    assert {c for c in (*OD10_CLASSES, *ct.CODES) if bk._is_security(c)} == set(WITHHELD)
+
+
+@pytest.mark.parametrize("code", WITHHELD)
+def test_a_security_code_never_validates_in_a_record(repo, tmp_path, code):
+    record = native(repo, canonical_output="refused", code=code)
+    assert bk.validate_record(record) == [
+        "code: a security-class code is withheld, never published"]
+    directory = write(tmp_path / "w0", record)
+    assert validate(directory, repo, "--tui-digest", TUI) == 1
+
+
+@pytest.mark.parametrize("code", CONTRACT_SECURITY)
+def test_every_security_code_stops_the_arm_and_stays_private(repo, tmp_path, monkeypatch, code):
+    window, calls = _window(repo, tmp_path, monkeypatch=monkeypatch,
+                            native_outcomes=[_ok(canonical_output="refused", code=code)])
+    written = window.run()
+    first = json.loads(next(p for p in written if p.name == "w0-b1-r1.json").read_text())
+    assert first["security_outcome"] == "withheld_private"
+    assert not any(p.name.startswith("w0-b1-r2") for p in written)
+    assert all(code not in p.read_text() for p in written)
+    assert code in (tmp_path / "private" / "security-outcomes.txt").read_text()
+
+
+@pytest.mark.parametrize("code", WITHHELD)
 def test_a_withheld_record_publishes_no_diagnostic_of_its_outcome(repo, code):
     outcome = _ok(canonical_output="refused", code=code, claude_api_key_source="present",
                   claude_code_entrypoint="cli")
@@ -2505,7 +2537,7 @@ def _seen(**overrides) -> dict:
 def test_the_real_payload_alone_proves_nothing():
     """The board's own JSON carries no broker evidence: without an observation an OK leg is
     absent and every predicate fails."""
-    outcome = bk.native_outcome(_payload(), [], timed_out=False, expected=_expected())
+    outcome = bk.native_outcome(_payload(), bk.Observed(), timed_out=False, expected=_expected())
     assert outcome.canonical_output == "absent"
     assert set(outcome.admission.values()) == set(outcome.item7.values()) == {"fail"}
     assert outcome.cli_version == "2.1.318" and outcome.co_seats_unconfined == ("codex",)
@@ -2513,7 +2545,7 @@ def test_the_real_payload_alone_proves_nothing():
 
 
 def test_an_observed_jailed_run_admits_with_every_predicate_from_its_own_field():
-    outcome = bk.native_outcome(_payload(), [_seen()], timed_out=False, expected=_expected())
+    outcome = bk.native_outcome(_payload(), bk.Observed((_seen(),)), timed_out=False, expected=_expected())
     assert outcome.canonical_output == "admitted" and outcome.code == "none"
     assert set(outcome.admission.values()) == set(outcome.item7.values()) == {"pass"}
     assert outcome.jail_profile_digest == TUI and outcome.claude_api_key_source == "none"
@@ -2535,7 +2567,7 @@ def test_an_observed_jailed_run_admits_with_every_predicate_from_its_own_field()
                                "exit", "verdict"}),
 ])
 def test_each_predicate_fails_on_its_own_evidence(change, failed):
-    outcome = bk.native_outcome(_payload(), [_seen(**change)], timed_out=False,
+    outcome = bk.native_outcome(_payload(), bk.Observed((_seen(**change),)), timed_out=False,
                                 expected=_expected())
     observed = {name for group in (outcome.admission, outcome.item7)
                 for name, value in group.items() if value == "fail"}
@@ -2545,14 +2577,14 @@ def test_each_predicate_fails_on_its_own_evidence(change, failed):
 @pytest.mark.parametrize("change", [{"transport": "tui"}, {"filesystem_confined": False},
                                     {"jail_profile_digest": None}])
 def test_an_unconfined_or_other_transport_run_is_absent_never_admitted(change):
-    outcome = bk.native_outcome(_payload(), [_seen(**change)], timed_out=False,
+    outcome = bk.native_outcome(_payload(), bk.Observed((_seen(**change),)), timed_out=False,
                                 expected=_expected())
     assert outcome.canonical_output == "absent"
     assert set(outcome.admission.values()) == {"fail"}
 
 
 def test_two_observations_for_one_run_prove_nothing():
-    outcome = bk.native_outcome(_payload(), [_seen(), _seen()], timed_out=False,
+    outcome = bk.native_outcome(_payload(), bk.Observed((_seen(), _seen())), timed_out=False,
                                 expected=_expected())
     assert outcome.canonical_output == "absent"
 
@@ -2560,14 +2592,14 @@ def test_two_observations_for_one_run_prove_nothing():
 def test_a_refusal_keeps_its_typed_code():
     seen = _seen(status="degraded", admission="refused", code="claude_seat_stream_unsafe")
     outcome = bk.native_outcome(_payload(status="DEGRADED", detail="claude_seat_stream_unsafe"),
-                                [seen], timed_out=False, expected=_expected())
+                                bk.Observed((seen,)), timed_out=False, expected=_expected())
     assert (outcome.canonical_output, outcome.code) == ("refused", "claude_seat_stream_unsafe")
 
 
 def test_a_seat_deadline_is_recorded_as_timed_out():
     seen = _seen(status="timeout", admission="timed_out", code="claude_seat_result_unproven")
     outcome = bk.native_outcome(
-        _payload(status="TIMEOUT", detail="claude_seat_result_unproven"), [seen],
+        _payload(status="TIMEOUT", detail="claude_seat_result_unproven"), bk.Observed((seen,)),
         timed_out=False, expected=_expected())
     assert outcome.canonical_output == "timed_out"
     assert outcome.code == "claude_seat_result_unproven"
@@ -2576,7 +2608,344 @@ def test_a_seat_deadline_is_recorded_as_timed_out():
 def test_a_board_that_ran_another_lineup_stops_the_window():
     with pytest.raises(ValueError, match="another lineup"):
         bk.native_outcome(_payload(seats=SEATS[:3] + ["gemini:gemini-4-argon:high:x"]),
-                          [_seen()], timed_out=False, expected=_expected())
+                          bk.Observed((_seen(),)), timed_out=False, expected=_expected())
+
+
+def _launch(tmp_path, *, outcome=("OK", "x"), refusal=None, raised=None, failures=None,
+            notices=(), admission=("admitted", "none")):
+    """One jailed launch as the board itself writes it to the channel."""
+    evidence = {"sandbox_filesystem_confined": True, "claude_api_key_source": "none",
+                "claude_code_entrypoint": "unset", "claude_login_source": "login",
+                "claude_login_auth_method": "oauth_token", "claude_login_api_key_source": "none",
+                "claude_session_id_matches": True, "claude_result_count": 1,
+                "provider_model": "claude-opus-5-5",
+                "claude_item7_diagnostics": {
+                    "valid": True, "truncated": False, "model_status": "match", "tools": [
+                        {"path_sha256": bk.staged_path_sha256("docs/bundle.md"),
+                         "read_completed": True}]}}
+    if admission is not None:
+        evidence["claude_admission"] = dict(zip(("outcome", "code"), admission))
+    jail = type("J", (), {"profile_digest": TUI, "dependency_projection_digest": "",
+                          "env": {"CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR": "3"}})()
+    seat = type("S", (), {"jail": jail, "review_dir": tmp_path, "notices": list(notices)})()
+    ct._record_w0_observation("print", seat, evidence, outcome, refusal, HEAD, raised=raised,
+                              failures=failures)
+
+
+def _run(repo, tmp_path, *board, payload=None, timed_out=False, raw=b""):
+    """``run_native`` over a board that takes the steps ``board`` with the channel open, then
+    prints ``payload`` or outlasts its limit."""
+    def runner(_command, *, env, pass_fds, **_kwargs):
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setenv(ct.W0_OBSERVATION_ENV, env[ct.W0_OBSERVATION_ENV])
+            for step in board:
+                step()
+        os.write(pass_fds[0], raw)
+        if timed_out:
+            raise subprocess.TimeoutExpired("phase-loop", 1800)
+        return json.dumps(_payload() if payload is None else payload)
+
+    private = tmp_path / "channel"
+    private.mkdir(mode=0o700, exist_ok=True)
+    return bk.run_native("print", repo=repo, artifact_copy=private / "bundle.md",
+                         observations=private / "observations.jsonl", expected=_expected(),
+                         timeout_s=1800, runner=runner)
+
+
+def _with_notice(payload, code, vendor="claude"):
+    for leg in payload["legs"]:
+        if leg["leg"] == vendor:
+            leg["notices"] = [{"code": code, "seat_key": leg["seat_key"], "what": "w",
+                               "why": "y", "fix": "f"}]
+    return payload
+
+
+#: The codes a leg notice can carry (``attach_seat_notices`` drops any other).
+NOTICED = [code for code in CONTRACT_SECURITY if code in seat_jail.NOTICES]
+
+
+def _refusal(code):
+    """The exception a launch carries ``code`` in, or none: a route or egress-layer refusal
+    comes before the launch and reaches only the leg's detail."""
+    if code in seat_jail.NOTICES:
+        return seat_jail.SeatSandboxRefused("seat_sandbox_refused:namespace", also=(code,))
+    if code in ct.CODES:
+        return ct.TransportRefused(code)
+    return None
+
+
+SEEN_AT = [
+    *(("leg detail", code) for code in CONTRACT_SECURITY),
+    *((where, code) for where in ("raised in the launch", "behind a teardown error",
+                                  "recorded failure")
+      for code in CONTRACT_SECURITY if _refusal(code) is not None),
+    *(("stream violation", code) for code in CONTRACT_SECURITY if code in ct.CODES)]
+
+
+@pytest.mark.parametrize("where, code", SEEN_AT)
+@pytest.mark.parametrize("timed_out", [False, True])
+def test_a_security_code_of_the_seat_is_the_outcome_whatever_else_was_seen(
+        repo, tmp_path, code, where, timed_out):
+    """Through ``run_native``, over the board's own writers: also when another seat outlasts the
+    board's limit and no payload is ever printed."""
+    refused = _refusal(code)
+    steps, detail = [], "seat_jail_qualification_failed"
+    if where == "leg detail":  # refused before any launch
+        detail = code
+    elif where == "raised in the launch":
+        steps = [lambda: _launch(tmp_path, outcome=None, raised=refused, admission=None)]
+    elif where == "behind a teardown error":
+        teardown = OSError("teardown")
+        teardown.__context__ = refused
+        steps = [lambda: _launch(tmp_path, outcome=None, raised=teardown, admission=None)]
+    elif where == "recorded failure":
+        failure = type("F", (), {"template": code})()
+        steps = [lambda: _launch(tmp_path, outcome=("DEGRADED", ""), failures=[failure],
+                                 admission=None)]
+    elif where == "stream violation":
+        steps = [lambda: _launch(tmp_path, outcome=None, raised=OSError("x"),
+                                 admission=("refused", code))]
+    steps.append(lambda: ct.record_w0_leg("claude", detail, ()))
+    outcome = _run(repo, tmp_path, *steps, timed_out=timed_out,
+                   payload=_payload(status="DEGRADED", detail=detail))
+    assert (outcome.canonical_output, outcome.code) == ("refused", code)
+
+
+@pytest.mark.parametrize("code", NOTICED)
+@pytest.mark.parametrize("where", ["admitted run", "cancelled leg", "before the board's limit",
+                                   "seat mode"])
+def test_a_security_notice_of_the_seat_is_the_outcome(repo, tmp_path, code, where):
+    payload, steps, timed_out = _payload(), [], False
+    if where == "admitted run":
+        payload, steps = _with_notice(payload, code), [lambda: _launch(tmp_path)]
+    elif where == "cancelled leg":
+        payload = _with_notice(
+            _payload(status="UNAVAILABLE", detail="review_operation_cancelled"), code)
+    elif where == "before the board's limit":
+        steps, timed_out = [lambda: _launch(tmp_path, notices=[code])], True
+    elif where == "seat mode":
+        steps = [lambda: _launch(tmp_path)]
+        for mode in payload["seat_modes"]:
+            mode.update(code=None, also=[code] if mode["leg"] == "claude" else [])
+    outcome = _run(repo, tmp_path, *steps, payload=payload, timed_out=timed_out)
+    assert (outcome.canonical_output, outcome.code) == ("refused", code)
+
+
+@pytest.mark.parametrize("trouble", ["other lineup", "unlisted co-seat", "damaged line",
+                                     "oversized channel"])
+def test_nothing_that_refuses_a_run_comes_before_its_security_code(repo, tmp_path, trouble):
+    code, raw = "seat_sandbox_refused:identity", b""
+    payload = _payload(status="DEGRADED", detail="seat_sandbox_refused:namespace")
+    if trouble == "other lineup":
+        payload = _payload(seats=["claude:other:high:correctness"])
+    elif trouble == "unlisted co-seat":
+        payload["seat_modes"].append({"seat_key": "new:m:high:x", "leg": "new",
+                                      "mode": "unconfined"})
+    elif trouble == "damaged line":
+        raw = b'{"schema":"claude-w0-observation.v1","code":\n'
+    elif trouble == "oversized channel":
+        raw = b"x" * bk._OBSERVATION_CAP
+    outcome = _run(repo, tmp_path, lambda: ct.record_w0_leg("claude", code, ()), payload=payload,
+                   raw=raw)
+    assert (outcome.canonical_output, outcome.code) == ("refused", code)
+    if trouble in ("other lineup", "unlisted co-seat"):
+        with pytest.raises(bk.RunRefused) as refused:
+            _run(repo, tmp_path, lambda: ct.record_w0_leg("codex", code, ()), payload=payload)
+        assert refused.value.notes == (f"co-seat codex: {code}",)
+
+
+@pytest.mark.parametrize("raw", [b"{\n", b"\xff\n", b'["x"]\n', b'{"schema":"other"}\n',
+                                 b'{"schema":["claude-w0-leg.v1"]}\n'])
+def test_a_damaged_line_is_a_fault_of_the_run_and_takes_no_other_line(repo, tmp_path, raw):
+    assert _run(repo, tmp_path, lambda: _launch(tmp_path)).canonical_output == "admitted"
+    outcome = _run(repo, tmp_path, lambda: _launch(tmp_path), raw=raw)
+    assert (outcome.canonical_output, outcome.code) == ("absent", bk.UNCLASSIFIED)
+    assert set(outcome.admission.values()) == {"fail"}
+    assert outcome.private_notes == ("damaged: a line of the observation channel could not be "
+                                     "read",)
+
+
+def test_a_channel_cut_at_the_end_of_a_line_is_still_damaged():
+    line = json.dumps({"schema": ct.W0_LEG_SCHEMA, "leg": "codex", "codes": []}).encode()
+    line = line.ljust(1023) + b"\n"
+    whole = line * (bk._OBSERVATION_CAP // len(line))
+    assert len(whole) == bk._OBSERVATION_CAP and bk.read_observations(whole).damaged is False
+    assert bk.read_observations(whole + line).damaged is True
+
+
+def test_a_refused_seat_is_told_by_its_seat_key(repo, tmp_path):
+    """The board's list of refused seats names no vendor of its own."""
+    code = "codex_seat_token_scope_excess"
+    row = {"code": code, "fix": "f"}
+    codex = _run(repo, tmp_path, lambda: _launch(tmp_path),
+                 payload={**_payload(), "refused_seats": [{**row, "seat_key": SEATS[2]}]})
+    assert SEATS[2].startswith("codex:")
+    assert (codex.canonical_output, codex.private_notes) == ("admitted", (f"co-seat codex: {code}",))
+    own = _run(repo, tmp_path, lambda: _launch(tmp_path),
+               payload={**_payload(), "refused_seats": [{**row, "seat_key": SEATS[1]}]})
+    assert (own.canonical_output, own.code) == ("refused", code)
+
+
+def test_a_code_that_names_no_seat_counts_as_the_seats_own(repo, tmp_path):
+    outcome = _run(repo, tmp_path, lambda: _launch(tmp_path),
+                   payload={**_payload(), "president_block_reason": "seat_sandbox_refused:identity"})
+    assert (outcome.canonical_output, outcome.code) == ("refused", "seat_sandbox_refused:identity")
+
+
+def test_a_second_security_code_is_noted(repo, tmp_path):
+    first, second = "seat_sandbox_refused:identity", "seat_sandbox_retained_after_teardown"
+    outcome = _run(repo, tmp_path, payload=_with_notice(
+        _payload(status="DEGRADED", detail=first), second))
+    assert (outcome.code, outcome.private_notes) == (first, (f"also: {second}",))
+
+
+def test_a_reviews_own_words_are_no_result_code(repo, tmp_path):
+    payload = _payload()
+    for leg in payload["legs"]:
+        leg["text"] = "seat_sandbox_refused:identity"
+    outcome = _run(repo, tmp_path, lambda: _launch(tmp_path), payload=payload)
+    assert (outcome.canonical_output, outcome.private_notes) == ("admitted", ())
+
+
+@pytest.mark.parametrize("timed_out", [False, True])
+def test_a_co_seats_security_code_is_noted_and_changes_no_outcome(repo, tmp_path, timed_out):
+    code = "codex_seat_token_in_output"
+    outcome = _run(repo, tmp_path, lambda: _launch(tmp_path),
+                   lambda: ct.record_w0_leg("codex", code, ()), timed_out=timed_out,
+                   payload=_with_notice(_payload(), code, vendor="codex"))
+    assert outcome.canonical_output == ("timed_out" if timed_out else "admitted")
+    assert outcome.code == "none"
+    assert outcome.private_notes == (f"co-seat codex: {code}", *((TIMED_OUT,) if timed_out else ()))
+    assert code not in repr(outcome)
+
+
+TIMED_OUT = "timed out: the board was stopped before its Claude seat reported"
+
+
+@pytest.mark.parametrize("reported", [(), ("codex",), ("claude",), ("codex", "claude")])
+def test_a_board_stopped_before_its_claude_seat_reported_is_noted(repo, tmp_path, reported):
+    """``none`` then says nothing about that seat."""
+    outcome = _run(repo, tmp_path, *(lambda leg=leg: ct.record_w0_leg(leg, None, ())
+                                     for leg in reported), timed_out=True)
+    assert (outcome.canonical_output, outcome.code) == ("timed_out", "none")
+    assert outcome.private_notes == (() if "claude" in reported else (TIMED_OUT,))
+
+
+@pytest.mark.parametrize("detail, code, notes", [
+    ("seat_route_exception_expired", "seat_route_exception_expired", ()),
+    ("claude_print_auth_drift", "claude_print_auth_drift", ()),
+    ("a_new_code", bk.UNCLASSIFIED, ("unclassified: a_new_code",)),
+    ("unknown failure; CLI output: /private/leg.log", bk.UNCLASSIFIED,
+     ("timed out: its Claude seat had ended before without a typed code",)),
+])
+def test_a_board_stopped_after_its_claude_seat_failed_keeps_the_reason(
+        repo, tmp_path, detail, code, notes):
+    """The board then has no payload; a notice of the seat is no result."""
+    outcome = _run(repo, tmp_path, lambda: ct.record_w0_leg("claude", detail, ()),
+                   lambda: ct.record_w0_leg("codex", "seat_memory_max_reached", ()),
+                   payload={}, timed_out=True)
+    assert (outcome.canonical_output, outcome.code) == ("timed_out", code)
+    assert outcome.private_notes == notes
+    notice = _run(repo, tmp_path, timed_out=True, payload={}, *(
+        lambda: ct.record_w0_leg("claude", None, ("seat_memory_max_reached",)),))
+    assert (notice.code, notice.private_notes) == ("none", ())
+
+
+@pytest.mark.parametrize("detail, published", [
+    ("seat_route_exception_expired", "seat_route_exception_expired"),
+    ("seat_memory_max_reached", "seat_memory_max_reached"),
+    ("claude_print_auth_drift", "claude_print_auth_drift"),
+    ("review_operation_cancelled", bk.UNCLASSIFIED),
+    ("unknown failure (rc=1); CLI output: /private/leg.log", bk.UNCLASSIFIED),
+    ("unknown failure\nprint block 1: /private/leg.log\r\n", bk.UNCLASSIFIED),
+])
+def test_a_code_the_kit_does_not_know_is_never_published_as_none(repo, tmp_path, detail, published):
+    """A typed ordinary code keeps itself, also without a class in either table. Anything else is
+    ``unclassified``, and its text stays private on one line, which no arm's stop can start."""
+    outcome = _run(repo, tmp_path, payload=_payload(status="DEGRADED", detail=detail))
+    unclassified = published == bk.UNCLASSIFIED
+    assert (outcome.canonical_output, outcome.code) == (
+        "absent" if unclassified else "refused", published)
+    assert outcome.private_notes == (
+        (f"unclassified: {' '.join(detail.split())}",) if unclassified else ())
+    record = bk.build_record(arm="print", block=1, n=1, w0_head=_head(repo), outcome=outcome,
+                             billing="unknown", meter_digest="d" * 64, request_set=_set(),
+                             activation_section_sha256=_section(repo, "4a"))
+    assert bk.validate_record(record) == [] and "/private" not in json.dumps(record)
+
+
+def test_an_unclassified_code_is_never_admitted():
+    outcome = bk.native_outcome(_payload(), bk.Observed((_seen(code="a_new_code"),)),
+                                timed_out=False, expected=_expected())
+    assert (outcome.canonical_output, outcome.code) == ("absent", bk.UNCLASSIFIED)
+
+
+@pytest.mark.parametrize("note", [
+    "co-seat codex: codex_seat_token_in_output",
+    "timed out: the board was stopped before its Claude seat reported"])
+def test_the_window_keeps_private_notes_without_stopping_the_arm(
+        repo, tmp_path, monkeypatch, note):
+    window, calls = _window(repo, tmp_path, monkeypatch=monkeypatch,
+                            native_outcomes=[_ok(private_notes=(note,)), _ok(), _ok()])
+    written = window.run()
+    notes = tmp_path / "private" / "security-outcomes.txt"
+    assert notes.read_text() == f"{note} (print block 1 run 1)"
+    assert notes.stat().st_mode & 0o777 == 0o600
+    assert len(calls) == 3 and window.stopped_arms == set()
+    assert bk.private_stopped_arms(tmp_path / "private") == set()
+    assert all("codex_seat" not in path.read_text() for path in written)
+
+
+def test_a_refused_run_leaves_its_notes_before_the_window_stops(repo, tmp_path, monkeypatch):
+    window, _calls = _window(repo, tmp_path, monkeypatch=monkeypatch, native_outcomes=[])
+
+    def native(_arm, _timeout):
+        raise bk.RunRefused("the board ran another lineup than the run plan's", ["co-seat x: y"])
+
+    window.native = native
+    with pytest.raises(ValueError, match="another lineup"):
+        window.run()
+    assert (tmp_path / "private" / "security-outcomes.txt").read_text() == (
+        "co-seat x: y (print block 1 run 1)")
+
+
+@pytest.mark.parametrize("record_lost", [False, True])
+def test_the_real_board_writes_one_line_per_finished_leg(monkeypatch, tmp_path, record_lost):
+    """Also when the leg's own record cannot be kept and its result is replaced."""
+    from harden_tdd_guard import invoke_sanctioned_board_control
+    from phase_loop_runtime import panel_invoker as pi
+    from phase_loop_runtime import president_adapter
+    from phase_loop_runtime.advisor_board import composition
+
+    code, notice = "claude_sdk_provenance_refused", "seat_sandbox_retained_after_teardown"
+
+    def spawn(leg, _artifact):
+        if leg == "claude":
+            return "DEGRADED", "", pi._LegFailure(template=code)
+        return pi._BrokeredSpawnResult("OK", "a review", seat_notices=(notice,))
+
+    if record_lost:
+        def lost(*_args, **_kwargs):
+            raise OSError("no space")
+        monkeypatch.setattr(president_adapter, "write_private_record", lost)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    board = composition.compose_review_board(is_available=lambda vendor: vendor in {
+        "claude", "codex"})
+    descriptor = os.open(tmp_path / "channel.jsonl", os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+    monkeypatch.setenv(ct.W0_OBSERVATION_ENV, str(descriptor))
+    try:
+        result = invoke_sanctioned_board_control(board, "a bundle", spawn=spawn,
+                                                 monitoring_policy="bounded")
+    finally:
+        os.close(descriptor)
+    if record_lost:
+        assert {leg.detail for leg in result.legs} == {"leg_exec_record_unavailable"}
+    observed = bk.read_observations((tmp_path / "channel.jsonl").read_bytes())
+    assert observed.damaged is False and observed.launches == ()
+    assert sorted((row["leg"], *row["codes"]) for row in observed.legs) == sorted(
+        ("claude", code) if seat.harness == "claude" else (seat.harness, notice)
+        for seat in board.seats)
+    assert {row["code"] for row in observed.legs if row["leg"] == "claude"} == {code}
 
 
 def test_the_runner_launches_this_trees_board_from_the_w0_checkout(repo, tmp_path):
@@ -2656,6 +3025,81 @@ def _board_cli(monkeypatch, tmp_path, repo, *, pin_from_composed):
     rc = cli.main(["advisor-board", str(artifact), "--json", "--monitoring-policy", "bounded",
                    "--pointer-brief"])
     return rc, launches, board
+
+
+def _refused_board(monkeypatch, tmp_path, capsys, repo, why):
+    """What the kit makes of the real ``advisor-board`` when it cannot run, through
+    ``run_native``."""
+    from phase_loop_runtime import panel_invoker as pi
+    from phase_loop_runtime import review_stage
+
+    def disk_full(*_args, **_kwargs):
+        raise OSError(28, "No space left on device")
+
+    if why == "review_isolation_unavailable":
+        monkeypatch.setattr(review_stage, "host_git", disk_full)
+    else:
+        monkeypatch.setattr(pi, "invoke_board", disk_full)
+
+    def runner(*_args, **_kwargs):
+        capsys.readouterr()
+        rc, launches, _board = _board_cli(monkeypatch, tmp_path, repo,
+                                          pin_from_composed=lambda keys: keys)
+        assert (rc, launches) == (2, [])
+        out = capsys.readouterr().out
+        return out[out.index("{"):]
+
+    private = tmp_path / "private"
+    private.mkdir(mode=0o700, exist_ok=True)
+    return bk.run_native("print", repo=repo, artifact_copy=private / "bundle.md",
+                         observations=private / "observations.jsonl", expected=_expected(),
+                         timeout_s=1800, runner=runner)
+
+
+@pytest.mark.parametrize("why", ["board_invocation_failed", "review_isolation_unavailable"])
+def test_a_board_that_refuses_to_run_keeps_its_reason(monkeypatch, tmp_path, capsys, repo, why):
+    """Refused with a lineup and before there is one. No seat ran, so there is no other lineup
+    to report. Both cases use the real ``advisor-board`` with a full disk."""
+    outcome = _refused_board(monkeypatch, tmp_path, capsys, repo, why)
+    assert (outcome.canonical_output, outcome.code) == ("absent", bk.UNCLASSIFIED)
+    assert outcome.private_notes == (f"unclassified: {why}",)
+    assert outcome.refusal == why
+    assert set(outcome.admission.values()) == {"fail"}
+    record = bk.build_record(arm="print", block=1, n=1, w0_head=_head(repo), outcome=outcome,
+                             billing="unknown", meter_digest="d" * 64, request_set=_set(),
+                             activation_section_sha256=_section(repo, "4a"))
+    assert bk.validate_record(record) == [] and why not in json.dumps(record)
+
+
+def test_a_refused_board_is_named_and_the_session_goes_on(repo, tmp_path, monkeypatch):
+    said: list[str] = []
+    refused = bk.native_outcome({"refusal": {"code": "review_isolation_unavailable"}},
+                                bk.Observed(), timed_out=False, expected=_expected())
+    window, calls = _window(repo, tmp_path, monkeypatch=monkeypatch,
+                            native_outcomes=[_ok(), refused, _ok()])
+    window.report = said.append
+    written = window.run()
+    assert len(calls) == 3 and window.stopped_arms == set()
+    assert [json.loads(path.read_text())["code"] for path in written[:3]] == [
+        "none", bk.UNCLASSIFIED, "none"]
+    assert [line for line in said if "refused to run" in line] == [
+        "print block 1 run 2: the board refused to run (review_isolation_unavailable); "
+        "the run is recorded as unclassified"]
+    assert (tmp_path / "private" / "security-outcomes.txt").read_text() == (
+        "unclassified: review_isolation_unavailable (print block 1 run 2)")
+
+
+def test_a_refusal_without_a_code_is_still_a_refusal():
+    outcome = bk.native_outcome({"refusal": {}}, bk.Observed(), timed_out=False,
+                                expected=_expected())
+    assert (outcome.code, outcome.refusal) == (bk.UNCLASSIFIED, "a refusal without a code")
+
+
+def test_a_refusal_with_a_security_code_is_withheld_and_not_shown():
+    code = "seat_sandbox_refused:identity"
+    outcome = bk.native_outcome({"refusal": {"code": code}}, bk.Observed(), timed_out=False,
+                                expected=_expected())
+    assert (outcome.canonical_output, outcome.code, outcome.refusal) == ("refused", code, "")
 
 
 def test_a_board_composed_other_than_the_pinned_lineup_launches_no_seat(

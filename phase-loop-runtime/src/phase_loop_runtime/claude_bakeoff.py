@@ -265,17 +265,34 @@ def _predicates(name: str, value: object, names: Sequence[str], arm: object) -> 
     return problems
 
 
-def _code_problem(code: object) -> str | None:
-    from . import seat_jail
+def _is_security(code: object) -> bool:
+    """Whether ``code`` is security class in the route contract or in the Claude transport's
+    own table. Either is enough."""
+    from .seat_route_contract import OD10_CLASSES
 
-    if code == "none":
+    return isinstance(code, str) and _transport.SECURITY in (
+        OD10_CLASSES.get(code), _transport.od10_class(code))
+
+
+#: Published for a run that ended on something that is not one of the typed codes the kit knows,
+#: never ``none``. What it was is in the private notes.
+UNCLASSIFIED = "unclassified"
+
+
+def _code_problem(code: object) -> str | None:
+    """Why a record may not publish ``code``. A code of security class in either table is
+    withheld. Every other typed code the kit knows is published as itself, also one that has no
+    class in either table. Anything else is no typed code."""
+    from . import seat_jail, seat_route_contract
+
+    if code in ("none", UNCLASSIFIED):
         return None
-    known = (set(_transport.CODES) | set(_transport.REFUSAL_CODES)
-             | set(seat_jail.NOTICE_CODES) | {"claude_print_auth_drift"})
+    if _is_security(code):
+        return "code: a security-class code is withheld, never published"
+    known = (set(_transport.CODES) | set(_transport.REFUSAL_CODES) | set(seat_jail.NOTICES)
+             | set(seat_route_contract.OD10_CLASSES) | {"claude_print_auth_drift"})
     if not isinstance(code, str) or code not in known:
         return "code: not a typed code"
-    if _transport.od10_class(code) == _transport.SECURITY:
-        return "code: a security-class code is withheld, never published"
     return None
 
 
@@ -1829,6 +1846,18 @@ class RunOutcome:
     jail_profile_digest: str = "not_applicable"
     dependency_projection_digest: str = "not_applicable"
     co_seats_unconfined: tuple[str, ...] = ()
+    #: What the private notes must keep of this run; never part of a record.
+    private_notes: tuple[str, ...] = field(default=(), repr=False)
+    #: The code of a board that refused to run; shown to the operator, never part of a record.
+    refusal: str = ""
+
+
+class RunRefused(ValueError):
+    """A run no record may describe. ``notes`` are kept privately before the window stops."""
+
+    def __init__(self, message: str, notes: Sequence[str]) -> None:
+        super().__init__(message)
+        self.notes = tuple(notes)
 
 
 def build_record(*, arm: str, block: int, n: int, w0_head: str, outcome: RunOutcome,
@@ -1837,7 +1866,7 @@ def build_record(*, arm: str, block: int, n: int, w0_head: str, outcome: RunOutc
     """One record. A security-class outcome publishes only ``withheld_private``: no code, no
     output and no diagnostic (every predicate ``fail``, key source ``unknown``, entrypoint
     ``unset``), so no field says which outcome it was."""
-    security = _transport.od10_class(outcome.code) == _transport.SECURITY
+    security = _is_security(outcome.code)
     record = {
         "run_id": f"w0-b{block}-r{n}", "arm": arm, "block": block, "w0_head": w0_head,
         "cli_version": outcome.cli_version,
@@ -2133,20 +2162,53 @@ def board_command(artifact_copy: Path) -> list[str]:
 _OBSERVATION_CAP = 1 << 20
 
 
-def read_observations(raw: bytes) -> list[dict]:
-    """The board's bounded W0 observation bytes; malformed input proves nothing."""
-    if len(raw) > _OBSERVATION_CAP:
-        return []
-    observations = []
-    for line in raw.splitlines():
+@dataclass(frozen=True)
+class Observed:
+    """What the board wrote to the W0 channel: one observation per jailed Claude launch and one
+    line per finished leg. ``damaged`` when any line of it could not be read."""
+
+    launches: tuple[dict, ...] = ()
+    legs: tuple[dict, ...] = ()
+    damaged: bool = False
+
+
+def read_observations(raw: bytes) -> Observed:
+    """The board's bounded W0 channel. A line that cannot be read is a fault of the run and
+    takes no other line with it."""
+    lines = raw[:_OBSERVATION_CAP].splitlines()
+    damaged = len(raw) > _OBSERVATION_CAP
+    kept: dict[str, list[dict]] = {_transport.W0_OBSERVATION_SCHEMA: [],
+                                   _transport.W0_LEG_SCHEMA: []}
+    for line in lines:
         try:
             item = _loads_strict_json(line)
         except (UnicodeDecodeError, ValueError):
-            return []
-        if not isinstance(item, dict) or item.get("schema") != _transport.W0_OBSERVATION_SCHEMA:
-            return []
-        observations.append(item)
-    return observations
+            item = None
+        schema = item.get("schema") if isinstance(item, dict) else None
+        if isinstance(schema, str) and schema in kept:
+            kept[schema].append(item)
+        else:
+            damaged = True
+    return Observed(tuple(kept[_transport.W0_OBSERVATION_SCHEMA]),
+                    tuple(kept[_transport.W0_LEG_SCHEMA]), damaged)
+
+
+def _security_codes(value: object, vendor: str = "") -> Iterator[tuple[str, str]]:
+    """``(vendor, code)`` for each value of the board's payload that is exactly a security-class
+    code: a leg's detail and notices, a seat mode, a refusal. ``vendor`` is the seat's whose
+    entry holds it, empty when the entry names none. A review's own text is not read."""
+    if isinstance(value, dict):
+        named = value.get("leg") or value.get("seat_key")
+        if isinstance(named, str) and named:
+            vendor = named.split(":", 1)[0].lower()
+        for key, item in value.items():
+            if key != "text":
+                yield from _security_codes(item, vendor)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _security_codes(item, vendor)
+    elif _is_security(value):
+        yield vendor, str(value)
 
 
 def co_seats_unconfined(board: Mapping[str, object]) -> tuple[str, ...]:
@@ -2171,41 +2233,82 @@ def _pass(value: bool) -> str:
     return "pass" if value else "fail"
 
 
-def native_outcome(board: Mapping[str, object], observations: Sequence[Mapping[str, object]], *,
+def native_outcome(board: Mapping[str, object], observed: Observed, *,
                    timed_out: bool, expected: NativeExpectation) -> RunOutcome:
     """One run, reduced to closed values, each predicate from its own observation. A run
     whose jailed launch the board did not observe (no observation, another transport, an
     unconfined filesystem or no jail digest) proves nothing: every predicate fails and it
-    records the W0 head's TUI digest only as the profile that head builds."""
-    modes = board.get("seat_modes") if isinstance(board, dict) else None
-    co_seats = (co_seats_unconfined(board) if isinstance(modes, list)
-                else expected.co_seats_unconfined)
+    records the W0 head's TUI digest only as the profile that head builds.
+
+    A security-class code of the Claude seat, or of no named seat, is the outcome whatever else
+    was seen; it is looked for before anything that can refuse the run. Another seat's goes to
+    the private notes. A code or detail that is not one of the typed codes the kit knows is
+    published as :data:`UNCLASSIFIED`, with its text in the notes, and never counts as admitted.
+    A board that refused to run is such a run too. It ran no lineup, so none is compared.
+    A run that timed out after its Claude seat had ended keeps that seat's code; one that timed
+    out before is noted, as nothing tells how that seat ended."""
+    board = board if isinstance(board, dict) else {}
+    found = [*_security_codes(board),
+             *(("claude", code) for seen in observed.launches
+               for _vendor, code in _security_codes([seen.get("code"), seen.get("codes")])),
+             *_security_codes(observed.legs)]
+    own = list(dict.fromkeys(code for vendor, code in found if vendor in ("", "claude")))
+    notes = [f"co-seat {vendor}: {code}" for vendor, code in dict.fromkeys(found)
+             if vendor not in ("", "claude")]
+    if observed.damaged:
+        notes.append("damaged: a line of the observation channel could not be read")
+    co_seats = expected.co_seats_unconfined
+    declined = board.get("refusal")
+    refusal = ("" if not isinstance(declined, dict) else
+               " ".join(str(declined.get("code") or "a refusal without a code").split())[:100])
 
     def unobserved(output: str, code: str = "none") -> RunOutcome:
         return RunOutcome(output, code, _all("fail", ADMISSION_PREDICATES),
                           _all("fail", ITEM7_PREDICATES), cli_version=expected.cli_version,
                           jail_profile_digest=expected.tui_digest,
                           dependency_projection_digest="0" * 64 if expected.arm == "sdk"
-                          else "not_applicable", co_seats_unconfined=co_seats)
+                          else "not_applicable", co_seats_unconfined=co_seats,
+                          private_notes=tuple(notes), refusal=refusal)
 
-    if timed_out:
-        return unobserved("timed_out")
-    composition = board.get("composition") if isinstance(board, dict) else None
+    try:
+        if isinstance(board.get("seat_modes"), list):
+            co_seats = co_seats_unconfined(board)
+    except ValueError as exc:
+        if not own:
+            raise RunRefused(str(exc), notes) from None
+    if own:
+        notes += [f"also: {code}" for code in own[1:]]
+        refusal = ""  # a withheld code is not shown
+        return unobserved("refused", own[0])
+    composition = board.get("composition")
     seats = composition.get("seats") if isinstance(composition, dict) else None
-    if board and list(seats or ()) != list(expected.seats):
-        raise ValueError("the board ran another lineup than the run plan's")
-    legs = [leg for leg in board.get("legs", ()) if isinstance(leg, dict)
-            and str(leg.get("leg", "")).lower() == "claude"] if isinstance(board, dict) else []
+    if board and not refusal and list(seats or ()) != list(expected.seats):
+        raise RunRefused("the board ran another lineup than the run plan's", notes)
+    rows = board.get("legs")
+    legs = [leg for leg in rows if isinstance(leg, dict)
+            and str(leg.get("leg", "")).lower() == "claude"] if isinstance(rows, list) else []
     leg = legs[0] if len(legs) == 1 else {}
-    detail = str(leg.get("detail") or "none")
-    leg_code = detail if (_code_problem(detail) is None
-                          or _transport.od10_class(detail) == _transport.SECURITY) else "none"
-    if len(legs) != 1 or len(observations) != 1:
-        return unobserved("refused" if leg_code != "none" else "absent", leg_code)
-    seen = observations[0]
-    observed_code = str(seen.get("code") or "none")
-    code = observed_code if (_code_problem(observed_code) is None or _transport.od10_class(
-        observed_code) == _transport.SECURITY) else leg_code
+    # A board past its time limit left no payload: its Claude leg's line says how that seat ended.
+    finished = [row for row in observed.legs if row.get("leg") == "claude"]
+    seen_codes = [str(value) for value in (*(o.get("code") for o in observed.launches),
+                                           *(row.get("detail") for row in legs),
+                                           *(row.get("code") for row in finished if timed_out),
+                                           refusal)
+                  if value not in (None, "", "none")]
+    unknown = [value for value in seen_codes if _code_problem(value) is not None]
+    notes += [f"unclassified: {' '.join(value.split())[:400]}" for value in dict.fromkeys(unknown)]
+    code = next((value for value in seen_codes if value not in unknown),
+                UNCLASSIFIED if unknown or observed.damaged else "none")
+    ended = "absent" if code in ("none", UNCLASSIFIED) else "refused"
+    if timed_out:
+        if not finished:
+            notes.append("timed out: the board was stopped before its Claude seat reported")
+        elif any(row.get("code") == UNCLASSIFIED for row in finished):
+            notes.append("timed out: its Claude seat had ended before without a typed code")
+        return unobserved("timed_out", code)
+    if len(legs) != 1 or len(observed.launches) != 1 or observed.damaged:
+        return unobserved(ended, code)
+    seen = observed.launches[0]
     if seen.get("status") == "timeout" or seen.get("admission") == "timed_out":
         return unobserved("timed_out", code)
     digest = seen.get("jail_profile_digest")
@@ -2214,9 +2317,9 @@ def native_outcome(board: Mapping[str, object], observations: Sequence[Mapping[s
             or not (isinstance(digest, str) and _HEX64.fullmatch(digest))
             or (expected.arm == "sdk" and not (isinstance(projection, str)
                                                and _HEX64.fullmatch(projection)))):
-        return unobserved("refused" if code != "none" else "absent", code)
+        return unobserved(ended, code)
     admitted = (seen.get("admission") == "admitted" and seen.get("status") == "ok"
-                and leg.get("status") == "OK")
+                and leg.get("status") == "OK" and code != UNCLASSIFIED)
     proof = seen.get("login_proof")
     login = (isinstance(proof, list) and len(proof) == 3 and proof[0] in ("login", "override")
              and proof[1:] == ["oauth_token", "none"])
@@ -2249,7 +2352,7 @@ def native_outcome(board: Mapping[str, object], observations: Sequence[Mapping[s
     entrypoint = seen.get("entrypoint") or "unset"
     source = seen.get("api_key_source")
     return RunOutcome(
-        canonical_output="admitted" if admitted else ("refused" if code != "none" else "absent"),
+        canonical_output="admitted" if admitted else ended,
         code="none" if admitted else code, admission=admission, item7=item7,
         cli_version=expected.cli_version,
         claude_code_entrypoint=entrypoint if _SLUG.fullmatch(str(entrypoint)) else "other",
@@ -2257,6 +2360,7 @@ def native_outcome(board: Mapping[str, object], observations: Sequence[Mapping[s
         jail_profile_digest=digest,
         dependency_projection_digest=projection if expected.arm == "sdk" else "not_applicable",
         co_seats_unconfined=co_seats,
+        private_notes=tuple(notes),
     )
 
 
@@ -2283,7 +2387,8 @@ def run_native(arm: str, *, repo: Path, artifact_copy: Path, observations: Path,
                runner: Callable[..., str] = run_board) -> RunOutcome:
     """One run: this W0 tree's board through ``phase-loop advisor-board`` from the W0
     checkout, with the arm's selector and the observation channel set, bounded by the
-    plan's per-run timeout (OQ-3); past it, the run is ``timed_out``.  The observation
+    plan's per-run timeout (OQ-3); past it, the run is ``timed_out`` and only what the board
+    had observed until then is read.  The observation
     channel is an unnamed 0600 file opened by this parent and inherited only by the board;
     ``observations`` supplies its trusted 0700 parent, never a child-visible path."""
     parent = observations.parent
@@ -2299,11 +2404,12 @@ def run_native(arm: str, *, repo: Path, artifact_copy: Path, observations: Path,
         env = {**os.environ, _transport.ROUTE_ENV: arm,
                _transport.W0_OBSERVATION_ENV: str(channel.fileno()),
                _transport.W0_LINEUP_ENV: json.dumps(list(expected.seats), allow_nan=False)}
+        timed_out = False
         try:
             stdout = runner(board_command(artifact_copy), cwd=repo, env=env,
                             timeout_s=timeout_s, pass_fds=(channel.fileno(),))
         except subprocess.TimeoutExpired:
-            return native_outcome({}, [], timed_out=True, expected=expected)
+            stdout, timed_out = "", True
         channel.seek(0)
         observed = channel.read(_OBSERVATION_CAP + 1)
     try:
@@ -2311,7 +2417,7 @@ def run_native(arm: str, *, repo: Path, artifact_copy: Path, observations: Path,
     except (UnicodeDecodeError, ValueError):
         board = {}
     return native_outcome(board if isinstance(board, dict) else {}, read_observations(observed),
-                          timed_out=False, expected=expected)
+                          timed_out=timed_out, expected=expected)
 
 
 # --------------------------------------------------------------------------------------
@@ -2418,7 +2524,13 @@ class Window:
         reading or record, so an interrupted session still leaves it and keeps the arm
         stopped."""
         self.stopped_arms.add(arm)
-        self.private_notes.append(f"{arm} block {block}: {code}")
+        self._keep_private([f"{arm} block {block}: {code}"])
+
+    def _keep_private(self, notes: Sequence[str]) -> None:
+        """Add lines to the private notes. Only a line that starts with an arm stops it."""
+        if not notes:
+            return
+        self.private_notes += notes
         path = self.ledger.root / SECURITY_NOTES
         kept = (read_private_regular(path) or b"").decode("utf-8", "replace").splitlines()
         write_private(path, "\n".join(dict.fromkeys(kept + self.private_notes)).encode())
@@ -2462,9 +2574,18 @@ class Window:
                         raise ValueError("W0 stopped after the capture twin: "
                                          + "; ".join(changed))
                 for _n in range(EXECUTION_NOTES.runs_per_block):
-                    outcome = self.native(arm, EXECUTION_NOTES.timeout_s)  # type: ignore[misc]
+                    where = f"({arm} block {block} run {len(outcomes) + 1})"
+                    try:
+                        outcome = self.native(arm, EXECUTION_NOTES.timeout_s)  # type: ignore[misc]
+                    except RunRefused as exc:
+                        self._keep_private([f"{note} {where}" for note in exc.notes])
+                        raise
+                    self._keep_private([f"{note} {where}" for note in outcome.private_notes])
+                    if outcome.refusal:
+                        self.report(f"{where[1:-1]}: the board refused to run ({outcome.refusal}); "
+                                    f"the run is recorded as {outcome.code}")
                     outcomes.append(outcome)
-                    if _transport.od10_class(outcome.code) == _transport.SECURITY:
+                    if _is_security(outcome.code):
                         self._note_security(arm, block, outcome.code)
                         break
                 changed = checkout_problems(self.repo, str(self.plan["w0_head"]))

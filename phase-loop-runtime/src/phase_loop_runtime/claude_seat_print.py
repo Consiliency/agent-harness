@@ -542,6 +542,9 @@ def run_jailed(
             timed_out = True
         stream.finish()
     finally:
+        if stream is not None and stream.violation is not None:
+            # Kept with the evidence here, because an exception skips `_outcome`.
+            _admission(broker_evidence, "refused", stream.violation)
         pi._cleanup_jailed_seat(seat, primary=sys.exception())
     return _outcome(pi, stream, run, timed_out, broker_evidence, failure_detail_sink,
                     seat=seat, review_monitor=review_monitor)
