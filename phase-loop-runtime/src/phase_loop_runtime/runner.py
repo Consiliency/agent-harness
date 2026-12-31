@@ -157,6 +157,8 @@ from .closeout_validation import validate_produced_gates
 from .discovery import (
     PLAN_RE,
     _path_for_a_message,
+    _phase_manifest_disabled,
+    _phase_manifest_entries,
     _read_phase_source_bundle,
     _resolve_bundle_path,
     dispatch_hints_for_action,
@@ -197,7 +199,7 @@ from .events import append_work_unit_event, read_work_unit_events
 from .fab_provenance import atomic_write_text_durable, fsync_run_store_durable
 from .git_ops import (
     GitStatusEntry, both_sides, escaped_path_name, expand_dir_dirty_paths, live_path_names,
-    pipeline_write_boundary_diagnostic, read_git_status, shown_paths,
+    _matches_any, pipeline_authorized_write_patterns, pipeline_write_boundary_diagnostic, read_git_status, shown_paths,
 )
 from .git_topology import collect_git_topology, resolve_closeout_push_target
 from .handoff import PUSH_FAILED_BLOCKER_CLASS, PUSH_FAILED_REASON, tui_handoff_path, write_tui_handoff
@@ -1172,9 +1174,7 @@ def _pipeline_boundary_blocker(
     by_person = paths is for_person
     again = f"run `{_reopen_with_new_limits(repo, roadmap, phase)}` and then the phase"
     source_bundle, record_it = "the source bundle", ""
-    if _names_a_source_bundle(plan) and _resolve_bundle_path(repo, bundle.path) == _resolve_bundle_path(
-        repo, plan_metadata(plan)["source_bundle"]
-    ):
+    if _names_the_source_bundle(repo, plan, bundle):
         source_bundle = f"the plan's source bundle {_path_for_a_message(repo, bundle.path)}"
         record_it = ", record the bundle's new SHA-256 in the plan as `source_bundle_sha256`"
     what_to_do = (
@@ -1198,6 +1198,27 @@ def _pipeline_boundary_blocker(
 
 def _names_a_source_bundle(plan: Path | None) -> bool:
     return plan is not None and bool(plan_metadata(plan).get("source_bundle"))
+
+
+def _names_the_source_bundle(repo: Path, plan: Path | None, bundle: PhaseSourceBundle) -> bool:
+    return _names_a_source_bundle(plan) and _resolve_bundle_path(repo, bundle.path) == _resolve_bundle_path(
+        repo, plan_metadata(plan)["source_bundle"])
+
+
+def _what_refuses_the_file(repo: Path, roadmap: Path, plan: Path, bundle: PhaseSourceBundle, path: str) -> str:
+    """Only what does not allow the file: the plan, the bundle that was compared, or both."""
+    name, why = _path_for_a_message(repo, str(plan)), ""
+    if not parse_plan_ownership(repo, roadmap, plan).matches(path):
+        why = f" It is not in the owned files of {name}."
+    if not _matches_any(path, pipeline_authorized_write_patterns(bundle)):
+        named = f", which {name} names," if _names_the_source_bundle(repo, plan, bundle) else ""
+        try:
+            same = hashlib.sha256(_resolve_bundle_path(repo, bundle.path).read_bytes()).hexdigest() == bundle.sha256
+        except OSError:
+            same = False
+        then = "does not allow it." if same else "did not allow it when the phase started, and that counts."
+        why += f" The source bundle {_path_for_a_message(repo, bundle.path)}{named} {then}"
+    return why
 
 
 def _reopen_with_new_limits(repo: Path, roadmap: Path, phase: str) -> str:
@@ -1349,16 +1370,23 @@ def _unknown_limits_stop(
 
 
 def _plans_in_the_folder(repo: Path, roadmap: Path, phase: str) -> list[Path]:
-    """The phase's plans for this roadmap, also if they were made for an older text of it."""
-    found = []
-    for path in sorted((repo / "plans").glob("phase-plan-v*-*.md")):
+    """The phase's plans for this roadmap, also if they were made for an older text of it. The manifest may
+    know plans with other names; the ones that it calls ``orphaned`` are given up."""
+    found, wanted = set(), roadmap_repo_relative_path(repo, roadmap)
+    for path in (repo / "plans").glob("phase-plan-v*-*.md"):
         metadata, match = plan_metadata(path), PLAN_RE.search(path.name)
         named = metadata.get("roadmap")
         if (metadata.get("phase") or (match.group(2) if match else "")).upper() == phase.upper() and (
-            not named or normalize_roadmap_ref(named) == roadmap_repo_relative_path(repo, roadmap)
+            not named or normalize_roadmap_ref(named) == wanted
         ):
-            found.append(path)
-    return found
+            found.add(path)
+    for entry in () if _phase_manifest_disabled() else _phase_manifest_entries(repo):
+        if (
+            str(entry.phase_alias or "").upper() == phase.upper() and entry.roadmap_ref and entry.status != "orphaned"
+            and normalize_roadmap_ref(entry.roadmap_ref.file) == wanted
+        ):
+            found.add(repo / entry.file)
+    return sorted(found)
 
 
 def _refuse_a_commit_outside_the_limits(
@@ -1401,6 +1429,11 @@ def _refuse_a_commit_outside_the_limits(
             why_a_person="Nothing shows that the phase itself left the file like this",
         )
         if blocker is not None:
+            if len(plans) > 1:
+                blocker["blocker_summary"] = (
+                    f"{blocker['blocker_summary']} {phase} has {len(plans)} plans for this roadmap, and all of them "
+                    "must allow the file." + _what_refuses_the_file(
+                        repo, roadmap, plan, bundle, blocker["diagnostic"]["path"]))
             return blocker, ""
     return None
 

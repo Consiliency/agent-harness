@@ -8,6 +8,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- If a plan step waited for its commit, its plan is out of date by then, and the phase has several
+  plans for its roadmap, a stop at the write limits now says what does not allow the file: the
+  plan, the source bundle or both. A plan that only `plans/manifest.json` knows counts in that
+  check too, unless it is `orphaned` there.
+- If a protected file of a source bundle has become a folder, the phase now stops with a normal
+  message. Before, the run could end with a Python error.
 - A phase no longer stays at `awaiting_phase_closeout` after its plan or repair was committed. This
   happened if the commit came in the same second as the start of the run, or if the roadmap was
   amended. After an amended roadmap, the phase is now planned again. A phase that already hangs
