@@ -2589,26 +2589,35 @@ _SYSTEM_TEMP_DIRS = ("/tmp", "/var/tmp")
 
 def _board_scratch_parent(repository: Path | None) -> str | None:
     """Where a board run's scratch directory goes: the first usable temporary folder outside every
-    git work tree, or else the git directory of ``repository``. ``None`` (the default temporary
-    folder) when there is neither.
+    git work tree, or else the git directory of ``repository``. Without a ``repository`` the last
+    resort is ``None``, the default temporary folder.
 
     A ``heartbeat_only`` run without a stream directory writes its records below ``repo_dir``, in a
-    normal run the scratch directory. Neither place is part of the tree under review.
+    normal run the scratch directory. So a git directory is used only if its files can't count as
+    part of a work tree (it lies outside every one, or in a ``.git`` directory) and the tier check
+    can read the repository from there. Otherwise the run stops.
     """
     import tempfile
 
     from .panel_invoker import _outside_any_git_work_tree
     from .review_stage import host_git
 
+    def usable(folder: str) -> bool:
+        return os.access(folder, os.W_OK | os.X_OK)
+
     for parent in (tempfile.gettempdir(), *_SYSTEM_TEMP_DIRS):
-        if _outside_any_git_work_tree(parent) and os.access(parent, os.W_OK | os.X_OK):
+        if _outside_any_git_work_tree(parent) and usable(parent):
             return parent
     if repository is None:
         return None
-    found = host_git(repository, "rev-parse", "--absolute-git-dir", capture_output=True, text=True)
-    if found.returncode != 0:
-        raise OSError("no scratch directory outside the tree under review")
-    return found.stdout.strip()
+    git_dir = host_git(repository, "rev-parse", "--absolute-git-dir", capture_output=True, text=True).stdout.strip()
+    if git_dir and usable(git_dir) and (
+        _outside_any_git_work_tree(git_dir)
+        or (".git" in Path(git_dir).parts
+            and host_git(Path(git_dir), "rev-parse", "--git-dir", capture_output=True).returncode == 0)
+    ):
+        return git_dir
+    raise OSError("no folder for temporary files outside a git work tree; set TMPDIR to one")
 
 
 def _advisory_review_authority(root: Path) -> Path:

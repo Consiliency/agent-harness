@@ -412,6 +412,20 @@ def test_a_run_without_a_folder_outside_git_still_follows_its_own_repository(
             assert ("review_landing_tier_required" in output) is needs_tier, output
 
 
+def test_a_run_stops_when_its_git_directory_is_among_the_reviewed_files(monkeypatch, tmp_path, bundle, no_git_env):
+    """A git directory under another name is an ordinary folder of the work tree it lies in."""
+    reviewed = _governed_repo(tmp_path / "ordinary", switched=False)
+    subprocess.run(["git", "-C", str(reviewed), "init", "-q", "--separate-git-dir", str(reviewed / "data")], check=True)
+    monkeypatch.setattr(cli, "_SYSTEM_TEMP_DIRS", ())
+    monkeypatch.setattr(tempfile, "tempdir", None)  # read TMPDIR again
+    monkeypatch.setenv("TMPDIR", str(reviewed))
+    monkeypatch.chdir(reviewed)
+    run = _Run(monkeypatch)
+    rc, _out, err = run(["advisor-board", str(bundle), "--json"])
+    assert rc == 2 and "set TMPDIR to one" in err
+    assert run.invoke_calls == []
+
+
 def test_advisory_text_output_is_labelled_non_gating(monkeypatch, bundle, outside_git):
     rc, out, _err = _Run(monkeypatch)(["advisor-board", str(bundle), "--advisory"])
     assert rc == 0
