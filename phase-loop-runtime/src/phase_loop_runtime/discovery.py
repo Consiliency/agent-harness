@@ -2274,6 +2274,13 @@ def _protected_source_file_diagnostic(
             actual_sha256=bundle_sha256,
         )
     if source.sha256 and _looks_like_sha256(source.sha256):
+        if not source_path.is_file():
+            return PipelineMetadataDiagnostic(
+                kind="missing_protected_source_file",
+                message=f"Pipeline protected source is not a file any more: {_path_for_a_message(repo, source.path)}",
+                metadata=metadata,
+                actual_sha256=bundle_sha256,
+            )
         actual = hashlib.sha256(source_path.read_bytes()).hexdigest()
         if actual != source.sha256:
             return PipelineMetadataDiagnostic(

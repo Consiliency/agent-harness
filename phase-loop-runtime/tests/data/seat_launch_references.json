@@ -9732,6 +9732,13 @@
   },
   {
     "count": 1,
+    "function": "_what_refuses_the_file",
+    "module": "runner",
+    "primitive": "io.read_bytes",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
     "function": "_work_unit_admission_lock",
     "module": "runner",
     "primitive": "io.open",
