@@ -2604,6 +2604,13 @@ commit replaces it, for example after a rebase, an amended message or a squash,
 the phase can stay blocked until a person has verified and pushed the new commit
 and recorded it with
 `phase-loop reconcile --phase <alias> --closeout-commit <sha> --verification-status passed`.
+If the phase has stopped for another reason since the failed push, that stop counts
+and the next run does not push. If the phase then runs again in `push` mode and ends
+`complete` without a new commit, the runner pushes the earlier commit, or stops as
+above. It also stops if that push would send other local commits that came after the
+earlier one. It pushes nothing if the branch no longer has the earlier commit, a
+branch of the remote already has it, or a newer closeout of the phase has made or
+pushed a commit.
 
 `manual` preserves verified phase-owned dirty output without mutating git
 state. `commit` may preserve only trusted phase-owned dirty paths in a local

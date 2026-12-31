@@ -434,7 +434,7 @@ def test_an_earlier_block_wins_over_the_failed_push(tmp_path, made, monkeypatch)
     monkeypatch.setattr(R, "roadmap_closeout_evidence_audit_enabled", lambda _roadmap: True)
     monkeypatch.setattr(R, "audit_closeout_evidence", lambda *_args: SimpleNamespace(
         audit_status="drift_detected", matched_claims=(), unmatched_claims=("src/x.py",)))
-    _go(tmp_path, made)
+    _loop(tmp_path, *made, scheduler="off", closeout_mode="push", replies={"A": ["uncommitted"]}, max_phases=1)
     (status, closeout), = _closeouts(repo)
     assert (status, closeout["closeout_refusal_reason"]) == ("blocked", "push_failed")
     assert "status_after_push" not in closeout["push_failure"]

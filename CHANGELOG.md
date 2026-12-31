@@ -8,6 +8,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- **A phase after a failed push.** If the push of a phase had failed, and the phase later stopped
+  for a person because the remote branch had moved, the next run could push the earlier commit and
+  record the phase as `complete`, although its newer work was not done. The newer stop now counts.
+- If the push of a phase had failed, and the phase ran again but had nothing to commit, it ended
+  `complete` and its earlier commit stayed local without a word. In `push` mode the runner now
+  pushes that commit, or stops with the message of a failed push. It also stops if that push would
+  send other local commits that came after that one.
 - If a plan step waited for its commit, its plan is out of date by then, and the phase has several
   plans for its roadmap, a stop at the write limits now says what does not allow the file: the
   plan, the source bundle or both. A plan that only `plans/manifest.json` knows counts in that

@@ -3102,7 +3102,7 @@ def run_loop(
             if explicit_product_action == "repair" or status == "blocked":
                 if snapshot.human_required:
                     failed_push = unpushed_closeouts.pop(alias, None)
-                    if failed_push is not None and snapshot.blocker_class == PUSH_FAILED_BLOCKER_CLASS:
+                    if _stopped_for_its_push(alias, failed_push, snapshot):
                         classifications[alias], closeout_event = _run_deferred_phase_closeout(
                             alias, snapshot, selection, failed_push=failed_push
                         )
@@ -6299,6 +6299,13 @@ def run_loop(
                             **event_provenance(roadmap, alias),
                         ),
                     )
+            if status_after_closeout == "complete" and closeout_mode == "push" and (
+                left_behind := _commit_left_behind(repo, roadmap, alias)
+            ):
+                unpushed_closeouts.pop(alias, None)  # This is its one try in this run.
+                status_after_closeout, _event = _run_deferred_phase_closeout(
+                    alias, snapshot, selection, failed_push=left_behind)
+                classifications[alias] = status_after_closeout
             # GAPS §3.1 precedence: the launcher's own failure, then a rejection of the run's
             # output (even if a later closeout reduced the phase to success), then success.
             if acceptance_launcher_failed:
@@ -7168,7 +7175,7 @@ def run_loop(
                     and bool((allow_unowned_reason or "").strip())
                     and closeout_mode != "manual"
                 )
-                push_again = choice in unpushed_closeouts and snapshot.blocker_class == PUSH_FAILED_BLOCKER_CLASS
+                push_again = _stopped_for_its_push(choice, unpushed_closeouts.get(choice), snapshot)
                 # What a turn would do: start the phase again, or repair it.
                 choice_plan = find_plan_artifact(repo, choice, roadmap=roadmap)
                 cleared = repair_precondition_for_snapshot(
@@ -17701,6 +17708,11 @@ def _push_closeout(repo: Path, remote: object, source: str, push_ref: object) ->
     return 0
 
 
+def _committed_but(phase: str, closeout: dict[str, object]) -> str:
+    """How every stop for a failed push begins."""
+    return f"{phase} is verified and committed as {str(closeout['closeout_commit'])[:12]}, but "
+
+
 def _push_failed_blocker(phase: str, closeout: dict[str, object]) -> dict[str, object]:
     failure = closeout["push_failure"]
     assert isinstance(failure, dict)
@@ -17735,6 +17747,10 @@ def _push_failed_blocker(phase: str, closeout: dict[str, object]) -> dict[str, o
             "Check out the phase's branch if HEAD is detached. If the branch has no upstream, push it with "
             "`git push -u <remote> <branch>`. Then run `phase-loop run` again."
         ),
+        "other_local_commits": (
+            f"The branch has other local commits after {commit}, and the next run pushes them too. Move those that "
+            "are to stay local to another branch first."
+        ),
     }.get(str(failure.get("refusal_reason")))
     if first:
         inputs = (first, *inputs)
@@ -17742,12 +17758,18 @@ def _push_failed_blocker(phase: str, closeout: dict[str, object]) -> dict[str, o
         "human_required": True,
         "blocker_class": PUSH_FAILED_BLOCKER_CLASS,
         "blocker_summary": (
-            f"{phase} is verified and committed as {commit}, but {why}. The phase is not complete until "
+            f"{_committed_but(phase, closeout)}{why}. The phase is not complete until "
             "the commit is pushed."
         ),
         "required_human_inputs": inputs,
         "access_attempts": (),
     }
+
+
+def _stopped_for_its_push(phase: str, failed_push: dict[str, object] | None, snapshot: StateSnapshot) -> bool:
+    """The phase is stopped for this ``_failed_closeout_push``, not for something newer. The class does not
+    tell: a newer stop can have it too. ``snapshot`` holds the phase's own blocker."""
+    return failed_push is not None and str(snapshot.blocker_summary).startswith(_committed_but(phase, failed_push))
 
 
 def _failed_closeout_push(repo: Path, roadmap: Path, phase: str) -> dict[str, object] | None:
@@ -17760,16 +17782,47 @@ def _failed_closeout_push(repo: Path, roadmap: Path, phase: str) -> dict[str, ob
             continue
         if event.get("action") == "phase_reopen" or event.get("status") == "complete":
             return None
-        metadata = event.get("metadata")
-        closeout = metadata.get("closeout") if isinstance(metadata, dict) else None
-        if not isinstance(closeout, dict):
-            continue
-        waits = (
-            closeout.get("closeout_refusal_reason") == PUSH_FAILED_REASON
-            and closeout.get("closeout_commit") and isinstance(closeout.get("push_failure"), dict)
-        )
-        return closeout if waits else None
+        if closeout := _closeout_of(event):
+            return closeout if _push_has_failed(closeout) else None
     return None
+
+
+def _closeout_of(event: dict) -> dict[str, object]:
+    metadata = event.get("metadata")
+    closeout = metadata.get("closeout") if isinstance(metadata, dict) else None
+    return closeout if isinstance(closeout, dict) else {}
+
+
+def _push_has_failed(closeout: dict[str, object]) -> bool:
+    return (
+        closeout.get("closeout_refusal_reason") == PUSH_FAILED_REASON
+        and bool(closeout.get("closeout_commit")) and isinstance(closeout.get("push_failure"), dict)
+    )
+
+
+def _commit_left_behind(repo: Path, roadmap: Path, phase: str) -> dict[str, object] | None:
+    """The phase's newest closeout with a commit, if its push failed, also if the phase was started again
+    since then. ``None`` if the branch no longer has that commit, or a branch of the remote has it.
+    A "noop" closeout names HEAD but neither commits nor pushes, so it settles nothing."""
+    closeout = next((
+        found for event in reversed(read_events(repo))
+        if str(event.get("phase", "")).upper() == phase.upper()
+        and (found := _closeout_of(event)).get("closeout_commit")
+        and not str(found.get("closeout_action")).startswith("noop")
+        and roadmap_paths_match(event.get("repo"), event.get("roadmap"), repo, roadmap)[0]
+    ), {})
+    if not _push_has_failed(closeout) or (commit := _commit_in_head(repo, str(closeout["closeout_commit"]))) is None:
+        return None
+    failure = closeout["push_failure"]
+    if not _has_local_commits(repo, failure.get("remote"), commit):
+        return None
+    return {**closeout, "push_failure": {**failure, "status_after_push": "complete", "only_its_commit": True}}
+
+
+def _has_local_commits(repo: Path, remote: object, *revisions: str) -> bool:
+    """Whether ``revisions`` lead to a commit that no branch of ``remote`` has, as of the last fetch."""
+    found = _run_git_closeout(repo, "rev-list", "--max-count=1", *revisions, "--not", f"--remotes={remote}")
+    return found.returncode != 0 or bool(found.stdout.strip())
 
 
 def _commit_in_head(repo: Path, commit: str) -> str | None:
@@ -17791,7 +17844,8 @@ def _push_closeout_again(
     before = earlier["push_failure"]
     assert isinstance(before, dict)
     remote, push_ref = before.get("remote"), before.get("push_ref")
-    failure = {key: value for key, value in before.items() if key not in {"returncode", "refusal_reason"}}
+    failure = {
+        key: value for key, value in before.items() if key not in {"returncode", "refusal_reason", "only_its_commit"}}
     refusal: object = None
     returncode = 0
     if before.get("source") == "gated_commit":
@@ -17810,6 +17864,8 @@ def _push_closeout_again(
         decision = resolve_closeout_push_target(repo, collect_git_topology(repo))
         remote, push_ref = decision.get("remote") or remote, decision.get("push_ref") or push_ref
         refusal = None if decision.get("allowed") else decision.get("refusal_reason")
+        if refusal is None and before.get("only_its_commit") and _has_local_commits(repo, remote, "HEAD", f"^{commit}"):
+            refusal = "other_local_commits"
         if refusal is None:
             returncode = _push_closeout(repo, remote, "HEAD", push_ref)
     closeout = {key: value for key, value in earlier.items() if key not in {"closeout_refusal_reason", "push_failure"}}

@@ -94,6 +94,9 @@ def _loop(
     reports = {
         "blocked": {"status": "blocked", "verification_status": "blocked",
                     "blocker_class": "stalled_child_observation"},
+        # stops for a person with the class that a failed push has too
+        "remote-moved": {"status": "blocked", "verification_status": "blocked", "blocker_class": "branch_sync_conflict",
+                         "human_required": True, "required_human_inputs": ("look at the remote branch",)},
         "dirty": {"status": "blocked", "verification_status": "blocked", "blocker_class": "dirty_worktree_conflict"},
         # verified work, left uncommitted in the repository
         "uncommitted": {"status": "blocked", "verification_status": "passed", "blocker_class": "dirty_worktree_conflict"},
