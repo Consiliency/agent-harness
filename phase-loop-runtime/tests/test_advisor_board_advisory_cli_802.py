@@ -294,6 +294,7 @@ def _governed_repo(root: Path) -> Path:
     """A repository whose main branch records the v10-GOVLEAN authority switch."""
     manifest = root / "plans" / "manifest.json"
     manifest.parent.mkdir(parents=True)
+    (root / "docs").mkdir()
     manifest.write_text(json.dumps({"plans": [
         {"slug": "v10-GOVLEAN", "lifecycle": [{"transition": "authority_switch"}]},
     ]}), encoding="utf-8")
@@ -307,10 +308,11 @@ def _governed_repo(root: Path) -> Path:
     return root
 
 
-def test_advisory_run_inside_a_governed_repository_needs_no_tier(tmp_path, monkeypatch, bundle, no_git_env):
+@pytest.mark.parametrize("folder", [".", "docs"])
+def test_advisory_run_inside_a_governed_repository_needs_no_tier(tmp_path, monkeypatch, bundle, no_git_env, folder):
     """agent-harness#2798: the caller's repository records the authority switch, but an advisory
     run never uses that repository, so the real ``invoke_board`` must not ask it for a tier."""
-    monkeypatch.chdir(_governed_repo(tmp_path / "governed"))
+    monkeypatch.chdir(_governed_repo(tmp_path / "governed") / folder)
     monkeypatch.setattr(pi, "_govlean_authority_switched", _REAL_AUTHORITY_SWITCHED)
     _Run(monkeypatch)
     repo_dirs: list[Path] = []
@@ -338,14 +340,16 @@ def test_advisory_run_inside_a_governed_repository_needs_no_tier(tmp_path, monke
     # Controls: this repository does demand a tier, from a scratch directory as well.
     [repo_dir] = repo_dirs
     assert authorities == [repo_dir]  # the private authority of this run
-    assert repo_dir != Path.cwd() and Path.cwd() not in repo_dir.parents
+    governed = tmp_path / "governed"
+    assert repo_dir != governed and governed not in repo_dir.parents
     outside = tmp_path / "scratch"
     outside.mkdir()
     assert _REAL_AUTHORITY_SWITCHED(outside) is True
 
 
-def test_a_default_run_inside_a_governed_repository_still_needs_a_tier(tmp_path, monkeypatch, bundle, no_git_env):
-    monkeypatch.chdir(_governed_repo(tmp_path / "governed"))
+@pytest.mark.parametrize("folder", [".", "docs"])
+def test_a_default_run_inside_a_governed_repository_needs_a_tier(tmp_path, monkeypatch, bundle, no_git_env, folder):
+    monkeypatch.chdir(_governed_repo(tmp_path / "governed") / folder)
     monkeypatch.setattr(pi, "_govlean_authority_switched", _REAL_AUTHORITY_SWITCHED)
     _Run(monkeypatch)
     monkeypatch.setattr(pi, "invoke_board", _REAL_INVOKE_BOARD)
