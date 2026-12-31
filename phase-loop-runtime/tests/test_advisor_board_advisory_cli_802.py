@@ -355,75 +355,37 @@ def test_a_default_run_follows_the_repository_it_runs_from(monkeypatch, bundle, 
         assert (rc == 2) is needs_tier
 
 
-@pytest.mark.parametrize("system_folders", [cli._SYSTEM_TEMP_DIRS, ()], ids=["usable", "none"])
-@pytest.mark.parametrize("linked", [False, True], ids=["main checkout", "linked worktree"])
-def test_the_records_of_a_run_never_change_the_tree_under_review(
-    monkeypatch, tmp_path, bundle, no_git_env, linked, system_folders,
-):
-    """A ``heartbeat_only`` run without a stream directory writes its records below ``repo_dir``.
-    Among the reviewed files they would change the tree after its approval, and every seat's copy
-    is then refused, unless the repository ignores ``.phase-loop/``."""
+def test_the_scratch_directory_stays_out_of_every_work_tree(monkeypatch, tmp_path, bundle, no_git_env):
+    """Among the reviewed files, the records of a ``heartbeat_only`` run would change the tree after
+    its approval."""
     reviewed = _governed_repo(tmp_path / "ordinary", switched=False)
-    if linked:
-        subprocess.run(["git", "-C", str(reviewed), "worktree", "add", "-q", str(tmp_path / "linked")], check=True)
-        reviewed = tmp_path / "linked"
-    (reviewed / "docs").mkdir(exist_ok=True)
-    monkeypatch.setattr(cli, "_SYSTEM_TEMP_DIRS", system_folders)
     monkeypatch.chdir(reviewed)
     for temporary in (reviewed, reviewed / "docs"):
         monkeypatch.setenv("TMPDIR", str(temporary))
         monkeypatch.setattr(tempfile, "tempdir", None)  # read TMPDIR again
         run = _Run(monkeypatch)
-        invoke, seen = pi.invoke_board, []
-
-        def write_a_record(board, artifact, **kwargs):
-            assert kwargs.get("stream_dir") is None
-            record = Path(kwargs["repo_dir"]) / ".phase-loop" / "review-monitoring" / "seat-0.json"
-            record.parent.mkdir(parents=True)
-            record.write_text("{}", encoding="utf-8")
-            seen.append(subprocess.check_output(
-                ["git", "-C", str(reviewed), "status", "--porcelain", "--untracked-files=all"], text=True))
-            return invoke(board, artifact, **kwargs)
-
-        monkeypatch.setattr(pi, "invoke_board", write_a_record)
         rc, _out, err = run(["advisor-board", str(bundle), "--json"])
         assert rc == 0, err
-        assert seen == [""]
-        assert not Path(run.invoke_calls[0]["repo_dir"]).exists()
+        assert not Path(run.invoke_calls[0]["repo_dir"]).resolve().is_relative_to(reviewed.resolve())
 
 
-@pytest.mark.parametrize("folder", [".", "docs"])
-def test_a_run_without_a_folder_outside_git_still_follows_its_own_repository(
-    monkeypatch, tmp_path, bundle, no_git_env, folder,
+@pytest.mark.parametrize("advisory", [False, True], ids=["normal", "advisory"])
+def test_a_normal_run_stops_without_a_temporary_folder_outside_git(
+    monkeypatch, tmp_path, bundle, no_git_env, advisory,
 ):
-    """When every temporary folder lies in a git work tree, the scratch directory goes into the git
-    directory of the run's own repository, and that repository answers."""
+    """An advisory run goes on: it names its private authority, not the scratch directory."""
     governed = _governed_repo(tmp_path / "governed", switched=True)
     ordinary = _governed_repo(tmp_path / "ordinary", switched=False)
     monkeypatch.setattr(cli, "_SYSTEM_TEMP_DIRS", ())
-    for here, elsewhere, needs_tier in ((governed, ordinary, True), (ordinary, governed, False)):
-        linked = tmp_path / f"{here.name}-linked"
-        subprocess.run(["git", "-C", str(here), "worktree", "add", "-q", str(linked)], check=True)
-        (linked / "docs").mkdir(exist_ok=True)
+    for here, elsewhere in ((governed, ordinary), (ordinary, governed), (governed, governed)):
+        monkeypatch.chdir(here)
         monkeypatch.setenv("TMPDIR", str(elsewhere))
-        for checkout in (here, linked):
-            monkeypatch.chdir(checkout / folder)
-            _rc, output = _real_tier_check(monkeypatch, str(bundle))
-            assert ("review_landing_tier_required" in output) is needs_tier, output
-
-
-def test_a_run_stops_when_its_git_directory_is_among_the_reviewed_files(monkeypatch, tmp_path, bundle, no_git_env):
-    """A git directory under another name is an ordinary folder of the work tree it lies in."""
-    reviewed = _governed_repo(tmp_path / "ordinary", switched=False)
-    subprocess.run(["git", "-C", str(reviewed), "init", "-q", "--separate-git-dir", str(reviewed / "data")], check=True)
-    monkeypatch.setattr(cli, "_SYSTEM_TEMP_DIRS", ())
-    monkeypatch.setattr(tempfile, "tempdir", None)  # read TMPDIR again
-    monkeypatch.setenv("TMPDIR", str(reviewed))
-    monkeypatch.chdir(reviewed)
-    run = _Run(monkeypatch)
-    rc, _out, err = run(["advisor-board", str(bundle), "--json"])
-    assert rc == 2 and "set TMPDIR to one" in err
-    assert run.invoke_calls == []
+        monkeypatch.setattr(tempfile, "tempdir", None)  # read TMPDIR again
+        run = _Run(monkeypatch)
+        rc, _out, err = run(["advisor-board", str(bundle), "--json", *(["--advisory"] if advisory else [])])
+        assert len(run.invoke_calls) == (1 if advisory else 0)
+        if not advisory:
+            assert rc == 2 and "set TMPDIR to one" in err
 
 
 def test_advisory_text_output_is_labelled_non_gating(monkeypatch, bundle, outside_git):

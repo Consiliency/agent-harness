@@ -2587,37 +2587,22 @@ def _advisory_labels(brief: str, *, composed_board: str | None = None) -> dict[s
 _SYSTEM_TEMP_DIRS = ("/tmp", "/var/tmp")
 
 
-def _board_scratch_parent(repository: Path | None) -> str | None:
-    """Where a board run's scratch directory goes: the first usable temporary folder outside every
-    git work tree, or else the git directory of ``repository``. Without a ``repository`` the last
-    resort is ``None``, the default temporary folder.
+def _board_scratch_parent() -> str:
+    """The first writable temporary folder outside every git work tree, for a normal run's scratch
+    directory. Without one the run stops.
 
-    A ``heartbeat_only`` run without a stream directory writes its records below ``repo_dir``, in a
-    normal run the scratch directory. So a git directory is used only if it lies outside every work
-    tree, or in a ``.git`` directory that git accepts to work from. Its files are then no part of a
-    work tree. Otherwise the run stops.
+    The scratch directory is a normal run's ``repo_dir``. Inside a repository, that repository would
+    answer the tier check, and the records of a ``heartbeat_only`` run without a stream directory
+    could change the tree under review.
     """
     import tempfile
 
     from .panel_invoker import _outside_any_git_work_tree
-    from .review_stage import host_git
-
-    def usable(folder: str) -> bool:
-        return os.access(folder, os.W_OK | os.X_OK)
 
     for parent in (tempfile.gettempdir(), *_SYSTEM_TEMP_DIRS):
-        if _outside_any_git_work_tree(parent) and usable(parent):
+        if _outside_any_git_work_tree(parent) and os.access(parent, os.W_OK | os.X_OK):
             return parent
-    if repository is None:
-        return None
-    git_dir = host_git(repository, "rev-parse", "--absolute-git-dir", capture_output=True, text=True).stdout.strip()
-    if git_dir and usable(git_dir) and (
-        _outside_any_git_work_tree(git_dir)
-        or (".git" in Path(git_dir).parts
-            and host_git(Path(git_dir), "rev-parse", "--git-dir", capture_output=True).returncode == 0)
-    ):
-        return git_dir
-    raise OSError("no folder for temporary files outside a git work tree; set TMPDIR to one")
+    raise OSError("no writable temporary folder outside a git work tree; set TMPDIR to one")
 
 
 def _advisory_review_authority(root: Path) -> Path:
@@ -3423,7 +3408,8 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
     leg_log_run = None if "stream_dir" in president_kwargs else LegLogRun.start()
     log_legs: tuple = ()
     try:
-        scratch_parent = _board_scratch_parent(None if advisory else canonical_repo_authority)
+        # An advisory run and a capture name no repository of the caller; they keep the default place.
+        scratch_parent = None if advisory or capture is not None else _board_scratch_parent()
         with tempfile.TemporaryDirectory(prefix="advisor-board-", dir=scratch_parent) as scratch:
             invoke_kwargs: dict[str, object] = {
                 "artifact_ref": str(artifact_path.resolve()),

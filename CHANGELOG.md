@@ -56,9 +56,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   repository it runs from. A run from a folder below the top of a repository that records the
   authority switch, or with `TMPDIR` inside another repository, could start without a tier.
 - With `TMPDIR` inside a git work tree, a normal `phase-loop advisor-board` run now makes its scratch
-  folder in `/tmp` or `/var/tmp`, if one of them is writable and outside every work tree. Otherwise it
-  goes into the git directory of the repository the run starts from. If that can't be used either,
-  the run stops and asks for another `TMPDIR`.
+  folder in `/tmp` or `/var/tmp`. If neither is writable and outside every work tree, the run stops and
+  asks for another `TMPDIR`.
 - The error messages for a train roadmap, and its authoring guide, call the second half of a node
   name `<roadmap-path>`. They said `<plan-path>`, but it is the path of that repository's roadmap.
 
