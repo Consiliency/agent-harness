@@ -155,6 +155,57 @@ IN_REPO_TOKEN_TRAIN_MD = """\
 # ---------------------------------------------------------------------------
 # Schema parse / validate
 
+@pytest.mark.parametrize("label", ["Depends on", "Channel", "Mode", "Workspace"])
+@pytest.mark.parametrize("first, second", [("value", "(none)"), ("", "value"), ("value", "")])
+def test_repeated_field_names_node_and_label(label, first, second):
+    text = (
+        "# Release Train: repeat\n### Node: client / plan.md\n"
+        f"**{label}:** {first}\n**{label.swapcase()}:** {second}"
+    )
+    with pytest.raises(ValueError) as exc:
+        parse_train_roadmap(text)
+    message = str(exc.value)
+    assert "client/plan.md" in message and f"repeats field '{label}'" in message
+
+
+@pytest.mark.parametrize("label, folded", [("Work\u017fpace", "Workspace"), ("Depend\u017f on", "Depends on")])
+def test_repeated_field_is_found_with_a_long_s(label, folded):
+    """The label pattern ignores case for all of Unicode, so the comparison does too."""
+    text = f"# Release Train: repeat\n### Node: client / plan.md\n**{label}:** (none)\n**{folded.upper()}:** (none)"
+    with pytest.raises(ValueError, match=f"repeats field '{folded}'"):
+        parse_train_roadmap(text)
+
+
+@pytest.mark.parametrize("heading", ["### Node:", "### Node: \t", "### Node:\u00a0", "### Node:\r", "###  Node:\n"])
+@pytest.mark.parametrize("rest", [
+    "\n**Depends on:** a / p.md\n**Depends on:** (none)", "\nb / p.md", "\n\n### Node: b / p.md", "\n", "",
+], ids=["field", "name-below", "next-node", "end-of-line", "end-of-file"])
+def test_node_heading_without_a_name_is_refused(heading, rest):
+    text = "# Release Train: t\n### Node: a / p.md\n**Depends on:** (none)\n" + heading + rest
+    with pytest.raises(ValueError, match=r"\(T-I\) line 4: '### Node:' has no name"):
+        parse_train_roadmap(text)
+
+
+@pytest.mark.parametrize("label", ["Channel", "Workspace"])
+def test_empty_optional_field_before_another_field_stays_valid(label):
+    """The guide describes this reading: the next line is the value, even a field line."""
+    text = f"# Release Train: t\n### Node: a / p.md\n**{label}:**\n**Mode:** prebuilt\n"
+    node = parse_train_roadmap(text).nodes[0]
+    assert (node.mode, node.workspace) == ("execute", "**Mode:** prebuilt" if label == "Workspace" else None)
+
+
+@pytest.mark.parametrize("label", ["Depends on", "Channel", "Mode", "Workspace"])
+@pytest.mark.parametrize("tail", ["", "\n", "  \n\n### Node: b / p.md\n"])
+def test_empty_field_at_the_end_of_a_block_stays_valid(label, tail):
+    node = parse_train_roadmap(f"# Release Train: t\n### Node: a / p.md\n**{label}:**{tail}").nodes[0]
+    assert (node.mode, node.workspace) == ("execute", None)
+
+
+def test_dependency_value_on_next_line_keeps_the_edge():
+    text = VALID_TRAIN_MD.replace("**Depends on:** repo-a", "**Depends on:**\nrepo-a")
+    assert parse_train_roadmap(text).edges == parse_train_roadmap(VALID_TRAIN_MD).edges
+
+
 class TestValidTrain:
     def test_parse_title(self) -> None:
         r = parse_train_roadmap(VALID_TRAIN_MD)

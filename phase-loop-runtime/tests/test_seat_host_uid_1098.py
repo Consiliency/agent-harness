@@ -140,7 +140,7 @@ def _unpinned_witness(monkeypatch):
     proof, which is what a pinned and finished launch carries."""
     from phase_loop_runtime import provider_tree_proof
 
-    def complete(witness, process):
+    def complete(witness, process, **_kwargs):
         witness.abandon()
         read_fd, write_fd = os.pipe()
         os.close(write_fd)

@@ -197,6 +197,7 @@ def run_bounded(request: AdapterExecutionRequest, *, provider: str) -> Convergen
     primary_error = cleanup_error = None
     selector = None
     from ... import panel_invoker, sandbox_egress
+    from ...seat_provider_compatibility import CompatibilityUnavailable
     profile_stack = ExitStack()
     try:
         environment = _child_environment()
@@ -206,27 +207,31 @@ def run_bounded(request: AdapterExecutionRequest, *, provider: str) -> Convergen
     role = panel_invoker.SeatLaunchRole.EXECUTOR_TRUSTED
     profile = panel_invoker.SeatProfile(env=environment)
     try:
-        if request.allowed_action == "review":
-            role = panel_invoker.SeatLaunchRole.PROVIDER_REVIEW
-            prefix = profile_stack.enter_context(sandbox_egress.isolated_network(timeout_s=None, required=True))
-            token = panel_invoker._EGRESS_LAUNCH_PREFIX.set(prefix)
-            profile_stack.callback(panel_invoker._EGRESS_LAUNCH_PREFIX.reset, token)
-            command, profile = profile_stack.enter_context(panel_invoker._seat_command_profile(
-                command, env=environment, cwd=request.cwd, readonly_paths=(request.cwd,),
-            ))
-        process = panel_invoker.launch_owned(
-            command, role=role, profile=profile,
-            cwd=str(request.cwd),
-            env=environment,
-            bufsize=0,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-        )
-    except (OSError, sandbox_egress.EgressUnavailable):
+        with panel_invoker.teardown_failure_first():
+            if request.allowed_action == "review":
+                role = panel_invoker.SeatLaunchRole.PROVIDER_REVIEW
+                prefix = profile_stack.enter_context(sandbox_egress.isolated_network(timeout_s=None, required=True))
+                token = panel_invoker._EGRESS_LAUNCH_PREFIX.set(prefix)
+                profile_stack.callback(panel_invoker._EGRESS_LAUNCH_PREFIX.reset, token)
+                command, profile = profile_stack.enter_context(panel_invoker._seat_command_profile(
+                    command, env=environment, cwd=request.cwd, readonly_paths=(request.cwd,),
+                ))
+            process = panel_invoker.launch_owned(
+                command, role=role, profile=profile,
+                cwd=str(request.cwd),
+                env=environment,
+                bufsize=0,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+    except (OSError, sandbox_egress.EgressUnavailable) as exc:
         profile_stack.close()
-        return _envelope(ConvergenceResultStatus.FAILED, request.attempt_id, _DETAIL_SPAWN_FAILED)
+        detail = _DETAIL_SPAWN_FAILED
+        if isinstance(exc, CompatibilityUnavailable):  # Our own fixed reason and action.
+            detail = panel_invoker._typed_refusal_code(exc) or detail
+        return _envelope(ConvergenceResultStatus.FAILED, request.attempt_id, detail)
     except BaseException as primary:
         try:
             profile_stack.close()

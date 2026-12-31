@@ -338,6 +338,7 @@ def test_no_probe_is_built_for_an_argv_it_would_not_mirror(argv):
 _STAND_IN_CODEX_CLI = """#!/usr/bin/python3
 import os, sys, time
 args = sys.argv[1:]
+{discovery}
 if "login" in args:
     sys.exit(0)
 if args and args[0] == "sandbox":
@@ -399,12 +400,15 @@ open(args[args.index("--output-last-message") + 1], "w").write(last)
 
 
 def _stand_in_codex_cli(tmp_path, monkeypatch, behaviour: str) -> dict[str, str]:
-    """A `codex` on the provider search path: answers `login status`, the sandbox probe (as
+    """A `codex` on the provider search path: answers discovery, `login status`, the sandbox probe (as
     ``behaviour`` says) and `exec` (the real healthy transcript and a verdict)."""
+    from test_seat_codex_cli_shape import CODEX_DISCOVERY_SCRIPT
+
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     cli = bin_dir / "codex"
     cli.write_text(_STAND_IN_CODEX_CLI.format(
+        discovery=CODEX_DISCOVERY_SCRIPT,
         behaviour=behaviour, bwrap_line=TEAM_HOST_BWRAP_LINE,
         transcript=(FIXTURES / "healthy.stderr").read_text(encoding="utf-8"),
         last=_last("healthy")), encoding="utf-8")
@@ -872,12 +876,17 @@ def test_probe_runs_inside_sanitized_seat_environment(tmp_path, monkeypatch, own
     assert type(log) is not pi._HarnessCode
 
     probe_launches = [(argv, penv) for argv, penv in launches if len(argv) >= 2 and argv[1] == "sandbox"]
-    exec_launches = [(argv, penv) for argv, penv in launches if len(argv) >= 2 and argv[1] == "exec"]
+    discovery = [(argv[1:], penv) for argv, penv in launches
+                 if argv[1:] in (["--help"], ["exec", "--help"], ["features", "list"])]
+    exec_launches = [(argv, penv) for argv, penv in launches
+                     if argv[1:2] == ["exec"] and argv[1:] != ["exec", "--help"]]
     assert len(probe_launches) == 1, launches
     assert len(exec_launches) == 1, launches
     probe_env = probe_launches[0][1]
     exec_env = exec_launches[0][1]
     assert probe_env == exec_env
+    assert discovery == [(["--help"], exec_env), (["exec", "--help"], exec_env),
+                         (["features", "list"], exec_env)]
     assert probe_env.get("HOME") == "/home/phase-loop-seat"
     for forbidden in (
         "OPENAI_API_KEY",

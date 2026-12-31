@@ -537,9 +537,11 @@ def _loads_strict(raw: bytes) -> object:
     )
 
 
-def _read_info(info_read: int, deadline: float) -> dict:
+def _read_info(info_read: int, deadline: float, cancel=None) -> dict:
     data = bytearray()
     while True:
+        if cancel is not None and cancel.is_set():
+            raise PinFailure("S2", "bwrap_info_cancelled")
         remaining = _remaining(deadline)
         if remaining <= 0:
             raise PinFailure("S2", "bwrap_info_deadline")
@@ -562,13 +564,13 @@ def _read_info(info_read: int, deadline: float) -> dict:
     return info
 
 
-def pin_bwrap_init(leader_pid: int, info_read: int, *, deadline: float) -> int:
+def pin_bwrap_init(leader_pid: int, info_read: int, *, deadline: float, cancel=None) -> int:
     """Authenticate the PID-namespace init a bwrap leader reports; return its pidfd.
 
     The leader is never polled or waited on here, so it stays an unreaped child and its
     pid names it throughout.  Raises :class:`PinFailure` naming the failed stage.
     """
-    info = _read_info(info_read, deadline)
+    info = _read_info(info_read, deadline, cancel)
     child = info.get("child-pid")
     if type(child) is not int or child <= 0:
         raise PinFailure("S2", "bwrap_info_child_pid")
@@ -684,9 +686,10 @@ class BwrapLaunch:
 
     def complete(self, proc: object, *, timeout: float = PIN_TIMEOUT_S,
                  on_spawn: Callable[[object], None] | None = None,
-                 before_gate: Callable[[object], None] | None = None) -> object:
+                 before_gate: Callable[[object], None] | None = None,
+                 cancel=None) -> object:
         """Pin the init within ``timeout``, attach its proof, run ``before_gate``, then
-        open the gate.
+        open the gate. A set ``cancel`` event ends the wait for the init.
 
         Any failure tears the tree down by the teardown protocol and raises
         :class:`WitnessUnavailable`; a ``BaseException`` is re-raised as is.
@@ -702,7 +705,7 @@ class BwrapLaunch:
             if on_spawn is not None:
                 on_spawn(proc)
             try:
-                init_fd = pin_bwrap_init(proc.pid, self.info_r, deadline=deadline)
+                init_fd = pin_bwrap_init(proc.pid, self.info_r, deadline=deadline, cancel=cancel)
             except PinFailure as failure:
                 stage, kill_fd = failure.stage, failure.kill_fd
                 raise

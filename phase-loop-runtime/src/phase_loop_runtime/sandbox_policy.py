@@ -22,6 +22,10 @@ QUALIFICATION and capture jails keep their tmpfs ``/tmp`` and frozen env, becaus
 qualification evidence (follow-up agent-harness#1179); and the Gemini HEARTBEAT seat's jail
 mounts its own private ``/tmp`` (agent-harness#1181). Neither covers a bounded Gemini leg.
 
+A seat reaches no private address unless the operator names it: ``[sandbox]
+allow_private_endpoints`` in the user's ``advisor-boards.toml`` (:func:`egress_allowlist`).
+No environment variable and no repository file can set it.
+
 Environment overrides (all optional):
 
 * ``PHASE_LOOP_SANDBOX_STAGING_DIR`` -- the local directory each round's ``pl-panel-*``
@@ -74,6 +78,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as _FutureTimeou
 from dataclasses import dataclass
 import hashlib
 from ipaddress import ip_address
+import errno
 import os
 from pathlib import Path
 import re
@@ -93,6 +98,7 @@ __all__ = [
     "SandboxRootChoice",
     "SandboxSpaceError",
     "EgressPolicy",
+    "SETTINGS_REFUSAL",
     "parse_location",
     "remote_required",
     "configured_roots",
@@ -146,12 +152,11 @@ _MOUNTINFO = Path("/proc/self/mountinfo")
 _RAM_FSTYPES = frozenset({"tmpfs", "ramfs"})
 _CHILD_TMP_ENV_VARS = ("TMPDIR", "CLAUDE_CODE_TMPDIR")
 
-# The inference endpoints a seat may reach inside the private network, allowlisted by
-# HOST AND PORT. Never by host alone: the same machine serves qdrant (user data) and a
-# file_browser, and NFS, rpcbind and ssh besides.
-_INFERENCE_ALLOW: tuple[tuple[str, int], ...] = (
-    ("100.84.171.76", 8020),   # ai_router, fronts the models
-    ("100.84.171.76", 3131),   # service discovery
+#: The refusal of a launch whose sandbox settings cannot be read. Fixed text: it never
+#: carries a configured value, so it can be shown as a leg's detail.
+SETTINGS_REFUSAL = (
+    "sandbox settings are malformed; refusing to launch. Check [sandbox] in the operator's "
+    "advisor-boards.toml and the PHASE_LOOP_SANDBOX_* variables"
 )
 
 
@@ -812,6 +817,32 @@ def staging_root() -> Path:
     return resolve_staging().path
 
 
+#: Memory-backed, but on hosts that mount every disk folder ``noexec`` still able to run a program.
+SHARED_MEMORY_ROOT = Path("/dev/shm")
+
+
+def program_staging_root() -> Path:
+    """Where a program copied for one launch can be started from: the staging root, or, when
+    that is mounted ``noexec``, the system temp dir or shared memory. An explicit
+    ``PHASE_LOOP_SANDBOX_STAGING_DIR`` is the only candidate when set. As for staging, RAM is
+    the DEGRADED last choice, or refused under ``PHASE_LOOP_SANDBOX_REFUSE_RAM=1``."""
+    def runs_programs(path: Path) -> bool:
+        return path.is_dir() and not os.statvfs(path).f_flag & os.ST_NOEXEC
+
+    root = staging_root()
+    if runs_programs(root):
+        return root
+    if not os.environ.get(_STAGING_DIR_ENV, "").strip():
+        others = [path for path in (legacy_staging_root(), SHARED_MEMORY_ROOT)
+                  if runs_programs(path) and os.access(path, os.W_OK | os.X_OK)]
+        for path in others:
+            if not is_ram_backed(path):
+                return path
+        if others:
+            return _degraded("program copies", others[0], "disk candidates cannot run programs").path
+    raise OSError(errno.EACCES, "no staging directory can run a program")
+
+
 def _child_tmp_dir() -> ScratchLocation:
     """A private (0700, ours) disk-backed dir for spawned CLIs' own scratch, with room.
 
@@ -1140,15 +1171,18 @@ def _local_fallback(local: Path, floor: int, timeout: float, reason: str) -> San
 
 @dataclass(frozen=True)
 class EgressPolicy:
-    """Deny private space, allow the public internet, allow named endpoints.
+    """Deny private space, allow the public internet, allow the operator's named endpoints.
 
     A panelist needs to search, read documentation and install packages, so blanket egress
     denial is the wrong boundary. What must stay unreachable is everything INSIDE: the rest
     of the tailnet, loopback services (the review broker among them), docker bridges, and
     cloud metadata.
+
+    ``allow`` is by HOST AND PORT, never by host alone: one machine often serves a model
+    beside file shares, databases and ssh. It is empty unless the operator names endpoints.
     """
 
-    allow: tuple[tuple[str, int], ...] = _INFERENCE_ALLOW
+    allow: tuple[tuple[str, int], ...] = ()
 
     def allows(self, host: str, port: int) -> bool:
         if (host, port) in self.allow:
@@ -1168,7 +1202,18 @@ class EgressPolicy:
 
 
 def egress_allowlist() -> EgressPolicy:
-    return EgressPolicy()
+    """The policy with the operator's ``[sandbox] allow_private_endpoints`` (default: none).
+
+    A malformed setting raises ``EgressUnavailable`` in every egress mode, so it refuses the
+    launch: it is neither ignored nor read as an allow.
+    """
+    from .advisor_board import config as _board_config
+    from .sandbox_egress import EgressUnavailable
+
+    try:
+        return EgressPolicy(_board_config.load_private_endpoints())
+    except (_board_config.BoardConfigError, OSError) as exc:
+        raise EgressUnavailable(SETTINGS_REFUSAL) from exc
 
 
 # ----------------------------------------------------------------------------------------

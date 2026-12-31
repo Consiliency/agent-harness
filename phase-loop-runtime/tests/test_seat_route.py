@@ -973,7 +973,7 @@ def test_claude_open_egress_renewal_at_board_admission(
     capacity = Capacity(True)
     monkeypatch.setattr(panel_invoker._seat_uid, "SeatIdCapacity", lambda: capacity)
     monkeypatch.setattr(seat_route, "_policy_path", lambda: tmp_path / "no-overlay")
-    expiry = dt.datetime(2027, 1, 3, tzinfo=dt.timezone.utc)
+    expiry = dt.datetime(2027, 2, 2, tzinfo=dt.timezone.utc)
     monkeypatch.setattr(seat_route, "_now", lambda: expiry + dt.timedelta(seconds=offset))
     auth = SimpleNamespace(staged_tree_sha256="a" * 64)
     route, notices, refusal = panel_invoker._seat_route_for_spawn(
@@ -990,8 +990,8 @@ def test_claude_open_egress_renewal_scope(monkeypatch):
     rows = {row["id"]: row for row in seat_window.readiness_rows()}
     names = ("exception", "expiry", "renewal_record")
     assert tuple(rows["vendor:claude"][name] for name in names) == (
-        "open egress", "2027-01-03T00:00:00+00:00",
-        "plans/amendments/seats-claude-open-egress-renewal-20261124.md",
+        "open egress", "2027-02-02T00:00:00+00:00",
+        "plans/amendments/seats-claude-open-egress-renewal-20261226.md",
     )
     assert rows["vendor:claude"]["route"] == "jailed"
     assert tuple(rows["remote:claude"][name] for name in names) == (None, None, None)

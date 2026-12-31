@@ -16,6 +16,7 @@ Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for ha
 - Use the active session's file-editing tool for manual edits.
 - When implementation depends on current external documentation, use PMCP first. Context7 is the preferred path for library docs; Bright Data or other search/scrape tools may be used only when `gateway_catalog_search` shows they are available.
 - Keep lane ownership boundaries. If implementation requires touching another lane's files, stop and revise the plan or ask the user.
+- Treat ignored, private, raw-data, credential, and evidence-source files as read-protected unless the phase plan or source bundle explicitly allowlists the exact path or glob for read access. Do not infer permission from nearby owned output paths, old memory, or prior phases.
 - Do not run destructive git commands such as `git reset --hard` or `git checkout -- <path>` unless the user explicitly requested that operation.
 - Do not commit, push, or merge unless the user asked for those git actions. PR text follows [PR descriptions on the interactive path](#pr-descriptions-on-the-interactive-path).
 - Interactive runs read [references/interactive-publication.md](references/interactive-publication.md) before the first commit or push.
@@ -42,12 +43,12 @@ non-human blocker instead of silently downgrading.
 - `--dry-run`: parse and print the lane schedule without editing.
 - `--parallel`: accepted for compatibility; it has no effect (see Lane Concurrency).
 
-If no plan path is explicit, first check the current repo and branch handoff from `<harness>-plan-phase` using `phase_loop_runtime.models` and `phase_loop_runtime.skill_paths`: read the repo-local handoff resolver target `$(phase-loop skill-paths handoff-root --repo .)/<harness>-plan-phase/latest.md`, validate `from`, `repo`, `repo_root`, `branch`, `branch_slug`, `commit`, and `artifact`, then use the artifact only if it exists under the current repo root. Ignore missing or mismatched handoffs unless the user explicitly asks to reuse cross-branch state.
+If no plan path is explicit, first check the current repo and branch handoff from `<harness>-plan-phase` using `phase_loop_runtime.skill_paths`: read the repo-local handoff resolver target `$(phase-loop skill-paths handoff-root --repo .)/<harness>-plan-phase/latest.md`, validate `from`, `repo`, `repo_root`, `branch`, `branch_slug`, `commit`, and `artifact`, then use the artifact only if it exists under the current repo root. Ignore missing or mismatched handoffs unless the user explicitly asks to reuse cross-branch state.
 
 ## Preflight
 
 1. Resolve repo root and plan path.
-2. Run `git status --short`.
+2. Run `git status --short` and `git branch --show-current`.
 3. Run `git status --short -- <plan_path>` and warn if the plan is untracked.
 4. If the tree has unrelated dirty files, leave them alone and scope edits around them.
 5. Parse:
@@ -63,6 +64,8 @@ If no plan path is explicit, first check the current repo and branch handoff fro
    - any lane that writes a synthesized artifact must be downstream of every producer lane it summarizes;
    - if dependencies are missing, stop and require a plan correction before execution.
 7. For `--dry-run`, report the topological lane order and stop.
+8. Merge-target safety gate: in a direct session on `main` or a protected branch, STOP before
+   any lane work and ask the user which branch to use.
 
 ## Execution Workflow
 
@@ -102,7 +105,7 @@ Under the runner (`phase-loop run`), after its ordinary execute gates, ready lan
 
 - Serial runner execution: `--lane-scheduler off`, `PHASE_LOOP_LANE_SCHEDULER=off` or `--max-parallel-lanes 1`; `serialized` is record-only. Unreadable capacity records `capacity_unknown` and authorizes no heavy work.
 - A lane child executes only its assignment and never publishes or closes the phase; the parent verifies the combined tree and closes out.
-- A direct session runs lanes serially or hands the phase to the runner; no direct-session command executes a lane wave. Worker subagents also need explicit user authorization and scheduler-owned worktree assignments, which no direct-session command provides. The main thread owns integration, diff review, final verification and conflicts.
+- A direct session runs lanes serially or hands the phase to the runner with `--closeout-mode manual` unless the user chooses another mode; no direct-session command executes a lane wave. Worker subagents also need explicit user authorization and scheduler-owned worktree assignments, which no direct-session command provides. The main thread owns integration, diff review, final verification and conflicts.
 - Lane concurrency adds no test capacity: heavy verification stays one admitted run. Adaptive admission is not implemented.
 
 For every worker brief:
@@ -146,7 +149,7 @@ A `completed` phase update must also include explicit `issue_inventory` and matc
 `if_gates_produced` must list only the IF gates the active phase produces per its own plan; never carry a prior phase's gate forward into this phase's closeout.
 Manifest lifecycle failures are non-fatal during the dual-mode window: emit a ledger warning, mention the warning in the mandatory reflection, and preserve the existing bounded phase execution, closeout expectations, and dirty-worktree behavior.
 
-Before final closeout, run `git status --short -- <plan_path> <roadmap_path>` for every consumed or updated planning artifact. If any planning artifact is untracked or modified and the user did not explicitly forbid staging, run `git add <path>` for each artifact. Rerun status and report `Artifact state: staged|tracked|modified|unstaged|blocked` for each artifact. Do not commit unless requested. Repo-local handoff files are operational state: do not `git add` an ignored handoff alongside the plan artifact unless the plan's owned-files/allowlist explicitly includes the handoff directory; leave ignored handoffs ignored and exclude them from artifact-state reporting.
+Before final closeout, run `git status --short -- <plan_path> <roadmap_path>` for every consumed or updated planning artifact. If any planning artifact is untracked or modified and the user did not explicitly forbid staging, run `git add <path>` for each artifact, with one exception: in a repo that has the registry `specs/roadmap-status.json`, leave an untracked file that matches `specs/phase-plans-*.md` (`*` also matches `/`) untracked unless the registry lists it, because tracking it makes the runner refuse every roadmap in the repo. Rerun status and report `Artifact state: staged|tracked|modified|unstaged|untracked|blocked` for each artifact. Do not commit unless requested. Repo-local handoff files are operational state: do not `git add` an ignored handoff alongside the plan artifact unless the plan's owned-files/allowlist explicitly includes the handoff directory; leave ignored handoffs ignored and exclude them from artifact-state reporting.
 
 Determine the next step before final response and handoff:
 
@@ -180,7 +183,7 @@ Resolve closeout writes through `phase-loop skill-paths` (backed by `phase_loop_
 - Handoff: `$(phase-loop skill-paths handoff-root --repo .)/<harness>-execute-phase/<run_id>.md`
 - Latest handoff pointer: `$(phase-loop skill-paths handoff-root --repo .)/<harness>-execute-phase/latest.md`
 
-Handoff frontmatter must include `from: <harness>-execute-phase`, `timestamp:`, `repo:`, `repo_root:`, `branch:`, `branch_slug:`, `commit:`, `run_id:`, `artifact:`, `artifact_state:`, `next_skill:`, `next_command:`, and `next_phase:`. Put open follow-up items in the body, and update `latest.md` with the same handoff content.
+Handoff frontmatter must include `from: <harness>-execute-phase`, `timestamp:`, `repo:`, `repo_root:`, `branch:`, `branch_slug:`, `commit:`, `run_id:`, `artifact:`, `artifact_state:`, `next_skill:`, `next_command:`, and `next_phase:`. Put every value except `from` in double quotes, and write any double quote inside a value as `\"` and any backslash as `\\`: an unquoted branch such as `#12` reads as empty, and an unquoted reason that contains a colon followed by a space makes the frontmatter invalid. Put open follow-up items in the body, and update `latest.md` with the same handoff content.
 
 
 ## Publication mode
@@ -191,7 +194,8 @@ clear interactive signal is present** — a run missing BOTH the adapter prompt 
 
 - (a) Runner-managed closeout (incl. governed mode), OR ambiguous mode. If this is the
   phase-loop adapter (the prompt begins with `<harness>-execute-phase <plan>` from a
-  pipeline run dir), or `PHASE_LOOP_RUN_MODE` is set (autonomous/governed), OR neither
+  pipeline run dir), or `PHASE_LOOP_RUN_MODE` is set (the `phase-loop` CLI ignores it;
+  here it only means that you must not publish), OR neither
   interactive signal is clearly present, the RUNNER owns closeout and commit. Do NOT
   independently publish — defer entirely to runner closeout (`awaiting_phase_closeout` /
   runner commit). Publishing here would bypass the governed pre-merge review panel.

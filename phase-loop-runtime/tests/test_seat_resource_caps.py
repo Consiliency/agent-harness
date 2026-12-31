@@ -1022,6 +1022,10 @@ _PANEL_LAUNCH_CLASSIFICATION = {
         ("Exempt", "post-launch cleanup helper"),
     ("_tree_quiescent", "subprocess.Popen", "host-helper", 1):
         ("Exempt", "post-launch cleanup predicate"),
+    ("_observe_provider_cli.invoke", "run_provider", "owned", 1):
+        ("Exempt", "bounded provider-admin help and feature listing"),
+    ("_capture_compatibility_command", "subprocess.Popen", "owned", 1):
+        ("Exempt", "bounded Claude help probe with a lifecycle witness"),
     ("_claude_code_support_status", "run_provider", "owned", 1):
         ("Exempt", "short capability probe"),
     ("_claude_subscription_auth_ok", "run_provider", "owned", 1):
@@ -1034,6 +1038,8 @@ _PANEL_LAUNCH_CLASSIFICATION = {
         ("Capped", "credential provider CLI is a seat attempt"),
     ("_require_seat_identity", "subprocess.run", "host-helper", 1):
         ("Exempt", "identity probe"),
+    ("_run_identity_probe", "subprocess.Popen", "host-helper", 1):
+        ("Exempt", "identity probe that observes cancellation"),
     ("_run_claude_tui_session", "subprocess.Popen", "host-helper", 1):
         ("Exempt", "process type inventory only"),
     ("_run_claude_tui_session._popen", "launch_owned", "owned", 1):
@@ -2481,6 +2487,17 @@ def test_two_reapers_collect_an_owner_record_once(monkeypatch, tmp_path):
     assert first.exitcode == 0
     assert not _owner_record(unit).exists()
     assert caps._reap_dead_seats(caps._LaunchClass.BOARD) == {"stale": 0, "unknown": 0}
+
+
+def test_spawn_hook_preserves_compatibility_refusal(memory_host):
+    from phase_loop_runtime.seat_provider_compatibility import CompatibilityUnavailable
+
+    def refuse():
+        raise CompatibilityUnavailable("subject_changed")
+
+    with pytest.raises(CompatibilityUnavailable, match="subject_changed") as error:
+        memory_host.launch("fixture", before_spawn=refuse)
+    assert caps.spawn_evidence_of(error.value) is not None
 
 
 def test_scoped_refusal_cleans_exact_record_and_dropins(namespace_manager):

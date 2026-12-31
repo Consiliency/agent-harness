@@ -2068,7 +2068,11 @@ def parse_roadmap_status_manifest(text: str) -> dict:
     if paths != sorted(paths):
         raise MalformedRegistryError("roadmaps[] must be stable path-sorted")
     if selected not in seen:
-        raise MalformedRegistryError(f"selected_roadmap {selected!r} is not one of roadmaps[]")
+        raise MalformedRegistryError(
+            f"selected_roadmap {selected!r} is not one of roadmaps[]. "
+            "Fix: set selected_roadmap to the path that roadmaps[] lists as active, "
+            "or add the selected roadmap to roadmaps[] with status active."
+        )
     selected_entry = next(entry for entry in roadmaps if entry["path"] == selected)
     if selected_entry["status"] != "active":
         raise MalformedRegistryError(f"selected_roadmap {selected!r} is not registered active")
@@ -2334,7 +2338,11 @@ def _pinned_roadmap_sources(
     except (OSError, RuntimeError, ValueError) as exc:
         if consumer_exception:
             raise
-        raise MalformedRegistryError(f"roadmap source snapshot failed: {exc}") from exc
+        raise MalformedRegistryError(
+            "roadmap source snapshot failed. "
+            f"Fix: ensure the repository root, {registry_rel} and the roadmap files are readable "
+            "and not being changed, then retry."
+        ) from exc
     finally:
         os.close(root_fd)
 
@@ -2438,7 +2446,9 @@ def _read_roadmap_status_sources(
     active_paths = [entry["path"] for entry in data["roadmaps"] if entry["status"] == "active"]
     if active_paths != [data["selected_roadmap"]]:
         raise StatusCoherenceError(
-            f"roadmap-status.json must declare exactly the selected roadmap active: active={active_paths}",
+            f"roadmap-status.json must declare exactly the selected roadmap active: active={active_paths}. "
+            f"Fix: in {registry_rel}, keep only {data['selected_roadmap']} active and give every other "
+            "roadmap its non-active status.",
             roadmap_path=registry_rel,
         )
     tracked_paths = _tracked_roadmap_paths(repo, root_fd=root_fd)
@@ -2446,7 +2456,9 @@ def _read_roadmap_status_sources(
         missing = sorted(set(tracked_paths) - set(registered_paths))
         extra = sorted(set(registered_paths) - set(tracked_paths))
         raise StatusCoherenceError(
-            f"roadmap-status.json path coverage drift: missing={missing} extra={extra}",
+            f"roadmap-status.json path coverage drift: missing={missing} extra={extra}. "
+            f"Fix: add each missing path to {registry_rel}; for each extra path, remove its record "
+            "or, if it is named specs/phase-plans-*.md, track the file in Git.",
             roadmap_path=registry_rel,
         )
 
@@ -2487,17 +2499,12 @@ def _read_roadmap_status_sources(
         if banner_status != entry["status"]:
             raise StatusCoherenceError(
                 f"{rel_path}: registry status {entry['status']!r} disagrees with "
-                f"banner status {banner_status!r}",
+                f"banner status {banner_status!r}. "
+                f"Fix: make the line-3 banner in {rel_path} and its status in {registry_rel} match.",
                 roadmap_path=rel_path,
                 banner_status=banner_status,
                 banner_line=_declaration_line3(banner_text),
             )
-
-    if data["selected_roadmap"] not in registered_paths:
-        raise StatusCoherenceError(
-            f"selected_roadmap {data['selected_roadmap']!r} is not tracked",
-            roadmap_path=registry_rel,
-        )
 
     return data
 
@@ -2663,7 +2670,10 @@ def declared_active_roadmap(repo: Path) -> Path:
             continue
     if len(active_candidates) == 1:
         return active_candidates[0].resolve()
-    raise NonActiveSelectionError("cannot determine the sole active roadmap in specs/")
+    raise NonActiveSelectionError(
+        "cannot determine the sole active roadmap in specs/. "
+        "Fix: give exactly one specs/phase-plans-v*.md roadmap an active line-3 lifecycle banner."
+    )
 
 
 def main(argv: List[str], *, repo: Optional[Path] = None) -> int:

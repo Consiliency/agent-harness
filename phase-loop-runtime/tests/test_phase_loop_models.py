@@ -190,6 +190,7 @@ class PhaseLoopModelsTest(unittest.TestCase):
                 "mismatched_source_bundle_sha256",
                 "malformed_source_bundle",
                 "unknown_phase_id",
+                "mismatched_roadmap_sha256",
                 "missing_protected_source_entries",
                 "missing_protected_source_file",
                 "mismatched_protected_source_sha256",
@@ -199,7 +200,7 @@ class PhaseLoopModelsTest(unittest.TestCase):
         self.assertEqual(NORMALIZED_EFFORT_LEVELS, ("minimal", "low", "medium", "high", "xhigh", "max"))
         self.assertEqual(UNSUPPORTED_POLICY_BEHAVIORS, ("block", "fallback", "inherit_default"))
         self.assertIn("maintain-skills", COMMANDS)
-        self.assertEqual(MODEL_PROFILES, ("roadmap", "plan", "execute", "repair", "review", "skill-maintenance"))
+        self.assertEqual(MODEL_PROFILES, ("roadmap", "plan", "execute", "repair", "review", "skill-maintenance", "skill-edit"))
         self.assertEqual(PRODUCT_LOOP_ACTIONS, ("roadmap", "plan", "execute", "repair", "review", "maintain-skills"))
         self.assertEqual(DELEGATION_PRIORITIES, ("low", "normal", "high", "urgent"))
         self.assertEqual(DELEGATION_STATUSES, ("approved", "denied"))

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from hashlib import sha256
 from importlib import metadata
 import io
@@ -1233,6 +1234,92 @@ def test_unreadable_caps_version_help_prepare_launch_status_cancel(monkeypatch, 
     assert (c_code, c_err) == (0, b"")
     c_resp = contract.decode_launch_response("cancel", c_out)
     assert c_resp.state == "already_terminal"
+
+
+@pytest.mark.parametrize(
+    ("route", "forged_grant", "expected"),
+    [
+        ("disabled", False, ("sandbox_launch_route_disabled", None)),
+        ("unknown", True, ("sandbox_launch_route_disabled", None)),
+        ("enabled", True, ("sandbox_launch_admission_refused", "launch_input_unbound")),
+    ],
+)
+def test_openshell_pi_runner_gate_refusals_exit_10(monkeypatch, tmp_path, route, forged_grant, expected):
+    """LANEEXEC binding E2-2: every host gate refusal is a schema-valid ``refused`` response, exit 10."""
+    from phase_loop_runtime import launch_service as ls
+    from test_launch_prepare import DIGEST as RESERVED_IMAGE, Env
+    from test_placement_lifecycle_process import Bridge, Coordinator
+
+    vector = "full-remote-pi-runner"
+    env = Env(tmp_path)
+    env.coordinator = Coordinator()
+    monkeypatch.setattr(env, "lifecycle", partial(env.lifecycle, bridge=Bridge()))
+    env.write(
+        "agent-toolkit.json",
+        {
+            "schema": "placement.client-config.v1",
+            "client": "agent-toolkit",
+            "providers": {
+                "anthropic": {"reach": "link", "workloads": ["pi-runner"], "policy_vectors": [vector]}
+            },
+            "targets": [
+                {
+                    "name": "ai",
+                    "kind": "openshell",
+                    "rank": 0,
+                    "transport_id": "ai-openshell",
+                    "root": "openshell://ai/placement",
+                    "probe_receipt_providers": ["anthropic"],
+                }
+            ],
+            "launch": {
+                "images": [{"image_digest": RESERVED_IMAGE, "workload": "pi-runner", "target_kind": "openshell"}]
+            },
+        },
+    )
+    reservation = env.reserve()
+    assert reservation["target"]["kind"] == "openshell"
+    if forged_grant:
+        journal = env.state / "agent-toolkit" / "reservations" / f"{reservation['reservation_id']}.json"
+        record = json.loads(journal.read_text())
+        reservation["egress_sha256"] = record["reservation"]["egress_sha256"] = "sha256:" + "0" * 64
+        journal.write_text(json.dumps(record))
+
+    real_build = ls.build_launch_service
+    monkeypatch.setattr(launch_cli, "_build_lifecycle", env.lifecycle)
+    monkeypatch.setattr(
+        ls,
+        "build_launch_service",
+        lambda client, *, config, lifecycle: real_build(
+            client,
+            config=config,
+            lifecycle=lifecycle,
+            load_caps=env.caps,
+            capped_popen=env.no_popen,
+            readiness_code=lambda: None,
+            route_state=lambda: route,
+            worker_state_root=env.worker,
+        ),
+    )
+    prepare = dict(prepare_request(), reservation=reservation, snapshot_root="/srv/repo")
+    code, out, err = _run_main_in_process(
+        monkeypatch, ["--client", "agent-toolkit", "prepare"], json.dumps(prepare).encode()
+    )
+    assert (code, err) == (0, b"")
+    body = local_pi_request(
+        reservation=reservation,
+        image_digest=RESERVED_IMAGE,
+        policy_vector=vector,
+        paths=json.loads(out)["paths"],
+    )
+    code, out, err = _run_main_in_process(
+        monkeypatch, ["--client", "agent-toolkit", "launch"], json.dumps(body).encode()
+    )
+    assert (code, err) == (10, b"")
+    response = contract.decode_launch_response("launch", out)
+    assert (response.state, response.worker_invocations) == ("refused", 0)
+    assert (response.code, response.admission_diagnostic) == expected
+    assert env.lifecycle().launch_claim_record(reservation["reservation_id"]) is None
 
 
 # -- 8. Invalid nested launch settings (version exit 70) + closed diagnostics -------------

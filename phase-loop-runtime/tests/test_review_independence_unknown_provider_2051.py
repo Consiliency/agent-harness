@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from governed_round_fixtures import approve_fixture_plan
 
 import phase_loop_runtime.governed_review as gr
 import phase_loop_runtime.runner as runner
@@ -596,6 +597,49 @@ _NATIVE_SEATS = (
 )
 
 
+def test_bound_board_holds_before_invocation_when_no_tree_was_authorized(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from phase_loop_runtime.advisor_board import backing
+
+    monkeypatch.setattr(backing, "prepare_review_isolation_authorization",
+                        lambda *a, **kw: SimpleNamespace(staged_tree_sha256=None))
+    gate = gr.governed_board_gate(
+        artifact="Review this change", author_vendors=frozenset({"manual"}), run_mode="governed",
+        canonical_repo_authority=tmp_path, expected_tree_manifest="a" * 64,
+        compose=lambda: Board(name="prepared", purpose="code-review", seats=_NATIVE_SEATS),
+        invoke=_never_invoke,
+    )
+    assert not gate.promoted and gate.reason == "governed_candidate_tree_mismatch"
+
+
+@pytest.mark.parametrize("middle", [None, (0,)])
+@pytest.mark.parametrize("case,reason", [
+    ("undersized", "below_reviewer_floor"),
+    ("changed_author", "governed_review_policy_refused"),
+])
+def test_prepared_composition_is_checked_before_mint(tmp_path, monkeypatch, case, reason, middle):
+    from phase_loop_runtime.advisor_board import backing
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("a stale or undersized board cannot mint or invoke")
+
+    monkeypatch.setattr(backing, "prepare_review_isolation_authorization", unexpected)
+    board = Board(name="prepared", purpose="code-review", seats=_NATIVE_SEATS)
+    if case == "undersized":
+        small = Board(name="small", purpose="code-review", seats=_NATIVE_SEATS[:2])
+        prepared = gr.GovernedComposition(small, (), ())
+    else:
+        prepared = gr.compose_governed_board(gr.AuthorVendors(frozenset({"manual"})), lambda: board)
+        assert prepared.hold is None
+    gate = gr.governed_board_gate(
+        artifact="Review this change", author_vendors=frozenset({"codex"}), run_mode="governed",
+        canonical_repo_authority=tmp_path, composition=prepared, middle_seats=middle,
+        compose=unexpected, invoke=unexpected,
+    )
+    assert not gate.promoted and gate.reason == reason
+
+
 @pytest.mark.parametrize("provider,seat_model,legacy_family", [
     ("openai", "openai/claude-sonnet-5", "claude"),
     ("deepseek", "openrouter/deepseek/deepseek-v4", "codex"),
@@ -723,12 +767,11 @@ def test_a_passing_planning_gate_carries_the_overlap_on_its_result(tmp_path):
     results: list = []
     real_gate = gr.governed_planning_gate
 
-    def gate(**kw):
-        results.append(real_gate(**kw, invoke=_agree_invoke([])))
+    def gate(_request, **kw):
+        results.append(real_gate(**kw, available_legs=NATIVE_LEGS, invoke=_agree_invoke([])))
         return results[-1]
 
-    with patch.object(runner, "available_panel_legs", return_value=NATIVE_LEGS), \
-            patch.object(runner, "governed_planning_gate", gate):
+    with patch.object(runner, "run_review_round", gate):
         selection = ModelSelection(profile="plan", model="m", effort="medium", source="test")
         assert runner._governed_planning_gate(repo, roadmap, "RUNNER", plan, None, selection, "plan") is None
     (result,) = results
@@ -1739,7 +1782,7 @@ def test_a_host_backed_first_execution_reviews_the_plan_only_after_preparation_i
 
     _forbid_side_effects(monkeypatch, allow=("prepare_host_request", "write_tui_handoff"))
     monkeypatch.setattr(runner, "_governed_planning_gate", gate)
-    runner.run_loop(repo, roadmap, phase="RUNNER", executor="codex", dry_run=True, run_mode="governed",
+    runner.run_loop(repo, roadmap, phase="RUNNER", executor="codex", dry_run=False, run_mode="governed",
                     jevdrill_adapter=integration)
     assert order == ["prepare", "review"], "review after preparation, and the request builder never ran"
 
@@ -1910,10 +1953,24 @@ def test_a_preflighting_host_is_reviewed_before_its_preparation_starts(tmp_path,
     order = []
     monkeypatch.setattr(runner, "_governed_planning_gate", _reviewing_gate(order, held=held))
     monkeypatch.setattr(runner, "launch_with_spec", lambda spec, **_k: order.append("launch") or LaunchResult(
-        command=list(spec.command), returncode=0, executor=spec.executor, dry_run=True))
-    runner.run_loop(repo, roadmap, phase="RUNNER", executor="codex", dry_run=True, run_mode="governed",
+        command=list(spec.command), returncode=0, executor=spec.executor, output=""))
+    runner.run_loop(repo, roadmap, phase="RUNNER", executor="codex", dry_run=False, run_mode="governed",
                     jevdrill_adapter=_PreflightingAdapter(order))
     assert order == (["preflight", "review"] if held else ["preflight", "review", "prepare", "launch"])
+
+
+@pytest.mark.parametrize("hosted", [False, True])
+def test_a_governed_dry_run_starts_no_planning_review(tmp_path, monkeypatch, hosted):
+    from phase_loop_runtime.launcher import LaunchResult
+
+    repo, roadmap, _plan = _host_phase(tmp_path, monkeypatch)
+    order = []
+    monkeypatch.setattr(runner, "_governed_planning_gate", _reviewing_gate(order, held=True))
+    monkeypatch.setattr(runner, "launch_with_spec", lambda spec, **_k: order.append("dry launch") or LaunchResult(
+        command=list(spec.command), returncode=0, executor=spec.executor, dry_run=True))
+    host = {"jevdrill_adapter": _ExecutorReplacer("codex")} if hosted else {}
+    runner.run_loop(repo, roadmap, phase="RUNNER", executor="codex", dry_run=True, run_mode="governed", **host)
+    assert order == ["dry launch"]
 
 
 def test_a_host_without_a_preflight_keeps_prepare_then_review(tmp_path, monkeypatch):
@@ -1923,7 +1980,7 @@ def test_a_host_without_a_preflight_keeps_prepare_then_review(tmp_path, monkeypa
     real_prepare = integration.prepare
     integration.prepare = lambda **kw: order.append("prepare") or real_prepare(**kw)
     monkeypatch.setattr(runner, "_governed_planning_gate", _reviewing_gate(order, held=True))
-    runner.run_loop(repo, roadmap, phase="RUNNER", executor="codex", dry_run=True, run_mode="governed",
+    runner.run_loop(repo, roadmap, phase="RUNNER", executor="codex", dry_run=False, run_mode="governed",
                     jevdrill_adapter=integration)
     assert order == ["prepare", "review"]
 
@@ -2025,6 +2082,8 @@ def _unplaced_lane(tmp_path, monkeypatch, adapter, run_mode):
     from phase_loop_runtime.models import HarnessLaneAssignment
 
     repo, roadmap, plan = _host_phase(tmp_path, monkeypatch)
+    if run_mode == "governed":
+        approve_fixture_plan(repo, roadmap, plan, monkeypatch)
     out = runner.launch_harness_lane_work_unit(
         repo=repo, roadmap=roadmap, plan=plan, dry_run=False, executor="codex", run_mode=run_mode,
         assignment=HarnessLaneAssignment(phase="RUNNER", lane_id="SL-0", work_unit_kind="lane_execute",
@@ -2180,6 +2239,7 @@ def test_overlapping_direct_lane_calls_get_distinct_attempts(tmp_path, monkeypat
     from phase_loop_runtime.state import load_work_unit_state
 
     repo, roadmap, plan = _host_phase(tmp_path, monkeypatch)
+    approve_fixture_plan(repo, roadmap, plan, monkeypatch)
     _fake_launcher(monkeypatch)
     gate, entered = threading.Event(), threading.Event()
     held = {}
@@ -2203,6 +2263,7 @@ def test_simultaneous_direct_lane_calls_are_serialized(tmp_path, monkeypatch):
     from phase_loop_runtime.state import load_work_unit_state
 
     repo, roadmap, plan = _host_phase(tmp_path, monkeypatch)
+    approve_fixture_plan(repo, roadmap, plan, monkeypatch)
     _fake_launcher(monkeypatch)
     real_next = runner._next_work_unit_attempt
 

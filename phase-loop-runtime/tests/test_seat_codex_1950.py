@@ -543,7 +543,7 @@ def test_exec_jailed_codex_records_model_turn_and_verdict_before_post_exit_refus
 
 @pytest.mark.parametrize(
     "case",
-    ["deadline", "prespawn_deadline_latch", "cancel", "cancel_containment", "unrelated", "quiescence_unproven"],
+    ["deadline", "prespawn_deadline_latch", "cancel", "cancel_containment", "late_shape_refusal", "unrelated", "quiescence_unproven"],
 )
 def test_default_spawn_codex_broker_dispositions_and_prespawn_latch_race(tmp_path, monkeypatch, case):
     monkeypatch.setattr(pi, "_gc_stale_panel_scratch", lambda: None)
@@ -577,7 +577,13 @@ def test_default_spawn_codex_broker_dispositions_and_prespawn_latch_race(tmp_pat
     )
     monkeypatch.setattr(pi, "_bind_route_qualification", lambda seat, route: seat)
     fake_seat = SimpleNamespace(notices=[])
-    monkeypatch.setattr(pi, "_prepare_jailed_codex", lambda *a, **k: fake_seat)
+
+    def prepare(*args, **kwargs):
+        if case == "late_shape_refusal":
+            raise pi._seat_jail.SeatSandboxRefused("codex_seat_cli_shape")
+        return fake_seat
+
+    monkeypatch.setattr(pi, "_prepare_jailed_codex", prepare)
 
     def fake_exec(seat, *, failure_detail_sink=None, quiescence_latch=None, **kwargs):
         if case == "prespawn_deadline_latch":
@@ -609,7 +615,7 @@ def test_default_spawn_codex_broker_dispositions_and_prespawn_latch_race(tmp_pat
                 assert (status, text) == ("TIMEOUT", "")
                 self.evidence["broker_failure_disposition"] = "deadline_exceeded"
                 raise ValueError("credentialless broker client failed: deadline")
-            if case in {"deadline", "quiescence_unproven"}:
+            if case in {"deadline", "quiescence_unproven", "late_shape_refusal"}:
                 self._shutdown_disposition = "deadline_exceeded"
                 adapter.invoke()
                 adapter.cancel()
@@ -674,6 +680,10 @@ def test_default_spawn_codex_broker_dispositions_and_prespawn_latch_race(tmp_pat
             assert isinstance(spawned[2], pi._LegFailure)
             assert spawned[2].template == "review_operation_cancelled"
             assert "review_operation_cancelled" not in spawned.seat_notices
+        elif case == "late_shape_refusal":
+            assert spawned[:2] == ("DEGRADED", "")
+            assert spawned[2].template == "codex_seat_cli_shape"
+            assert "codex_seat_cli_shape" in spawned.seat_notices
         elif case == "cancel_containment":
             assert spawned[0] == "DEGRADED"
             assert spawned[1] == ""
@@ -883,30 +893,14 @@ def test_codex_admission_probes_do_not_increment_spawn_counter_and_sdk_proof_hol
         subject_destination=codex_runtime.CODEX_RUNTIME_DESTINATIONS[0],
     )
 
-    class FakeProcess:
-        def __init__(self, out: str) -> None:
-            self._out = out
-            self.returncode = 0
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def communicate(self, *args, **kwargs):
-            return (self._out, "")
-
-        def kill(self):
-            pass
-
-        def wait(self):
-            return 0
-
     def fake_launch_owned(cmd, **kwargs):
         pi._count_provider_spawn()
         out = EXEC_HELP_0_167_0 if "--help" in cmd else FEATURES_0_167_0
-        return FakeProcess(out)
+        return subprocess.Popen(
+            [sys.executable, "-c", "import sys; print(sys.argv[1])", out],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=kwargs.get("text", False), start_new_session=True,
+        )
 
     monkeypatch.setattr(
         pi, "_seat_command_profile",
@@ -926,7 +920,7 @@ def test_codex_admission_probes_do_not_increment_spawn_counter_and_sdk_proof_hol
         assert done.returncode == 0
         assert counter.count == 1
 
-    # Claude SDK proof bindings must remain intact (no edits to hashed proof regions).
+    # The Claude SDK proof audit must accept the executing checkout's inputs.
     # In standalone-from-wheel Gate A, repo-tree plans/ and .github/workflows/ inputs
     # are absent while the admission-probe spawn-counter checks above remain active.
     from source_checkout import is_source_checkout
@@ -1153,8 +1147,31 @@ def test_exec_jailed_codex_real_liveness_latch_cancel_preserves_containment_read
         canceller.join(timeout=5)
 
 
-def test_default_spawn_bounded_codex_passes_board_cancel_event_to_broker(tmp_path, monkeypatch):
-    """Bounded jailed Codex legs (review_monitor=None) must forward _BOARD_CANCEL to the broker."""
+@pytest.mark.parametrize("ended_by", ["board_cancel", "broker_deadline"])
+def test_default_spawn_bounded_codex_passes_board_cancel_event_to_broker(
+        tmp_path, monkeypatch, ended_by):
+    """Bounded jailed Codex legs (review_monitor=None) must forward _BOARD_CANCEL to the broker.
+    A broker that ends the leg by its own deadline also ends a compatibility check under way."""
+    from phase_loop_runtime.seat_provider_compatibility import CompatibilityUnavailable, Discovery
+
+    checking, outcomes = threading.Event(), []
+
+    def prepare(*args, **kwargs):
+        if ended_by == "broker_deadline":
+            # The leg's own deadline applies too, counted from before the broker's.
+            assert Discovery(timeout_s=float("inf")).deadline_at < float("inf")
+            budget, limit = Discovery(cancel=pi._BOARD_CANCEL.get()), time.monotonic() + 3
+            checking.set()
+            try:
+                while time.monotonic() < limit:
+                    budget.remaining()
+                    time.sleep(0.01)
+            except CompatibilityUnavailable as exc:
+                outcomes.append(exc.reason)
+                raise pi._ReviewOperationCancelled("review_operation_cancelled") from None
+            outcomes.append("outlived its broker")
+        return SimpleNamespace(notices=[])
+
     monkeypatch.setattr(pi, "_gc_stale_panel_scratch", lambda: None)
     released = []
     lease = SimpleNamespace(seat_id=7, release=lambda: released.append(True))
@@ -1185,7 +1202,7 @@ def test_default_spawn_bounded_codex_passes_board_cancel_event_to_broker(tmp_pat
         lambda **k: pi._sandbox_policy.SandboxRootChoice(host=None, path=k["fallback"], fell_back=False, reason=""),
     )
     monkeypatch.setattr(pi, "_bind_route_qualification", lambda seat, route: seat)
-    monkeypatch.setattr(pi, "_prepare_jailed_codex", lambda *a, **k: SimpleNamespace(notices=[]))
+    monkeypatch.setattr(pi, "_prepare_jailed_codex", prepare)
     monkeypatch.setattr(pi, "_exec_jailed_codex_leg", lambda *a, **k: ("UNAVAILABLE", ""))
 
     board_cancel = threading.Event()
@@ -1200,6 +1217,15 @@ def test_default_spawn_bounded_codex_passes_board_cancel_event_to_broker(tmp_pat
         def run_credentialless_client(self, adapter, *, deadline_s=None, cancel_event=None):
             observed_cancel_events.append((deadline_s, cancel_event))
             assert cancel_event is board_cancel
+            if ended_by == "broker_deadline":
+                self._shutdown_disposition = "deadline_exceeded"
+                leg = threading.Thread(target=adapter.invoke)
+                leg.start()
+                assert checking.wait(5)
+                adapter.cancel()
+                leg.join(5)
+                self.evidence["broker_failure_disposition"] = "deadline_exceeded"
+                raise ValueError("credentialless broker client failed: deadline")
             board_cancel.set()
             self._cancel_event = cancel_event
             self._shutdown_disposition = "operation_cancelled"
@@ -1234,13 +1260,15 @@ def test_default_spawn_bounded_codex_passes_board_cancel_event_to_broker(tmp_pat
     finally:
         pi._BOARD_CANCEL.reset(token)
 
+    assert outcomes == (["cancelled"] if ended_by == "broker_deadline" else [])
     assert len(observed_cancel_events) == 1
     assert observed_cancel_events[0][0] is not None
     assert observed_cancel_events[0][1] is board_cancel
-    assert spawned[0] == "UNAVAILABLE"
+    assert spawned[0] == ("UNAVAILABLE" if ended_by == "board_cancel" else "TIMEOUT")
     assert spawned[1] == ""
     assert isinstance(spawned[2], pi._LegFailure)
-    assert spawned[2].template == "review_operation_cancelled"
+    assert spawned[2].template == ("review_operation_cancelled" if ended_by == "board_cancel"
+                                   else "codex leg deadline exceeded")
     assert released == [True]
 
 

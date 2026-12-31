@@ -16,10 +16,10 @@ from __future__ import annotations
 from hashlib import sha256
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
-import tracemalloc
 from types import SimpleNamespace
 
 import pytest
@@ -41,6 +41,8 @@ HOST = prov.HostPlatform("linux", "x64", "glibc")
 HELP = b"synthetic help\n"
 #: AGYFRESH §1.2: one sealed image plus at most 2 MiB (as tests/test_agy_size_bounds.py).
 OVERHEAD_CEILING = 2 * 1024 * 1024
+#: The one streaming buffer ``retain`` allocates: a smaller peak measured nothing.
+_RETAIN_CHUNK = agy_hold._CHUNK_BYTES
 
 
 def _sha(data: bytes) -> str:
@@ -206,22 +208,43 @@ def test_ec_hold_10_a_locally_qualified_subject_is_retained_after_first_use(worl
     assert calls == [_sha(data)] and world.cached() == [_sha(data)]
 
 
+#: ``retain`` alone in a fresh interpreter: argv is the image, the walk root and the machine
+#: id the ``world`` fixture patches in; stdout is the traced peak.
+_RETAIN_PEAK = """
+import os, sys, threading, tracemalloc
+from pathlib import Path
+from phase_loop_runtime import agy_hold, agy_qualification as q, gemini_heartbeat as gh
+subject, agy_hold._WALK_ROOT, machine = sys.argv[1], Path(sys.argv[2]), sys.argv[3]
+q.read_machine_id = lambda path=None: machine
+gh.catalog_members = lambda path=None: []
+gh.QUALIFIED_IMAGES = {}
+store = q.Store()
+fd = os.open(subject, os.O_RDONLY | os.O_CLOEXEC)
+image = gh.VerifiedImage.from_fd(fd, path=subject)
+threads = threading.enumerate()
+assert threads == [threading.main_thread()], threads
+tracemalloc.start()
+agy_hold.retain(image, store)
+print(tracemalloc.get_traced_memory()[1])
+"""
+
+
 def test_ec_hold_10_retain_streams_within_the_overhead_ceiling(world):
-    data = os.urandom(24 * 1024 * 1024)
-    image = _sealed(data)
-    store = world.store()
-    try:
-        tracemalloc.start()
-        try:
-            tracemalloc.reset_peak()
-            agy_hold.retain(image, store)
-            peak = tracemalloc.get_traced_memory()[1]
-        finally:
-            tracemalloc.stop()
-    finally:
-        image.close()
+    """Measured in its own process: ``tracemalloc`` counts every thread of the process, so
+    in the suite's a thread some earlier test left running is billed to ``retain``
+    (agent-harness#2567)."""
+    data = world.subject(os.urandom(24 * 1024 * 1024))
+    world.store()
+    source = os.path.dirname(os.path.dirname(os.path.abspath(agy_hold.__file__)))
+    child = subprocess.run(
+        [sys.executable, "-c", _RETAIN_PEAK, str(world.agy), str(world.tmp), MACHINE],
+        env={**os.environ, "PYTHONPATH": source}, capture_output=True, text=True, timeout=120,
+    )
+    assert child.returncode == 0, child.stderr
+    # ``retain`` never raises; the published file is what proves the peak is of a real one.
     assert (world.held() / _sha(data)).read_bytes() == data
-    assert peak < OVERHEAD_CEILING, peak
+    peak = int(child.stdout)
+    assert _RETAIN_CHUNK <= peak < OVERHEAD_CEILING, peak
 
 
 def test_ec_hold_10_a_second_retain_is_a_no_op(world):

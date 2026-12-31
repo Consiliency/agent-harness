@@ -139,7 +139,7 @@ class ClaudeTuiLegTest(unittest.TestCase):
             )
             self.assertEqual(pi._assistant_text_from_jsonl(path), "AGREE")
 
-    def test_claude_below_minimum_version_is_unavailable_without_launch(self):
+    def test_claude_that_does_not_start_is_unavailable_without_launch(self):
         with tempfile.TemporaryDirectory() as td:
             review_dir = Path(td) / "review"
             out_dir = Path(td) / "out"
@@ -148,7 +148,7 @@ class ClaudeTuiLegTest(unittest.TestCase):
             with (
                 patch(
                     "phase_loop_runtime.panel_invoker._claude_code_support_status",
-                    return_value=(False, "claude_code_version_below_minimum:2.1.196"),
+                    return_value=(False, "claude_version_probe_failed"),
                 ),
                 patch("phase_loop_runtime.panel_invoker._run_claude_tui_session") as run_tui,
             ):
@@ -157,7 +157,7 @@ class ClaudeTuiLegTest(unittest.TestCase):
                 status, text = pi._exec_claude_tui_leg(review_dir, out_dir, 600, "bundle", env={})
 
         self.assertEqual(status, "UNAVAILABLE")
-        self.assertIn("below_minimum", text)
+        self.assertEqual(text, "claude_version_probe_failed")
         run_tui.assert_not_called()
 
     def test_claude_tui_timeout_omits_artifact_payload(self):

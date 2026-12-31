@@ -1701,6 +1701,13 @@
     "role": "operator-out-of-scope"
   },
   {
+    "count": 1,
+    "function": "_jail_sources_at",
+    "module": "claude_bakeoff",
+    "primitive": "io.read_bytes",
+    "role": "operator-out-of-scope"
+  },
+  {
     "count": 2,
     "function": "_open_pinned_regular",
     "module": "claude_bakeoff",
@@ -1779,6 +1786,20 @@
   },
   {
     "count": 1,
+    "function": "load_tui_digests",
+    "module": "claude_bakeoff",
+    "primitive": "io.lstat",
+    "role": "operator-out-of-scope"
+  },
+  {
+    "count": 1,
+    "function": "load_tui_digests",
+    "module": "claude_bakeoff",
+    "primitive": "io.read_bytes",
+    "role": "operator-out-of-scope"
+  },
+  {
+    "count": 1,
     "function": "main",
     "module": "claude_bakeoff",
     "primitive": "io.read_text",
@@ -1821,13 +1842,6 @@
   },
   {
     "count": 1,
-    "function": "tui_digests_at",
-    "module": "claude_bakeoff",
-    "primitive": "io.read_bytes",
-    "role": "operator-out-of-scope"
-  },
-  {
-    "count": 1,
     "function": "validate_directory",
     "module": "claude_bakeoff",
     "primitive": "io.read_bytes",
@@ -1853,6 +1867,13 @@
     "module": "claude_bakeoff",
     "primitive": "io.open",
     "role": "operator-out-of-scope"
+  },
+  {
+    "count": 1,
+    "function": "main",
+    "module": "claude_channel_sidecar",
+    "primitive": "io.read_text",
+    "role": "host-io"
   },
   {
     "count": 1,
@@ -4138,6 +4159,13 @@
   },
   {
     "count": 1,
+    "function": "_needs_companion_files",
+    "module": "executor_availability",
+    "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
     "function": "_run_probe",
     "module": "executor_availability",
     "primitive": "run_provider",
@@ -4656,16 +4684,9 @@
   },
   {
     "count": 1,
-    "function": "_dir_member_paths",
+    "function": "read_git_status",
     "module": "git_ops",
-    "primitive": "subprocess.check_output",
-    "role": "operator-out-of-scope"
-  },
-  {
-    "count": 1,
-    "function": "snapshot_git_dirty_paths",
-    "module": "git_ops",
-    "primitive": "subprocess.check_output",
+    "primitive": "subprocess.run",
     "role": "operator-out-of-scope"
   },
   {
@@ -6855,6 +6876,13 @@
   },
   {
     "count": 1,
+    "function": "_capture_compatibility_command",
+    "module": "panel_invoker",
+    "primitive": "subprocess.Popen",
+    "role": "owned"
+  },
+  {
+    "count": 1,
     "function": "_claude_code_support_status",
     "module": "panel_invoker",
     "primitive": "run_provider",
@@ -7023,6 +7051,13 @@
   },
   {
     "count": 1,
+    "function": "_observe_provider_cli.invoke",
+    "module": "panel_invoker",
+    "primitive": "run_provider",
+    "role": "owned"
+  },
+  {
+    "count": 1,
     "function": "_open_window_launch",
     "module": "panel_invoker",
     "primitive": "io.open",
@@ -7033,6 +7068,13 @@
     "function": "_outside_any_git_work_tree",
     "module": "panel_invoker",
     "primitive": "io.lstat",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_owned_claude_discovery",
+    "module": "panel_invoker",
+    "primitive": "io.open",
     "role": "host-io"
   },
   {
@@ -7124,6 +7166,13 @@
     "function": "_require_seat_identity",
     "module": "panel_invoker",
     "primitive": "subprocess.run",
+    "role": "host-helper"
+  },
+  {
+    "count": 1,
+    "function": "_run_identity_probe",
+    "module": "panel_invoker",
+    "primitive": "subprocess.Popen",
     "role": "host-helper"
   },
   {
@@ -8059,6 +8108,20 @@
   },
   {
     "count": 1,
+    "function": "_requested_pr",
+    "module": "pr_review_packet",
+    "primitive": "subprocess.run",
+    "role": "operator-out-of-scope"
+  },
+  {
+    "count": 2,
+    "function": "build_pr_review_packet",
+    "module": "pr_review_packet",
+    "primitive": "subprocess.run",
+    "role": "operator-out-of-scope"
+  },
+  {
+    "count": 1,
     "function": "_injected_president_seam",
     "module": "president_adapter",
     "primitive": "launch_provider",
@@ -8430,13 +8493,6 @@
   },
   {
     "count": 1,
-    "function": "_dirty_release_affecting_paths",
-    "module": "release_guard",
-    "primitive": "subprocess.check_output",
-    "role": "operator-out-of-scope"
-  },
-  {
-    "count": 1,
     "function": "_git",
     "module": "release_guard",
     "primitive": "subprocess.check_output",
@@ -8469,6 +8525,27 @@
     "module": "repo_validation",
     "primitive": "subprocess.run",
     "role": "operator-out-of-scope"
+  },
+  {
+    "count": 1,
+    "function": "_Store.load",
+    "module": "review_rounds",
+    "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_Store.locked",
+    "module": "review_rounds",
+    "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_read_plan",
+    "module": "review_rounds",
+    "primitive": "io.read_bytes",
+    "role": "host-io"
   },
   {
     "count": 1,
@@ -9179,6 +9256,27 @@
   },
   {
     "count": 1,
+    "function": "_closeout_nothing_staged",
+    "module": "runner",
+    "primitive": "subprocess.run",
+    "role": "operator-out-of-scope"
+  },
+  {
+    "count": 1,
+    "function": "_complete_renames",
+    "module": "runner",
+    "primitive": "io.stat",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_content_id",
+    "module": "runner",
+    "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
     "function": "_current_branch",
     "module": "runner",
     "primitive": "subprocess.check_output",
@@ -9192,18 +9290,11 @@
     "role": "operator-out-of-scope"
   },
   {
-    "count": 3,
-    "function": "_detect_dirty_renames",
-    "module": "runner",
-    "primitive": "subprocess.check_output",
-    "role": "operator-out-of-scope"
-  },
-  {
     "count": 1,
-    "function": "_dirty_paths",
+    "function": "_dependency_complete_waves",
     "module": "runner",
-    "primitive": "subprocess.check_output",
-    "role": "operator-out-of-scope"
+    "primitive": "io.read_text",
+    "role": "host-io"
   },
   {
     "count": 1,
@@ -9211,6 +9302,13 @@
     "module": "runner",
     "primitive": "io.read_text",
     "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_exact_moves.git",
+    "module": "runner",
+    "primitive": "subprocess.run",
+    "role": "operator-out-of-scope"
   },
   {
     "count": 1,
@@ -9267,13 +9365,6 @@
     "module": "runner",
     "primitive": "subprocess.run",
     "role": "operator-out-of-scope"
-  },
-  {
-    "count": 1,
-    "function": "_governed_planning_gate",
-    "module": "runner",
-    "primitive": "io.read_text",
-    "role": "host-io"
   },
   {
     "count": 1,
@@ -9396,6 +9487,13 @@
   },
   {
     "count": 1,
+    "function": "_overwritten_bundle_sha256",
+    "module": "runner",
+    "primitive": "io.read_bytes",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
     "function": "_parsed_artifact_automation",
     "module": "runner",
     "primitive": "io.read_text",
@@ -9406,6 +9504,13 @@
     "function": "_phase_recorded_completed",
     "module": "runner",
     "primitive": "io.read_text",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_plans_in_the_folder",
+    "module": "runner",
+    "primitive": "io.glob",
     "role": "host-io"
   },
   {
@@ -9425,6 +9530,13 @@
   {
     "count": 1,
     "function": "_recover_legible_pr_transition",
+    "module": "runner",
+    "primitive": "subprocess.run",
+    "role": "operator-out-of-scope"
+  },
+  {
+    "count": 1,
+    "function": "_refuse_a_commit_outside_the_limits",
     "module": "runner",
     "primitive": "subprocess.run",
     "role": "operator-out-of-scope"
@@ -9571,6 +9683,13 @@
   },
   {
     "count": 1,
+    "function": "_similar_renames.git",
+    "module": "runner",
+    "primitive": "subprocess.run",
+    "role": "operator-out-of-scope"
+  },
+  {
+    "count": 1,
     "function": "_stale_pipeline_plan_candidate",
     "module": "runner",
     "primitive": "io.glob",
@@ -9644,6 +9763,13 @@
     "function": "run_loop._finalize_phase_launch",
     "module": "runner",
     "primitive": "io.glob",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_governed_planning_gate",
+    "module": "runner",
+    "primitive": "io.read_bytes",
     "role": "host-io"
   },
   {
@@ -10761,13 +10887,6 @@
   },
   {
     "count": 1,
-    "function": "codex_admission_gate",
-    "module": "seat_profile_codex",
-    "primitive": "run_provider",
-    "role": "qualification"
-  },
-  {
-    "count": 1,
     "function": "_stub",
     "module": "seat_profile_grok",
     "primitive": "io.open",
@@ -10784,6 +10903,20 @@
     "count": 3,
     "function": "write_mask_sources",
     "module": "seat_profile_grok",
+    "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "PathSubject._identify",
+    "module": "seat_provider_compatibility",
+    "primitive": "io.stat",
+    "role": "host-io"
+  },
+  {
+    "count": 3,
+    "function": "PathSubject.copy",
+    "module": "seat_provider_compatibility",
     "primitive": "io.open",
     "role": "host-io"
   },
@@ -11846,6 +11979,20 @@
   },
   {
     "count": 1,
+    "function": "_publish",
+    "module": "skill_closeout",
+    "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_read_body",
+    "module": "skill_closeout",
+    "primitive": "io.read_bytes",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
     "function": "calibrate",
     "module": "skill_eval",
     "primitive": "io.read_bytes",
@@ -11990,6 +12137,13 @@
     "function": "_expand_aux_markdown_harness",
     "module": "skill_install",
     "primitive": "io.rglob",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_remove_payload",
+    "module": "skill_install",
+    "primitive": "io.lstat",
     "role": "host-io"
   },
   {
@@ -12914,6 +13068,13 @@
     "function": "_no_follow_open",
     "module": "thin_openshell_runner",
     "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_placement_fault",
+    "module": "thin_openshell_runner",
+    "primitive": "io.lstat",
     "role": "host-io"
   },
   {

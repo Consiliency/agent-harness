@@ -11,6 +11,7 @@ from __future__ import annotations
 from . import seat_jail as _seat_jail
 from . import seat_route_contract as _seat_route_contract
 from .agy_qualification import ProviderErrorClass
+from .sandbox_policy import SETTINGS_REFUSAL
 
 BROKER_INPUT_CONTROL_CHARACTER = "broker_input_control_character"
 BROKER_INPUT_INVALID_UTF8 = "broker_input_invalid_utf8"
@@ -38,7 +39,7 @@ HARNESS_DETAIL_CODES: frozenset[str] = frozenset({
     "claude_seat_delivery_refused",
     "claude_agent_session_id_missing", "brokered_claude_session_collision",
     "brokered_claude_transcript_cleanup_failed", "missing_claude_cli",
-    "claude_version_probe_timeout", "claude_version_probe_failed", "claude_version_unparseable",
+    "claude_version_probe_timeout", "claude_version_probe_failed",
     "subscription_auth_unproven", "tui_adapter_required", "tui_backing_required",
     "under_claude_code", "native_adapter_required", "native_fill", "unavailable",
     # the headless print route (Stage 1b)
@@ -276,6 +277,7 @@ HARNESS_DETAIL_CODES: frozenset[str] = frozenset({
     # claude opus fallback (agent-harness#188)
     "opus_fallback_used", "opus_fallback_classifier_refusal",
     # network-egress isolation refusals (sandbox_egress's own reasons)
+    SETTINGS_REFUSAL,
     "egress isolation unavailable; refusing to launch WITHOUT network restriction",
     "egress isolation yielded an empty launch prefix",
     "network namespace did not come up; launch is UNISOLATED",

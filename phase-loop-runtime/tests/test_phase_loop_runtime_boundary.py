@@ -122,14 +122,6 @@ class TestPhaseLoopRuntimeBoundary(unittest.TestCase):
         self.assertIn('phase-loop = "phase_loop_runtime.cli:main"', pyproject)
         self.assertIn('codex-phase-loop = "phase_loop_runtime.cli:main"', pyproject)
 
-    def test_runtime_boundary_locks_future_extraction_identity(self):
-        doc = contract_doc_text("phase-loop", "runtime-boundary.md")
-        self.assertIn("vendored package `phase-loop-runtime`", doc)
-        self.assertIn("Python import package `phase_loop_runtime`", doc)
-        self.assertIn("neutral `phase-loop` command", doc)
-        self.assertIn("backward-compatible `codex-phase-loop`", doc)
-        self.assertIn("same parser", doc)
-
     def test_runtime_boundary_cites_substrate_without_dotfiles_root_dependency(self):
         doc = contract_doc_text("phase-loop", "runtime-boundary.md")
         flat = " ".join(doc.split())

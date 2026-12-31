@@ -9,6 +9,15 @@ details stay in harness-local runtime docs.
 Harness-specific path ownership for the dotfiles-hosted substrate is recorded
 in `docs/phase-loop/harness-substrate-manifest.md`; this protocol remains the
 schema and artifact contract.
+
+Path note: paths in this document that start with `vendor/`, `shared/`,
+`.githooks/`, `docs/adoption/`, `phase-loop-pi/` or a `*-config/` directory, and
+the `docs/dotfiles-*.md` files, belong to the original dotfiles checkout and do
+not exist in `agent-harness`. In `agent-harness` the runtime is
+`phase-loop-runtime/`, the skill bundle is `phase-loop-skills/`, and the
+`harness-*.md` files cited under `docs/phase-loop/` are in
+`phase-loop-runtime/src/phase_loop_runtime/_contract_docs/phase-loop/`.
+
 IF-0-SUBSTRATE-1 limits downstream substrate citations to runtime code, CLI
 wrappers, bridge skills, shared runner skills, protocol docs, fixtures, tests,
 scripts, and canonical `.phase-loop/**` state; broader dotfiles checkout
@@ -126,16 +135,21 @@ non-secret human input required.
 
 When a phase has been reopened to `planned`, the runner checks the current plan
 document before dispatching another planning turn. The helper
-`is_plan_doc_current(repo, phase, plan, roadmap, recent_commit_window=50)` is
+`is_plan_doc_current(repo, phase, plan, roadmap, *, recent_commit_window=50)` is
 true only after `find_plan_artifact(repo, phase, roadmap=roadmap)` returns the
-same roadmap-matching plan path and the plan either appears in
-`git log --name-only -n 50 -- <plan>` or its frontmatter includes a non-empty
-`last_generated` field.
+same roadmap-matching plan path and at least one of these holds: the frontmatter
+has a non-empty `last_generated` field, the frontmatter `phase` equals the
+queried phase, or the plan appears in `git log --name-only -n 50 -- <plan>`.
+Because `phase` is a required field, a valid plan for the phase normally counts
+as current; use `--force-replan` when its content is out of date.
 
 For `phase-loop run`, `phase-loop resume`, and `phase-loop dry-run`, a reopened
 `planned` phase with a current plan document dispatches execution directly by
 default. Operators can pass `--force-replan` to bypass this heuristic and launch
 the planning turn even when the plan document is current.
+The same skip applies when the phase is in another state, such as a stale
+`executing` or `unplanned`, but a current plan document exists; that event also
+records `trigger_status`.
 
 The skip is auditable but non-terminal. Before launching execution, the runner
 appends an event with `status: plan_skipped` and
@@ -168,8 +182,11 @@ without `--full-phase`, the runner may emit a non-blocking legacy-unit hint once
 per run session. `--no-deprecation-hints` suppresses that hint for `run` and
 `resume`.
 
-`PIPELINE_PROTECTED_SOURCE_CATEGORIES` freezes the protected source vocabulary
-for Pipeline bridge work:
+`protected_source_categories()` returns the accepted protected source vocabulary
+for Pipeline bridge work. It reads the `consiliency-contract` registry, which
+lists the six categories below and `governance_contracts`.
+`PIPELINE_PROTECTED_SOURCE_CATEGORIES` holds only these six and is the fallback
+when the registry cannot be read:
 
 - `specs` - Pipeline specs.
 - `diagrams` - Pipeline diagrams.
@@ -222,7 +239,7 @@ bundle policy and in the phase-plan owned-file contract.
 
 Workflow skill handoffs are stored in repo-local generated state under
 `.dev-skills/handoffs/<skill-name>/`. The canonical latest pointer for a skill
-is resolved by `shared/phase-loop/handoff_path.py` through
+is resolved by `phase_loop_runtime.handoff_path` through
 `resolve_handoff_path(repo, skill_name)` and points to
 `.dev-skills/handoffs/<skill-name>/latest.md`. The resolver returns a `Path`
 only; callers create directories and write content.
@@ -237,20 +254,23 @@ repo-local directory and is idempotent when the target already has matching
 content.
 
 Apply mode is guarded by `_quiesced(repo)`. The guard succeeds only when
-`.phase-loop/state.json` has no in-flight phase states, `.phase-loop/events.jsonl`
-has no recent action except `closeout` or `manual_repair`, and no
+`.phase-loop/state.json` lists every phase as `complete`, `unplanned` or `none`
+(a `planned` or `blocked` phase also refuses), `.phase-loop/events.jsonl` has no
+action from the last 60 seconds except `closeout` or `manual_repair`, and no
 `.phase-loop/*.lock` file exists. A failed quiescence check reports the first
 blocker condition and performs no moves.
 
 Legacy harness handoff roots are read only for migration after this cutover.
 Reflections remain in harness-specific `reflections/` trees and are not moved
-by HANDOFFS. The root `.gitignore` excludes `/.dev-skills/` so migrated or newly
-written handoffs do not become source artifacts.
+by HANDOFFS. `phase-loop init` adds `/.dev-skills/` to a repository's root
+`.gitignore` so migrated or newly written handoffs do not become source
+artifacts; `agent-harness` itself ignores only `.dev-skills/handoffs/`.
 
 ## Ledger Debug
 
-`phase-loop status --ledger-debug` is a read-only operator diagnostic surface
-for reducer-rejected ledger events. The flag belongs only to the `status`
+`phase-loop status --ledger-debug` is an operator diagnostic surface for
+reducer-rejected ledger events. It never changes the ledger, but like every
+`status` call it refreshes `.phase-loop/state.json` and the TUI handoff. The flag belongs only to the `status`
 subcommand. Default text status output remains unchanged without the flag:
 operators still see only the existing `Ledger warnings: N` summary when warning
 records exist.
@@ -303,10 +323,16 @@ The frozen ledger-debug rejection reasons are:
 - `legacy_pre_schema_v2`
 - `planned_without_plan_artifact`
 - `blocker_supersession`
+- `event_only_status`
+- `malformed_state_transition`
+- `malformed_manual_recovery`
+- `legacy_executor_closeout_action_normalized`
+
+Any other internal reason is reported as `provenance_mismatch`.
 
 The `raw_event_summary` is an event identity summary only. It may include
-schema version, source, phase, action, status, timestamp, and whether roadmap
-or phase hashes were present. It must not serialize raw event payloads,
+schema version, source, phase, action, status, timestamp, whether roadmap
+or phase hashes were present, and the event's `state_transition`. It must not serialize raw event payloads,
 provider output, prompts, local environment contents, credentials, or arbitrary
 nested metadata.
 
@@ -320,7 +346,7 @@ surface.
 
 Each `reconcile(repo, roadmap)` call performs an in-memory duplicate pass over
 normalized automation events after roadmap filtering and before validation or
-phase-state mutation. The duplicate key is:
+phase-state mutation. The reported duplicate key is:
 
 ```text
 (timestamp, phase, action, status, automation_status, blocker_class)
@@ -330,8 +356,15 @@ phase-state mutation. The duplicate key is:
 `blocker_class` are read from top-level event fields when present, otherwise
 from nested automation, child_automation, terminal summary, or blocker metadata.
 
-Dedup is first-event-wins. The first event for a key is processed normally.
-Subsequent events with the same key do not append ledger warnings, do not update
+An event is skipped only when it also has the same `roadmap_sha256`,
+`phase_sha256`, `schema_version` and terminal-summary content (`dirty_paths`,
+`phase_owned_dirty_paths`, `produced_if_gates`, `terminal_status` and
+`verification_status`) as an earlier one. Events that share the six fields but
+differ in any of these are both processed. A `phase_reopen` event clears the
+remembered events of its phase.
+
+Dedup is first-event-wins. The first event of a duplicate set is processed normally.
+Subsequent duplicates do not append ledger warnings, do not update
 phase state, do not replace closeout summaries, and are recorded on
 `StateSnapshot.ledger_duplicates_skipped` in encounter order. The ledger itself
 is never rewritten or truncated.
@@ -345,18 +378,23 @@ it does not repair historical event content.
 ## Skills Bundle
 
 The harness-neutral workflow skill source bundle lives at
-`vendor/phase-loop-skills/`. Base source directories are unprefixed:
+`phase-loop-skills/` (`vendor/phase-loop-skills/` in a dotfiles checkout). Base
+source directories are unprefixed: `advisor-board`, `execute-detailed`,
 `execute-phase`, `plan-phase`, `plan-detailed`, `phase-roadmap-builder`,
-`phase-loop`, `skill-editor`, `skill-improvement-planner`, and
-`task-contextualizer`. Installed names retain the harness prefix, for example
-`codex-execute-phase` and `claude-plan-phase`.
+`phase-loop`, `run-train`, `skill-editor`, `skill-improvement-planner`, and
+`task-contextualizer`. All of them are required in a source bundle. Installed
+names retain the harness prefix, for example `codex-execute-phase` and
+`claude-plan-phase`; `advisor-board` is also installed under its former name
+`<harness>-advisor-panel`.
 
 Harness-specific differences are escape hatches, not a second source tree.
 Per-harness overlays live under
 `vendor/phase-loop-skills/<skill-name>/_overrides/<harness>/` and are layered
-over the unprefixed source during installation. Operators author those overlay
-files explicitly; the installer does not auto-generate operator-authored
-exceptions.
+over the unprefixed source during installation. In `agent-harness` the bundle
+and its overlays are generated: edit `skills-src/<harness>/` and regenerate, as
+described in `docs/phase-loop/skills-canonical-source.md`. Hand edits to the
+bundle are overwritten and fail the parity test. The installer only copies
+overlays; it does not create them.
 
 `phase_loop_runtime.skill_paths` exposes the resolver API used by workflow
 skills and installers:
@@ -367,8 +405,10 @@ skills and installers:
 - `resolve_handoff_root(repo: Path) -> Path`
 - `resolve_reflection_root(skill_name: str, harness: str | None = None) -> Path`
 
-Resolver precedence is explicit function argument, `PHASE_LOOP_HARNESS`,
-`PHASE_LOOP_SKILL_BUNDLE`, then the documented harness defaults:
+For the skill root, `PHASE_LOOP_SKILL_BUNDLE` wins when set, even over an
+explicit harness argument. Otherwise the harness is the explicit function
+argument, then `PHASE_LOOP_HARNESS`, then `codex`, and the root is that
+harness's default:
 `~/.claude/skills`, `~/.codex/skills`, `~/.gemini/skills`, and
 `~/.config/opencode/skills`. Handoffs resolve to repo-local
 `.dev-skills/handoffs/`; reflections remain under the selected harness skill
@@ -378,8 +418,13 @@ root.
 [--source <bundle-path>] [--destination <install-root>] [--symlink|--copy]
 [--dry-run|--apply]` is the metadata-only install surface. Dry-run mode reports
 planned source, destination, harness, skill name, install mode, and action
-without mutating destinations. Apply mode is idempotent and installs
-harness-prefixed workflow skills from `vendor/phase-loop-skills/`.
+without mutating destinations; it is the default. Apply mode installs
+harness-prefixed workflow skills from `--source`, which defaults to
+`vendor/phase-loop-skills/`; in an `agent-harness` checkout pass
+`--source phase-loop-skills`. **Apply mode deletes and re-copies every existing
+destination skill directory on each run, including local edits and the
+`reflections/` tree inside it. Back these up first.** Files are always copied:
+`--symlink` (the reported default mode) does not create links.
 
 `phase-loop install --status --json` is a read-only runtime visibility surface.
 It never installs, replaces, copies, symlinks, deletes, or rewrites skill files.
@@ -407,10 +452,66 @@ entries, and protected-source hash checks before execution. When
 `freshness.source_bundle_hash` is a SHA-256 digest, it must match the source
 bundle bytes. Protected-source entries must cite one of
 `PIPELINE_PROTECTED_SOURCE_CATEGORIES`, and protected-source files must exist
-with matching SHA-256 hashes.
+with matching SHA-256 hashes. A protected file without a SHA-256 hash is a
+`malformed_source_bundle`; a protected directory needs none.
+
+A pipeline-required run uses only a bundle made for the selected roadmap:
+`roadmap.sha256` in the bundle must be the SHA-256 of that roadmap's bytes. It is
+compared by content, so a renamed or moved roadmap still matches, and an amended
+roadmap needs a new bundle. Otherwise a planning, execute, review or repair launch and a
+work unit stop before they start, with `mismatched_roadmap_sha256`, whatever else is wrong
+with the bundle. The rule covers a bundle from the command line, from the environment or
+from the phase plan, and the plan's own `pipeline_mode` does not relax it. A plan that says
+`pipeline_required` in a run of another mode covers only the bundle that it names, not one
+given to the run.
+A `repair` launch and a work unit continue a phase whose own work may have changed
+protected files, so of the checks on a bundle given to the run only this one stops them.
+A bundle without a roadmap hash is a `malformed_source_bundle` and does not stop them.
+
+A phase whose plan says `pipeline_required` does not lose its source bundle unasked. If the
+plan's bundle cannot be used, the phase stops, whether it was planned, executed or not started.
+It is planned again only if the run brings a bundle that fits the selected roadmap, which is
+held to `pipeline_required` in every mode of the run, or if a person asks for a new plan with
+`--force-replan`. Without a bundle, that new plan has none and requires none. The run says so,
+the planning event keeps the text in `replanned_for_source_bundle`, and `status` shows it until
+the phase is complete.
+
+A stop names its ways out: a new plan with or without a bundle, both after `phase-loop reopen`,
+or the old plan with a bundle made again. If the bundle file is no longer the one that the plan
+was made with, putting that file back is enough. A plan of another roadmap never stops the
+selected one.
 
 Governed Pipeline owns adoption, source-bundle emission, canonical refresh,
 replan, closeout ingest, Greenfield reduction, and Portal projection.
+
+An execution records the source bundle that it was checked with. So does a repair of a phase that has
+no such record, for example because its execution was refused. Later repairs of the phase and the
+closeout of the files that it left keep the write limits of that record, in every later run and
+whatever that run is given, until the phase is complete or reopened. Only a phase without a record
+takes them from the bundle of the run or, if that gives none for it, from the bundle that its plan
+names. A start that ends at the check of the executor's sign-in and quota leaves such a record too. If
+a record is there but cannot be read, the phase stops until it is reopened.
+
+A bundle that only the phase plan names limits writes like one given to the run, whatever the
+`pipeline_mode` of the plan. An execution uses the bundle of the run if it has one. A repair without
+a record needs the file that the plan recorded: if it is gone or changed, the phase stops, and the
+stop names the file and the ways on.
+
+If the start of a phase was refused for its bundle, and neither the bundle of the run nor one
+that the plan names gives limits for it, no repair is launched: give the run the source bundle of
+that phase. If neither the run nor the plan names a bundle, a repair has no limits.
+Before the runner creates a commit for a phase, it compares the files that it has staged with the plan
+and these limits. This holds for a closeout, for one that has waited since an earlier run or release,
+for a plan step, and for a run with `--closeout-allow-unowned`. A plan step may always write its own
+plan and `plans/manifest.json`. For anything else it has the limits that held when the planning
+started, and those of the bundle that the new plan names. If the plan is out of date, that of the last
+launch counts, and for a plan step the one in `plans/`; if there are several for the roadmap, all of
+them must allow the file. Without any plan, no protected file is allowed. A commit whose push failed is
+only pushed again. A Git commit hook can still add files after the comparison.
+
+For new limits, change the bundle, commit it, run `phase-loop reopen` and run the phase again. If the
+plan names the bundle, also record the new SHA-256 in the plan as `source_bundle_sha256`.
+
 Governed-pipeline owns canonical source-truth refresh, source-bundle emission,
 protected-source freshness, scheduling, closeout ingest, Greenfield reduction,
 and Portal projection. Dotfiles consumes those inputs and emits redacted
@@ -448,7 +549,7 @@ The dotfiles BAML schema pack lives under
 `vendor/phase-loop-runtime/src/phase_loop_runtime/baml_src/` and freezes the direct import contracts
 for downstream consumers. The authority class names are
 `DotfilesAdoptionManifest`, `DotfilesRuntimeProjection`,
-`DotfilesC4Document`, and `DotfilesTaskCatalog`.
+`DotfilesC4Document`, `DotfilesTaskCatalog`, and `DotfilesPlanManifest`.
 
 Consumers import the `.baml` contracts directly or use
 `phase_loop_runtime.baml_modular.export_function_schema(<class name>)` for a
@@ -471,7 +572,8 @@ schema authority; the `.baml` files remain the schema source of truth.
 ### Adoption Bundle Lifecycle
 
 The runtime exposes `phase-loop adoption-bundle status --repo <path>` to compare
-current `vendor/phase-loop-runtime/src/phase_loop_runtime/baml_src/*.baml` digests with
+current `vendor/phase-loop-runtime/src/phase_loop_runtime/baml_src/*.baml` digests
+(except `phase_loop_bridge.baml` and `placement_contract.baml`) with
 `docs/adoption/dotfiles-adoption-bundle.json`. It exits `0` when fresh, `1`
 when stale, and `2` when the bundle or schema contract cannot be loaded.
 `phase-loop adoption-bundle refresh --repo <path>` regenerates that JSON bundle
@@ -483,7 +585,11 @@ refresh or idempotent no-op and `1` when regeneration fails.
 When staged BAML files are present it runs the status command, runs refresh only
 for stale bundles, and stages `docs/adoption/dotfiles-adoption-bundle.json`
 after a successful refresh. The hook is never installed by default; operators
-opt in with `phase-loop init --install-hooks`.
+opt in with `phase-loop init --install-hooks`. The command replaces an existing
+`.git/hooks/pre-commit` without a backup, so save your own hook first. When the
+repository has no `.githooks/pre-commit-adoption-bundle`, which is the case in
+`agent-harness`, it installs nothing: it exits `2`, or stops with an uncaught
+`FileNotFoundError` if a `.git/hooks/pre-commit` already exists.
 
 In standalone mode, root `specs/**` is the default human-visible future-spec
 discovery root when no phase plan, source bundle, or repo-local config
@@ -495,7 +601,7 @@ explicit input roots only; accepted future specs should normalize toward root
 
 Roadmaps and phase plans may include an optional markdown section named
 `Dispatch Hints` without changing the required frontmatter contract. The parser
-must treat this section as optional and fail closed when it is absent.
+must treat this section as optional and return empty hints when it is absent.
 
 Supported keys:
 
@@ -589,7 +695,7 @@ The accepted syntax is line-oriented markdown:
 - work-unit defaults: work-unit=`lane_execute`, effort=`medium`, unsupported=`inherit_default`, inherit-default=`true`
 - execute: executor=`pi`, model=`auto`, effort=`medium`, work-unit=`lane_execute`, reason=`simple bounded lane default`
 - repair: executor=`claude`, model=`claude-sonnet-5`, effort=`medium`, work-unit=`repair`
-- SL-2: executor=`gemini`, model=`phase-loop-execute-medium`, effort=`medium`, work-unit=`lane_execute`, unsupported=`fallback`, fallback=`phase-loop-execute-medium`
+- SL-2: executor=`gemini`, model=`gemini-4-neon`, effort=`medium`, work-unit=`lane_execute`, unsupported=`fallback`, fallback=`high`
 ```
 
 Supported selectors are `work-unit defaults`, `roadmap`, `plan`, `execute`,
@@ -605,8 +711,16 @@ Execution policy precedence is frozen as:
 1. CLI/operator override
 2. phase-plan policy
 3. roadmap policy
-4. `Dispatch Hints`
-5. registry defaults
+4. shipped `model_policy` (model class, effort, and the effort fallback for
+   `roadmap`, `plan` and `review`)
+5. `Dispatch Hints` (executor only)
+6. registry defaults
+
+Policy layers merge field by field: a policy that sets only `executor` still
+takes its model and effort from the next layer that sets them. `unsupported=block`
+in a plan or roadmap does not displace a fallback from a lower layer: a `review`
+requesting an unsupported effort, even through `--effort`, still falls back to
+`high`.
 
 The resolver must record policy source and override reason for model, effort,
 executor, and fallback decisions. Invalid model, effort, work-unit, fallback, or
@@ -619,6 +733,8 @@ line, surfaced through `phase-loop status` and `phase-loop handoff`. The runner
 stays alive and exits with code `5` (blocked), distinct from `1` (child launch
 failure) and `0` (success), so operator rotation wrappers can branch on the
 exit code instead of grepping stdout for `Terminal status: blocked`.
+`run --phase X` and `dry-run --phase X` exit by X's own state, so a `0` from
+them does not mean that no other phase is blocked.
 
 `phase-loop status --json` exposes `pipeline_mode` at the top level and the
 resolved per-phase execution policy under an `execution_policy` block keyed by
@@ -642,9 +758,12 @@ Portal, Greenfield, or any acknowledged Pipeline contract.
 Before `run`, `resume`, or `dry-run` dispatches planning, execution, lane
 scheduling, work-unit mode, repair, closeout, or `launch_with_spec`, the runner
 performs a cross-phase dirty start gate. The gate scans at most the last 50
-ledger events, ignores malformed events and same-phase evidence, keeps the
-latest dirty evidence per prior phase, and intersects `phase_owned_dirty_paths`
-plus `previous_phase_owned_paths` with current git dirty paths. A prior phase
+ledger events, not counting notes that only repeat a status or refusals from
+before a launch (it still reads the refusals it meets), ignores malformed
+events and same-phase evidence, keeps the latest dirty evidence per prior phase,
+and intersects `phase_owned_dirty_paths` plus `previous_phase_owned_paths` with
+current git dirty paths. The paths in a `start_gate_refused` event count for the
+phase that last recorded them as its own. A prior phase
 holds its dirty-path lien only while it remains in the active plan: an
 `unplanned` phase (dropped by a roadmap edit) or one absent from the roadmap
 entirely is skipped, so its stale ownership cannot perpetually block dispatch.
@@ -660,7 +779,10 @@ path(s) or set them aside with `git stash -u` (untracked output counts as
 dirty); and, only when the offending phase is `blocked`, run `phase-loop
 reconcile --phase <ALIAS> --to-status planned --allow-dirty --reason <text>` to
 record `manual_recovery` for that dirty-state blocker. The terminal summary is
-blocked and the refusal does not launch a child process.
+blocked and the refusal does not launch a child process. A blocked phase that
+needs a person keeps its blocker: the run stops and reports it, and no refusal is
+appended. Replay also ignores a recorded refusal (start gate, dispatch lock,
+maintenance loop, invalid rotation options or lane recovery) over such a blocker.
 
 Operators may pass `--allow-cross-phase-dirty <reason>` to `phase-loop run`,
 `phase-loop resume`, or `phase-loop dry-run`. The reason is required and the
@@ -673,12 +795,16 @@ Pipeline, access, repair, executor-policy, or launch blockers.
 
 Model selection has two orthogonal axes (model-routing-v1).
 
-`model_policy` (*what model*): a `model_class` role — `planner`, `implementer`,
-or `worker` — resolves to a concrete model per executor. An execution-policy
-rule may carry `model_class`; resolution composes registry defaults → shipped
-`model_policy` → plan `## Execution Policy` → CLI override (lowest to highest
-precedence). A checkout with no `model_policy` and no `model_class` resolves
-model and effort exactly as the registry defaults (the empty-policy back-compat
+`model_policy` (*what model*): a `model_class` role — `planner`, `reviewer`,
+`implementer`, or `worker` — resolves to a concrete model per executor. Only the
+shipped policy and API callers set `model_class`. A markdown
+`## Execution Policy` line cannot: the key is ignored, or a parse error when it is
+the only one, so use `model=` there. Resolution composes registry defaults →
+shipped `model_policy` → roadmap, then plan `## Execution Policy` → CLI override
+(lowest to highest precedence). The run loop always applies the shipped
+`model_policy`, so a checkout without any policy text gets that policy, not the
+bare registry defaults. Only an API caller that passes `model_policy_rule=None` to
+`resolve_execution_policy` gets the registry defaults (the empty-policy back-compat
 contract). Requesting an effort a provider does not support raises unless the
 rule opts into the provider `effort_map` fallback; the shipped policy does so for
 its `max`-effort planning actions. `worker` never authors a final patch
@@ -699,10 +825,11 @@ vendor-disjoint from the author, the review loop is bounded, and every escalatio
 terminal is a non-human `review_gate_block` surfaced in the run-end summary —
 never a synchronous human wait.
 
-Governed mode is **live on the serial dispatch path** (model-routing-v2). The
-plan-stage gate runs on first-attempt plans (not repair re-plans). The pre-merge
-gate runs **inside the closeout, after `git add` stages the owned paths and
-before the commit is finalized**, and reviews the **exact staged index**
+Governed mode is **live on the serial and concurrent-wave dispatch paths** (model-routing-v2). The
+plan-stage gate runs before any execution or repair whose exact plan has no recorded
+approval for the phase. GOVROUND in `advisor_board/CONTRACTS.md` defines binding,
+rounds and holds. The pre-merge gate runs **inside the closeout, after `git add` stages
+the owned paths and before the commit is finalized**, and reviews the **exact staged index**
 (`git diff --cached`) over the paths being committed — so the artifact the panel
 reviews is, by construction, exactly what gets committed (no separately-derived
 path set, no untracked-file omission). Reviewer≠author is the **union** of the
@@ -711,18 +838,20 @@ all are excluded. The gate is **fail-closed** (governed is the opt-in enforcemen
 mode): a `block`, a non-conforming/unparseable verdict, or no usable reviewer
 disjoint from the author HOLDS the merge as a non-human `review_gate_block` — it
 never silently advisory-passes. Verdicts use a strict terminal-line contract (the
-last line begins with `AGREE` / `PARTIALLY AGREE` / `DISAGREE`). The panel spawns
-the codex + gemini subscription CLI legs (the claude leg is `unavailable` pending
-a native-Agent path). The autonomous default is byte-identical — the gate is a
-no-op off the governed path. Governed mode is **EXPERIMENTAL and fail-safe** — it
-may over-block, but never silently passes unreviewed or self-reviewed code. With
-only the codex + gemini legs live, a **multi-vendor** phase (authored by one vendor
-and repaired by the other) has no disjoint reviewer and is HELD with an explicit
-reason until the deferred claude leg lands. Out of scope / remaining threads:
-concurrent-wave dispatch is **not** governed yet; a held phase is not auto-repaired
-(the findings-driven executor re-dispatch is the remaining thread); and the
-`model_class` escalation decision is recorded on the dispatch metadata but not
-yet re-routed into live model selection.
+last line begins with `AGREE` / `PARTIALLY AGREE` / `DISAGREE`). The panel is
+the composed review board without the phase's author vendors. The autonomous default is
+byte-identical — the gate is a no-op off the governed path. Governed mode is **EXPERIMENTAL and fail-safe** — it
+may over-block, but never silently passes unreviewed or self-reviewed code. A phase
+with two author vendors usually leaves fewer than the three seats the board needs and
+is HELD with `below_reviewer_floor`. Where the repository has switched to the tier
+policy, plan and production-code reviews need codex, claude, gemini and grok, so a
+phase authored by any of them is HELD before launch. Out of scope / remaining threads:
+a held phase is not auto-repaired
+(the findings-driven executor re-dispatch is the remaining thread). The
+`model_class` escalation is live: when a governed repair keeps failing, the
+runner switches from the `implementer` to the `planner` class model. An explicit
+`--model` prevents it. The outcome is recorded under
+`metadata.repair_loop_guard.model_class_escalation` on the launch event.
 
 ## Reconcile Command
 
@@ -733,6 +862,10 @@ Completion reconcile:
 `phase-loop reconcile --phase <ALIAS> --verification-status passed
 [--closeout-commit <SHA>] [--repair-summary <text>]
 [--verification-log <path> | --closeout-artifact <path>] [--recovery-mode]`
+
+When the phase's executor reported `visual_render_declared=true` and
+`PHASE_LOOP_REVIEW=block` is set, also pass `--visual-evidence-path <image>` or
+`--visual-evidence-opt-out <reason>`; reconcile refuses otherwise.
 
 This synthesizes a v28-shape `manual_repair` event for the named phase,
 recording the current `HEAD` (or the supplied SHA) as the closeout commit and
@@ -749,8 +882,8 @@ blocked; do not use to bypass legitimate verification failures.
 
 Completion reconcile requires explicit `--verification-status passed`; omitting
 it refuses fail-closed rather than recording `status=complete` with
-`verification_status=not_run`. For `RG` and phases whose active plan requires
-runner verification (`IF-0-RG-1`), completion reconcile must also provide
+`verification_status=not_run`. For `RG` and phases whose active plan contains
+`IF-0-RG-1` or the text `--verification-log`, completion reconcile must also provide
 `--verification-log <path>` pointing at the runner-owned `verification.json`
 artifact for the run (`--closeout-artifact` is never accepted for those
 phases). Other phases may provide runner evidence via `--verification-log
@@ -772,8 +905,10 @@ labeled `provenance=tracked_closeout_artifact`, and requires `--closeout-commit`
 and `--repair-summary`. The artifact is bound before acceptance: the resolved
 `--closeout-commit` must name a real commit reachable from `HEAD` (the index `:0`,
 tree-ish, and orphan commits are rejected), the path must be a non-empty regular
-**blob** at that commit (a directory, symlink, or gitlink is rejected), and its
-basename or content must reference the phase. This is an **audit anchor +
+**blob** at that commit (a directory, symlink, or gitlink is rejected), and it
+must be a `.md` file whose name starts with `<PHASE>-closeout`,
+`<PHASE>_closeout` or `<PHASE>.closeout` (any letter case); its content is not
+checked. A shallow clone or a history with grafts is refused. This is an **audit anchor +
 provenance label** for an explicit, operator-reasoned manual recovery — NOT a
 runner verification pass and NOT an authorization gate; it never satisfies a phase
 that hard-requires runner verification (RG / `IF-0-RG-1`). The recorded
@@ -782,12 +917,33 @@ that hard-requires runner verification (RG / `IF-0-RG-1`). The recorded
 evidence: tracked_closeout_artifact)`) so consumers can distinguish a recovery
 from a runner pass.
 
+When a phase's own verification command failed on its newest launch, the runner
+does not close the phase out, also when the executor reported its checks as
+passed. Once the command passes, start `phase-loop run` again: the phase is
+repaired, the command runs again, and a completed repair is closed out, also
+when it reports that it left the files uncommitted. A Pi phase whose lanes ran in
+OpenShell is not repaired by a run: it stops and asks a person.
+
+Such a report closes out only files that the plan owns and that the phase's own
+launches left. If an owned file was there before the first launch, or was changed
+by somebody after the last one, the phase stops with `dirty_worktree_conflict`
+and needs a person. The same holds for files that an earlier release left, and
+after a launch that ended with an error the runner does not recognize: the next
+run then executes the phase again instead of repairing it. After a launch that
+was killed, timed out or went silent, the files still count as the phase's own.
+
+After two repairs that failed in the same way, a run starts no further repair;
+a later run can start one again. Then, after a stop for a person, or if the work
+needs no other launch, commit it by hand. Either record it with the completion
+reconcile above, or `reopen` the phase and run it, which runs the command once
+more.
+
 Blocked-state recovery:
 
 `phase-loop reconcile --phase <ALIAS> --to-status planned --reason <text>`
 
-This is an explicit blocked-state recovery transition. It is for stale
-non-human dirty-state blockers only, and it records an auditable
+This is an explicit blocked-state recovery transition. Without `--force`, it is
+for stale non-human dirty-state blockers only. It records an auditable
 `manual_recovery` event with `from=blocked`, `to=planned` or `to=unplanned`,
 `trigger=cli`, `clears_blocker=true`, and `verification_status=not_run`.
 It does not mark verification passed and is mutually exclusive with
@@ -801,11 +957,13 @@ state. If a current plan artifact exists, replay reports the phase as
 `planned`; if no current plan artifact exists, replay reports it as
 `unplanned` so the operator can run the planning workflow again.
 
-Sticky or human-required blockers are refused. This includes
-`missing_secret`, `account_or_billing_setup`, `admin_approval`,
-`product_decision_missing`, and `destructive_operation`. Access, product,
-destructive, contract, repeated-verification, and unknown blockers require
-explicit dirty-state evidence before recovery can clear stale blocker fields.
+Sticky or human-required blockers are refused, unless the operator passes
+`--force` to state that the cause is resolved. `phase-loop reopen` clears them too.
+They include `missing_secret`, `account_or_billing_setup`, `admin_approval`,
+`product_decision_missing`, and `destructive_operation`. Other classes,
+such as contract and repeated-verification blockers, require explicit dirty-state
+evidence before recovery can clear stale blocker fields. An `unknown` blocker
+does not: the `--reason` text is its audit trail.
 
 ### Recovery Mode
 
@@ -841,16 +999,18 @@ reducer recognizes `action: phase_reopen` and flips the phase back to
 `planned` regardless of plan-artifact existence. Subsequent
 `phase-loop run` invocations re-execute the phase.
 
-Refuses if the phase is not currently `complete` (cannot reopen what isn't
-closed). Refuses if the working tree is dirty (override with `--allow-dirty`)
+`reopen` also clears the blocker of a `blocked` phase once its cause is resolved,
+for example after a new sign-in. The phase goes back to `planned`.
+
+Refuses if the phase is neither `complete` nor `blocked`. Refuses if the working tree is dirty (override with `--allow-dirty`)
 so `reopen_commit` references a clean state. The `--reason` field is
 required and recorded on the event for audit.
 
 This command exists because the runner trusts the executor's reported
-terminal status by default; if an executor hallucinates completion, the
-runner has no way to independently verify the IF gates were satisfied. A
-future "closeout-payload IF-gate cross-check" would prevent the bug at
-emission time; `reopen` is the recovery path until that ships.
+terminal status by default. The IF-gate cross-check rejects a completed closeout
+whose `produced_if_gates` do not match the plan, but it compares gate names
+only; it cannot tell whether the work behind a gate was done. `reopen` is the
+recovery path when an executor claims gates it did not satisfy.
 
 ## Evidence Audit Command
 
@@ -906,7 +1066,8 @@ is explicitly enabled:
   strips path-shaped tokens, skips binary files, and reports groups with
   overlap above `--boilerplate-token-overlap-threshold` (default 0.80)
   and size at least `--boilerplate-min-group-size` (default 3). The default
-  threshold is calibrated against `tests/fixtures/evidence-audit-calibration/`:
+  threshold is calibrated against the packaged
+`phase_loop_runtime/_test_fixtures/evidence-audit-calibration/` fixtures:
   known-fake boilerplate and templated prose fixtures must flag, known-real
   fixtures must not flag, and borderline fixtures remain low-confidence Tier 2
   uncertainty rather than Tier 1-style hard failures.
@@ -916,7 +1077,8 @@ is explicitly enabled:
   `--size-distribution-min-group-size` files (default 3).
 
 Text output renders Tier 2 findings with `tier2:` prefixes. JSON output
-includes the `tier2_findings` object only when `--tier-2` is enabled.
+includes the `tier2_findings` object only when `--tier-2` or `--enable-tier-3` is
+given.
 
 Tier 3 is default OFF. Operator invocations use `phase-loop evidence-audit
 --enable-tier-3`; runner closeout invocations use `phase-loop run
@@ -934,13 +1096,28 @@ certain-suspect findings bypass Tier 3. For runner closeouts, a `fake`
 verdict or a non-uncertain judgment below the effective confidence threshold
 produces a non-human `contract_bug` blocker with `metadata.tier3_judgment`.
 `real` at or above threshold proceeds. `uncertain`, timeout, parse failure,
-or wrapper error emits warning metadata but does not automatically block.
+or wrapper error after the request was sent emits warning metadata but does
+not automatically block.
+
+A judgment that was never requested is not a judgment. When the request
+cannot be built, the sample cannot be read, the judge worker fails, or the
+configured judge endpoint is invalid or a placeholder, Tier 3 records
+`tier3_status: not_evaluated` with `tier3_status_reason`. The runner then
+blocks the closeout with a non-human `unretryable_external_outage` blocker.
+Only sent requests count toward `tier3_calls_made`. A connection failure
+counts as a sent request. If the worker fails
+while parsing a received response, the call still has an audit event with
+the response digest, status `not_evaluated`, and null judgment, verdict and
+confidence. Earlier judgments are kept. Tier 3 stays opt-in. To close out
+without it, omit `--enable-tier-3` and leave `tier3_enabled` false. When the flag
+is passed, `tier3_enabled: false` does not turn Tier 3 off for a phase; list the
+phase in `phase_aliases_exclude_tier3` instead.
 
 The Tier 3 input contract is bounded: the wrapper sends a Tier 2 signal
 summary, the sample artifact content truncated to 8192 bytes by default,
 and expected artifact characteristics. The structured output is
 `EvidenceJudgment` with `verdict`, `confidence`, `reasoning`, and
-`specific_concerns`. On timeout or parse failure, the wrapper returns an
+`specific_concerns`. On timeout or parse failure of a sent request, the wrapper returns an
 uncertain judgment with `confidence: 0.0` and redacted `tier3_call_error`
 reasoning.
 
@@ -971,9 +1148,11 @@ phases:
     disable_detectors: []
 ```
 
-The shipped default excludes `T2DETECTORS`, `T3SCHEMA`, `T3RUNNER`, and
-`T3VALIDATE` so v23 cannot trigger Tier 3 against itself even if an operator
-sets the global flag. Malformed config is a repairable non-human
+`disable_detectors` is validated but has no effect yet.
+
+No phase is excluded by default. The example above excludes `T2DETECTORS`,
+`T3SCHEMA`, `T3RUNNER`, and `T3VALIDATE`; an exclusion applies even when an
+operator sets the global flag, but only if it is listed in this file. Malformed config is a repairable non-human
 `contract_bug`.
 
 Operator invocation example:
@@ -989,6 +1168,14 @@ phase-loop run --repo . --enable-tier-3 --tier-3-budget 3
 ```
 
 ### Enabling Tier 3
+
+**Tier 3 does not work in the shipped package.** Its judge endpoint is a
+placeholder (`https://example.invalid/v1`) and no option replaces it, so a runner
+closeout that reaches Tier 3 is blocked with `unretryable_external_outage`. Keep
+Tier 3 off unless you run a build whose
+`baml_src/evaluate_suspected_fake_evidence.baml` names a real endpoint. The
+calibration script below, `tests/calibrate_tier3.py`, is not included in
+`agent-harness` either.
 
 Operators must treat Tier 3 as an opt-in rollout path, not a default runner
 mode. Before enabling it for a phase, run the non-secret calibration corpus:
@@ -1012,11 +1199,12 @@ exceed operator tolerance. The status-history surface only reports timestamp,
 phase, verdict, confidence, cost, and latency; it must not expose raw prompts,
 raw responses, artifact contents, or provider-supplied payloads.
 
-The v23 `phase_aliases_exclude_tier3` entries for `T2DETECTORS`, `T3SCHEMA`,
-`T3RUNNER`, and `T3VALIDATE` remain in place until v23 completes. Removing
-those exclusions is a separate explicit operator opt-in.
+Tier 3 exclusions for `T2DETECTORS`, `T3SCHEMA`, `T3RUNNER`, and `T3VALIDATE`
+are not shipped. An operator who wants them must list them under
+`phase_aliases_exclude_tier3`.
 
-Exit codes: 0 if clean (no findings), 5 if suspect findings present.
+Exit codes: 0 if clean (no findings), 5 if suspect findings are present or Tier 3
+reports `not_evaluated`.
 Use the exit code as a pre-reconcile gate:
 
 ```bash
@@ -1082,7 +1270,9 @@ current phase's latest trusted event must carry
 `metadata.completion_dirty_worktree.reason:
 verified_dirty_closeout_recovery`, a `metadata.closeout.closeout_commit`,
 `metadata.terminal_summary.verification_status: passed`, and no
-`metadata.completion_dirty_worktree.unowned_dirty_paths`.
+`metadata.completion_dirty_worktree.unowned_dirty_paths`. Unowned paths are
+accepted only when a current `--closeout-allow-unowned` authorization is on the
+ledger and none of them is a secret path.
 
 The repository worktree must be clean before this reducer fires. A successful
 reduction marks the phase complete, clears blocker and dirty-path fields,
@@ -1109,8 +1299,9 @@ the TTL-filtered active executor set, and `clear(repo)` removes the sidecar
 idempotently. `phase-loop archive-state` does not move this cache, so session
 demotion can survive runtime ledger archival.
 
-FOUND publishes this cache contract only. DISPATCH wires launcher emissions,
-dispatch filtering, and any future `--reset-capability` control.
+The launcher preflight records degradations here, dispatch skips degraded
+executors, and `--reset-capability` clears the cache (see Session Capability
+Degradation During Dispatch).
 
 ### Blocker Classification Heuristics
 
@@ -1177,11 +1368,17 @@ resolved dispatch decision stamp top-level `selected_executor`; old events
 without that field reduce identically.
 
 Default harness policy is explicit. Simple bounded scheduler-assigned lane
-execution defaults to `executor=pi`; Claude or Anthropic model lanes default to
-Claude Code CLI unless a policy explicitly selects a Pi-wrapped Claude route
-and records the override reason. Codex and Gemini fallback routes are
+execution defaults to `executor=pi`. A Pi dispatch whose `--model` starts with
+(ignoring case) `claude` or `anthropic/claude` makes Claude Code CLI the preferred
+executor instead, unless a phase plan or roadmap policy names an executor.
+Dispatch constraints and executor degradation still apply, so another executor
+can be selected or the dispatch can be blocked. A Claude model set only in a policy
+does not move the dispatch off Pi. Record a reason when a policy keeps a Claude
+model on Pi; the runtime does not enforce it. Codex and Gemini fallback routes are
 CLI-based, reason-coded, and must not silently switch to API-key command
-adapters.
+adapters. The Pi lane default applies to the record-only `serialized` scheduler
+and to direct lane launches with lane placement enabled; concurrent lanes in
+`phase-loop run` use the executor resolved for the phase.
 
 ## Skill Namespace Contract
 
@@ -1189,7 +1386,11 @@ Harness-local workflow skills follow the `<harness>-<workflow>` pattern frozen
 in `docs/phase-loop/harness-skill-matrix.md`. The active harness families are
 Codex, Claude Code, Gemini CLI, and OpenCode. Direct Codex, direct Gemini, and
 direct OpenCode launcher routes remain compatibility-supported during this
-roadmap, while Claude Code continues to use the `claude -p` path.
+roadmap. Claude Code execution defaults to the Channel route, which needs a session
+id in `PHASE_LOOP_CHANNEL_SESSION_ID` or `PHASE_LOOP_CLAUDE_CHANNEL_SESSION_ID`;
+without one the launch is blocked. `claude -p` is the opt-in `print` route. In CI there is no default: set
+`PHASE_LOOP_CLAUDE_ROUTE`. `CI` counts as off when it is unset, empty, `0`,
+`false` or `no`, ignoring case and surrounding spaces.
 
 Pi Agent role-style skills are explicit exceptions: `phase-loop-supervisor`,
 `phase-loop-repair`, and `phase-loop-closeout`. They are adapter roles, not a
@@ -1203,9 +1404,9 @@ as `<harness>-<workflow>` skills.
 
 ## Work-Unit Policy
 
-WORKPOLICY freezes provider-neutral policy metadata for future model and effort
-selection. It is a contract surface only; v8 does not schedule individual lanes
-as runner-owned work units.
+WORKPOLICY freezes provider-neutral policy metadata for model and effort
+selection. The policy does not schedule work itself; the runner schedules lanes
+as described under Lane Scheduler.
 
 The work-unit kind vocabulary is:
 
@@ -1236,18 +1437,24 @@ Unsupported provider policy must resolve to exactly one explicit behavior:
 - `inherit_default`: use the provider or profile default only when that default
   inheritance is explicitly recorded.
 
+For the Gemini executor, `fallback` and `inherit_default` replace a model only when it is an
+unknown `phase-loop-*` name. Any other model name is kept, and one that `agy` cannot use fails.
+
 Silent downgrade is forbidden. A requested effort such as `xhigh` must not
 become `high` unless `fallback` or `inherit_default` was selected and recorded.
 
 Provider capability normalization covers:
 
 - Codex/OpenAI: accepts the normalized work-unit and effort metadata directly
-  for `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`.
+  for `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`; at launch `max`
+  becomes `xhigh`, the highest effort its CLI takes.
 - Claude Code: maps normalized policy onto Claude effort controls; unsupported
   high-end distinctions such as `xhigh` require explicit fallback to `max`.
-- Gemini CLI: defaults to built-in routing aliases, using `pro` for
-  planning/review and `auto` for execution/repair so Gemini CLI can apply its
-  own fallback behavior. Explicit phase-loop proof runs may still use
+- Gemini: runs through the Antigravity CLI (`agy`) and defaults to
+  `gemini-4-neon` for planning, review, execution and repair, rendered with the
+  effort, for example `gemini-4-neon-high`. Effort is capped at `high`.
+  `PHASE_LOOP_GEMINI_MODEL` replaces the default. The old aliases `pro` and `auto`
+  are still accepted, but both select Gemini 3.1 Pro (High). Explicit phase-loop proof runs may still use
   run-local user-scope `modelConfigs.customAliases` for
   `phase-loop-plan-high`, `phase-loop-execute-medium`, and
   `phase-loop-review-high`; those aliases carry
@@ -1256,6 +1463,8 @@ Provider capability normalization covers:
   sufficient evidence for custom policy injection.
 - Gemini API/OpenAI-compatible: remains metadata-only unless a future adapter
   phase explicitly owns and verifies an API path.
+- Grok: accepts all normalized efforts; at launch `minimal` becomes `low` and
+  `max` becomes `xhigh`, the highest effort its CLI takes.
 - OpenCode: records normalized work-unit and effort metadata for adapter
   selection without changing current dispatch behavior.
 - Pi Agent: consumes repo-local `phase-loop-pi/**` prompts, skills,
@@ -1294,6 +1503,13 @@ The canonical closeout schema (`phase_loop_closeout.v1`) is a nested object that
 - `lane`: Optional scheduler-owned lane closeout metadata for work-unit
   launches, containing lane identity, wave identity, worktree identity,
   verification status, changed paths, and redacted evidence refs.
+- `work_unit`: Optional work-unit metadata, present together with `lane`.
+- `spec_delta_closeout`: Optional spec-delta decision record.
+- `docs_freshness`, `docs_freshness_detail`, `consiliency_gates` and
+  `consiliency_gates_detail`: Status and details of the docs-freshness and
+  `.consiliency/` gate scans, present when the scan was run.
+- `pipeline_execution_preflight`: Present only when the Pipeline preflight
+  blocked the phase.
 
 Native v1 JSON closeout must not include deprecated root-level v5 automation aliases
 such as `status`, `next_skill`, `next_command`,
@@ -1306,18 +1522,27 @@ Terminal-summary extraction remains a legacy compatibility path for rendered
 
 NATIVE added `CLOSEOUT_SCHEMA` in `phase_loop_runtime.models` as the temporary
 structured-output contract before BAML became the single source of truth. The
-schema requires
-`terminal_status`, `verification_status`, `dirty_paths`, and
-`produced_if_gates`. A closeout that claims `terminal_status=complete` must
-report at least one produced IF gate at the schema layer.
+schema now requires every field of `PhaseLoopCloseoutV1` as a key:
+`terminal_status`, `verification_status`, `dirty_paths`, `produced_if_gates`,
+`next_action`, `blocker_class`, `blocker_summary`, `human_required`,
+`required_human_inputs`, `visual_evidence_path`,
+`visual_evidence_non_black_pixels`, `visual_evidence_pixel_min`,
+`visual_evidence_pixel_max`, `visual_evidence_opt_out`, and
+`visual_render_declared`. Those declared optional in the BAML class may be
+`null`. A closeout that claims `terminal_status=complete` must report at least one
+`produced_if_gates` entry; the runtime checks this when it parses the closeout,
+not the JSON schema.
 
-Codex live launches that require a closeout write `CLOSEOUT_SCHEMA` to a
-temporary JSON file, append `--output-schema <path>`, record the path on
-`LaunchSpec.cleanup_paths`, and remove it after subprocess completion. Claude
+Codex live launches that require a closeout (`execute`, `repair`, `review`)
+write `CLOSEOUT_SCHEMA`, without the `executing` terminal status, to
+`codex-output-schema.json` beside the run log (a temporary file when there is no
+log), pass it as `--output-schema <path>`, and remove it after subprocess
+completion; `LaunchSpec.cleanup_paths` stays empty for Codex. Claude `print`-route
 live launches that require a closeout append `--json-schema <compact-json>`
 with that schema minus its `$schema` declaration (ah#291: the Claude CLI's Ajv
 rejects a draft-2020-12 `$schema` at arg-parse time; the constraint body is
-byte-identical otherwise). Gemini, OpenCode, PI, command adapters, and manual paths
+byte-identical otherwise). The Claude Channel and Agent View routes get no schema
+flag and no schema text in the prompt. Grok, Gemini, OpenCode, PI, command adapters, and manual paths
 do not receive native CLI schema flags during NATIVE.
 
 The NATIVE runner still accepts legacy rendered `automation:` blocks during the
@@ -1331,8 +1556,9 @@ BAMLBASE moves the closeout-emission boundary to the declarative
 `vendor/phase-loop-runtime/src/phase_loop_runtime/baml_src/emit_phase_closeout.baml`. The BAML source
 defines `PhaseLoopCloseoutV1` with the same root fields as the NATIVE closeout
 schema: `terminal_status`, `verification_status`, `dirty_paths`,
-`produced_if_gates`, `next_action`, blocker metadata, and
-`required_human_inputs`.
+`produced_if_gates`, `next_action`, blocker metadata,
+`required_human_inputs`, the `visual_evidence_*` fields, and
+`visual_render_declared`.
 
 `phase_loop_runtime.baml_modular.build_baml_request("EmitPhaseCloseout",
 payload)` loads the vendored BAML source and returns the model-facing prompt
@@ -1361,8 +1587,10 @@ allowlist so model-facing taxonomy text stays aligned with `models.py`. The
 blocker-class rendering includes the compatibility `none` marker; closeout
 payloads should still use `null` when no blocker is present.
 
-BAML runtime placeholders such as `{{ phase_alias }}`, `{{ ctx.output_format
-}}`, and control blocks remain BAML-owned and must pass through unchanged.
+BAML runtime expressions are written `${phase_alias}` and
+`${ctx.output_format()}` and are not touched by this pass. `{{ ... }}` is only
+for the constants above: a BAML source that still contains `{{` or `{%` after
+rendering is rejected with `BamlValidationError`.
 Unknown taxonomy constants are repairable `BamlValidationError` failures, not
 silent downgrades to stale hard-coded prompt text.
 
@@ -1395,7 +1623,7 @@ terminal-status decision tree, and field-pair invariants for
 execution mode and must not appear in a phase closeout payload.
 
 Native closeout parsing first runs
-`phase_loop_runtime.discovery.parse_closeout_payload_doc(text, kind)` over the
+`phase_loop_runtime.discovery.parse_closeout_payload_doc(text, *, kind)` over the
 extracted JSON payload. Unknown `terminal_status`, `verification_status`, or
 `blocker_class` literals soft-fail into `CloseoutParseError` diagnostics before
 BAML schema parsing. The runner converts those diagnostics into non-human
@@ -1424,7 +1652,7 @@ existing callers and is computed from
 launches that require closeout write that schema to `--output-schema <path>`;
 Claude launches pass that same canonical schema, minus its `$schema`
 declaration, through `--json-schema <compact-json>` (ah#291 — constraints
-unchanged; only the meta-schema declaration is dropped). Gemini, OpenCode, and PI do not expose matching
+unchanged; only the meta-schema declaration is dropped); only the `print` route does this. Gemini, Grok, OpenCode, and PI do not expose matching
 native flags, so their closeout prompts embed deterministic schema-description
 text from `inject_schema_description(prompt, schema)` with the canonical schema
 hash and ordered fields.
@@ -1445,7 +1673,8 @@ or otherwise violate `PhaseLoopCloseoutV1` are rejected before runner state can
 advance. Legacy rendered `automation:` blocks remain a compatibility path only
 for actions that do not emit native JSON closeouts. IF-Gate Tier 1 validation
 continues to compare the typed `produced_if_gates` list with the active phase
-plan's declared gates.
+plan's declared gates. When the plan declares no IF gate, a completed closeout
+still needs a non-empty list: a short text entry is accepted as commentary.
 
 ## IF-Gate Tier 1 Validation
 
@@ -1457,7 +1686,8 @@ then compares them with closeout `produced_if_gates`.
 During the NATIVE compatibility window, a completed legacy closeout with no
 `produced_if_gates` field records a warning and remains compatible. A completed
 closeout with `produced_if_gates: []`, missing expected gates, or unexpected
-gates is blocked as repairable non-human `contract_bug`. This is the Tier 1
+gates is blocked as repairable non-human `contract_bug` when the plan declares at
+least one IF gate. A plan that declares none always passes. This is the Tier 1
 scope check only; filesystem evidence verification remains out of scope.
 
 #### Automation Object
@@ -1480,11 +1710,15 @@ automation:
   artifact_state: <staged|tracked|modified|unstaged|untracked|blocked|none>
 ```
 
+Emit `artifact` as an absolute path. The closeout writer then stores a path inside
+the repository as repo-relative and leaves a path outside it unchanged.
+
 #### Artifacts Object
 
 - `plan_path`: Path to the phase plan file.
 - `plan_sha256`: SHA-256 of the phase plan file.
-- `artifact_paths`: A map of logical names to absolute paths for produced artifacts.
+- `artifact_paths`: A map of logical names to paths for produced artifacts. A path
+  inside the repository is repo-relative; a path outside it is left unchanged.
 - `changed_paths`: A list of repository paths modified during the phase.
 - `evidence_refs`: Metadata-only evidence references. Entries may include paths,
   labels, and hashes, but not raw transcripts, provider-supplied payloads, local
@@ -1540,9 +1774,17 @@ malformed instead of preserving the forbidden content.
 
 By default, `PHASE_LOOP_VERIFY_ENFORCE=hard` behavior is active: missing,
 malformed, nonzero, or tampered verification evidence blocks a passed closeout
-with blocker class `verification_evidence_missing`. Operators may set
-`PHASE_LOOP_VERIFY_ENFORCE=warn` to preserve the reported closeout while
-emitting structured warning metadata during staged adoption. Operational
+with blocker class `verification_evidence_missing`. A missing artifact blocks only
+when evidence is required: the runner recorded a phase-test context for the phase,
+the phase is `RG`, or the plan names `IF-0-RG-1` or `--verification-log` or
+declares `automation.suite_command`. Operators may set
+`PHASE_LOOP_VERIFY_ENFORCE=warn` to preserve the reported closeout with structured
+warning metadata, but only for a missing artifact or an evidence-integrity failure
+on an attempt without a recorded phase-test context. A nonzero command,
+env-refresh or suite exit always blocks. When the variable is unset, the execute
+preflight and train re-verification use `warn` instead. Setting it applies to all
+three, and `hard` then also blocks an execute launch when no
+`automation.suite_command` can be resolved. Operational
 evidence amendments must use
 `verification_evidence.append_evidence_entry(doc_path, entry)`, which appends a
 fresh entry with a runner timestamp and preserves prior document bytes. A
@@ -1742,6 +1984,22 @@ Shared event semantics include:
   no provider is recorded as an author overlap instead of holding. When a producer ships,
   it must take the value from the trusted launcher's route record, never from executor
   output
+- on OpenCode records reviewed in governed mode: OpenCode runs models of any vendor, so its
+  author vendor is every vendor its recorded model names. A dispatch event records the
+  model as the top-level `model` and as `metadata.launch.selected_model`; a work-unit
+  launch records it as `launched_model` in its launch policy, taken from the built launch
+  spec. A policy's `model` is the phase's selection and is not evidence. A missing model,
+  or one that names no recognised vendor, holds (`author_provider_unknown`), and a later
+  dispatch cannot clear it: a person reviews the work, commits it, and records the phase
+  with `phase-loop reconcile --phase <alias> --verification-status passed`. OpenCode work
+  units that the serialized scheduler or work-unit rotation records carry no launched
+  model, so they hold
+- on Gemini records reviewed in governed mode: the Gemini executor passes a model name that
+  is not a Gemini name on unchanged, so the same rule reads its recorded model. No model,
+  one of its short names (`auto`, `pro`, `flash`), or a registered policy alias of the
+  runtime (`phase-loop-execute-medium`), is Gemini; a name of no recognised vendor holds
+- a reviewer seat on OpenCode or Gemini is independent only when its model names a
+  recognised vendor other than the authors'
 - model provenance and executor metadata when available
 - dispatch metadata when selection occurs: `selected_executor`, `source`,
   `selected_via`, `considered_executors`, `fallback_applied`,
@@ -1884,9 +2142,11 @@ Observed launches reduce into these shared artifacts:
   team creation, task creation, task list, and direct teammate messaging
   denied by default outside governed native-team mode, and native-team policy
   metadata must stay distinct from runner-brokered delegation lineage.
-- Live Gemini launches may use a minimal `--prompt` that points at the
-  run-local `context.md` artifact, must set `--skip-trust` for disposable
-  headless repos, and must reduce `text`, `json`, or `stream-json` output back
+- Live Gemini launches use the Antigravity CLI: `agy --model <model>
+  --add-dir <repo> --add-dir <context-dir> -p <prompt>`, with a minimal prompt that
+  points at the `context.md` copy in the Gemini workspace mirror, `<context-dir>`. Actions other than `review`
+  add `--dangerously-skip-permissions`; `review` runs on a staged copy of the
+  repo. The closeout is requested in the prompt and parsed from plain-text output
   into the shared `automation:` contract. Installed-skill conflicts stay
   warning-only when repo-sourced injected context succeeded.
 - Live OpenCode launches must use `opencode run` with explicit `--dir`,
@@ -1922,7 +2182,8 @@ capability matrix, while this document stays limited to the common artifact and
 monitoring contract.
 
 Operator-facing maturity labels remain distinct from registry promotion
-statuses:
+statuses. Launch metadata and handoffs spell them with underscores
+(`live_supported`, `proof_blocked`, `manual_only`):
 
 - `live-supported` means the current roadmap closeout and disposable proof
   support autonomous use of that executor.
@@ -1936,7 +2197,10 @@ statuses:
 
 ## Terminal Summary
 
-`build_terminal_summary(...)` must emit exactly these fields:
+`build_terminal_summary(...)` must always emit these fields. It may also add
+`metric_id`, `produced_if_gates`, `extraction_failure`, `evidence_refs`,
+`work_unit`, `verification_commands`, `latest_verification_unit`,
+`phase_loop_closeout` and run-scratch cleanup fields when they apply:
 
 - `terminal_status`
 - `terminal_blocker`
@@ -1954,7 +2218,7 @@ These fields are the shared child-exit reduction contract. Adapters may add
 transport-specific metadata elsewhere, but they must not rename or omit these
 summary fields.
 
-The following visual-avatar-evidence fields (FAV, issue #91) are OPTIONAL — they
+The following visual-avatar-evidence fields (FAV, agent-harness#91) are OPTIONAL — they
 are emitted only when the native closeout carried them (an avatar/browser-media
 phase that attached runner-owned visual evidence or a typed opt-out). Ordinary
 phases omit them entirely, but when present they are part of the reduction
@@ -1964,7 +2228,7 @@ contract the closeout validator inspects, so they must not be silently dropped:
 - `visual_evidence_observed`
 - `visual_evidence_opt_out`
 
-`visual_render_declared` (FAV, issue #272) is likewise OPTIONAL and emitted
+`visual_render_declared` (FAV, agent-harness#272) is likewise OPTIONAL and emitted
 only when carried by the native closeout. It is the DECLARED signal: the
 visual-evidence gate's BLOCK decision reads this bool (plus evidence
 validity once declared) and NOTHING else -- an owned avatar/browser-media
@@ -2028,14 +2292,20 @@ The blocker taxonomy is frozen to these literals:
 - `review_gate_block`
 - `docs_freshness_stale`
 - `consiliency_gate_blocked`
+- `closeout_evidence_drift`
+- `closeout_scope_violation`
+- `verification_evidence_missing`
 
 `consiliency_gate_blocked` is the non-human blocker raised by the CS-0.6
 `.consiliency/` L0 gates (presence, local-integrity, layout-validity,
-version-skew) when the opt-in `PHASE_LOOP_CONSILIENCY_GATES=hard` control is
-set and at least one gate has a finding. The default is `warn`
+version-skew, git-discipline, spec-conformance) when the opt-in
+`PHASE_LOOP_CONSILIENCY_GATES=hard` control is set and at least one gate has a
+blocking finding. Under `hard`, every presence or layout-validity finding blocks;
+a local-integrity, git-discipline or spec-conformance finding blocks when its
+posture in the contract registry resolves to `enforce`. The default is `warn`
 (`PHASE_LOOP_CONSILIENCY_GATES` unset or `warn`): findings are recorded in the
 closeout's `consiliency_gates`/`consiliency_gates_detail` fields but never
-block. A repo with no `.consiliency/manifest` is a pure no-op (`skipped`) --
+block. A repo with no `.consiliency/manifest.json` is a pure no-op (`skipped`) --
 the gates only ever act on repos that have opted in. The version-skew gate
 never escalates past `warn` regardless of this control (the version-skew
 protocol pins Phase 0 severity to `warn`). It never sets `human_required` —
@@ -2043,7 +2313,7 @@ the fix is to resolve the named finding (author the missing doc, repair the
 manifest, etc.) or drop back to `warn`/`off`.
 
 `docs_freshness_stale` is the non-human blocker raised by the docs-freshness
-closeout gate (issue #18) when a **release/package phase** closes `complete`
+closeout gate (agent-harness#18) when a **release/package phase** closes `complete`
 while a public-doc surface (top-level/package `README.md`, `CHANGELOG`,
 release-notes) still carries an unambiguous stale placeholder
 (`recovery commit pending`, `TBD`, …). Unlike the `PHASE_LOOP_REVIEW` review
@@ -2067,8 +2337,7 @@ record a justified opt-out).
 
 `stuck_loop` fires when a phase has been ping-ponging in
 `(action=run, status=executing)` past the runner's iteration cap
-(default 5, via `--stuck-loop-iterations`) or time ceiling (default
-30 minutes, via `--stuck-loop-minutes`) without converging to
+(default 5) or time ceiling (default 30 minutes) without converging to
 `complete` or `blocked`. The blocker's `metadata.stuck_loop` payload
 includes the `trigger` (iteration_cap or time_ceiling), iteration
 count, elapsed minutes, and first/latest executing-event timestamps.
@@ -2102,7 +2371,8 @@ lane work. The IR is parser-only and records:
   `human_required=false`, and `blocker_class=contract_bug`
 
 The frozen diagnostic kinds are `cycle`, `overlapping_write_ownership`,
-`unsafe_concurrent_lane`, `missing_producer_dependency`, `missing_owned_files`,
+`unsafe_concurrent_lane`, `stale_worktree_assignment`, `active_work_unit`,
+`human_required_blocked_work_unit`, `missing_producer_dependency`, `missing_owned_files`,
 `malformed_owned_files`, `malformed_dependencies`,
 `unsupported_lane_policy`, and `missing_lane_sections`.
 
@@ -2125,9 +2395,10 @@ leaving coarse phase execution intact. A work-unit identity is frozen as
 fields on `WorkUnitIdentity`: `phase`, `kind`, `lane_id`, `attempt`, and
 `work_unit_id`.
 
-The frozen work-unit statuses are `pending`, `running`, `complete`, `blocked`,
-`skipped`, `superseded`, and `awaiting-closeout`. These are intentionally
-separate from phase statuses such as `planned`, `executing`, and `complete`.
+The frozen work-unit statuses are `planned`, `pending`, `running`, `complete`,
+`blocked`, `skipped`, `superseded`, and `awaiting-closeout`. They are a separate
+vocabulary from the phase statuses, although `planned`, `complete` and `blocked`
+appear in both.
 
 The state snapshot may include `work_units` and `latest_work_unit`. Each
 `WorkUnitState` records identity, status, parent phase event, policy, artifact
@@ -2161,11 +2432,13 @@ dependency waves or isolated worktrees; WAVESCHED owns that later behavior.
 ## Lane Scheduler
 
 WAVESCHED adds runner-owned lane scheduling behind an explicit scheduler gate.
-Lane scheduler modes are `off`, `serialized`, and `concurrent`. `off` is the
-default and preserves coarse phase execution. `serialized` may select one ready
-lane on the main worktree. `concurrent` may select multiple ready lanes only
+Lane scheduler modes are `off`, `serialized`, and `concurrent`. `concurrent` is
+the default, with a ceiling of four lanes. It may select multiple ready lanes only
 when writer ownership is disjoint and each writer has a `git_worktree`
-assignment.
+assignment. `off` (`--lane-scheduler off` or `PHASE_LOOP_LANE_SCHEDULER=off`)
+preserves coarse phase execution, and so does `--max-parallel-lanes 1`.
+`serialized` selects one ready lane on the main worktree and only records its
+work unit; it does not launch a child, so use `off` for serial execution.
 
 `LaneWave` records `wave_id`, ordered `lane_ids`, scheduler `mode`, and
 optional `LaneWorktreeAssignment` records. `LaneWaveDecision` records status
@@ -2185,9 +2458,10 @@ refs, and authority digests. Dotfiles consumes governed-pipeline assignments
 and Greenfield authority refs as inputs and must not promote those inputs into
 dotfiles-owned runtime authority.
 
-Worktree placement uses `<WORKTREE-PATH-REDACTED>
-when `/mnt/workspace` exists; otherwise it uses default sibling placement next
-to the repo. The runner must halt between lane launches when a stop file is
+Worktree placement uses the first match: `WORKTREE_ROOT` when set;
+`~/workspace/worktrees` on a team host (`/etc/consiliency/team-host` exists);
+`/mnt/workspace/worktrees` when `/mnt/workspace` exists; otherwise the repo's
+parent directory. The directory name is `<project>-<branch>-<lane-id>`. The runner must halt between lane launches when a stop file is
 present and must not rewrite in-flight heartbeat, terminal-summary, metric, or
 closeout artifacts.
 
@@ -2220,12 +2494,16 @@ otherwise the executor must report a repairable `dirty_worktree_conflict`.
 File-rename pairs in the dirty tree — both the `R src -> dst` form that git
 emits when both sides are staged, and the unpaired `D src` + `?? dst` form
 that arises when an executor performs a filesystem-only `mv` — are detected by
-exact blob-hash equality between the deleted HEAD blob and the untracked
-working-tree file. When the destination is phase-owned, the source path is
-promoted to `phase_owned_dirty` automatically so a "sensible refactor
+exact blob-hash equality between the deleted HEAD blob and the staged or
+untracked working-tree file. When the destination is phase-owned, the source path is
+added to `phase_owned_dirty_paths` automatically so a "sensible refactor
 instinct" move does not fire as `unowned_dirty_paths`. Detection is exact,
 not similarity-based: a move that also rewrites content is not paired, and
-must be declared in the plan's owned-file contract explicitly.
+must be declared in the plan's owned-file contract explicitly. If one side of
+such a move is outside the plan, the closeout commits nothing and asks a person.
+The runner reads the names from `git status -z`, so spaces, quotes, line breaks
+and letters outside ASCII are part of a name. A name that is not valid UTF-8
+keeps Git's escaped spelling and cannot be committed by the closeout.
 
 ## Parallel Plan Safety
 
@@ -2286,8 +2564,9 @@ freeze lane metadata for live launches. `launch.json.lane_id` and
 `launch.json.work_unit_kind` are convenience copies for metrics and terminal
 summaries. Claude `subagent` and `agent_team` launches remain gated by
 team-safe lane policy, runner work-unit state, delegation broker depth/fanout
-limits, and owned-file boundaries. Gemini lane launches use built-in routing
-aliases such as `pro` and `auto` by default; explicit run-local aliases such as
+limits, and owned-file boundaries. Gemini lane launches default to the model id
+`gemini-4-neon`, rendered with the effort for `agy` (for example
+`gemini-4-neon-high`); explicit run-local aliases such as
 `phase-loop-execute-medium` and `phase-loop-review-high` remain opt-in proof
 surfaces and fail closed through the unsupported-policy diagnostic path when
 misspelled. OpenCode lane launches record explicit `opencode run`,
@@ -2302,6 +2581,29 @@ Closeout policy is frozen to:
 - `manual`
 - `commit`
 - `push`
+
+The CLI default is `push` for `run`, `resume` and `dry-run`, and `manual` for
+other commands such as `execute`. `--no-push` selects `manual`, and an explicit
+`--closeout-mode` wins over both. `dry-run` only previews the closeout: it never
+commits or pushes, whatever the mode. A push goes to `PHASE_LOOP_TARGET_PUSH_REF`
+when that is set, otherwise to the branch's upstream. The closeout records
+`push_refused` when its own check refuses the push, for example because there is
+no target or the local remote-tracking ref shows the branch behind its upstream.
+It does not fetch first. If `git push`
+itself fails, the commit stays local and the closeout records `push_refused`
+with the reason `push_failed`, the commit and Git's exit code. What Git printed
+is not recorded, because it can name a URL with a login. The phase is then
+`blocked` for a person, not complete. After the person has fetched and
+integrated the remote branch, the next run in `push` mode does not commit again:
+it pushes the branch and completes the phase (a phase whose plan was closed out
+becomes `planned`). When the governed closeout gate pinned the pushed commit, the
+runner pushes only that commit, so the person pushes a merge of it by hand and
+the next run records it. The runner recognizes the commit itself or a copy with
+the same patch, and for a pinned commit only the commit itself. When another
+commit replaces it, for example after a rebase, an amended message or a squash,
+the phase can stay blocked until a person has verified and pushed the new commit
+and recorded it with
+`phase-loop reconcile --phase <alias> --closeout-commit <sha> --verification-status passed`.
 
 `manual` preserves verified phase-owned dirty output without mutating git
 state. `commit` may preserve only trusted phase-owned dirty paths in a local
@@ -2336,7 +2638,8 @@ includes:
 - `priority`
 - optional `review_context`
 - optional `repair_context`
-- optional metadata-only `budget`
+- metadata-only `budget`: without at least one of `max_tokens`, `max_seconds`,
+  `max_cost_usd` or `notes` the request is denied (`missing_budget_metadata`)
 
 Delegation approval is validated in this order:
 
@@ -2413,13 +2716,13 @@ handoff storage expected by workflow skills. It idempotently adds
 
 ## Runtime Boundary
 
-The phase-loop runtime is isolated as a coherent internal package within the
-dotfiles repository. It provides a stable CLI and Python API boundary for
-external tools and repositories.
-The authoritative boundary document is `docs/phase-loop/runtime-boundary.md`.
-The dotfiles-specific substrate path inventory is
-`docs/phase-loop/harness-substrate-manifest.md`; it is intentionally separate
-from this schema contract.
+The phase-loop runtime is the `phase-loop-runtime` package in the
+`Consiliency/agent-harness` repository. It provides a stable CLI and Python API
+boundary for external tools and repositories.
+The authoritative boundary document is `runtime-boundary.md` in
+`phase-loop-runtime/src/phase_loop_runtime/_contract_docs/phase-loop/`.
+The dotfiles-era substrate path inventory is `harness-substrate-manifest.md` in
+the same directory; it is intentionally separate from this schema contract.
 
 Key boundary properties:
 - The primary CLI entrypoint is `phase-loop` (aliased as `codex-phase-loop`).
@@ -2433,7 +2736,9 @@ Key boundary properties:
 
 ## Extraction Readiness
 
-The protocol and runtime boundary are considered "Extraction Ready" when:
+Extraction from dotfiles is done; the criteria below are kept as a record.
+
+The protocol and runtime boundary were considered "Extraction Ready" when:
 1. All public CLI commands are documented and stable.
 2. All machine-readable artifacts follow frozen schemas.
 3. Cross-repo compatibility fixtures exist for downstream validation.
@@ -2447,8 +2752,11 @@ To ensure stable integration with downstream repositories such as `governed-pipe
 
 ### Fixture Location
 
-Stable fixtures are located under:
-`vendor/phase-loop-runtime/tests/fixtures/phase_loop_pipeline_bridge/`
+Stable fixtures are located under
+`phase-loop-runtime/tests/fixtures/phase_loop_pipeline_bridge/`. The dotfiles-era
+path is `vendor/phase-loop-runtime/tests/fixtures/phase_loop_pipeline_bridge/`.
+This repository has no `vendor/` directory: read every
+`vendor/phase-loop-runtime/` path in this document as `phase-loop-runtime/`.
 
 These fixtures are dotfiles-owned substrate. The governed-pipeline mirror
 location is `packages/pipeline-runtime/test/fixtures/phase-loop-bridge/`, and
@@ -2507,6 +2815,9 @@ archive creation, managed mirror refresh, source-truth reconciliation,
 source-bundle emission, canonical refresh, replan, and preflight block
 decisions.
 
+The `docs/phase-loop/` receipts and maps named for DFFAKESMOKE and DFPROMPTSYNC
+below are not shipped in this repository; only the fixture matrices are.
+
 DFFAKESMOKE adds a metadata-only local substrate receipt at
 `docs/phase-loop/dffakesmoke-substrate-receipt.md` and a fake-smoke matrix at
 `vendor/phase-loop-runtime/tests/fixtures/phase_loop_fake_smoke/matrix.json`. The receipt fields are
@@ -2546,14 +2857,17 @@ phase-loop execute <phase> --bundle <path> --output <path> --mode <execute|repai
 
 ### Rejection Policy
 
-Unsupported direct invocation must fail closed with a typed diagnostic. The following scenarios result in a `sandbox_command_restriction` or `contract_bug` blocker:
+Unsupported direct invocation must fail closed with a typed diagnostic. The following scenarios result in a `sandbox_command_restriction` or `contract_bug` blocker. Omitting `<phase>` is a usage error instead (exit code 2, no closeout file):
 
-- Missing or invalid `<phase>`.
+- Invalid `<phase>`.
 - Missing `--bundle` when `pipeline_required` mode or the phase plan requires it.
-- Missing `--output` when direct invocation is attempted.
+- Missing `--output` when direct invocation is attempted. This one is recorded in
+  the runner state only: the command exits 1 and writes no closeout file.
 - Invalid or unsupported `--mode`.
 - Stale `freshness.source_bundle_hash` when it is a SHA-256 digest.
 - Unknown phase IDs or aliases in the source bundle.
+- In `pipeline_required` mode, a source bundle made for another roadmap or another
+  version of it.
 - Missing or stale protected source entries.
 - Malformed `phase_loop_closeout.v1` payloads.
 - Missing or incompatible runner for the requested phase.
@@ -2568,6 +2882,9 @@ integration must depend only on the output file.
 
 ## DFPARSOAK Integrated Soak
 
+The three DFPARSOAK `docs/phase-loop/` documents below are not shipped in this
+repository; only the fixture matrix is.
+
 DFPARSOAK adds the integrated parallel substrate soak source map at
 `docs/phase-loop/dfparsoak-source-map.md`, the governed-pipeline-consumable
 receipt at `docs/phase-loop/dfparsoak-receipt.md`, the operator runbook at
@@ -2575,7 +2892,7 @@ receipt at `docs/phase-loop/dfparsoak-receipt.md`, the operator runbook at
 `vendor/phase-loop-runtime/tests/fixtures/phase_loop_dfparsoak/matrix.json`.
 
 The soak closeout records `lane_id`, `wave_id`, `worktree_path`,
-`isolation_mode`, `base_sha`, `harness_route`, `work_unit_kind`, `model`,
+`worktree_isolation_mode`, `base_sha`, `harness_route`, `work_unit_kind`, `model`,
 `effort`, `policy_source`, `fallback_reason`, verification status, changed
 paths, and redacted evidence refs. Governed Pipeline still owns scheduling and
 closeout ingest; Greenfield still owns authority schemas and contract-pack
@@ -2590,9 +2907,8 @@ hard block, beyond-ownership paths are classified and either auto-committed as a
 recorded soft exception or held for an explicit operator break-glass. This
 section freezes the shared vocabulary (PROTO); GATE and BREAKGLASS implement the
 behavior. The frozen constants live in
-`vendor/phase-loop-runtime/src/phase_loop_runtime/models.py` and are the single
-source of truth — this prose and the four harness `runtime-state.md` mirrors
-restate them and must agree.
+`phase-loop-runtime/src/phase_loop_runtime/models.py` and are the single
+source of truth — this prose restates them and must agree.
 
 ### Sensitivity taxonomy (`SENSITIVITY_CLASSES`)
 
@@ -2652,8 +2968,10 @@ count. `soft` and `break_glass` exceptions share the tally, distinguished by
 Classifier precedence is load-bearing: UNSAFE-specific patterns (`secrets`,
 `lockfile`, `ci`) are matched before any broad SAFE rule, then `tests` → `source`
 (UNSAFE), then the narrow SAFE rules, then deny-by-default → `source`.
-`config_nonsource` is a tight filename allowlist (not a `.toml`/`.yaml`/`.json`
-suffix rule), and a bare `.txt` is docs only under `docs/`.
+`config_nonsource` is a tight filename allowlist, without a suffix rule:
+`.gitignore`, `.gitattributes`, `.editorconfig`, `.dockerignore`, `.prettierrc`,
+`setup.cfg`, `tox.ini`, `pytest.ini`, `.pytest.ini`, `mypy.ini`, `.mypy.ini`,
+`.isort.cfg` and `.bumpversion.cfg`. A bare `.txt` is docs only under `docs/`.
 
 **`tests` are UNSAFE.** The taxonomy has no `tests` class; test paths only earn
 owned status via structural sibling matching upstream (`_runtime_relaxation_evidence`,
@@ -2673,10 +2991,27 @@ the UNSAFE remainder is folded into the same closeout commit as `break_glass`
 post-commit scope block does not fire. No amend, no second commit.
 
 - **`secrets` are NEVER break-glassable.** A path whose `classify_unowned_path`
-  class is `secrets` (`.env*`, `*.pem`, `secrets/**`) is held back regardless of
-  the reason and still blocks with `closeout_scope_violation` — a one-line reason
-  must not commit a secret into history (irreversible). Break-glass folds only
-  `source`/`ci`/`lockfile`.
+  class is `secrets` is held back regardless of the reason and still blocks with
+  `closeout_scope_violation` — a one-line reason must not commit a secret into
+  history (irreversible). Break-glass folds only `source`/`ci`/`lockfile`. The
+  class covers, in any directory and letter case, also with a backup ending
+  such as `.bak`: `.env*` and `*.env` except templates, whose name ends in
+  `example`, `sample`, `template`, `dist`, `schema` or `defaults`, such as
+  `.env.example`, and `example.env` (class `source`); `.npmrc`, `.pypirc`,
+  `.netrc`, `_netrc`, `.git-credentials`, `pip.conf`, `pip.ini`; data files named
+  `credentials` or `secrets`, and `secrets/**`; SSH private keys (`id_rsa`,
+  `id_ed25519`, …); `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.kdbx`, `*.crt`,
+  `*.keystore`, `*.jks`.
+- **A file with such a name.** Only names are checked, and only for files the
+  phase does not own: a file that matches the plan's owned files joins the
+  closeout whatever its name. If the file holds a secret, remove it or add it to
+  `.gitignore`, and commit that change. If it holds none, such as an `.npmrc`
+  without a token, list it in the plan's **Owned files** before the run, or commit
+  it by hand after the refusal. After a refusal, record the phase from a clean
+  working tree with `phase-loop reconcile --phase <ALIAS> --verification-status
+  passed`, with `--verification-log <path>` where the phase requires runner
+  verification. Changing the plan alone is not enough then: rerun with the
+  changed plan and a `--closeout-allow-unowned` reason.
 - **Empty reason.** The CLI rejects a blank reason before `run_loop`. For
   programmatic callers, an explicitly-empty reason reaching closeout emits the
   `operator_override_missing_reason` blocker and does NOT commit the unsafe paths.
@@ -2695,12 +3030,13 @@ recovers under recorded operator attestation. This is *parity*, not the primary
 escape: a live human-required `closeout_scope_violation` is broken through by the
 `--closeout-allow-unowned` rerun (which commits), not by reconcile. Attestation
 matching mirrors `_lane_ir_override`: `roadmap_sha256` + `phase_sha256` (content
-freshness) + phase + non-empty reason. A **stale** attestation (content drifted
+freshness) + phase + the same absolute repo root and roadmap path + the same plan
+path when both are known + non-empty reason. A **stale** attestation (content drifted
 since it was written) no longer matches and does not authorize a later closeout;
 a recorded `secrets`-class remainder never recovers (the clean-worktree guard is
 the real backstop — SL-1 never commits a secret, so the worktree stays dirty).
 
-## Cross-Repo Release Train (#29)
+## Cross-Repo Release Train (agent-harness#29)
 
 The cross-repo release-train coordinator (`train_runner.run_train`) orchestrates
 multi-repo changes in a single atomic train: draft PRs open across all nodes in
@@ -2719,19 +3055,21 @@ The train coordinator writes a side-car JSONL ledger at a caller-supplied path
 
 ```json
 {
-  "node_id": "<repo>/<plan-path>",
+  "node_id": "<repo>/<roadmap-path>",
   "status": "pending|running|pr_open|approved|merged|blocked",
   "branch": "<feature-branch-name>",
   "pr_url": "<draft-PR-url>",
   "head_sha": "<draft-PR-head-commit-SHA>",
-  "upstream_merge_sha": "<merge-commit-SHA-from-upstream-merge>",
-  "merge_order": 0
+  "upstream_merge_sha": "<merge-commit-SHA-of-this-node's-PR>",
+  "merge_order": 0,
+  "ts": "<ISO-8601 UTC timestamp>"
 }
 ```
 
 Fields:
 
-- `node_id`: `"<repo>/<plan-path>"` — identifies the train node.
+- `node_id`: `"<repo>/<roadmap-path>"` — identifies the train node by its
+  repository and phase roadmap.
 - `status`: one of `pending`, `running`, `pr_open`, `approved`, `merged`,
   `blocked`.
 - `branch`: the feature branch opened by P3 for this node.
@@ -2739,11 +3077,14 @@ Fields:
 - `head_sha`: the commit SHA at the HEAD of the draft PR when it was opened
   (the *draft pin*).
 - `upstream_merge_sha`: the merge-commit SHA of this node's PR (populated
-  after the P4 merge step). For root nodes (no upstream dependency) this is
-  the node's own merge SHA. For downstream nodes this field is also written
-  when a dependent upstream's merged SHA is required.
+  after the P4 merge step). Despite its name, it is always the node's own merge
+  SHA, for root and downstream nodes alike.
 - `merge_order`: zero-based integer indicating the sequential merge position
   in the topo-sorted order.
+- `ts`: ISO-8601 UTC time, set when the record is appended.
+- `fab_run_id`, `usable_reviewers`, `review_policy_version` and
+  `review_packet_sha256`: optional, omitted when unset. The last three belong to
+  the train-review approval record.
 
 A synthetic `_train_review_` record (`node_id="_train_review_"`) is appended
 when the train-level review panel approves. Its `status` is `"approved"`.
@@ -2826,14 +3167,21 @@ Before merging each downstream node, the coordinator:
 1. Calls `set_upstream_ref(workspace, channel, upstream_merged_sha)` to
    re-resolve the downstream workspace's channel to the upstream **MERGED SHA**
    (not the draft SHA used during P3).
-2. Calls `reverify_fn(workspace, roadmap_path, run_mode)` to re-run the
-   downstream's per-repo `run_loop` in verification mode.
-3. **Only** if reverify passes does `merge_pr_fn(workspace, branch)` execute
-   for the downstream.
+2. Calls `reverify_fn(workspace, roadmap_path, run_mode)`. The live default,
+   `_live_reverify`, runs the verification commands from the downstream's current
+   plan in that workspace, and the suite command from that plan or, if the plan
+   has none, from the roadmap. When there is neither, it passes by default; set
+   `PHASE_LOOP_VERIFY_ENFORCE=hard` to make it fail.
+3. **Only** if reverify passes does
+   `merge_pr_fn(workspace, branch, base=..., head_sha=...)` execute for the
+   downstream. `head_sha` is the admitted head; a node without one is refused
+   (`missing_admitted_head_sha`). A node with a FAB run id also passes `run_id` and
+   `fab_fetch_origin`.
 
 Step 1 **must precede** step 2. This ordering is structural (not advisory):
 the `set_upstream_ref` call is in the call log before the `reverify` call, as
-asserted by `tests/test_train_invariants.py::TestInvariant2FalseGreenKiller`.
+asserted by
+`phase-loop-runtime/tests/test_train_invariants.py::TestInvariant2FalseGreenKiller`.
 
 A downstream that was green only against the draft ref (step 1 skipped) would
 produce a false-green verdict — the entire reason for the merged-SHA-pinned
@@ -2842,7 +3190,7 @@ gate.
 ### Merge and Re-Verify Invariants
 
 The following invariants are enforced by the coordinator and asserted in the
-test suite (`tests/test_train_invariants.py`):
+test suite (`phase-loop-runtime/tests/test_train_invariants.py`):
 
 **INV-1 — No merge before approval.** `merge_pr_fn` is never called until the
 train-level review panel approves. A rejection returns
@@ -2868,30 +3216,31 @@ never auto-merged. With `run_mode="autonomous"` and `_merge_phase_enabled=True`
 the coordinator returns `status="drafts_open"` without calling `merge_pr_fn` or
 the review panel.
 
-**INV-6 — `_live_reverify` reads real `StateSnapshot` failure signals.** The
-live-default `_live_reverify` returns False on `closeout_terminal_status` in
-`{"blocked","stale_input","failed_verification","human_required"}`, on
-`human_required=True`, and on `blocker_class is not None`.
-`closeout_terminal_status=None` is NOT a failure (verify mode may leave this
-field absent on a clean run).
+**INV-6 — `_live_reverify` runs the downstream plan's verification itself.** The
+live-default `_live_reverify` runs the plan's verification commands and the suite
+command (the plan's, else the roadmap's) in the downstream workspace and returns True only when the resulting
+`verification.json` validates. It returns False when no current phase or plan is
+found, when the suite command is malformed, or on any exception. With no
+verification commands in the plan and no suite command in the plan or the
+roadmap, it passes unless `PHASE_LOOP_VERIFY_ENFORCE=hard`.
 
-**INV-6a — `run_loop` failure-signal contract (load-bearing for the false-green
-killer).** Because INV-6 treats `closeout_terminal_status=None` +
-`human_required=False` + `blocker_class=None` as a *pass*, the false-green killer
-is only sound if `run_loop` **always** surfaces a real verification failure
-through at least one of those three signals — i.e. it must NEVER return a
-"silent-failure" snapshot (all three clear) for a genuine failure. The runtime
+**INV-7 — `run_loop` failure-signal contract.** `run_loop` **always** surfaces a
+real verification failure through at least one of `blocker_class`,
+`human_required=True` or a failing `closeout_terminal_status` — i.e. it must NEVER
+return a "silent-failure" snapshot (all three clear) for a genuine failure. Train
+re-verification does not depend on this (see INV-6); other consumers of the
+snapshot do. The runtime
 upholds this today: failure paths set `blocker_class` (defaulting to
 `contract_bug`), a non-`complete` `closeout_terminal_status`
 (`failed_verification`/`blocked`/`stale_input`), or `human_required=True`. Any
 future change to `run_loop` that can return a clean-looking snapshot on a real
-failure would silently defeat the downstream re-verify gate and MUST instead
-raise or set a failure signal. (INV-6's consumer-side tests pin `_live_reverify`;
-this producer-side contract is the assumption they rest on.)
+failure would mislead every consumer of the snapshot and MUST instead
+raise or set a failure signal.
 
 **Forward-only guard.** A downstream re-verify failure halts the merge train
 at that node (`status="merge_halted"`); already-merged upstream nodes stay
-merged and are never reverted. The remaining nodes are blocked. Resuming with
+merged and are never reverted. The failed node is recorded as `blocked`; later
+nodes keep their `pr_open` record and are not merged. Resuming with
 `--governed` after the integration issue is fixed picks up from the first
 unmerged node.
 
@@ -2926,14 +3275,14 @@ A train roadmap is a Markdown file consumed by `parse_train_roadmap()`:
 
 ## Nodes
 
-### Node: <repo> / <plan-path>
+### Node: <repo> / <roadmap-path>
 
 **Depends on:** (none)
 **Channel:** (none)
 
-### Node: <downstream-repo> / <downstream-plan>
+### Node: <downstream-repo> / <downstream-roadmap-path>
 
-**Depends on:** <repo> / <plan-path>
+**Depends on:** <repo> / <roadmap-path>
 **Channel:** submodule path=<submodule-path>
 ```
 
@@ -2942,8 +3291,14 @@ A train roadmap is a Markdown file consumed by `parse_train_roadmap()`:
 - `submodule path=<path>`: the downstream uses a git submodule at `<path>`
   pointing to the upstream repo. The coordinator calls `set_upstream_ref` with
   the upstream merged SHA to update the submodule pointer before re-verify.
-- `pin file=<file> key=<yaml-key>`: the downstream reads the upstream SHA from
-  a pinfile at `<file>` under the YAML key `<key>`.
+- `pin file=<file>`: the coordinator rewrites `<file>` so its only content is the
+  upstream SHA.
+- `pin file=<file> key=<a.b.c>`: `<file>` is a JSON manifest; the coordinator sets
+  the dotted key to the upstream SHA. YAML files are not supported.
+- `order-only`: the edge fixes merge order only; no upstream SHA is injected. The
+  downstream is still re-verified before its merge.
+
+`workspace path=<path>` is parsed but refused at validation (T-E).
 
 **Authoring recommendations:**
 
@@ -2951,5 +3306,13 @@ A train roadmap is a Markdown file consumed by `parse_train_roadmap()`:
   root nodes.
 - Use expand/contract upstream changes so sequential merges are safe even if
   the downstream PR carries the draft-time pin.
-- Keep node `<repo>/<plan-path>` identifiers unique within a train.
+- Keep node `<repo>/<roadmap-path>` identifiers unique within a train.
 - Topo order is computed automatically; declare dependencies, not order.
+
+**Optional node fields:**
+
+- `**Mode:** execute` (default) runs the repo's phase loop. `**Mode:** prebuilt`
+  publishes an already committed branch without running it. A prebuilt node with
+  any upstream edge is refused under `--governed`.
+- `**Workspace:** <absolute-path>` sets the node's checkout location. The
+  `--workspace <repo>=<path>` flag overrides it.

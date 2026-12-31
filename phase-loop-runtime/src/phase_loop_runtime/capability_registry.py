@@ -26,7 +26,8 @@ DEFAULT_LANE_EXECUTOR = "pi"
 CLAUDE_ULTRA_MODEL = "claude-opus-5-6"  # model-id-source: Claude planning and review default
 CLAUDE_HEAVY_MODEL = CLAUDE_ULTRA_MODEL
 CLAUDE_REGULAR_MODEL = "claude-sonnet-5-6"  # model-id-source: Claude implementation and repair default
-CLAUDE_LITE_MODEL = "claude-haiku-4-5-20251001"  # model-id-source: SSOT constant definition (lite tier, dated snapshot)
+# Haiku 5.5 publishes a dateless fixed snapshot. The dated Haiku 4.5 id stays a registered explicit seat.
+CLAUDE_LITE_MODEL = "claude-haiku-5-5"  # model-id-source: SSOT constant definition (lite tier, fixed snapshot)
 _CLAUDE_BASE_ALLOWED_TOOLS = ("Bash", "Read", "Edit", "MultiEdit", "Write", "Glob", "Grep", "LS")
 _CLAUDE_COLLABORATION_TOOLS = (
     "Agent",

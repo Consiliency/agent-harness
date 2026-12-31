@@ -59,6 +59,32 @@ def test_seats_firstseat_president_bound_validation(bound):
         president_adapter.PresidentInvoke(DEFAULT_BOARD, no_output_bound_s=bound)
 
 
+def test_the_silence_bound_ends_a_check_that_holds_the_latch(monkeypatch):
+    """A launch holds the latch while its CLI is checked, and the timeout must cancel that
+    latch. The check has to be ended first, or it goes on to start its next command."""
+    from phase_loop_runtime.seat_provider_compatibility import CompatibilityUnavailable, Discovery
+
+    seam = president_adapter.PresidentInvoke(DEFAULT_BOARD, no_output_bound_s=0.05)
+    ended = []
+
+    def transport(*args, latch, **kwargs):
+        def launch():
+            discovery, limit = Discovery(cancel=None), time.monotonic() + 3
+            try:
+                while time.monotonic() < limit:
+                    discovery.remaining()
+                    time.sleep(0.01)
+            except CompatibilityUnavailable as exc:
+                ended.append(exc.reason)
+                raise panel_invoker._ReviewOperationCancelled("review_operation_cancelled") from None
+            ended.append("outlived the bound")
+        latch.launch(launch)
+
+    monkeypatch.setattr(seam, "_transport", transport)
+    assert seam._supervise_transport() == (124, "", "president_attempt_timed_out")
+    assert ended == ["cancelled"]
+
+
 @pytest.mark.parametrize("policy", ["bounded", "heartbeat_only"])
 def test_seats_firstseat_president_controlled_clock(tmp_path, monkeypatch, policy):
     from types import SimpleNamespace
@@ -125,6 +151,62 @@ def test_seats_firstseat_president_quiescence(monkeypatch):
         assert entered.is_set() and latch.cancelled
     finally:
         release.set()
+
+
+@pytest.mark.parametrize("fatal", [None, "ProviderProcessGroupQuiescenceError", "GeminiQuiescenceError"])
+def test_bounded_president_cancellation_ends_provider_discovery(tmp_path, monkeypatch, fatal):
+    """A cancel during the Gemini help probe ends it and starts no ruling process. If the
+    probe then cannot be proven gone, the caller sees that and not a clean cancellation."""
+    from contextlib import nullcontext
+
+    from phase_loop_runtime import agy_integrity, agy_qualification, gemini_heartbeat, seat_resource_caps
+
+    cancel, probing = threading.Event(), threading.Event()
+    waited, spawned = [], []
+
+    def help_probe(*args, discovery, **kwargs):
+        start = time.monotonic()
+        probing.set()
+        try:
+            while time.monotonic() < start + 10:
+                if fatal and cancel.is_set():
+                    time.sleep(0.3)  # The canceller is waiting for this launch by now.
+                    owner = panel_invoker if hasattr(panel_invoker, fatal) else gemini_heartbeat
+                    raise getattr(owner, fatal)("probe not proven gone")
+                discovery.remaining()
+                time.sleep(0.01)
+        finally:
+            waited.append(time.monotonic() - start)
+
+    monkeypatch.setattr(president_adapter, "_president_agy_environment", nullcontext)
+    monkeypatch.setattr(panel_invoker, "_broker_leg_env", lambda *a: {"HOME": str(tmp_path)})
+    monkeypatch.setattr(panel_invoker, "_seat_provider_source", lambda *a: ("gemini", str(tmp_path / "agy")))
+    monkeypatch.setattr(panel_invoker, "_await_gemini_login", lambda *a, **kw: 0)
+    monkeypatch.setattr(panel_invoker, "_gemini_credential_fresh", lambda *a: True)
+    monkeypatch.setattr(panel_invoker, "_seat_credential", lambda *a: b"{}")
+    monkeypatch.setattr(agy_integrity, "admit_for_seat",
+                        lambda *a, **kw: gemini_heartbeat.VerifiedImage.from_bytes(b"fixture"))
+    monkeypatch.setattr(agy_qualification, "_HELP_MEMO", {})
+    monkeypatch.setattr(agy_qualification, "_run_help", help_probe)
+    monkeypatch.setattr(panel_invoker, "_filtered_holder_namespace", lambda: 1)
+    monkeypatch.setattr(panel_invoker, "_seat_owner", lambda *a, **kw: [])
+    monkeypatch.setattr(panel_invoker, "_compose_launch_prefix", lambda *a, **kw: [])
+    monkeypatch.setattr(panel_invoker, "_probes_seat", lambda *a: False)
+    monkeypatch.setattr(seat_resource_caps, "capped_popen", lambda *a, **kw: spawned.append(a))
+    seam = president_adapter.PresidentInvoke(DEFAULT_BOARD, base_env={}, cancel_event=cancel)
+    canceller = threading.Thread(target=lambda: (probing.wait(10), cancel.set()))
+    token = panel_invoker._EGRESS_LAUNCH_PREFIX.set(("fixture",))
+    canceller.start()
+    try:
+        with pytest.raises(panel_invoker.ProviderProcessGroupQuiescenceError if fatal
+                           else president_adapter.PresidentPolicyError,
+                           match="probe not proven gone" if fatal else "cancelled"):
+            seam._supervise_transport("gemini", "model", "prompt", tmp_path, tmp_path)
+    finally:
+        panel_invoker._EGRESS_LAUNCH_PREFIX.reset(token)
+        canceller.join()
+    assert waited and waited[0] < 2 and not spawned
+    assert panel_invoker._BOARD_CANCEL.get() is None
 
 
 @pytest.mark.parametrize("rung", PROVIDER_RUNGS)
@@ -808,3 +890,26 @@ def test_cancel_wins_over_a_terminal_turn_at_process_exit(tmp_path, monkeypatch,
         tmp_path, monkeypatch, shape="late-exit", interval_s=60, cancel_on_final_read=True,
         text=answer, suppress_eof=True)
     assert rc != 0 and text == "" and log == "review_operation_cancelled", (rc, text, log)
+
+
+@pytest.mark.parametrize("policy", ["bounded", "heartbeat_only"])
+def test_a_president_teardown_failure_survives_a_cleanup_error(tmp_path, monkeypatch, policy):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(panel_invoker, "_under_claude_code", lambda *a: False)
+    seam = president_adapter.PresidentInvoke(DEFAULT_BOARD, base_env={}, monitoring_policy=policy)
+
+    def fail(*args, **kwargs):
+        try:
+            raise panel_invoker.gemini_heartbeat.GeminiQuiescenceError("not proven gone")
+        finally:
+            raise OSError("cleanup")
+
+    monkeypatch.setattr(seam, "_transport", fail)
+    if policy == "bounded":
+        with pytest.raises(panel_invoker.ProviderProcessGroupQuiescenceError, match="not proven gone"):
+            seam._supervise_transport()
+    monkeypatch.setattr(seam, "_launch", fail)
+    with pytest.raises(panel_invoker.ProviderProcessGroupQuiescenceError, match="not proven gone"):
+        seam("fable", "fixture")
+    record, = [json.loads(p.read_text()) for p in (tmp_path / "state").rglob("*-terminal.json")]
+    assert record["code"] == "president_quiescence_unproven"

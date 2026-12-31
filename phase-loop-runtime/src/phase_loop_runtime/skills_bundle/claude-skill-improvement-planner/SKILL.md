@@ -7,7 +7,7 @@ description: "Claude Code skill feedback aggregator. Reads workflow skill reflec
 
 ## Runtime State
 
-For reflections, handoffs, and latest handoff pointers, follow the repo/branch/run-isolated layout from `phase_loop_runtime.skill_paths`. That contract supersedes any older flat closeout examples retained for historical context in this skill.
+For reflections, handoffs, and latest handoff pointers, use the roots from `phase-loop skill-paths` and the paths that `phase-loop skill-closeout` builds (Step 6). Reflections are separated by repo, branch and run; handoffs share one `latest.md` per skill in each checkout, across branches.
 
 Reads reflection files produced by every workflow skill's close-out step — plus reflections emitted by the meta-skills (`<harness>-skill-improvement-planner`, `<harness>-skill-editor`) themselves — aggregates recurring themes across runs, and writes an improvement plan. Does not edit skills. A separate `<harness>-skill-editor` skill ingests the plan and performs the edits. Including the meta-skills' own reflections closes the self-improvement loop so this planner and the editor can be iterated on with the same pipeline they drive.
 
@@ -38,17 +38,17 @@ Name target files under `skills-src/` only; generated and installed copies are n
 |---|---|---|
 | `--target <skill-name>` | no | Plan only for one skill; skip the rest. Default: every in-scope skill (Step 1). |
 | `--corpus <dir>` | no | A collector output directory (`bundle.md`, `manifest.json`, `rule_enforcement.md`). Default: run the collector in Step 1. |
-| `--min-reflections <N>` | no | Default 2. Skip skills with fewer new (un-archived) reflections to avoid acting on noise. |
+| `--min-reflections <N>` | no | Default 2. Skip skills with fewer admitted reflections (un-archived, and left after the quality filter and its per-branch cap) to avoid acting on noise. |
 | `--output <path>` | no | Override the generated plan path. |
 
 ## Workflow
 
 ### Step 1 — Collect the corpus
 
-Do not hand-glob. Run the collector, which scans every harness skill root (the roots resolved for Codex, Harness, Gemini and OpenCode), excludes `archive/`, and applies the capture quality filter:
+Do not hand-glob. Run the collector, which scans every harness skill root (the roots resolved for Codex, Harness, Gemini and OpenCode), excludes `archive/`, and applies the capture quality filter. Run it from the agent-harness checkout root:
 
 ```bash
-python3 -m phase_loop_runtime.reflection_corpus collect --out-dir <dir> --min-reflections <N>
+PYTHONPATH=phase-loop-runtime/src python3 -m phase_loop_runtime.reflection_corpus collect --out-dir <dir> --min-reflections <N>
 ```
 
 It writes `<dir>/bundle.md` (the aggregator input, grouped by bare skill) and `<dir>/manifest.json` (`reflections_consumed`, per-reflection exclusions, `ready_skills`), and `<dir>/rule_enforcement.md` (the shipped rule→enforcer registry, trusted package data that the admission gates read). In scope, for every harness prefix:
@@ -67,22 +67,22 @@ It writes `<dir>/bundle.md` (the aggregator input, grouped by bare skill) and `<
 
 `advisor-panel` reflections count as `advisor-board`. The meta-skills close the self-improvement loop: this planner and the editor write reflections on their own runs, and those must be aggregated here or the meta-skills can never be improved by their own pipeline.
 
-The quality filter collapses exact and near copies of the same recorded run, strips recognized closeout-ledger lines, redacts ledger detail (paths, URLs, SHAs, issue refs), drops repo-specific `Improvements` lines while keeping generic sibling proposals and usable friction, drops reflections with neither friction nor a proposal, and caps reflections per repo/branch. Recurring actionable text from distinct runs is retained. Every exclusion, line-drop, and section-drop reason is in the manifest.
+The quality filter collapses exact and near copies of the same recorded run, strips recognized closeout-ledger lines except from `What didn't`, strips boilerplate lines repeated within one repo, redacts credentials that it recognises by pattern (check the text for others before you quote it), JSON blobs and ledger detail (absolute paths under common roots, URLs, full 40-character SHAs and `repo#N` refs, but not relative paths, short SHAs or bare `#N` refs), drops `Improvements` items holding such a path, URL or ref while keeping generic sibling proposals and usable friction, drops structured reflections with neither friction nor a proposal, excludes reflections over 32 KiB, and keeps the newest three per harness skill, repo and branch. Recurring actionable text from distinct runs is retained. The manifest records every exclusion and every repo-specific or boilerplate drop, but not each stripped ledger line.
 
-If `--target <skill>` is set, limit aggregation to that skill.
+If `--target <skill>` is set, limit aggregation to that skill and write a copy of `manifest.json` beside it (for example `manifest-<skill>.json`) whose `reflections_consumed` keeps only the paths of `reflections` entries with that `bare_skill` (`plan-phase`, not `<harness>-plan-phase`). Use the copy as the plan's `corpus_manifest` and copy its `reflections_consumed` into the frontmatter; the original would archive every other ready skill's reflections unread.
 
 ### Step 2 — Read the parse
 
-Each bundle entry carries its manifest id (`R0001`), skill and timestamp, and the sections `What worked`, `What didn't` (also headed `What did not`), and `Improvements to SKILL.md`. Entries without those headings are tagged `unstructured`. `What didn't` is the primary friction evidence; a recommendation may rest on it alone.
+Each bundle entry carries its manifest id (`R0001`), skill and timestamp, a `Source` line with opaque repo, branch and run tokens, a `Skills read this run` line when the reflection recorded one, and the sections `What worked`, `What didn't` (also headed `What did not`), and `Improvements to SKILL.md`. Entries without those headings are tagged `unstructured`. `What didn't` is the primary friction evidence; a recommendation may rest on it alone.
 
 ### Step 3 — Gate on minimum
 
 - Admitted reflections = 0 → print "No reflections to aggregate: none written, all archived, or all filtered (see manifest exclusions)." Exit 0.
-- Skills absent from manifest `ready_skills` → skip; note in the plan summary.
+- Skills whose bare name (`plan-phase`, not `<harness>-plan-phase`) is absent from manifest `inventory.ready_skills` → skip; note in the plan summary.
 
 ### Step 4 — Aggregate via frontier-tier Agent
 
-Use the active runtime executor/model policy for the frontier model; verify any copied tier table against `phase_loop_runtime.capability_registry` and `profiles` before use. Spawn one Agent:
+Use the frontier model, `CLAUDE_HEAVY_MODEL` in `phase_loop_runtime.capability_registry` (the `heavy` tier). If the Agent tool's `model` field accepts only family aliases (`opus`, `sonnet`, `haiku`, `fable`), pass the alias of that model's family. Spawn one Agent:
 
 ```
 Agent(
@@ -105,7 +105,7 @@ The aggregator prompt (in `assets/aggregator_prompt.md`) instructs the Agent to:
 - Propose concrete SKILL.md edits in directive-only style.
 - Enforce repo-agnostic output — reject or rewrite any recommendation that names a specific project, codebase, domain, or filename.
 - Apply the eight admission gates (durability, specificity, convergence, skill-was-used, existing-skill-first, already-covered, decision-changing, structural-mechanism), checking the last against the registry, and list rejected themes with their gate.
-- Give every recommendation its ladder level; levels 1 to 3 and repeats on a registry row become mechanism candidates, not prose.
+- Give every recommendation its ladder level; levels 1 to 3 and repeats on an `enforced` or `unenforced/gap` registry row become mechanism candidates, not prose.
 - Cite supporting manifest ids per theme.
 
 ### Step 5 — Write the plan file
@@ -132,77 +132,85 @@ Write the plan using the template in `## Plan file format` below. Copy the manif
 
 The default plan is operational state under the installed skill root, outside this checkout. Compare starting and ending `git status`; preserve unrelated dirty files. If `--output` targets the repo, classify that artifact explicitly rather than assuming `plans/` is ignored.
 
-Resolve close-out paths:
+Write both bodies yourself in this session, from the templates below. Do not launch an agent for close-out.
 
-Resolve `REPO_HASH` and `BRANCH_SLUG` from `phase_loop_runtime.discovery.repo_identity(repo_root)` (`repo_hash` and `branch_slug`). Use the active runner's `RUN_ID`, or allocate one unique ID for this manual run; `repo_identity` does not generate run IDs.
+1. Use the active runner's `RUN_ID`, or allocate one unique ID for this manual run. Write the two bodies as `reflection.md` and `handoff.md` in a new private directory (`BODY_DIR`) from `mktemp -d`, outside the repo.
+2. Run the helper, substituting literal values when shell variables do not carry over between commands. It resolves the paths, stamps the handoff frontmatter, checks the inputs (the artifact may live outside the repo) and writes the run's reflection, its handoff and `latest.md`:
+
+   ```bash
+   phase-loop skill-closeout "--harness=<harness>" --skill "<harness>-skill-improvement-planner" --repo . \
+     --run-id "$RUN_ID" --artifact "$PLAN_PATH" \
+     --reflection-body "$BODY_DIR/reflection.md" --handoff-body "$BODY_DIR/handoff.md"
+   ```
+
+3. Act on the exit code:
+   - `0`: report the paths it printed, then delete the private directory.
+   - `2`: it refused and wrote nothing. Fix the input it names and rerun. If you cannot, report the refusal and stop. A runtime without this command also exits `2`; only the check in the fallback below tells them apart.
+   - `1`: the write failed and was rolled back. Report it; retry only after the cause is fixed.
+
+   Never write these files by hand after a refusal or a failure.
+
+Reflection body, repo-agnostic. Do NOT reference this project or the specific reflections aggregated this run:
+
+```markdown
+# <harness>-skill-improvement-planner reflection — <ISO>
+
+## Run context
+- Skill: <harness>-skill-improvement-planner
+- Timestamp: <ISO>
+- Skills read this run: <comma-separated skills whose SKILL.md was actually opened this run, or none>
+
+## What worked
+- <bullet about the SKILL's instructions>
+
+## What didn't
+- <friction the SKILL's instructions caused or failed to prevent>
+
+## Improvements to SKILL.md
+- <specific, actionable change, or "None.">
+```
+
+Handoff body, repo-specific. The helper adds the frontmatter above it (`from: <harness>-skill-improvement-planner`, `timestamp`, `artifact` and the repo, branch and run fields):
+
+```markdown
+# Handoff for <harness>-skill-editor
+
+## Summary
+<1–2 sentences: plan path, how many reflections aggregated,
+ how many recommendations produced>
+
+## Key decisions made this run
+- <what themes were promoted vs deferred>
+
+## Open items for <harness>-skill-editor
+- <read the plan at <path>; apply recommendations in order;
+   archive consumed reflections per the plan's directive>
+
+## Files to watch for <harness>-skill-editor
+- <target SKILL.md files named in the plan>
+```
+
+Use the fallback only when the runtime predates the helper: `phase-loop skill-closeout --help` fails while `phase-loop skill-paths handoff-root --repo .` succeeds. If both fail, restore the runtime and stop.
+
+Resolve `REPO_HASH` and `BRANCH_SLUG` from `phase_loop_runtime.discovery.repo_identity(repo_root)` (`repo_hash` and `branch_slug`); `repo_identity` does not generate run IDs.
 
 ```bash
 SKILL_ROOT=$(phase-loop skill-paths bundle-root --harness=<harness>) && [ -n "$SKILL_ROOT" ] || exit 1
 HANDOFF_ROOT=$(phase-loop skill-paths handoff-root --repo .) && [ -n "$HANDOFF_ROOT" ] || exit 1
 : "${REPO_HASH:?set REPO_HASH}" "${BRANCH_SLUG:?set BRANCH_SLUG}" "${RUN_ID:?set RUN_ID}"
 REFLECTION_PATH="$SKILL_ROOT/<harness>-skill-improvement-planner/reflections/$REPO_HASH/$BRANCH_SLUG/$RUN_ID.md"
+RUN_HANDOFF="$HANDOFF_ROOT/<harness>-skill-improvement-planner/$RUN_ID.md"
 REPO_LOCAL_HANDOFF="$HANDOFF_ROOT/<harness>-skill-improvement-planner/latest.md"
-SKILL_MD="$SKILL_ROOT/<harness>-skill-improvement-planner/SKILL.md"
 ```
 
-Spawn ONE close-out agent on the `frontier` tier. It writes both files directly via the Write tool:
+Keep the helper's contract:
 
-```
-Agent(
-  subagent_type: "general-purpose",
-  model: "<frontier-model-id>",
-  name: "<harness>-skill-improvement-planner-closeout",
-  prompt: """
-    Review the skill at <SKILL_MD> and the current execution transcript.
-    Produce TWO files via the Write tool.
-
-    FILE 1 — REPO-AGNOSTIC reflection → write to <REFLECTION_PATH>
-
-      # <harness>-skill-improvement-planner reflection — <ISO>
-
-      ## Run context
-      - Skill: <harness>-skill-improvement-planner
-      - Timestamp: <ISO>
-      - Skills read this run: <comma-separated skills whose SKILL.md was actually opened this run, or none>
-
-      ## What worked
-      - <bullet about the SKILL's instructions>
-
-      ## What didn't
-      - <friction the SKILL's instructions caused or failed to prevent>
-
-      ## Improvements to SKILL.md
-      - <specific, actionable change, or "None.">
-
-      Do NOT reference this project or the specific reflections aggregated
-      this run.
-
-    FILE 2 — REPO-SPECIFIC handoff → write to <REPO_LOCAL_HANDOFF>
-
-      ---
-      from: <harness>-skill-improvement-planner
-      timestamp: <ISO>
-      artifact: <absolute path to plan file>
-      ---
-
-      # Handoff for <harness>-skill-editor
-
-      ## Summary
-      <1–2 sentences: plan path, how many reflections aggregated,
-       how many recommendations produced>
-
-      ## Key decisions made this run
-      - <what themes were promoted vs deferred>
-
-      ## Open items for <harness>-skill-editor
-      - <read the plan at <path>; apply recommendations in order;
-         archive consumed reflections per the plan's directive>
-
-      ## Files to watch for <harness>-skill-editor
-      - <target SKILL.md files named in the plan>
-  """
-)
-```
+- Check that the artifact exists.
+- Require a full `RUN_ID` match of `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`. Reject `latest` and `archive` in any case.
+- Use only the paths above. Stop for an existing run file, a non-file latest pointer, a non-directory parent or any symlink below the bundle or repo root, including the target itself.
+- Start the handoff with its frontmatter at the first byte: `from`, `timestamp`, `repo` (the `REPO_HASH`), `repo_root`, `branch`, `branch_slug`, `commit`, `run_id` and `artifact`; then the body. Put every value except `from` in double quotes, and write any double quote inside a value as `\"` and any backslash as `\\`.
+- Stage all three files privately next to their targets, using identical handoff bytes for the run and `latest.md`. Reserve both run names exclusively (`O_CREAT | O_EXCL`, mode 0600). Use `os.replace` to publish each staged run file, then atomically replace `latest.md` last.
+- On failure keep the previous `latest.md`, remove only this attempt's temporary files, reserved or published run files and newly created empty directories, and report any cleanup failure. If these guarantees are unavailable, stop before writing.
 
 Exit message to user:
 
@@ -262,7 +270,7 @@ reflections_consumed:
 
 ## Archival directive for <harness>-skill-editor
 
-After applying the recommendations above, run `python3 -m phase_loop_runtime.reflection_corpus archive --manifest <corpus_manifest>`, adding `--exclude <path>` for each reflection that supports a failed recommendation or whose only themes in this plan were deferred to `## Speculative / low-confidence notes` (by rule 1, `convergence`, or `existing-skill-first`). It moves each remaining file listed under `reflections_consumed` to `<reflections-dir>/archive/<original-filename>`. This prevents re-aggregating the same feedback next cycle while leaving failed and solely deferred reflections in place so the next planning pass can reconsider them.
+After applying the recommendations above, from the agent-harness checkout root, run `PYTHONPATH=phase-loop-runtime/src python3 -m phase_loop_runtime.reflection_corpus archive --manifest <corpus_manifest>`, adding `--exclude <path>` for each reflection that supports a failed recommendation or whose only themes in this plan were deferred to `## Speculative / low-confidence notes` (by rule 1, `convergence`, or `existing-skill-first`). It moves each remaining file listed under `reflections_consumed` to `<reflections-dir>/<repo_hash>/<branch_slug>/archive/<original-filename>` (reflections in the older flat layouts go under `<reflections-dir>/archive/`). This prevents re-aggregating the same feedback next cycle while leaving failed and solely deferred reflections in place so the next planning pass can reconsider them.
 ```
 
 ## Archive convention
@@ -273,6 +281,7 @@ New convention introduced by this skill (the downstream editor performs the move
 - Directory created lazily on first archive.
 - The collector excludes `archive/` when scanning.
 - Reflections live only in installed runtime roots, never in `skills-src/`.
+- Reinstalling the skills (an applied `phase-loop install`, or `install-agent-harness.sh`) deletes each skill's `reflections/` and `plans/`; back them up first and restore them afterwards.
 
 ## Best practices followed
 

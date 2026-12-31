@@ -1,5 +1,9 @@
 # SCHED Worktree Recovery Ratification
 
+> **Status: decision record of 2026-08-25, since implemented** in `phase_worktree_executor.py`.
+> "Current" and "still" below describe the code before that work: `create_phase_worktree` no longer
+> removes an occupied worktree or its branch.
+
 ## Decision
 
 SCHED adopts a leased, generation-addressed lifecycle for phase worktrees. This

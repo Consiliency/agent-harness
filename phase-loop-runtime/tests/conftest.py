@@ -244,8 +244,9 @@ def _isolate_host_state(monkeypatch, tmp_path):
     authority_root.mkdir()
     monkeypatch.setenv(FABPUB_AUTHORITY_ROOT_ENV, str(authority_root))
     # Review scratch defaults to a per-user cache dir (agent-harness#1147); keep the
-    # suite's rounds -- and the retention sweep they trigger -- out of the real one.
-    monkeypatch.setenv("PHASE_LOOP_SANDBOX_STAGING_DIR", str(tmp_path / "sandbox-staging"))
+    # suite's rounds -- and the retention sweep they trigger -- out of the real one. It is
+    # beside the test's folder: many tests review that folder, and an input may not hold it.
+    monkeypatch.setenv("PHASE_LOOP_SANDBOX_STAGING_DIR", str(tmp_path.with_name(tmp_path.name + "-staging")))
     monkeypatch.delenv("PHASE_LOOP_GEMINI_MODEL", raising=False)
     for name in list(os.environ):
         if name.startswith(_CUSTOMIZATION_ENV_PREFIXES) and name not in _CUSTOMIZATION_ENV_EXEMPT:
@@ -318,12 +319,14 @@ def _no_real_seat_resource_caps(monkeypatch, request):
     from phase_loop_runtime import seat_jail, seat_resource_caps
     from tree_proof_fakes import attach_pipe_proof
 
-    def capped(command, *, seat_key, expected_caps_sha256=None, **kwargs):
+    def capped(command, *, seat_key, expected_caps_sha256=None, before_spawn=None, **kwargs):
         if not seat_key:
             raise seat_jail.SeatSandboxRefused(
                 seat_resource_caps.CODE, "a live seat key is required",
             )
         _ = expected_caps_sha256
+        if before_spawn is not None:
+            before_spawn()
         process = subprocess.Popen(command, **kwargs)
         if not _carries_a_proof(process):
             # A test's argv-capturing Popen double returned nothing, or an object that

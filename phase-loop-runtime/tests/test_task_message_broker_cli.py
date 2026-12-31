@@ -607,7 +607,7 @@ def test_system_service_is_loopback_digest_only_and_does_not_manage_codex() -> N
     assert "User=@BROKER_USER@" in lines
     assert "Group=@BROKER_GROUP@" in lines
     assert "viperjuice" not in unit
-    assert "claw.taile09692.ts.net" not in unit
+    assert ".ts.net" not in unit
     assert "/home/" not in unit
     assert "EnvironmentFile=/etc/phase-loop/task-message-broker.env" in lines
     assert "ExecStart=/opt/phase-loop-task-message-broker/bin/phase-loop" in unit

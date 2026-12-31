@@ -12,7 +12,7 @@ choices; use answers the operator has already supplied and ask for what is missi
 | Machine and install surface | OS, per-user home, interactive harness skills or only the runtime CLI; on a fleet, repeat for each user/host. |
 | Executor and authentication | Which installed provider CLI will do the work, which account it should use, and whether its own login/health check succeeds. Never copy credentials into a plan or report. |
 | Governance | Whether autonomous work is permitted or independent review is required; preserve the target project's existing rules. |
-| Authority | Who may approve, commit, push, merge and publish. Installing tools grants none of these permissions. Start with manual closeout, and commit `.phase-loop-publication.toml` with `mode = "none"` if interactive runs may not push. |
+| Authority | Who may approve, commit, push, merge and publish. Installing tools grants none of these permissions. Start with manual closeout, and commit `.phase-loop-publication.toml` with `mode = "none"` under an `[interactive]` table (see [publication mode](./branch-and-publication-flow.md#interactive-publication-mode)) if interactive runs may not push. |
 
 **Support boundaries:**
 
@@ -25,10 +25,10 @@ choices; use answers the operator has already supplied and ask for what is missi
 | One provider / several providers | One authenticated executor can do autonomous work where allowed. Multiple accounts with the same vendor do not provide cross-vendor independence. |
 | Isolated / governed review | Separate from installation. Requires the selected reviewers, authentication and supported sandbox/network isolation. Linux review isolation uses host facilities such as bubblewrap and namespaces; a successful macOS install does not certify that route. Refusals and unavailable seats remain failures to satisfy the gate. |
 
-Linux hosts that run local review seats also need delegated per-seat cgroup controllers and a
-passing opt-in host probe. See [Per-seat resource caps](seat-resource-caps.md) for the root
-drop-in, record sources, defaults and exact probe command. A host without that prerequisite
-refuses local seats; it never runs them uncapped.
+Linux hosts that run local review seats also need delegated per-seat cgroup controllers. See
+[Per-seat resource caps](seat-resource-caps.md) for the root drop-in, record sources, defaults
+and the opt-in host probe that proves the setup. The runtime does not check that the probe was
+run. A host whose caps are not ready refuses local seats; it never runs them uncapped.
 
 Do not select autonomous mode just to pass a required governed gate, silently
 substitute a reviewer, or claim a review from a successful installation. The public
@@ -64,12 +64,17 @@ or choose a new, absent `AGENT_HARNESS_HOME`, then rerun the installer.
 form is delivered by it), a working `python3` (used to publish a fresh checkout atomically
 without replacing existing paths; on macOS, Xcode Command Line Tools `xcode-select --install`
 supplies both `git` and `python3`), and your harness CLI already installed (Claude Code /
-Codex / Gemini / OpenCode). The installer brings everything else (it installs `uv` if you
+Codex / Gemini / OpenCode). For Gemini, the runtime drives the Antigravity CLI `agy`, not the
+standalone `gemini` CLI. The installer brings everything else (it installs `uv` if you
 don't have it).
-Claude advisor-board seats run headless `claude -p` by default, which needs Claude Code
-2.1.259 or newer; `PHASE_LOOP_PANEL_CLAUDE_ROUTE=tui` restores the PTY adapter. A jailed Claude
+Claude advisor-board seats run headless `claude -p` by default. The runtime checks the installed
+Claude Code's own help for the options this needs, such as `--permission-prompts` (first in
+2.1.259); `PHASE_LOOP_PANEL_CLAUDE_ROUTE=tui` restores the PTY adapter. A jailed Claude
 seat stays on the TUI by default; `PHASE_LOOP_PANEL_CLAUDE_ROUTE=print` selects its jailed print
 transport, which is experimental and unqualified and runs on open egress until CLAUDENET.
+Inside a Claude Code session the runtime launches no Claude seat. That session can fill a seat
+that reports `under_claude_code`; the commands are in the
+[capabilities card](./advisor-board-capabilities-card.md#invoking-a-board).
 
 Run the chosen provider's own login and a small health check before real execution.
 `doctor` reports tool/credential discovery; it does not prove a working provider login.
@@ -90,8 +95,18 @@ An update also refuses checkout if the new ref would overwrite an ignored local
 file. Installation is not transactional: after any failure, check the runtime
 version and skills again before use; a package install may already have succeeded.
 
-Skills are **copies**, expanded for the selected harness. Reruns replace the managed
-skill directories, including edits inside them; back up local customizations first.
+Skills are **copies**, expanded for the selected harness. A refresh keeps each
+installed skill's top-level `reflections/` in place and replaces the rest of its
+contents. Back up local edits first. Installers up to 0.7.63 also replace
+reflections. Save them separately before using an installer that lacks this fix.
+
+Use a clean source bundle. If a legacy linked install wrote reflections into
+the source, save the notes outside both trees and move them out of the source
+before retrying. After installing, restore them under the location printed by
+`phase-loop skill-paths reflection-root --harness claude --skill claude-execute-phase`
+for that skill, adjusting both names for other skills. Replacing a link to an
+entire skill leaves its old target alone and does not migrate its notes.
+
 To inspect those destinations before applying, use an already installed runtime:
 
 ```sh
@@ -105,7 +120,8 @@ checkout you run the command in, not the current directory. After a one-liner in
 your chosen `AGENT_HARNESS_HOME`. Use a bundle matching the installed release.
 
 For the runtime only, use `uv tool install phase-loop-runtime` or install into your
-own Python environment with `pip install phase-loop-runtime`. To pin it, use
+own Python 3.12+ environment with `pip install phase-loop-runtime` (on Python 3.10 or 3.11, pip
+selects an old release instead of failing). To pin it, use
 `uv tool install 'phase-loop-runtime==X.Y.Z'`, replacing `X.Y.Z` with a published
 version. `consiliency-harness` is a dependency shim with its own version and a
 runtime minimum; pin the engine directly for reproducible installations.
@@ -220,22 +236,28 @@ Troubleshooting below.
 ### Confined review-seat rows
 
 The doctor report has two additional arrays for confined review seats. Use the
-[team-host administrator checklist](team-host-admin.md) for every row that names a checklist
-item; the runtime prints the required root actions but never applies them.
+[team-host administrator checklist](team-host-admin.md) for every `missing` prerequisite row and
+for the two authority refusals below; the runtime prints the required root actions but never
+applies them.
 
 - `seat_jail_prerequisites[]` reports each host and runtime prerequisite as `present`,
-  `missing` or `unknown`. A missing row may include one fix sentence and its LA-1 checklist id.
+  `missing` or `unknown`. In `phase-loop doctor --json`, every row carries its LA-1 checklist id;
+  a missing row also has one fix sentence.
 - `seat_cli_qualification[]` reports each registered seat as `admits`, `refuses` or `unknown`.
-  `admits` means the provider-free admission checks passed. `refuses` includes the launch code
-  and fix. `unknown` means a launch-only measurement was deliberately not run; it is not an
-  admission pass.
+  `admits` means the provider-free admission checks passed. `refuses` includes a refusal
+  `code`, and a `fix` when one is defined for that code. `unknown` is never an admission pass;
+  read the row's `reason`, for example `launch_measurement` (a launch-only measurement was
+  deliberately not run), `provider_absent` (the provider CLI was not found),
+  `platform_unsupported` (not a Linux host) or `inventory_failed` (a check could not be
+  completed).
 
 For a managed release, `authority_missing` and `authority_invalid` select
 LA1-AUTHORITY-PIN. `authority_missing` is a diagnostic refinement of the ordinary launch
 refusal `seat_dependency_authority_missing`, and `authority_invalid` is a diagnostic
 refinement of the security launch refusal `seat_sandbox_refused:identity`. Pin production
-and update authority are governed by contract §7; release bytes never establish their own
-authority.
+and update authority are governed by
+[the TEAMHOST contract §7](../plans/seats-teamhost-contract.md#7-cross-repo-if-xr-1); release
+bytes never establish their own authority.
 
 ## First run in your project
 
@@ -302,11 +324,12 @@ In your harness, invoke the skills like any other slash-command/skill, e.g. in C
 /claude-execute-phase P1        # → runs the lanes
 ```
 
-(Codex/Gemini/OpenCode use their own prefixes.) Some installed Claude/Gemini/OpenCode
-skill instructions still name Codex paths for their own state or helpers. Installation
-presence does not prove those workflows are portable: when a path points at the wrong
-harness, stop that step and report it instead of creating a parallel Codex skill root.
-Final installed-path corrections are tracked in
+(Codex/Gemini/OpenCode use their own prefixes.) Since v0.7.49, installed skills resolve
+their own state and helper paths with `phase-loop skill-paths` for their own harness. If an
+older installed skill names a Codex path for its own state or helpers, update the runtime and
+rerun the installer instead of creating a parallel Codex skill root. The skills of every
+harness still mention the legacy Codex state directory; that is expected. Remaining
+portability work is tracked in
 [agent-harness#927](https://github.com/Consiliency/agent-harness/issues/927).
 
 For a small one-off change, use `…-plan-detailed`. The runtime orchestrates the

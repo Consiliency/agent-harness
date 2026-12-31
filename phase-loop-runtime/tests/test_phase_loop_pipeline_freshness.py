@@ -66,8 +66,12 @@ class PhaseLoopPipelineFreshnessTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             repo = make_repo(Path(td))
             roadmap = repo / "specs" / "phase-plans-v1.md"
-            _write_protected_source(repo)
-            bundle = _write_bundle(repo, freshness_hash="pipeline-owned-freshness-token")
+            source = _write_protected_source(repo)
+            bundle = _write_bundle(
+                repo,
+                protected_sha=hashlib.sha256(source.read_bytes()).hexdigest(),
+                freshness_hash="pipeline-owned-freshness-token",
+            )
             plan = _write_pipeline_plan(repo, roadmap, bundle)
 
             self.assertIsNone(pipeline_execution_plan_diagnostic(repo, plan, phase="RUNNER", roadmap=roadmap))

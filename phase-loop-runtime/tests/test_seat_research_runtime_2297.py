@@ -1017,10 +1017,9 @@ def test_native_admission_verifies_complete_intermediate_symlink_chain(tmp_path,
         rt_native.close()
 
 
-def test_absolute_launcher_has_no_staging_prerequisite_when_no_holder_needed(tmp_path, monkeypatch):
-    """R2 P2: an explicit absolute pmcp_command with no replaceable outputs must succeed even
-    when staging_root is inside a read-only input, while a bare launcher that needs an npm
-    snapshot holder is refused when staging_root is host-exposed."""
+def test_absolute_launcher_needs_no_staging_root_when_no_holder_needed(tmp_path, monkeypatch):
+    """R2 P2: an explicit absolute pmcp_command with no replaceable outputs needs no usable
+    staging_root. An exposed one is refused for every seat, with or without a holder."""
     ro_input = tmp_path / "ro-input"
     exposed_staging = ro_input / "staging"
     exposed_staging.mkdir(parents=True, mode=0o700)
@@ -1039,16 +1038,20 @@ def test_absolute_launcher_has_no_staging_prerequisite_when_no_holder_needed(tmp
         root=tmp_path / "abs-run",
     )
     try:
-        with pi._seat_command_profile(
-            ["/bin/sh", "-c", "true"],
-            env={"PATH": "/usr/bin:/bin"},
-            cwd=out_dir,
-            readonly_paths=(ro_input,),
-            role=pi.SeatLaunchRole.PROVIDER_REVIEW,
-            research_seat=abs_run.seats[0],
-        ) as (_owned, profile):
-            assert abs_pmcp in profile.readonly_files
-            assert profile.research_runtime is None
+        launch = dict(env={"PATH": "/usr/bin:/bin"}, cwd=out_dir, readonly_paths=(ro_input,),
+                      role=pi.SeatLaunchRole.PROVIDER_REVIEW, research_seat=abs_run.seats[0])
+
+        def unusable():
+            raise OSError("no folder")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(pi._sandbox_policy, "staging_root", unusable)
+            with pi._seat_command_profile(["/bin/sh", "-c", "true"], **launch) as (_owned, profile):
+                assert abs_pmcp in profile.readonly_files
+                assert profile.research_runtime is None
+        with pytest.raises(sandbox_egress.SeatIdentityUnverified, match="seat_output_inside_readonly_input"):
+            with pi._seat_command_profile(["/bin/sh", "-c", "true"], **launch):
+                pytest.fail("exposed staging root was admitted")
 
         # Bare launcher needing an npm snapshot holder MUST still refuse exposed staging.
         current_bin, _py_bin, _npm_pkg = _make_dev0_wrapper_tree(tmp_path / "tooling")

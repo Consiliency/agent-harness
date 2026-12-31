@@ -29,6 +29,7 @@ when a producer requires an empty destination:
 
 ```sh
 mkdir -p "$HOME/evidence" "$HOME/reviews"
+chmod go-w "$HOME/evidence" "$HOME/reviews"
 phase-loop output-retention run --root "$HOME/reviews" --run review-20261029 \
   --finish-state published --exec sh -c \
   'produce-and-publish-review --output "$PHASE_LOOP_OUTPUT_DIR"'
@@ -76,6 +77,7 @@ record its state. Lifecycle metadata is stored beside runs in
 inventorying evidence; retain this token unchanged. Evidence files are not rewritten:
 
 ```sh
+mkdir -m 700 "$HOME/evidence/harden-20261029"  # mark does not create the run directory
 phase-loop output-retention mark --root "$HOME/evidence" --run harden-20261029 --state active
 # Finish all preparation, seal verification and required publication first.
 phase-loop output-retention mark --root "$HOME/evidence" --run harden-20261029 --state sealed

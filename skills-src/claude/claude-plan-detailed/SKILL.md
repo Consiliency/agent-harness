@@ -7,7 +7,7 @@ description: "Claude Code detailed planner for one bounded change. Researches th
 
 ## Runtime State
 
-For reflections, handoffs, and latest handoff pointers, follow `phase_loop_runtime.models` and `phase_loop_runtime.skill_paths`. This repo/branch/run-isolated contract supersedes any older flat closeout examples retained for historical context in this skill.
+For reflections, handoffs, and latest handoff pointers, follow `phase_loop_runtime.skill_paths` and `phase-loop skill-closeout` (Step 8).
 
 Standalone planner for one bounded change. Not part of the `claude-phase-roadmap-builder` → `claude-plan-phase` → `claude-execute-phase` loop. Used **by exception, outside the pipeline**, when a change is single-concern and the pipeline's roadmap/phase/lane overhead costs more than the change deserves.
 
@@ -28,7 +28,7 @@ Standalone planner for one bounded change. Not part of the `claude-phase-roadmap
 | Arg | Required | Meaning |
 |---|---|---|
 | `<task>` | no | Free-form task description. Falls back to prior conversation context if omitted. |
-| `--output <path>` | no | Override the generated plan path. Default: `.consiliency/plans/detailed-<slug>-<YYYYMMDD-HHMM>.md` (dir auto-created). |
+| `--output <path>` | no | Override the generated plan path. It must be inside the repository. Default: `.consiliency/plans/detailed-<slug>-<YYYYMMDD-HHMM>.md` (dir auto-created). |
 | `--review-external` | no | Run the advisory planning review after writing the plan, with the skill rubric as bundle charter. Requires the selected subscription CLIs and broker prerequisites. |
 
 ## Deferred tool preloading
@@ -137,7 +137,8 @@ Plan Mode is not required. The artifact and handoff are the deliverables either 
 
 When requested, follow [the external-review procedure](assets/external-review.md).
 Stage this skill's `assets/review_prompt.md` verbatim as `## Panel charter` in a
-single bundle alongside the roadmap or plan, then run:
+single bundle alongside the roadmap or plan. Under Claude Code, follow that
+procedure's emit → fill → invoke steps; otherwise run:
 
 ```bash
 phase-loop advisor-board "$REVIEW_BUNDLE" --advisory --json > "${ARTIFACT_PATH}_reviews.md"
@@ -167,18 +168,18 @@ git add <plan-path>
 git commit -m "chore(plan): detailed plan for <short task summary>"
 ```
 
-`git status` must be clean. On dirty outside the skill's artifacts, surface via `AskUserQuestion` with `[commit as chore, stash, abort]`.
+`git status` must be clean. On dirty outside the skill's artifacts, surface via `AskUserQuestion` with `[commit as chore, stash, abort]`. Do not commit a file that matches `specs/phase-plans-*.md` (`*` also matches `/`) in a repo that has the registry `specs/roadmap-status.json`, unless the registry lists it: once tracked, it makes the runner refuse every roadmap in the repo.
 
 ### Step 8 — Close-out: Reflection + Handoff
 
 Write the plan first, then write the reflection and handoff serially. The handoff should reference the final plan path and may quote final decisions verbatim; do not parallelize handoff writing with the final plan-body write.
 
-Resolve `REFLECTION_PATH` (`phase-loop skill-paths reflection-root --harness=claude --skill claude-plan-detailed`) and the repo-local handoff slot (`phase-loop skill-paths handoff-root --repo .`, backed by `phase_loop_runtime.skill_paths`). Then spawn ONE close-out agent on the `frontier` tier; it writes both files via the Write tool:
+Write both bodies yourself in this session, then run `phase-loop skill-closeout`. Do not launch an agent for close-out.
 
-- FILE 1, a repo-agnostic reflection with `## Run context`, `## What worked`, `## What didn't` and `## Improvements to SKILL.md`. It must not reference this project or the specific plan produced.
-- FILE 2, the repo-specific handoff (`from: claude-plan-detailed`, `timestamp`, `artifact`), opening with the consumer-validation preamble described under `## Consumer contract`.
+- **Reflection**, repo-agnostic, with `## Run context`, `## What worked`, `## What didn't` and `## Improvements to SKILL.md`. `Skills read this run:` in the run context lists only skills whose `SKILL.md` was actually opened, or `none`. It must not reference this project or the specific plan produced.
+- **Handoff**, repo-specific. The helper adds the frontmatter (`from: claude-plan-detailed`, `timestamp`, `artifact` and the repo, branch and run fields) and the consumer-validation preamble described under `## Consumer contract`.
 
-The path-resolution script and the agent prompt with both templates are in [references/closeout-reflection-handoff.md](references/closeout-reflection-handoff.md).
+The reflection goes under `phase-loop skill-paths reflection-root --harness=claude --skill claude-plan-detailed`, the handoff under `phase-loop skill-paths handoff-root --repo .` (both backed by `phase_loop_runtime.skill_paths`). Both templates, the command, its exit codes and the older-runtime fallback are in [references/closeout-reflection-handoff.md](references/closeout-reflection-handoff.md). A refusal is never a reason to write the files by hand.
 
 Exit message to user:
 
@@ -193,11 +194,11 @@ Then the recommended next step depends on the Step 6 path:
 
 ## Consumer contract
 
-`claude-execute-detailed` is the paired executor; a fresh Claude Code session can invoke it after `/clear` (except on the continue-to-implementation path of Step 6, where Plan Mode was inactive and the operator asked to implement — then this same session implements the plan directly). The handoff is the only channel carrying pre-`/clear` context forward, so validation has to be self-serve. Every handoff this skill writes embeds the consumer-validation preamble (see the FILE 2 template in [references/closeout-reflection-handoff.md](references/closeout-reflection-handoff.md)); a fresh implementer reading the file sees those instructions first and should apply them before acting on any downstream content:
+`claude-execute-detailed` is the paired executor; a fresh Claude Code session can invoke it after `/clear` (except on the continue-to-implementation path of Step 6, where Plan Mode was inactive and the operator asked to implement — then this same session implements the plan directly). The handoff is the only channel carrying pre-`/clear` context forward, so validation has to be self-serve. Every handoff this skill writes carries the consumer-validation preamble directly after its frontmatter (see [references/closeout-reflection-handoff.md](references/closeout-reflection-handoff.md)); a fresh implementer sees those instructions before the body and should apply them before acting on it:
 
 1. **`from:` check** — must be `claude-plan-detailed`. A mismatch means the file belongs to a different skill and should not be consumed as a claude-plan-detailed handoff.
 2. **Timestamp check** — must be within the last 7 days. Older handoffs are likely stale; the plan artifact may already be merged, abandoned, or superseded.
-3. **`artifact:` containment check** — every path in the `artifact:` field must resolve under the current `$(git rev-parse --show-toplevel)`. A path pointing elsewhere means the handoff was written against a different workspace (repo-key collision on a symlink-shared volume, manual file copy, or stale entry from a prior invocation in a renamed/moved repo).
+3. **`artifact:` containment check** — every path in `artifact:` and, when present, `additional_artifacts:` must resolve under the current `$(git rev-parse --show-toplevel)`. A path pointing elsewhere means the handoff was written against a different workspace (repo-key collision on a symlink-shared volume, manual file copy, or stale entry from a prior invocation in a renamed/moved repo).
 
 On any failure, stop and surface to the user — do not silently proceed. The per-repo handoff path already filters out most cross-project bleed, but these checks catch the residual cases the path scheme can't.
 
@@ -251,15 +252,13 @@ utilities, and patterns worth reusing.>
 
 ## Model & effort tiering
 
-The runtime resolves one heavy model per executor, so **reasoning effort is the
-cost dial** (ladder, cheapest first: `minimal` < `low` < `medium` < `high` <
-`xhigh` < `max`). Don't default a bounded change to the registry's action
-ceiling. Size the effort to *this* change: a mechanical edit, config bump, or
-docs-only change is usually `low`/`minimal`; reserve `high`+ for subtle logic,
-concurrency, or security-sensitive code. Record the choice as an optional
-`## Execution Policy` line the runtime parses, e.g. `- execute: effort=low,
-reason=single-function mechanical change`. Operator `--model`/`--effort` always
-overrides, so this never blocks a human from forcing a tier.
+**Reasoning effort is the usual cost dial** (ladder, cheapest first: `minimal` <
+`low` < `medium` < `high` < `xhigh` < `max`). Size it to *this* change: a
+mechanical edit, config bump, or docs-only change is usually `low`/`minimal`;
+reserve `high`+ for subtle logic, concurrency, or security-sensitive code. An
+optional `## Execution Policy` line, e.g. `- execute: effort=low,
+reason=mechanical change`, is only advice to whoever starts the implementer: the
+runtime applies that section from roadmaps and phase plans, not detailed plans.
 
 ## Reference files
 
@@ -271,7 +270,7 @@ Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for ha
 
 ## Verification Contract
 
-Detailed plans must contain machine-checkable verification commands and an effective `automation.suite_command` whenever the runner will execute them. If an acceptance item depends on operational evidence that cannot be machine-checked directly, the plan must name the operational evidence artifact and the runner-stamped amendment mechanism that records it. proxy evidence requires a roadmap or plan amendment before downstream execution relies on it.
+Detailed plans must contain machine-checkable verification commands. The runner executes only phase plans; those also need an effective `automation.suite_command` in their own or the roadmap's YAML frontmatter. If an acceptance item depends on operational evidence that cannot be machine-checked directly, the plan must name the operational evidence artifact and the runner-stamped amendment mechanism that records it. proxy evidence requires a roadmap or plan amendment before downstream execution relies on it.
 
 ## Closeout
 
@@ -281,6 +280,8 @@ Closeout payload shape is defined by `EmitPhaseCloseout` in `phase_loop_runtime/
 
 After the plan artifact path and repo-local handoff path are known, best-effort append a `type=detailed` entry to `plans/manifest.json` through `phase_loop_runtime.plan_manifest.append_entry`. `append_entry(repo, entry)` takes a typed `phase_loop_runtime.plan_manifest.DotfilesPlanEntry` constructed with keyword fields (`slug`, `file`, `type`, `status`, `created_at`, `updated_at`, `owner_skill`, …), NOT a plain dict — passing a dict fails. Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for any reflection or handoff paths needed by the metadata. The manifest entry must record `status=committed`, `slug`, `file`, `created_at`, `updated_at`, `owner_skill=claude-plan-detailed`, `task_summary`, `acceptance_criteria_count`, and the handoff path metadata (`handoff_ref`). Include a committed lifecycle event with `by=claude-plan-detailed` when the helper contract requires lifecycle provenance.
 
+Use a slug that no other row has, such as `<slug>-<YYYYMMDD-HHMM>`; `append_entry` replaces a row with the same `slug`.
+
 Manifest write failures are non-fatal during the dual-mode window: emit a ledger warning, add the failure to the mandatory reflection, and preserve the existing closeout, handoff, and final response behavior.
 
-Before final response, write a reflection for every non-trivial run. Write it to `$(phase-loop skill-paths reflection-root --harness=claude --skill claude-plan-detailed)/<repo_hash>/<branch_slug>/<run_id>.md`. The reflection must include `## Run context` with skill name, ISO timestamp, repo, branch, commit, artifact path if any, and `Skills read this run:` (only skills whose `SKILL.md` was actually opened, not ones merely mentioned), followed by `## What worked`, `## What didn't`, and `## Improvements to SKILL.md`. skip only when no artifact was produced AND no decision was made AND the run was pure inspection.
+Before final response, write a reflection for every non-trivial run. `phase-loop skill-closeout` (Step 8) saves it to `$(phase-loop skill-paths reflection-root --harness=claude --skill claude-plan-detailed)/<repo_hash>/<branch_slug>/<run_id>.md`. The reflection must include `## Run context` with skill name, ISO timestamp, repo, branch, commit, artifact path if any, and `Skills read this run:` (only skills whose `SKILL.md` was actually opened, not ones merely mentioned), followed by `## What worked`, `## What didn't`, and `## Improvements to SKILL.md`. skip only when no artifact was produced AND no decision was made AND the run was pure inspection.

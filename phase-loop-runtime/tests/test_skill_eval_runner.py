@@ -303,6 +303,7 @@ def fake_boundary(monkeypatch):
         yield ("fake-held-network",)
     @contextmanager
     def profile(cmd, **kwargs):
+        assert len(kwargs["executable_sha256"]) == 64  # The review starts only the pinned file.
         yield cmd, SimpleNamespace(env={"HOME": "/fresh-seat", "LC_ALL": "C"})
     monkeypatch.setattr(runner, "verify_executable", lambda spec: None)
     monkeypatch.setattr(sandbox_egress, "isolated_network", network)
@@ -328,6 +329,25 @@ def test_probe_failure_refuses_subject_and_binds_terminal(experiment, fake_bound
     launch = ev.load(directory / "launch.json")
     assert launch["interrupted"] is None and launch["cleanup_evidence"] is None
     assert not ev.evidence(root, frozen, spec, trial)["valid"]
+
+
+def test_a_compatibility_refusal_keeps_its_reason_in_the_terminal_record(experiment, fake_boundary):
+    from contextlib import nullcontext
+
+    from phase_loop_runtime.seat_provider_compatibility import ACTIONS, CompatibilityUnavailable
+
+    root, frozen, spec = experiment
+    trial = frozen["schedule"][0]
+    ev.write_new(root / "trials" / trial["id"] / "started.json", ev.binding(frozen, spec, trial))
+    def refuse(*args, **kwargs):
+        raise CompatibilityUnavailable("subject_changed")
+    fake_boundary.setattr(runner, "probe_sandbox", lambda *a: None)
+    fake_boundary.setattr(runner, "AccessObserver", lambda *a: nullcontext())
+    fake_boundary.setattr(launcher, "launch", refuse)
+    runner.run_trial(root, frozen, spec, trial)
+    terminal = ev.load(root / "trials" / trial["id"] / "terminal.json")
+    assert terminal["status"] == "invalid"
+    assert terminal["reason"] == f"provider_compatibility_subject_changed ({ACTIONS['subject_changed']})"
 
 
 @pytest.mark.parametrize("mode", ["success", "exit_failure", "diagnostic", "timeout", "interrupt"])
@@ -456,6 +476,35 @@ def test_returned_interrupt_retains_bound_evidence(
     assert launch["transcript_digest"] == ev.digest(transcript.encode())
     assert not ev.evidence(root, frozen, spec, trial)["valid"]
     assert len(stages) == 1 and not stages[0].exists()
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_run_stops_when_a_subject_is_not_proven_gone(experiment, fake_boundary, full):
+    root, frozen, spec = experiment
+    write_new = ev.write_new
+    def write(path, value):
+        if full and path.name == "terminal.json":
+            raise OSError("disk full")
+        return write_new(path, value)
+    fake_boundary.setattr(ev, "write_new", write)
+    calls = []
+    def subject(argv, **kwargs):
+        calls.append(argv)
+        try:
+            raise panel_invoker.ProviderProcessGroupQuiescenceError("not proven gone")
+        finally:
+            raise OSError("cleanup")
+    fake_boundary.setattr(runner, "probe_sandbox", lambda *a: None)
+    fake_boundary.setattr(launcher, "launch", subject)
+    with pytest.raises(panel_invoker.ProviderProcessGroupQuiescenceError, match="not proven gone"):
+        ev.run(root)
+    assert len(calls) == 1
+    first, second = (root / "trials" / trial["id"] for trial in frozen["schedule"][:2])
+    if not full:
+        terminal = ev.load(first / "terminal.json")
+        assert (terminal["status"], terminal["interrupted"]) == ("invalid", False)
+    assert not ev.evidence(root, frozen, spec, frozen["schedule"][0])["valid"]
+    assert not (second / "started.json").exists()
 
 
 def test_run_stops_before_next_claim_on_returned_interrupt(experiment, fake_boundary):

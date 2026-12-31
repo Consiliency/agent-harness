@@ -170,7 +170,9 @@ Insert the `run_mode=="governed"` hook at `runner.py:1838` before `_perform_phas
 `panel_invoker._default_spawn` — per-leg Codex/Gemini subprocesses with the `run_cli_panels.sh` flags, timeouts, and auth-signature grep; Claude leg through local Claude Code TUI and canonical scratch output file. No runner change. Reconcile `PANEL_LEGS` (3) vs script (2).
 
 **Phase v2-P3 — Planning-stage gate + escalation ladder (delivered).**
-`governed_planning_gate` is live, and Consiliency/agent-harness#310 applies the
+The planning gate is live as `runner._governed_planning_gate`, which reviews through
+`run_review_round`; the runner no longer calls `governed_review.governed_planning_gate`.
+Consiliency/agent-harness#310 applies the
 regular-to-heavy repair switch with durable launch provenance. The terminal
 `invoke_panel` action remains a recorded blocker rather than a second panel launch.
 

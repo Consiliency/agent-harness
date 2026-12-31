@@ -42,7 +42,7 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType, ModuleType
-from typing import Callable, Literal, Mapping, Sequence
+from typing import Callable, Iterable, Literal, Mapping, Sequence
 
 ClaudeTransport = Literal["tui", "print", "sdk"]
 
@@ -296,6 +296,7 @@ def launch_jailed(
     raises is the outcome, and no other transport is tried."""
     pi = _panel_invoker()
     module = None
+    raised: BaseException | None = None
     observing = W0_OBSERVATION_ENV in os.environ
     staged = _staged_source_commit(seat) if observing else None
     outcome: tuple[str, str] | None = None
@@ -324,10 +325,15 @@ def launch_jailed(
         else:
             outcome = module.run_jailed(seat, **kwargs)
         return outcome
+    except BaseException as exc:
+        raised = exc
+        raise
     finally:
         if observing:
             _record_w0_observation(transport, seat, kwargs.get("broker_evidence"), outcome,
-                                   refusal, staged)
+                                   refusal, staged, raised=raised,
+                                   failures=kwargs.get("failure_detail_sink"))
+        raised = None  # else its traceback and this frame keep the seat's token alive
 
 
 # --------------------------------------------------------------------------------------
@@ -339,6 +345,9 @@ def launch_jailed(
 #: line. The descriptor is never inherited by provider children. Unset, nothing is written.
 W0_OBSERVATION_ENV = "PHASE_LOOP_CLAUDE_W0_OBSERVATIONS"
 W0_OBSERVATION_SCHEMA = "claude-w0-observation.v1"
+#: The same channel's line for each finished leg, whether or not its seat launched. The board's
+#: own payload is published only once every leg has ended.
+W0_LEG_SCHEMA = "claude-w0-leg.v1"
 _SLUG_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 _MODEL_RE = re.compile(r"claude-[a-z0-9-]{1,60}")
 _STAGE_TREE = "reviewed-tree"
@@ -366,14 +375,42 @@ def _slug(value: object) -> str | None:
     return value if isinstance(value, str) and _SLUG_RE.fullmatch(value) else None
 
 
+def _typed_codes(values: Iterable[object]) -> list[str]:
+    """The values that are exactly a code of the route contract."""
+    from . import seat_route_contract
+
+    return sorted({str.__str__(value) for value in values if isinstance(value, str)
+                   and str.__str__(value) in seat_route_contract.OD10_CLASSES})
+
+
+def _raised_codes(exc: BaseException | None) -> list[object]:
+    """The codes ``exc`` and the exceptions behind it carry, each with its sibling codes."""
+    codes: list[object] = []
+    seen: set[int] = set()
+    left = [exc]
+    while left:
+        current = left.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        codes.append(getattr(current, "code", None))
+        also = getattr(current, "also", ())
+        codes += also if isinstance(also, (list, tuple)) else ()
+        left += [current.__cause__, current.__context__]
+    return codes
+
+
 def _digest(value: object) -> str | None:
     return value if isinstance(value, str) and _HEX64.match(value) else None
 
 
 def w0_observation(transport: str, seat: object, evidence: object,
                    outcome: tuple[str, str] | None, refusal: str | None,
-                   staged: str | None) -> dict[str, object]:
-    """One launch, reduced to closed values: slugs, digests, booleans and counts only."""
+                   staged: str | None, *, raised: BaseException | None = None,
+                   failures: object = None) -> dict[str, object]:
+    """One launch, reduced to closed values: slugs, codes, digests, booleans and counts only.
+    ``code`` is its refusal's or its admission's. ``codes`` holds every other typed code it met:
+    what it raised, its recorded failures and its seat's notices."""
     evidence = evidence if isinstance(evidence, dict) else {}
     jail = getattr(seat, "jail", None)
     env = getattr(jail, "env", None) or {}
@@ -386,11 +423,18 @@ def w0_observation(transport: str, seat: object, evidence: object,
     model = evidence.get("provider_model")
     count = evidence.get("claude_result_count")
     status = outcome[0] if outcome is not None else ("REFUSED" if refusal else "FAILED")
+    notices = getattr(seat, "notices", None)
+    codes = _typed_codes([
+        *_raised_codes(raised),
+        *(getattr(failure, "template", None) for failure in
+          (failures if isinstance(failures, list) else ())),
+        *(notices if isinstance(notices, list) else ())])
     return {
         "schema": W0_OBSERVATION_SCHEMA,
         "transport": transport if transport in TRANSPORTS else None,
         "status": _slug(str(status).lower()),
         "code": _slug(refusal) or _slug(admission.get("code")),
+        "codes": codes,
         "admission": _slug(admission.get("outcome")),
         "api_key_source": source if source in ("none", "present") else None,
         "entrypoint": _slug(evidence.get("claude_code_entrypoint")),
@@ -417,12 +461,35 @@ def w0_observation(transport: str, seat: object, evidence: object,
 
 def _record_w0_observation(transport: str, seat: object, evidence: object,
                            outcome: tuple[str, str] | None, refusal: str | None,
-                           staged: str | None) -> None:
-    """Append the observation through the descriptor inherited from the W0 parent.
+                           staged: str | None, *, raised: BaseException | None = None,
+                           failures: object = None) -> None:
+    """Append one launch's observation to the W0 channel."""
+    _append_w0_line(lambda: w0_observation(transport, seat, evidence, outcome, refusal, staged,
+                                           raised=raised, failures=failures))
+
+
+def record_w0_leg(leg: object, detail: object, notices: Iterable[object]) -> None:
+    """Append one finished leg's own result code and its typed codes to the W0 channel; without
+    the channel, nothing. Free text is not written: such a result is ``unclassified``."""
+    _append_w0_line(lambda: {"schema": W0_LEG_SCHEMA, "leg": _slug(leg),
+                             "code": _leg_code(detail),
+                             "codes": _typed_codes([detail, *notices])})
+
+
+def _leg_code(detail: object) -> str:
+    """``detail`` if it has the form of a code, which the kit then judges."""
+    if detail in (None, "", "none"):
+        return "none"
+    text = str.__str__(detail) if isinstance(detail, str) else ""
+    return text if re.fullmatch(r"[a-z][a-z0-9_]{0,63}(?::[a-z][a-z0-9_]{0,63})?", text) else "unclassified"
+
+
+def _append_w0_line(build: Callable[[], Mapping[str, object]]) -> None:
+    """Append one line through the descriptor inherited from the W0 parent.
 
     The kit owns the unnamed 0600 regular file behind the descriptor. No path is accepted.
-    A failure to write is never a launch failure (the kit then sees no observation, which
-    fails closed).
+    A failure to build or write the line never replaces the launch's own result (the kit then
+    sees no observation, which fails closed).
     """
     raw = os.environ.get(W0_OBSERVATION_ENV, "")
     if not re.fullmatch(r"[1-9][0-9]*", raw):
@@ -433,10 +500,9 @@ def _record_w0_observation(transport: str, seat: object, evidence: object,
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
                 or stat.S_IMODE(info.st_mode) & 0o077):
             return
-        line = json.dumps(w0_observation(transport, seat, evidence, outcome, refusal, staged),
-                          sort_keys=True, separators=(",", ":")) + "\n"
+        line = json.dumps(build(), sort_keys=True, separators=(",", ":")) + "\n"
         os.write(descriptor, line.encode("ascii"))
-    except (OSError, ValueError, TypeError):
+    except Exception:
         return
 
 
@@ -672,8 +738,9 @@ def _module_facts(source: bytes | None, names: Sequence[str]) -> dict[str, objec
 
 
 def _tree_entries(repo: Path, commit: str, path: str, *, recursive: bool) -> list[tuple[str, str, str]]:
-    """``(mode, object, path)`` for each entry under ``path`` at ``commit``."""
-    out = _git(repo, "ls-tree", "-z", *(("-r",) if recursive else ()), commit, "--", path)
+    """``(mode, object, path)`` for each entry under ``path`` at ``commit``. ``path`` is always
+    from the repository root, also when ``repo`` is a subdirectory."""
+    out = _git(repo, "ls-tree", "--full-tree", "-z", *(("-r",) if recursive else ()), commit, "--", path)
     if out is None:
         raise AuditError("the tree cannot be listed")
     entries = []
@@ -1006,6 +1073,13 @@ SDK_PROOF_FILES: tuple[str, ...] = (
     # JAILCORE and TEAMHOST inputs now used to resolve and bind the jailed provider subject.
     f"{RUNTIME_DIR}/executable_dependency_startup.py",
     f"{RUNTIME_DIR}/seat_profiles.py",
+    # Compatibility requirements and the typed gate can refuse the SDK CLI before launch.
+    f"{RUNTIME_DIR}/seat_provider_compatibility.py",
+    # The shared parser that reads the option declarations for those requirements.
+    f"{RUNTIME_DIR}/seat_codex_cli_shape.py",
+    f"{RUNTIME_DIR}/seat_preflight.py",
+    # The active qualification ledger determines whether a help probe is permitted.
+    f"{RUNTIME_DIR}/seat_window_supply.py",
     f"{RUNTIME_DIR}/seat_qualification_key.py",
     f"{RUNTIME_DIR}/seat_route.py",
     f"{RUNTIME_DIR}/seat_route_contract.py",
@@ -1029,6 +1103,13 @@ SDK_PROOF_REGIONS: Mapping[str, tuple[str, ...]] = MappingProxyType({
         # The jailed CLI's command, launch, liveness and teardown.
         "_broker_claude_tui_command", "_claude_panel_settings", "_prepare_jailed_claude",
         "_resolved_jail_subject",
+        # The SDK CLI's metadata probe runs through the jailed owner and checks the same subject.
+        "_claude_discovery_route", "_discover_review_cli", "_compatibility_subject",
+        # The private copy the CLI starts from, and its removal.
+        "_seat_output_holder", "_remove_seat_output_holder", "_note_seat_output_retained",
+        "_SEAT_OUTPUT_HOLDER_PREFIX", "_SEAT_OUTPUT_RETAINED", "_SEAT_OWNER_NOTICES",
+        "_observe_provider_cli", "_owned_claude_discovery", "_capture_compatibility_command",
+        "_fresh_window_launch_jails", "_BOARD_CANCEL",
         "_run_leg_with_liveness", "launch_provider", "_cleanup_jailed_seat",
         "_JailedSeat", "_BROKER_CLAUDE_DIRECT_REQUEST", "_JAILED_CLAUDE_TOOL_CONTROLS",
         # The host worker's launcher and duplex leg, and what they call.
@@ -1040,6 +1121,7 @@ SDK_PROOF_REGIONS: Mapping[str, tuple[str, ...]] = MappingProxyType({
         "_ClaudeSdkDuplex", "_await_claude_sdk_ready", "_drain_claude_sdk_worker",
         "_claude_sdk_worker_count", "_run_claude_sdk_leg", "_claude_sdk_preflight",
         "_claude_mode_transport_refusal", "_EGRESS_LAUNCH_PREFIX", "_enters_namespace",
+        "_LaunchResources", "teardown_outranks", "unproven_teardown", "_discovery_process",
         "_anchor_process_group", "_terminate_process_group", "_LegRun",
         # Teardown: the process-group termination the launcher and the CLI rely on.
         "_PROCESS_GROUP_TERM_GRACE_S", "_PROCESS_GROUP_KILL_GRACE_S", "_process_group_exists",
@@ -1053,7 +1135,7 @@ SDK_PROOF_REGIONS: Mapping[str, tuple[str, ...]] = MappingProxyType({
         "_window_trace_argv", "_WINDOW_TRACE_SYSCALLS"),
     _JAIL: (
         "seat_env", "secret_encodings", "contains_secret", "build_seat_jail",
-        "setpriv_drop", "BWRAP", "JAIL_CAP_ADD", "memfd_with", "_F_ADD_SEALS",
+        "setpriv_drop", "token_pipe", "BWRAP", "JAIL_CAP_ADD", "memfd_with", "_F_ADD_SEALS",
         "_QUALIFICATION_PROBE_SUBJECT"),
     _UID: (
         "lease_seat_id", "seat_uid_available", "teardown_in_h", "trusted_module_argv",
@@ -1093,7 +1175,9 @@ SDK_PROOF_UNBOUND: Mapping[str, frozenset[str]] = MappingProxyType({
         "_grok_jailed_spawn_check",
         "_require_jailed_seat_identity", "_require_qualified_jail", "_require_seat_identity",
         "_resolve_claude_executable", "_seat_command_profile", "_validate_jail_dependency",
-        "launch_owned",
+        # Only the non-jailed administrative fallback uses run_provider. The SDK path
+        # always supplies the registered jail's help launcher.
+        "launch_owned", "run_provider",
         # Grok tool-surface, lane L2c: the board leg's grok-review egress and final check in
         # `_run_leg_with_liveness`. Both are on its unjailed branch, after the jailed branch
         # has returned, so never on the Claude SDK path, whose leg is always jailed

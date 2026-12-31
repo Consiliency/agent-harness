@@ -33,7 +33,12 @@ from .closeout_validators import ReviewFinding
 from .fab_canonical import EquivalenceBinding
 from .fab_canonical import equivalent as fab_equivalent
 from .fab_provenance import EQUIVALENCE_EQUIVALENT, EquivalenceResult
-from .governed_review import AuthorVendors, GateResult, governed_planning_gate
+from .governed_review import (
+    GOVERNED_REVIEW_HOLD_REASONS,
+    AuthorVendors,
+    GateResult,
+    governed_board_gate,
+)
 from .panel_invoker import PanelResult, refused_seat_notices
 
 #: A class is escalated once it has failed this many times (tests or patch retries).
@@ -352,7 +357,7 @@ def run_governed_premerge_loop(
     author_vendors: "AuthorVendors | Iterable[str] | None" = None,
     apply_fix: Callable[[int, str, tuple[ReviewFinding, ...]], str] | None = None,
     available_legs: Sequence[str] | None = None,
-    invoke: Callable[..., GateResult] = governed_planning_gate,
+    invoke: Callable[..., GateResult] = governed_board_gate,
     spawn=None,
     repo_dir=None,
     max_rounds: int = DEFAULT_MAX_REVIEW_ROUNDS,
@@ -372,6 +377,10 @@ def run_governed_premerge_loop(
     findings remain. Terminals are always non-human. ``author_vendors`` (the set
     of vendors that authored the phase) takes precedence over ``author_executor``
     for reviewer≠author exclusion when provided.
+
+    ``invoke`` defaults to the authorized board gate, which holds before any launch without
+    a canonical repository. Production callers pass ``review_rounds.run_review_round`` bound
+    to their exact candidate.
 
     ``fab_promotion_check`` (default ``None`` — byte-for-byte unchanged
     behavior for every existing caller) is checked as the LAST step before
@@ -516,8 +525,9 @@ def run_governed_premerge_loop(
         # Unresolved block findings this round.
         seen_block = True
         # agent-harness#2051: provider evidence comes from the dispatch events, which a
-        # repair round cannot change. Stop before any repair callback runs.
-        if gate.reason in _PROVIDER_EVIDENCE_HOLD:
+        # repair round cannot change. Stop before any repair callback runs. The same holds
+        # for the authorized routes' typed holds: this loop cannot rebind their candidate.
+        if gate.reason in _PROVIDER_EVIDENCE_HOLD or gate.reason in GOVERNED_REVIEW_HOLD_REASONS:
             break
         if apply_fix is None or rnd == max_rounds:
             break
@@ -531,6 +541,13 @@ def run_governed_premerge_loop(
         summary = (
             f"governed pre-merge review held ({last_reason}) — no real review could "
             f"run after {rnd} round(s); halting (non-human, surfaced in run-end summary)"
+        )
+        reason = last_reason
+    elif last_reason in GOVERNED_REVIEW_HOLD_REASONS:
+        # Reported verbatim. Unlike the holds above, a review may really have run.
+        summary = (
+            f"governed pre-merge review held ({last_reason}) after {rnd} round(s); "
+            f"halting (non-human, surfaced in run-end summary)"
         )
         reason = last_reason
     else:
