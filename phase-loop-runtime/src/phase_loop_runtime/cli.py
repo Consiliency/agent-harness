@@ -2587,23 +2587,28 @@ def _advisory_labels(brief: str, *, composed_board: str | None = None) -> dict[s
 _SYSTEM_TEMP_DIRS = ("/tmp", "/var/tmp")
 
 
-def _board_scratch_parent() -> str | None:
-    """Where a board run's scratch directory goes: the temporary folder, or a system one if that
-    lies inside a git work tree. ``None`` (the temporary folder) when none that can be used is
-    outside every work tree.
+def _board_scratch_parent(repository: Path | None) -> str | None:
+    """Where a board run's scratch directory goes: the first usable temporary folder outside every
+    git work tree, or else the git directory of ``repository``. ``None`` (the default temporary
+    folder) when there is neither.
 
-    A ``heartbeat_only`` run without a stream directory writes its records below ``repo_dir``. In
-    a normal run that is the scratch directory when it lies outside every work tree, so the records
-    do not change the tree under review.
+    A ``heartbeat_only`` run without a stream directory writes its records below ``repo_dir``, in a
+    normal run the scratch directory. Neither place is part of the tree under review.
     """
     import tempfile
 
     from .panel_invoker import _outside_any_git_work_tree
+    from .review_stage import host_git
 
     for parent in (tempfile.gettempdir(), *_SYSTEM_TEMP_DIRS):
         if _outside_any_git_work_tree(parent) and os.access(parent, os.W_OK | os.X_OK):
             return parent
-    return None
+    if repository is None:
+        return None
+    found = host_git(repository, "rev-parse", "--absolute-git-dir", capture_output=True, text=True)
+    if found.returncode != 0:
+        raise OSError("no scratch directory outside the tree under review")
+    return found.stdout.strip()
 
 
 def _advisory_review_authority(root: Path) -> Path:
@@ -2809,8 +2814,8 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
         write_private_board,
     )
     from .panel_invoker import (
-        _mode_instructions, _outside_any_git_work_tree, _preflight_gemini_heartbeat,
-        _validate_review_board_policy, invoke_board, review_policy_for_tier, ReviewLandingTier,
+        _mode_instructions, _preflight_gemini_heartbeat, _validate_review_board_policy,
+        invoke_board, review_policy_for_tier, ReviewLandingTier,
     )
     from .panel_invoker import (
         BrokerTransportControlCharacterError,
@@ -3302,8 +3307,8 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
             return 2
     # Constrain the spawn cwd (write boundary): the native/claude route otherwise
     # gets Write access to the process CWD. A dedicated scratch dir bounds the blast
-    # radius for this standalone entrypoint (the exceptions are where ``repo_dir``
-    # is chosen below). The artifact is passed by ABSOLUTE ref so
+    # radius for this standalone entrypoint (an advisory run names its private
+    # authority instead). The artifact is passed by ABSOLUTE ref so
     # the constrained cwd never hides it.
     # PRESROUTE: a president-tier board binds the president seam to THIS driving process
     # (so the Fable rung defers natively under Claude Code) and a durable stream dir the
@@ -3409,17 +3414,14 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
     leg_log_run = None if "stream_dir" in president_kwargs else LegLogRun.start()
     log_legs: tuple = ()
     try:
-        with tempfile.TemporaryDirectory(prefix="advisor-board-", dir=_board_scratch_parent()) as scratch:
-            # ``invoke_board`` asks the repository around ``repo_dir`` whether a tier is needed, and
-            # the caller's if there is none. An advisory run never uses the caller's
-            # (agent-harness#2798), and a scratch directory inside another repository would answer
-            # for that one. Both name the repository of this run instead.
-            repo_dir: Path | str = scratch
-            if canonical_repo_authority is not None and (advisory or not _outside_any_git_work_tree(scratch)):
-                repo_dir = canonical_repo_authority
+        scratch_parent = _board_scratch_parent(None if advisory else canonical_repo_authority)
+        with tempfile.TemporaryDirectory(prefix="advisor-board-", dir=scratch_parent) as scratch:
             invoke_kwargs: dict[str, object] = {
                 "artifact_ref": str(artifact_path.resolve()),
-                "repo_dir": repo_dir,
+                # ``invoke_board`` asks the repository around ``repo_dir`` whether a tier is needed,
+                # and the caller's if there is none. An advisory run never uses the caller's
+                # (agent-harness#2798), so it names its private authority.
+                "repo_dir": canonical_repo_authority if advisory else scratch,
                 **({"native_leg_fills": native_leg_fills} if native_leg_fills else {}),
                 **({"brief_ref": advisory_brief_ref} if advisory else {}),
                 "agy_canary_capture": capture,

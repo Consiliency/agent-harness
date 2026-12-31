@@ -355,36 +355,61 @@ def test_a_default_run_follows_the_repository_it_runs_from(monkeypatch, bundle, 
         assert (rc == 2) is needs_tier
 
 
-def test_the_scratch_directory_stays_out_of_every_repository(monkeypatch, tmp_path, bundle, no_git_env):
-    """A ``heartbeat_only`` run without a stream directory writes its records below ``repo_dir``. In the
-    reviewed repository they would change the tree after its approval, and every seat's copy is
-    then refused, unless the repository ignores ``.phase-loop/``."""
-    ordinary = _governed_repo(tmp_path / "ordinary", switched=False)
-    monkeypatch.chdir(ordinary)
-    for temporary in (ordinary, ordinary / "docs"):
+@pytest.mark.parametrize("system_folders", [cli._SYSTEM_TEMP_DIRS, ()], ids=["usable", "none"])
+@pytest.mark.parametrize("linked", [False, True], ids=["main checkout", "linked worktree"])
+def test_the_records_of_a_run_never_change_the_tree_under_review(
+    monkeypatch, tmp_path, bundle, no_git_env, linked, system_folders,
+):
+    """A ``heartbeat_only`` run without a stream directory writes its records below ``repo_dir``.
+    Among the reviewed files they would change the tree after its approval, and every seat's copy
+    is then refused, unless the repository ignores ``.phase-loop/``."""
+    reviewed = _governed_repo(tmp_path / "ordinary", switched=False)
+    if linked:
+        subprocess.run(["git", "-C", str(reviewed), "worktree", "add", "-q", str(tmp_path / "linked")], check=True)
+        reviewed = tmp_path / "linked"
+    (reviewed / "docs").mkdir(exist_ok=True)
+    monkeypatch.setattr(cli, "_SYSTEM_TEMP_DIRS", system_folders)
+    monkeypatch.chdir(reviewed)
+    for temporary in (reviewed, reviewed / "docs"):
         monkeypatch.setenv("TMPDIR", str(temporary))
         monkeypatch.setattr(tempfile, "tempdir", None)  # read TMPDIR again
         run = _Run(monkeypatch)
+        invoke, seen = pi.invoke_board, []
+
+        def write_a_record(board, artifact, **kwargs):
+            assert kwargs.get("stream_dir") is None
+            record = Path(kwargs["repo_dir"]) / ".phase-loop" / "review-monitoring" / "seat-0.json"
+            record.parent.mkdir(parents=True)
+            record.write_text("{}", encoding="utf-8")
+            seen.append(subprocess.check_output(
+                ["git", "-C", str(reviewed), "status", "--porcelain", "--untracked-files=all"], text=True))
+            return invoke(board, artifact, **kwargs)
+
+        monkeypatch.setattr(pi, "invoke_board", write_a_record)
         rc, _out, err = run(["advisor-board", str(bundle), "--json"])
         assert rc == 0, err
-        [invoked] = run.invoke_calls
-        assert invoked["canonical_repo_authority"] == ordinary.resolve()
-        assert not Path(invoked["repo_dir"]).resolve().is_relative_to(ordinary.resolve())
+        assert seen == [""]
+        assert not Path(run.invoke_calls[0]["repo_dir"]).exists()
 
 
 @pytest.mark.parametrize("folder", [".", "docs"])
 def test_a_run_without_a_folder_outside_git_still_follows_its_own_repository(
     monkeypatch, tmp_path, bundle, no_git_env, folder,
 ):
-    """When every temporary folder lies in a repository, the run names its own one instead."""
+    """When every temporary folder lies in a git work tree, the scratch directory goes into the git
+    directory of the run's own repository, and that repository answers."""
     governed = _governed_repo(tmp_path / "governed", switched=True)
     ordinary = _governed_repo(tmp_path / "ordinary", switched=False)
     monkeypatch.setattr(cli, "_SYSTEM_TEMP_DIRS", ())
     for here, elsewhere, needs_tier in ((governed, ordinary, True), (ordinary, governed, False)):
-        monkeypatch.chdir(here / folder)
+        linked = tmp_path / f"{here.name}-linked"
+        subprocess.run(["git", "-C", str(here), "worktree", "add", "-q", str(linked)], check=True)
+        (linked / "docs").mkdir(exist_ok=True)
         monkeypatch.setenv("TMPDIR", str(elsewhere))
-        _rc, output = _real_tier_check(monkeypatch, str(bundle))
-        assert ("review_landing_tier_required" in output) is needs_tier, output
+        for checkout in (here, linked):
+            monkeypatch.chdir(checkout / folder)
+            _rc, output = _real_tier_check(monkeypatch, str(bundle))
+            assert ("review_landing_tier_required" in output) is needs_tier, output
 
 
 def test_advisory_text_output_is_labelled_non_gating(monkeypatch, bundle, outside_git):
