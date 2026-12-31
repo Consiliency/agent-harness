@@ -118,7 +118,7 @@ bus_ready() {
 }
 
 cmd_context() {
-  [ "${1:-}" = -- ] && shift
+  [ "${1:-}" = "--" ] && shift
   [ $# -gt 0 ] || usage
   local status=0
   PYTHONDONTWRITEBYTECODE=1 timeout -k 10 120 "$@" || status=$?
