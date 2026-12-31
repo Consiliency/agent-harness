@@ -1691,8 +1691,8 @@ def create_window_ca(ca_dir: Path, node: str, srt_index: Path) -> Path:  # pragm
 
 def run_capture_twin(arm: str, plan: Mapping[str, object], *, root: Path, repo: Path,
                      token: bytes, prompt: bytes, timeout_s: int, block: int, ca_dir: Path,
-                     srt_index: Path, node: str,
-                     dropped: list[str] | None = None) -> dict:  # pragma: no cover - owner window
+                     srt_index: Path, node: str, dropped: list[str] | None = None,
+                     gaps: list[str] | None = None) -> dict:  # pragma: no cover - owner window
     """One capture twin (principle 5): the block's transport, outside the seat, on a
     disposable copy of the W0 bundle at a head on ``main``, with the jailed argv, environment
     and token pipe; the delta is path remaps, a fresh empty home, the proxy variable and the
@@ -1750,7 +1750,7 @@ def run_capture_twin(arm: str, plan: Mapping[str, object], *, root: Path, repo: 
             pass
         raw = out.read_bytes() if out.exists() else b""
         return ingest_recorder_output(raw, token=token, twin_returncode=returncode,
-                                      dropped=dropped)
+                                      dropped=dropped, gaps=gaps)
     finally:
         if recorder is not None:
             kill_group(recorder)
@@ -1758,19 +1758,22 @@ def run_capture_twin(arm: str, plan: Mapping[str, object], *, root: Path, repo: 
 
 
 def ingest_recorder_output(raw: bytes, *, token: bytes, twin_returncode: int | None = 0,
-                           dropped: list[str] | None = None) -> dict:
+                           dropped: list[str] | None = None,
+                           gaps: list[str] | None = None) -> dict:
     """The recorder's JSONL, reduced to a public request set. Refuses a line that holds a
     header, a body, the token or an untemplated path. ``complete`` only with the recorder's
     closing summary present, at least one connection, every accepted connection recorded,
     every one terminated and parsed (attributed to that connection alone), no request it
     could not attribute or publish, and the twin exiting 0. A host that cannot be published
-    goes to ``dropped`` (private storage) and makes the set ``partial``."""
+    goes to ``dropped`` (private storage) and makes the set ``partial``. ``gaps`` receives why a
+    set is ``partial``, in fixed words without a host or path. A request that srt refused before
+    the recorder saw it is not covered (see the recorder's header)."""
     from . import seat_jail
 
     if seat_jail.contains_secret(raw, token):
         raise ValueError("recorder output carries the token")
     entries: set[tuple[str, str, str]] = set()
-    complete = twin_returncode == 0
+    found = [] if twin_returncode == 0 else ["the CLI did not end normally"]
     connections = 0
     summary: dict | None = None
     for line in raw.splitlines():
@@ -1787,7 +1790,10 @@ def ingest_recorder_output(raw: bytes, *, token: bytes, twin_returncode: int | N
             if set(item) != {"kind", "terminated", "parsed"}:
                 raise ValueError("recorder connection line carries other fields")
             connections += 1
-            complete = complete and item["terminated"] is True and item["parsed"] is True
+            if item["terminated"] is not True:
+                found.append("a connection was not TLS to its named host")
+            elif item["parsed"] is not True:
+                found.append("a connection carried no request or was still open at the end")
             continue
         if kind == "summary":
             if (set(item) != {"kind", "accepted", "recorded"} or summary is not None
@@ -1798,13 +1804,13 @@ def ingest_recorder_output(raw: bytes, *, token: bytes, twin_returncode: int | N
         if kind == "unattributed":
             if set(item) != {"kind"}:
                 raise ValueError("recorder line carries other fields")
-            complete = False
+            found.append("a request fits no connection")
             continue
         if set(item) != {"kind", "method", "host", "path_template"} or kind != "request":
             raise ValueError("recorder request line carries a header, a body or other fields")
         path_template = item["path_template"]
         if isinstance(path_template, str) and len(path_template) > 512:
-            complete = False
+            found.append("a request cannot be published")
             if dropped is not None:
                 dropped.append("path-template-too-long")
             continue
@@ -1812,19 +1818,21 @@ def ingest_recorder_output(raw: bytes, *, token: bytes, twin_returncode: int | N
             raise ValueError("recorder request line has an untemplated path")
         method, host = item["method"], item["host"]
         if method not in METHODS or host_problem(host) is not None:
-            complete = False
+            found.append("a request cannot be published")
             if dropped is not None:
                 dropped.append(f"{str(method)[:16]} {str(host)[:253]}")
             continue
         entries.add((method, host, path_template))
     if (summary is None or connections == 0 or summary["accepted"] != summary["recorded"]
             or summary["recorded"] != connections):
-        complete = False
+        found.append("the recorder did not account for every connection")
+    if gaps is not None:
+        gaps[:] = dict.fromkeys(found)
     ordered = [{"method": m, "host": h, "path_template": p} for m, h, p in sorted(entries)]
     capture = hashlib.sha256(
         json.dumps(ordered, sort_keys=True, allow_nan=False).encode()
     ).hexdigest()
-    return {"completeness": "complete" if complete else "partial", "capture_digest": capture,
+    return {"completeness": "partial" if found else "complete", "capture_digest": capture,
             "entries": ordered}
 
 
@@ -2445,6 +2453,10 @@ class Window:
     on_brief: Callable[[int], None] | None = None
     #: True when the caller already holds :func:`claim_evidence` on ``out_dir``.
     claimed: bool = False
+    #: Start the boards also when the block's capture is partial.
+    boards_on_partial: bool = False
+    #: Why the last capture is partial; ``twin`` fills it.
+    capture_gaps: list[str] = field(default_factory=list)
     stopped_arms: set[str] = field(default_factory=set)
     private_notes: list[str] = field(default_factory=list)
 
@@ -2519,6 +2531,21 @@ class Window:
         raise ValueError(f"W0 stopped: no control file for block {block} run {n} on the "
                          "run plan's model")
 
+    def _judge_capture(self, block: int, request_set: Mapping[str, object]) -> None:
+        """Say at once whether the capture is complete, and stop before the block's boards when
+        it is not: none of their records could be a source for the allowlist."""
+        if request_set["completeness"] == "complete":
+            self.report(f"block {block}: the capture is COMPLETE")
+            return
+        why = "; ".join(self.capture_gaps) or "no reason was given"
+        self.report(f"block {block}: the capture is PARTIAL ({why})")
+        if not self.boards_on_partial:
+            raise ValueError(
+                f"W0 stopped after the capture run of block {block}: the capture is PARTIAL "
+                f"({why}), so no record of this block could be a source for the allowlist. It "
+                "used one Claude call. No board of this block was started. This attempt ends "
+                "here. Find the cause and move the attempt away before a repeat")
+
     def _note_security(self, arm: str, block: int, code: str) -> None:
         """Persist a security outcome privately the moment it is seen (OD-10), before any
         reading or record, so an interrupted session still leaves it and keeps the arm
@@ -2573,6 +2600,7 @@ class Window:
                     if changed:
                         raise ValueError("W0 stopped after the capture twin: "
                                          + "; ".join(changed))
+                    self._judge_capture(block, request_set)
                 for _n in range(EXECUTION_NOTES.runs_per_block):
                     where = f"({arm} block {block} run {len(outcomes) + 1})"
                     try:
@@ -2635,6 +2663,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     run.add_argument("--session", type=int, required=True, choices=SESSIONS,
                      help="OQ-4: 1 runs blocks 1-2 (print, control); 2 runs blocks 3-6 "
                           "once sdk is admitted and session 1's records are here")
+    run.add_argument("--boards-on-partial-capture", action="store_true",
+                     help="start the boards also when the capture is partial; their records "
+                          "cannot be a source for the allowlist")
     brief = sub.add_parser("control-brief", help="print a control block's brief")
     brief.add_argument("--plan", required=True)
     brief.add_argument("--block", type=int, required=True)
@@ -2684,7 +2715,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "control-brief":
         print(control_brief(args.block, plan))
         return 0
-    return _run_window(plan, Path(args.repo), args.window, args.session)
+    return _run_window(plan, Path(args.repo), args.window, args.session,
+                       boards_on_partial=args.boards_on_partial_capture)
 
 
 def coverage_note(records: Sequence[Mapping[str, object]]) -> str:
@@ -2739,18 +2771,19 @@ def session_outcome(session: int, *, refusal: str | None, written: Sequence[Path
     return code
 
 
-def _run_window(plan: Mapping[str, object], repo: Path, window: str, session: int) -> int:
+def _run_window(plan: Mapping[str, object], repo: Path, window: str, session: int, *,
+                boards_on_partial: bool = False) -> int:
     """One session, holding the evidence directory from before its gate to its end."""
     try:
         with claim_evidence(repo / EVIDENCE_DIR):
-            return _run_claimed(plan, repo, window, session)
+            return _run_claimed(plan, repo, window, session, boards_on_partial=boards_on_partial)
     except EvidenceClaimed as exc:
         print(f"claude-bakeoff run: REFUSED: {exc}", file=sys.stderr)
         return 1
 
 
-def _run_claimed(plan: Mapping[str, object], repo: Path, window: str,
-                 session: int) -> int:  # pragma: no cover - past its gate, an owner window
+def _run_claimed(plan: Mapping[str, object], repo: Path, window: str, session: int, *,
+                 boards_on_partial: bool = False) -> int:  # pragma: no cover - past its gate, an owner window
     import shutil
 
     from . import panel_invoker, seat_credentials, seat_egress_proxy, seat_jail
@@ -2784,6 +2817,7 @@ def _run_claimed(plan: Mapping[str, object], repo: Path, window: str,
     ca_dir = root / "twin-ca"
     ca_created = False
     dropped: list[str] = []
+    gaps: list[str] = []
     try:
         head = str(plan["w0_head"])
         artifact = bundle_artifact(repo, head, plan.get("artifact"))
@@ -2818,7 +2852,7 @@ def _run_claimed(plan: Mapping[str, object], repo: Path, window: str,
     def twin(block: int, arm: str) -> Mapping[str, object]:
         return run_capture_twin(arm, plan, root=root, repo=repo, token=credential.token,
                                 prompt=artifact, timeout_s=EXECUTION_NOTES.timeout_s, block=block,
-                                ca_dir=ca_dir, srt_index=srt_index, node=node, dropped=dropped)
+                                ca_dir=ca_dir, srt_index=srt_index, node=node, dropped=dropped, gaps=gaps)
 
     def native(arm: str, timeout: int) -> RunOutcome:
         return run_native(arm, repo=repo, artifact_copy=artifact_copy,
@@ -2828,7 +2862,8 @@ def _run_claimed(plan: Mapping[str, object], repo: Path, window: str,
     window_run = Window(plan=plan, out_dir=repo / EVIDENCE_DIR, ledger=ledger,
                         token=credential.token, repo=repo, native=native, control=control,
                         twin=twin, cli_version=cli_version, session=session, claimed=True,
-                        on_brief=on_brief)
+                        on_brief=on_brief, boards_on_partial=boards_on_partial,
+                        capture_gaps=gaps)
     written: list[Path] | None = None
     refusal: str | None = None
     note: str | None = None

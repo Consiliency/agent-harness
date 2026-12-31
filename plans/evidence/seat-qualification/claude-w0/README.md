@@ -103,6 +103,13 @@ amendment fixes the following. The 18-run plan and its six blocks do not change.
   `security-outcomes.txt` the moment it is seen, before any reading or record. A later
   session keeps that arm stopped, as it does for a published `withheld_private` record.
   Report the outcome privately (OD-10) before any rerun.
+- **Captures.** `completeness` is `complete` when every connection of the capture run was
+  terminated and carried a request of its own. It covers every request that the proxy accepted.
+  The proxy refuses an upgrade, a malformed request, `TRACE`, an unknown `Expect` and a request
+  cut off in its header before the recorder sees it. None of them reaches a provider or enters
+  the allowlist. If the same connection also carried a normal request, they leave no trace.
+  The kit says after each capture run whether it is complete. A partial capture ends the session
+  before the block's boards, unless `run` got `--boards-on-partial-capture`.
 - **Unclassified results.** A record's `code` is `unclassified` when its run ended on something
   other than a typed code the kit knows, also when the board refused to run at all. What it was
   is in the same private file. Read that file before the records PR. A run whose board ended
