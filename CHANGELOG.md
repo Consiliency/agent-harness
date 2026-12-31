@@ -8,12 +8,15 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
-- `phase-loop advisor-board --advisory` now works inside a repository that records the authority
-  switch. It was refused there with `review_landing_tier_required`, although an advisory run accepts
-  no tier and never uses that repository. This also broke `--review-external` in the planning skills
-  (agent-harness#2798).
-- The error messages for a train roadmap, and its authoring guide, call the second half of a node
-  name `<roadmap-path>`. They said `<plan-path>`, but it is the path of that repository's roadmap.
+- **Files that a Git commit hook adds.** The runner now compares a commit of a phase with the
+  write limits of its source bundle again after it was made. If a hook has added a file that they
+  do not allow, the phase stops for a person and names the commit and the file. The commit stays,
+  and the runner does not push the branch until the phase is reopened, also after a rebase, a
+  squash or a new commit message. The stop of a push names the phase, the roadmap, the commit and
+  the `phase-loop reopen` command, which also works after the roadmap has changed or its file is
+  gone. The push also waits if the commit is gone, but one of its files is neither as before the
+  commit nor as on the remote branch. The runner does not find a copy of the change under another
+  file name, and it does not stop a hook that pushes by itself.
 - **A phase after a failed push.** If the push of a phase had failed, and the phase later stopped
   for a person because the remote branch had moved, the next run could push the earlier commit and
   record the phase as `complete`, although its newer work was not done. The newer stop now counts.
@@ -45,6 +48,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 - The W0 kit says right after its capture run whether the capture is complete. If it is not, the
   session stops with the reason before it starts a board, so no further calls are spent. `run
   --boards-on-partial-capture` goes on as before (agent-harness#1820).
+- `phase-loop advisor-board --advisory` now works inside a repository that records the authority
+  switch. It was refused there with `review_landing_tier_required`, although an advisory run accepts
+  no tier and never uses that repository. This also broke `--review-external` in the planning skills
+  (agent-harness#2798).
+- The error messages for a train roadmap, and its authoring guide, call the second half of a node
+  name `<roadmap-path>`. They said `<plan-path>`, but it is the path of that repository's roadmap.
 
 ## [0.7.66] - 2026-12-31
 

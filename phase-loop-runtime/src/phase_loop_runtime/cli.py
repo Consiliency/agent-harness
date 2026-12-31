@@ -908,7 +908,9 @@ def build_parser() -> argparse.ArgumentParser:
                 "the reducer flips the named phase from complete or blocked back to planned. Use when "
                 "an executor reported complete + verification_status=passed but the underlying IF gates "
                 "were not actually satisfied (e.g., zero-diff repair iteration that did not produce the "
-                "phase's work), or once the cause of a blocker, such as a failed sign-in, is resolved."
+                "phase's work), or once the cause of a blocker, such as a failed sign-in, is resolved. "
+                "It also ends the wait for a commit with files that the write limits do not allow. For that, "
+                "--roadmap takes the path that the message names, even if the file no longer exists."
             )
             sub.add_argument("--reason", required=True, help="Operator-supplied reason for reopening. Recorded on the event.")
             sub.add_argument("--allow-dirty", action="store_true", help="Override the refuse-if-dirty guard. Not recommended.")
@@ -2258,6 +2260,19 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
             as_json=as_json,
         ))
         return 0
+    if command == "reopen" and args.roadmap:
+        from .runner import held_commits
+
+        asked = repo / Path(args.roadmap).expanduser()
+        try:
+            held = held_commits(repo, asked, (args.phase or "").strip())
+        except (OSError, ValueError):  # a damaged ledger: the refusals below stay as they are
+            held = []
+        if held:
+            try:
+                select_roadmap(repo, asked)
+            except (OSError, RuntimeError):
+                return _reopen_command(repo=repo, roadmap=asked, args=args, as_json=as_json, usable=False)
     try:
         roadmap = select_roadmap(repo, args.roadmap)
         _warn_roadmap_validation(roadmap)
@@ -6012,7 +6027,9 @@ def _topology_dirty_paths(topology: dict) -> list[str]:
     return paths
 
 
-def _reopen_command(*, repo: Path, roadmap: Path, args: argparse.Namespace, as_json: bool) -> int:
+def _reopen_command(
+    *, repo: Path, roadmap: Path, args: argparse.Namespace, as_json: bool, usable: bool = True,
+) -> int:
     """Reverse a spurious closeout OR recover a blocked phase: append a typed
     phase_reopen event for --phase.
 
@@ -6029,7 +6046,13 @@ def _reopen_command(*, repo: Path, roadmap: Path, args: argparse.Namespace, as_j
 
     Refuses by default if the working tree is dirty (override with --allow-dirty)
     so the recorded prior_closeout_commit corresponds to a clean state.
+
+    A phase has a commit that waits for a person (``held_commits``), but it cannot be reopened, or it is stopped
+    for the push of a newer verified commit, which a reopen would forget: then only that waiting ends.
+    ``usable`` is false if the roadmap cannot be selected any more, for example because its file is gone.
     """
+    from .runner import _failed_closeout_push, _stopped_for_its_push, held_commits, release_held_commits
+
     phase = (args.phase or "").strip().upper()
     if not phase:
         print("phase-loop reopen: --phase is required", file=sys.stderr)
@@ -6052,12 +6075,22 @@ def _reopen_command(*, repo: Path, roadmap: Path, args: argparse.Namespace, as_j
         )
         return 2
 
-    snapshot_before = reconcile(repo, roadmap)
+    reopen_allowed_statuses = ("complete", "blocked")
+    snapshot_before = reconcile(repo, roadmap) if usable else None
+    if (
+        snapshot_before is None or snapshot_before.phases.get(phase) not in reopen_allowed_statuses
+        or _stopped_for_its_push(
+            phase, _failed_closeout_push(repo, roadmap, phase), reconcile(repo, roadmap, blocker_for=phase))
+    ) and (held := held_commits(repo, roadmap, phase)):
+        release_held_commits(repo, roadmap, phase, reason)
+        commits = [event["closeout"]["commit_held_back"] for event in held]
+        print(json.dumps({"phase": phase, "released_commits": commits}, indent=2, sort_keys=True) if as_json else (
+            f"The push no longer waits for a decision about {', '.join(commits)} of {phase}. Nothing else changed."))
+        return 0
     if phase not in snapshot_before.phases:
         print(f"phase-loop reopen: phase {phase!r} not found in roadmap {roadmap}", file=sys.stderr)
         return 2
     prior_status = snapshot_before.phases.get(phase)
-    reopen_allowed_statuses = ("complete", "blocked")
     if prior_status not in reopen_allowed_statuses:
         print(
             f"phase-loop reopen: phase {phase!r} is currently {prior_status!r}, "
