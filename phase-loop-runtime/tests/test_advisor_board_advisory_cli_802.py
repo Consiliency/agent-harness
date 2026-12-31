@@ -314,9 +314,11 @@ def test_advisory_run_inside_a_governed_repository_needs_no_tier(tmp_path, monke
     monkeypatch.setattr(pi, "_govlean_authority_switched", _REAL_AUTHORITY_SWITCHED)
     _Run(monkeypatch)
     repo_dirs: list[Path] = []
+    authorities: list[Path] = []
 
     def invoke(board, artifact, **kwargs):
         repo_dirs.append(Path(kwargs["repo_dir"]))
+        authorities.append(Path(kwargs["canonical_repo_authority"]))
         # The patched authorization is a stand-in, so the real call goes without it.
         for name in ("review_authorization", "canonical_repo_authority"):
             kwargs.pop(name)
@@ -335,6 +337,7 @@ def test_advisory_run_inside_a_governed_repository_needs_no_tier(tmp_path, monke
     assert json.loads(out.getvalue())["mode"] == "advisory"
     # Controls: this repository does demand a tier, from a scratch directory as well.
     [repo_dir] = repo_dirs
+    assert authorities == [repo_dir]  # the private authority of this run
     assert repo_dir != Path.cwd() and Path.cwd() not in repo_dir.parents
     outside = tmp_path / "scratch"
     outside.mkdir()

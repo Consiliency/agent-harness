@@ -155,7 +155,7 @@ def _parse_node_id(raw: str) -> TrainNode:
         raise ValueError(f"invalid node identifier (expected '<repo> / <roadmap-path>'): {original!r}")
     repo, roadmap = repo.strip(), roadmap.strip()
     # Both components are load-bearing: `repo` selects the workspace and
-    # `roadmap` is joined onto it as the plan path. An empty half parses into a
+    # `roadmap` is joined onto it as the roadmap path. An empty half parses into a
     # degenerate node that only fails later at child-launch (workspace / '' =
     # the workspace dir itself). Reject it at parse time, naming the heading.
     if not repo or not roadmap:
@@ -200,7 +200,7 @@ def parse_train_roadmap(text: str) -> TrainRoadmap:
 
     node_bodies = _extract_node_bodies(text)
     if not node_bodies:
-        raise ValueError("no '### Node: <repo> / <roadmap>' blocks found")
+        raise ValueError("no '### Node: <repo> / <roadmap-path>' blocks found")
 
     nodes: List[TrainNode] = []
     raw_edges: List[Tuple[TrainNode, str, str]] = []  # (downstream, dep_id, channel_raw)

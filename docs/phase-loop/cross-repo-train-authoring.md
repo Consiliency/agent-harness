@@ -34,13 +34,13 @@ derives a topological execution order, and drives:
 **Depends on:** (none)
 **Channel:** (none)
 
-### Node: <downstream-repo> / <downstream-plan>
+### Node: <downstream-repo> / <downstream-roadmap>
 
 **Depends on:** <repo> / <roadmap-path>
 **Channel:** submodule path=<path-to-submodule>
 ```
 
-One `### Node:` block per repo/plan pair. Node identifiers
+One `### Node:` block per repo/roadmap pair. Node identifiers
 (`<repo> / <roadmap-path>`) must be unique within the train.
 
 A node can declare only one upstream. A comma-separated `**Depends on:**` list is rejected.
