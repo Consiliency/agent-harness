@@ -31038,7 +31038,12 @@ def invoke_board(
 
         def _run_seat_policy(item: Seat | tuple[int, Seat]) -> PanelLegResult:
             if not policy_kwargs:
-                return _run_seat_body(item)
+                # A W0 board is always bounded. Its line is written here, before a leg record
+                # that cannot be kept replaces the result.
+                result = _run_seat_body(item)
+                _claude_seat_transport.record_w0_leg(
+                    result.leg, result.detail, getattr(result, "_seat_notice_codes", ()))
+                return result
             index, seat = cast("tuple[int, Seat]", item)
             monitor_root = Path(stream_dir) if stream_dir is not None else (
                 Path(repo_dir or Path.cwd()) / ".phase-loop" / "review-monitoring"

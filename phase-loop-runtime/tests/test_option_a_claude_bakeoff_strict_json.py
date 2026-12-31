@@ -115,7 +115,7 @@ def test_read_observations_rejects_strict_json_violations() -> None:
         b"\xff\xfe\n",
         b"[" * 129 + b"0" + b"]" * 129 + b"\n",
     ):
-        assert cb.read_observations(bad) == []
+        assert cb.read_observations(bad) == cb.Observed(damaged=True)
 
 
 def test_identity_problems_rejects_strict_json_violations(tmp_path: Path) -> None:

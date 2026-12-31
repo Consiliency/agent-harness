@@ -42,7 +42,7 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType, ModuleType
-from typing import Callable, Literal, Mapping, Sequence
+from typing import Callable, Iterable, Literal, Mapping, Sequence
 
 ClaudeTransport = Literal["tui", "print", "sdk"]
 
@@ -296,6 +296,7 @@ def launch_jailed(
     raises is the outcome, and no other transport is tried."""
     pi = _panel_invoker()
     module = None
+    raised: BaseException | None = None
     observing = W0_OBSERVATION_ENV in os.environ
     staged = _staged_source_commit(seat) if observing else None
     outcome: tuple[str, str] | None = None
@@ -324,10 +325,15 @@ def launch_jailed(
         else:
             outcome = module.run_jailed(seat, **kwargs)
         return outcome
+    except BaseException as exc:
+        raised = exc
+        raise
     finally:
         if observing:
             _record_w0_observation(transport, seat, kwargs.get("broker_evidence"), outcome,
-                                   refusal, staged)
+                                   refusal, staged, raised=raised,
+                                   failures=kwargs.get("failure_detail_sink"))
+        raised = None  # else its traceback and this frame keep the seat's token alive
 
 
 # --------------------------------------------------------------------------------------
@@ -339,6 +345,9 @@ def launch_jailed(
 #: line. The descriptor is never inherited by provider children. Unset, nothing is written.
 W0_OBSERVATION_ENV = "PHASE_LOOP_CLAUDE_W0_OBSERVATIONS"
 W0_OBSERVATION_SCHEMA = "claude-w0-observation.v1"
+#: The same channel's line for each finished leg, whether or not its seat launched. The board's
+#: own payload is published only once every leg has ended.
+W0_LEG_SCHEMA = "claude-w0-leg.v1"
 _SLUG_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 _MODEL_RE = re.compile(r"claude-[a-z0-9-]{1,60}")
 _STAGE_TREE = "reviewed-tree"
@@ -366,14 +375,42 @@ def _slug(value: object) -> str | None:
     return value if isinstance(value, str) and _SLUG_RE.fullmatch(value) else None
 
 
+def _typed_codes(values: Iterable[object]) -> list[str]:
+    """The values that are exactly a code of the route contract."""
+    from . import seat_route_contract
+
+    return sorted({str.__str__(value) for value in values if isinstance(value, str)
+                   and str.__str__(value) in seat_route_contract.OD10_CLASSES})
+
+
+def _raised_codes(exc: BaseException | None) -> list[object]:
+    """The codes ``exc`` and the exceptions behind it carry, each with its sibling codes."""
+    codes: list[object] = []
+    seen: set[int] = set()
+    left = [exc]
+    while left:
+        current = left.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        codes.append(getattr(current, "code", None))
+        also = getattr(current, "also", ())
+        codes += also if isinstance(also, (list, tuple)) else ()
+        left += [current.__cause__, current.__context__]
+    return codes
+
+
 def _digest(value: object) -> str | None:
     return value if isinstance(value, str) and _HEX64.match(value) else None
 
 
 def w0_observation(transport: str, seat: object, evidence: object,
                    outcome: tuple[str, str] | None, refusal: str | None,
-                   staged: str | None) -> dict[str, object]:
-    """One launch, reduced to closed values: slugs, digests, booleans and counts only."""
+                   staged: str | None, *, raised: BaseException | None = None,
+                   failures: object = None) -> dict[str, object]:
+    """One launch, reduced to closed values: slugs, codes, digests, booleans and counts only.
+    ``code`` is its refusal's or its admission's. ``codes`` holds every other typed code it met:
+    what it raised, its recorded failures and its seat's notices."""
     evidence = evidence if isinstance(evidence, dict) else {}
     jail = getattr(seat, "jail", None)
     env = getattr(jail, "env", None) or {}
@@ -386,11 +423,18 @@ def w0_observation(transport: str, seat: object, evidence: object,
     model = evidence.get("provider_model")
     count = evidence.get("claude_result_count")
     status = outcome[0] if outcome is not None else ("REFUSED" if refusal else "FAILED")
+    notices = getattr(seat, "notices", None)
+    codes = _typed_codes([
+        *_raised_codes(raised),
+        *(getattr(failure, "template", None) for failure in
+          (failures if isinstance(failures, list) else ())),
+        *(notices if isinstance(notices, list) else ())])
     return {
         "schema": W0_OBSERVATION_SCHEMA,
         "transport": transport if transport in TRANSPORTS else None,
         "status": _slug(str(status).lower()),
         "code": _slug(refusal) or _slug(admission.get("code")),
+        "codes": codes,
         "admission": _slug(admission.get("outcome")),
         "api_key_source": source if source in ("none", "present") else None,
         "entrypoint": _slug(evidence.get("claude_code_entrypoint")),
@@ -417,12 +461,35 @@ def w0_observation(transport: str, seat: object, evidence: object,
 
 def _record_w0_observation(transport: str, seat: object, evidence: object,
                            outcome: tuple[str, str] | None, refusal: str | None,
-                           staged: str | None) -> None:
-    """Append the observation through the descriptor inherited from the W0 parent.
+                           staged: str | None, *, raised: BaseException | None = None,
+                           failures: object = None) -> None:
+    """Append one launch's observation to the W0 channel."""
+    _append_w0_line(lambda: w0_observation(transport, seat, evidence, outcome, refusal, staged,
+                                           raised=raised, failures=failures))
+
+
+def record_w0_leg(leg: object, detail: object, notices: Iterable[object]) -> None:
+    """Append one finished leg's own result code and its typed codes to the W0 channel; without
+    the channel, nothing. Free text is not written: such a result is ``unclassified``."""
+    _append_w0_line(lambda: {"schema": W0_LEG_SCHEMA, "leg": _slug(leg),
+                             "code": _leg_code(detail),
+                             "codes": _typed_codes([detail, *notices])})
+
+
+def _leg_code(detail: object) -> str:
+    """``detail`` if it has the form of a code, which the kit then judges."""
+    if detail in (None, "", "none"):
+        return "none"
+    text = str.__str__(detail) if isinstance(detail, str) else ""
+    return text if re.fullmatch(r"[a-z][a-z0-9_]{0,63}(?::[a-z][a-z0-9_]{0,63})?", text) else "unclassified"
+
+
+def _append_w0_line(build: Callable[[], Mapping[str, object]]) -> None:
+    """Append one line through the descriptor inherited from the W0 parent.
 
     The kit owns the unnamed 0600 regular file behind the descriptor. No path is accepted.
-    A failure to write is never a launch failure (the kit then sees no observation, which
-    fails closed).
+    A failure to build or write the line never replaces the launch's own result (the kit then
+    sees no observation, which fails closed).
     """
     raw = os.environ.get(W0_OBSERVATION_ENV, "")
     if not re.fullmatch(r"[1-9][0-9]*", raw):
@@ -433,10 +500,9 @@ def _record_w0_observation(transport: str, seat: object, evidence: object,
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
                 or stat.S_IMODE(info.st_mode) & 0o077):
             return
-        line = json.dumps(w0_observation(transport, seat, evidence, outcome, refusal, staged),
-                          sort_keys=True, separators=(",", ":")) + "\n"
+        line = json.dumps(build(), sort_keys=True, separators=(",", ":")) + "\n"
         os.write(descriptor, line.encode("ascii"))
-    except (OSError, ValueError, TypeError):
+    except Exception:
         return
 
 

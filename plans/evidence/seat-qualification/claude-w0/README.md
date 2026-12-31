@@ -34,6 +34,9 @@ there with the new entry added, so older entries need no merge by hand. Write to
 first and then move it: redirecting onto the table empties it before it is read. If two records
 PRs are open, the second one runs the command again after the first has landed.
 
+A head has one entry, for one host. A second session at the same head on a host with other system
+paths is refused ("the table already holds another entry"). Run it at a newer head instead.
+
 - An entry holds the W0 host's architecture, its digest and its system paths, each bound or
   with its link target. The schema is closed, the JSON is canonical, and a head that no native
   record names is refused.
@@ -100,6 +103,13 @@ amendment fixes the following. The 18-run plan and its six blocks do not change.
   `security-outcomes.txt` the moment it is seen, before any reading or record. A later
   session keeps that arm stopped, as it does for a published `withheld_private` record.
   Report the outcome privately (OD-10) before any rerun.
+- **Unclassified results.** A record's `code` is `unclassified` when its run ended on something
+  other than a typed code the kit knows, also when the board refused to run at all. What it was
+  is in the same private file. Read that file before the records PR. A run whose board ended
+  without any readable result is `absent` with code `none`: nothing says why.
+- **Timed-out runs.** A record that is `timed_out` keeps the code its Claude seat had ended with.
+  With code `none`, that seat had reported no failure, or had not reported at all. The same
+  private file names a run whose board was stopped before that seat reported.
 - **OD-3b (V7).** An OD-3b heading whose section id is on more than one heading fails.
   Otherwise only the latest OD-3b section, by letter, is checked here, and earlier
   sections are history. The latest section needs exactly one line of each of these:

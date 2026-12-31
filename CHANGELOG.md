@@ -6,6 +6,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+### Fixed
+
+- The Claude W0 measurement kit takes a result code's class from the route contract. A run that
+  ended on something other than a typed code the kit knows is recorded as `unclassified` instead
+  of `none`, and what the board observed before its time limit is read. A board that refuses to
+  run is recorded the same way, its code is shown and kept in the private notes, and the session
+  goes on. Before, the kit could stop with "the board ran another lineup" (agent-harness#1820).
+
 ## [0.7.66] - 2026-12-31
 
 ### Before you update
