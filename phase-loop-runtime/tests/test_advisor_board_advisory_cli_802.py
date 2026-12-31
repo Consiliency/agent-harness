@@ -355,6 +355,38 @@ def test_a_default_run_follows_the_repository_it_runs_from(monkeypatch, bundle, 
         assert (rc == 2) is needs_tier
 
 
+def test_the_scratch_directory_stays_out_of_every_repository(monkeypatch, tmp_path, bundle, no_git_env):
+    """A run without a stream directory writes its heartbeat records below ``repo_dir``. In the
+    reviewed repository they would change the tree after its approval, and every seat's copy is
+    then refused."""
+    ordinary = _governed_repo(tmp_path / "ordinary", switched=False)
+    monkeypatch.chdir(ordinary)
+    for temporary in (ordinary, ordinary / "docs"):
+        monkeypatch.setenv("TMPDIR", str(temporary))
+        monkeypatch.setattr(tempfile, "tempdir", None)  # read TMPDIR again
+        run = _Run(monkeypatch)
+        rc, _out, err = run(["advisor-board", str(bundle), "--json"])
+        assert rc == 0, err
+        [invoked] = run.invoke_calls
+        assert invoked["canonical_repo_authority"] == ordinary.resolve()
+        assert not Path(invoked["repo_dir"]).resolve().is_relative_to(ordinary.resolve())
+
+
+@pytest.mark.parametrize("folder", [".", "docs"])
+def test_a_run_without_a_folder_outside_git_still_follows_its_own_repository(
+    monkeypatch, tmp_path, bundle, no_git_env, folder,
+):
+    """When every temporary folder lies in a repository, the run names its own one instead."""
+    governed = _governed_repo(tmp_path / "governed", switched=True)
+    ordinary = _governed_repo(tmp_path / "ordinary", switched=False)
+    monkeypatch.setattr(cli, "_SYSTEM_TEMP_DIRS", ())
+    for here, elsewhere, needs_tier in ((governed, ordinary, True), (ordinary, governed, False)):
+        monkeypatch.chdir(here / folder)
+        monkeypatch.setenv("TMPDIR", str(elsewhere))
+        _rc, output = _real_tier_check(monkeypatch, str(bundle))
+        assert ("review_landing_tier_required" in output) is needs_tier, output
+
+
 def test_advisory_text_output_is_labelled_non_gating(monkeypatch, bundle, outside_git):
     rc, out, _err = _Run(monkeypatch)(["advisor-board", str(bundle), "--advisory"])
     assert rc == 0

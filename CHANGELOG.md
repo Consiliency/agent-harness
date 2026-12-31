@@ -55,6 +55,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 - Whether a normal `phase-loop advisor-board` run needs `--landing-tier` now depends on the
   repository it runs from. A run from a folder below the top of a repository that records the
   authority switch, or with `TMPDIR` inside another repository, could start without a tier.
+- The scratch folder of an `advisor-board` run is made in `/tmp` or `/var/tmp` when `TMPDIR` lies
+  inside a git repository, so the run's own files stay out of the code under review.
 - The error messages for a train roadmap, and its authoring guide, call the second half of a node
   name `<roadmap-path>`. They said `<plan-path>`, but it is the path of that repository's roadmap.
 
