@@ -6,7 +6,7 @@ not publish a package, create a tag, dispatch a workflow, edit governed-pipeline
 or make production merge enforcement live.
 
 The "preparation" sections were written before each tag and keep that wording,
-including "unpublished" and "candidate only". Of the versions from 0.7.29 to 0.7.65, all
+including "unpublished" and "candidate only". Of the versions from 0.7.29 to 0.7.66, all
 were published to PyPI except 0.7.32, 0.7.50 and 0.7.52. 0.7.28 was never published either.
 
 ## agy catalog members
@@ -25,6 +25,9 @@ publication. The qualification host installs the released
 `cryptography`.
 
 ## 0.7.66 release preparation
+
+Status: published to PyPI and GitHub Releases on 2026-12-31 (`publish-pypi` run
+`52873501986`). The text below was written before the tag.
 
 Expected unpublished artifacts are `phase_loop_runtime-0.7.66-py3-none-any.whl`
 and `phase_loop_runtime-0.7.66.tar.gz`. The runtime requires Python 3.12 or newer.

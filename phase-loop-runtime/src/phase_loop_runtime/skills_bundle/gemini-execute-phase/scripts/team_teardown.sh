@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# team_teardown.sh — filesystem fallback for TeamDelete.
+# team_teardown.sh — remove a named team directory left by an older Claude Code.
 #
 # Usage:
 #     team_teardown.sh <team-name>
@@ -9,11 +9,9 @@
 #   - Idempotent (no-op if dirs don't exist).
 #   - Valid invocations exit 0 even if removal fails; usage errors exit 2.
 #
-# Rationale: in-process teammates ignore `shutdown_request`, so `TeamDelete`
-# blocks on active members. After the phase has verified green, removing
-# the team directory and its task directory on the filesystem is the
-# accepted tear-down path. The orchestrator should call TeamDelete first;
-# fall back to this script when TeamDelete fails on active members.
+# Claude Code 2.1.178 removed TeamCreate and TeamDelete and names team
+# directories after the session, so a current run has nothing for this script
+# to remove. In Claude Code, stop lane agents with TaskStop instead.
 
 set -uo pipefail
 

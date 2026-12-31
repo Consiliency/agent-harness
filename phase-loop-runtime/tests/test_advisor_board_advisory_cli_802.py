@@ -44,6 +44,8 @@ from phase_loop_runtime.panel_invoker import PanelLegResult, PanelResult
 _REAL_COMPOSE = comp_mod.compose_review_board
 _REAL_PREPARE_COMPOSITION = backing_mod.prepare_review_composition_authorization
 _REAL_INVOKE_BOARD = pi.invoke_board
+# conftest replaces this check in every test, so that a scratch directory never reads the cwd.
+_REAL_AUTHORITY_SWITCHED = pi._govlean_authority_switched
 _REAL_PREPARE_ISOLATION = backing_mod.prepare_review_isolation_authorization
 _REAL_RESOLVE_ARTIFACT = pi._resolve_artifact
 _VENDORS = {"codex", "gemini", "claude", "grok"}
@@ -286,6 +288,69 @@ def test_advisory_run_inside_a_repository_never_uses_it(monkeypatch, bundle, no_
     assert Path(prepared["canonical_repo_authority"]) == authority
     assert authority != repo and repo not in authority.parents
     assert invoked["_authority_tracked"] == ["ADVISORY-AUTHORITY"]
+
+
+def _governed_repo(root: Path) -> Path:
+    """A repository whose main branch records the v10-GOVLEAN authority switch."""
+    manifest = root / "plans" / "manifest.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps({"plans": [
+        {"slug": "v10-GOVLEAN", "lifecycle": [{"transition": "authority_switch"}]},
+    ]}), encoding="utf-8")
+    for argv in (
+        ["init", "-q", "--initial-branch=main"],
+        ["add", "plans/manifest.json"],
+        ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false",
+         "commit", "-qm", "governed"],
+    ):
+        subprocess.run(["git", "-C", str(root), *argv], check=True)
+    return root
+
+
+def test_advisory_run_inside_a_governed_repository_needs_no_tier(tmp_path, monkeypatch, bundle, no_git_env):
+    """agent-harness#2798: the caller's repository records the authority switch, but an advisory
+    run never uses that repository, so the real ``invoke_board`` must not ask it for a tier."""
+    monkeypatch.chdir(_governed_repo(tmp_path / "governed"))
+    monkeypatch.setattr(pi, "_govlean_authority_switched", _REAL_AUTHORITY_SWITCHED)
+    _Run(monkeypatch)
+    repo_dirs: list[Path] = []
+
+    def invoke(board, artifact, **kwargs):
+        repo_dirs.append(Path(kwargs["repo_dir"]))
+        # The patched authorization is a stand-in, so the real call goes without it.
+        for name in ("review_authorization", "canonical_repo_authority"):
+            kwargs.pop(name)
+        reached.effects.clear()
+        return _REAL_INVOKE_BOARD(board, artifact, spawn=reached.spawn, base_env={}, **kwargs)
+
+    reached = _NoEffects(monkeypatch)
+    monkeypatch.setattr(backing_mod, "prepare_review_isolation_authorization", lambda *a, **k: object())
+    monkeypatch.setattr(pi, "invoke_board", invoke)
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        cli.main(["advisor-board", str(bundle), "--advisory", "--json"])
+
+    assert "review_landing_tier_required" not in out.getvalue() + err.getvalue()
+    assert "resolve_artifact" in reached.effects  # past the tier check
+    assert json.loads(out.getvalue())["mode"] == "advisory"
+    # Controls: this repository does demand a tier, from a scratch directory as well.
+    [repo_dir] = repo_dirs
+    assert repo_dir != Path.cwd() and Path.cwd() not in repo_dir.parents
+    outside = tmp_path / "scratch"
+    outside.mkdir()
+    assert _REAL_AUTHORITY_SWITCHED(outside) is True
+
+
+def test_a_default_run_inside_a_governed_repository_still_needs_a_tier(tmp_path, monkeypatch, bundle, no_git_env):
+    monkeypatch.chdir(_governed_repo(tmp_path / "governed"))
+    monkeypatch.setattr(pi, "_govlean_authority_switched", _REAL_AUTHORITY_SWITCHED)
+    _Run(monkeypatch)
+    monkeypatch.setattr(pi, "invoke_board", _REAL_INVOKE_BOARD)
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        rc = cli.main(["advisor-board", str(bundle), "--json"])
+    assert rc == 2
+    assert "review_landing_tier_required" in out.getvalue() + err.getvalue()
 
 
 def test_advisory_text_output_is_labelled_non_gating(monkeypatch, bundle, outside_git):

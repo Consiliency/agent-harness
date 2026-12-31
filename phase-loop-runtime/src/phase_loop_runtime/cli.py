@@ -3374,7 +3374,10 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
         with tempfile.TemporaryDirectory(prefix="advisor-board-") as scratch:
             invoke_kwargs: dict[str, object] = {
                 "artifact_ref": str(artifact_path.resolve()),
-                "repo_dir": scratch,
+                # An advisory run reads its governance from its private authority. A bare
+                # scratch directory would fall back to the caller's repository, which an
+                # advisory run never uses (agent-harness#2798).
+                "repo_dir": canonical_repo_authority if advisory else scratch,
                 **({"native_leg_fills": native_leg_fills} if native_leg_fills else {}),
                 **({"brief_ref": advisory_brief_ref} if advisory else {}),
                 "agy_canary_capture": capture,

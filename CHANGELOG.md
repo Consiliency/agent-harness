@@ -8,6 +8,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- `phase-loop advisor-board --advisory` now works inside a repository that records the authority
+  switch. It was refused there with `review_landing_tier_required`, although an advisory run accepts
+  no tier and never uses that repository. This also broke `--review-external` in the planning skills
+  (agent-harness#2798).
+- The error messages for a train roadmap, and its authoring guide, call the second half of a node
+  name `<roadmap-path>`. They said `<plan-path>`, but it is the path of that repository's roadmap.
 - **A phase after a failed push.** If the push of a phase had failed, and the phase later stopped
   for a person because the remote branch had moved, the next run could push the earlier commit and
   record the phase as `complete`, although its newer work was not done. The newer stop now counts.

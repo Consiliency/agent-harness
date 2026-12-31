@@ -152,7 +152,7 @@ def _parse_node_id(raw: str) -> TrainNode:
     elif "/" in original:
         repo, roadmap = original.split("/", 1)
     else:
-        raise ValueError(f"invalid node identifier (expected '<repo> / <plan-path>'): {original!r}")
+        raise ValueError(f"invalid node identifier (expected '<repo> / <roadmap-path>'): {original!r}")
     repo, roadmap = repo.strip(), roadmap.strip()
     # Both components are load-bearing: `repo` selects the workspace and
     # `roadmap` is joined onto it as the plan path. An empty half parses into a
@@ -161,8 +161,8 @@ def _parse_node_id(raw: str) -> TrainNode:
     if not repo or not roadmap:
         raise ValueError(
             f"invalid node heading '### Node: {original}': both a repo and a "
-            f"plan-path are required in '<repo> / <plan-path>' form "
-            f"(got repo={repo!r}, plan-path={roadmap!r})"
+            f"roadmap-path are required in '<repo> / <roadmap-path>' form "
+            f"(got repo={repo!r}, roadmap-path={roadmap!r})"
         )
     return TrainNode(repo=repo, roadmap=roadmap)
 
@@ -195,7 +195,7 @@ def parse_train_roadmap(text: str) -> TrainRoadmap:
         line = text.count("\n", 0, empty.start()) + 1
         raise ValueError(
             f"(T-I) line {line}: '### Node:' has no name; write "
-            f"'### Node: <repo> / <plan-path>' on one line"
+            f"'### Node: <repo> / <roadmap-path>' on one line"
         )
 
     node_bodies = _extract_node_bodies(text)
@@ -390,7 +390,7 @@ def validate_train(roadmap: TrainRoadmap) -> List[str]:
         if nid in seen_ids and nid not in reported_dups:
             errors.append(
                 f"(T-F) node id '{nid}' is declared more than once; each "
-                f"'### Node: <repo> / <plan-path>' block must be unique within "
+                f"'### Node: <repo> / <roadmap-path>' block must be unique within "
                 f"the train (authoring guide: node identifiers must be unique)"
             )
             reported_dups.add(nid)
