@@ -1291,7 +1291,16 @@ def host_git(repo: Path, *args: str, **kwargs):
     final_timeout = _remaining_timeout()
     if final_timeout is not None:
         kwargs["timeout"] = final_timeout
-    return subprocess.run([executable, *options, "-C", str(repo), *command], **kwargs)
+    # Offline review diffs must retain internal CRLF for FAB's committed-byte comparison.
+    # subprocess text mode would silently translate those line endings.
+    diff_text = offline and command[:1] == ["diff"] and kwargs.get("capture_output") and kwargs.get("text")
+    if diff_text:
+        kwargs["text"] = False
+    result = subprocess.run([executable, *options, "-C", str(repo), *command], **kwargs)
+    if diff_text:
+        result.stdout = result.stdout.decode("utf-8")
+        result.stderr = result.stderr.decode("utf-8")
+    return result
 
 
 def _stage_host_git(repo: Path, *args: str, timeout: float | None = None, **kwargs):

@@ -101,7 +101,7 @@ class ProbeRefusal:
     """Why an executor's probes did not pass (agent-harness#1431, agent-harness#1523).
 
     ``kind`` is one of ``raised`` / ``timed_out`` / ``nonzero_exit`` / ``not_logged_in`` /
-    ``scratch_unavailable``.
+    ``scratch_unavailable`` / ``needs_companion_files``.
     ``code`` is the refusal's own typed code when the probe RAISED one of ours: a
     ``seat_jail.SeatSandboxRefused`` (its ``code``), an exception whose message is
     exactly a ``seat_jail.NOTICES`` key (such as ``agy_image_unqualified``), or
@@ -158,6 +158,26 @@ def _typed_refusal_code(exc: BaseException) -> str | None:
         return exc.code if exc.code in NOTICES else None
     message = str(exc)
     return message if message in NOTICES else None
+
+
+def _needs_companion_files(probe: str, completed: subprocess.CompletedProcess) -> bool:
+    """Did this probe fail because its entry on ``PATH`` is a script without its files?
+
+    The probe's view holds one file, the entry, so npm's ``grok`` launcher cannot load the
+    files beside it, or finds no Node (agent-harness#2725). Both facts are required: the
+    probe itself reported a missing module or interpreter, and the entry is a script.
+    This only explains a failed probe. It selects, binds and admits nothing."""
+    stderr = (completed.stderr or "")[:_PROBE_STDERR_SCAN_CAP_CHARS]
+    if completed.returncode != 127 and "MODULE_NOT_FOUND" not in stderr:
+        return False
+    from .panel_invoker import _seat_provider_source
+
+    try:
+        _harness, entry = _seat_provider_source(shlex.split(probe)[0], os.environ)
+        with open(entry, "rb") as handle:
+            return handle.read(2) == b"#!"
+    except Exception:
+        return False
 
 
 def _reject_json_constant(_value: str) -> object:
@@ -405,6 +425,8 @@ def _probes_verdict(
             )
             kind = "not_logged_in" if (
                 executor == "claude" and probe == "claude auth status" and logged_in is False
+            ) else "needs_companion_files" if (
+                executor == "grok" and _needs_companion_files(probe, completed)
             ) else "nonzero_exit"
             _record_probe_diagnostic(
                 executor=executor, probe=probe, outcome=kind, attempts=attempts,

@@ -92,7 +92,7 @@ def test_planner_and_reviewer_classes_are_unchanged_by_the_roster():
 def test_workers():
     assert profiles.resolve_model_class("gemini", "worker") == "gemini-4-neon-high"
     assert profiles.resolve_model_class("codex", "worker") == "gpt-5.6-luna"
-    assert profiles.resolve_model_class("claude", "worker") == "claude-haiku-4-5-20251001"
+    assert profiles.resolve_model_class("claude", "worker") == "claude-haiku-5-5"
     assert profiles.resolve_model_class("grok", "worker") == "grok-4.7"
 
 
@@ -393,6 +393,14 @@ def test_governed_repair_escalation_launch_argv_carries_escalated_high_effort_17
             },
             selected_executor=executor, **event_provenance(roadmap, "CONTRACT"),
         ))
+
+    # The repair now passes through planning review before launch construction.
+    from governed_round_fixtures import ALL_VENDORS, ignore_runtime_state, synthetic_round_patches
+
+    ignore_runtime_state(repo)
+    reviewers = tuple(vendor for vendor in ALL_VENDORS if vendor != executor)
+    for target, name, value in synthetic_round_patches(vendors=reviewers):
+        monkeypatch.setattr(target, name, value)
 
     captured = []
     real_spec = runner.build_launch_spec

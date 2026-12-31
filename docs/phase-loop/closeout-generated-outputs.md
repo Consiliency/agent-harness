@@ -11,7 +11,9 @@ names the required closeout action, so an executor does not re-derive it from sk
 (agent-harness#1303): exit 0 means ignored paths do not block and the dirty-path
 classification still decides; exit 1 and exit 2 mean stop with `terminal_status=blocked`
 and `blocker_class=dirty_worktree_conflict`, and so does an exception (exit 1, after an
-`action: exit non-zero (...)` line). A process killed by a signal prints no action line,
+`action: exit non-zero (...)` line). One exit 2 is different: when `--record-outputs` finds
+a committed declaration but no valid `--phase`, the action line says to re-run with
+`--phase "<your alias>"` and to stop only if that also exits 2. A process killed by a signal prints no action line,
 and the skills' exit-code list governs. Failing to run the audit at all blocks the same
 way.
 
@@ -40,7 +42,8 @@ contract itself:
   `branch_slug`, `commit`, `run_id` and `artifact`;
 - `from` equals the directory name;
 - `repo_root` resolves to the repository being audited;
-- `commit` names a commit that exists in that repository.
+- `commit` is a hexadecimal commit id of 4 to 64 digits that exists in that repository;
+- the file is at most 1 MiB.
 
 Nothing else under `.dev-skills/` is trusted because of where it sits. That includes a
 hand-placed note, a file with no frontmatter, a handoff filed under the wrong skill, and
@@ -69,7 +72,8 @@ Commit a file named `.phase-loop-generated-outputs.json` at the repository root:
 }
 ```
 
-- **`name`**: a unique lowercase identifier.
+- **`name`**: a unique identifier of at most 64 characters: lowercase letters, digits, `.`,
+  `_` and `-`, starting with a letter or digit.
 - **`command`**: the producer's argv, given as a list or as a shell-split string.
   Producers run without a shell, so shell syntax is rejected:
   - in a string, any unquoted control or redirection operator, even without spaces
@@ -200,8 +204,8 @@ state.
     `PHASE_ALIAS` (an inherited value can name another phase, and routes that bypass
     the launcher have none), and not from `.phase-loop/state.json` (the runner writes
     it only after a loop ends, so during a loop it names the previous phase).
-  - With **no** `--phase`, `--record-outputs` exits 2 before moving anything aside or
-    running a producer, and the plain audit blocks every declared output with "no
+  - With a declaration committed but **no** `--phase`, `--record-outputs` exits 2 before
+    moving anything aside or running a producer (re-run it once with the alias), and the plain audit blocks every declared output with "no
     phase identity". The accepted shape is exactly the roadmap's alias grammar,
     `[A-Z][A-Z0-9._-]*`, so every alias a roadmap can declare (`PHASE` and `ALIAS`
     included) is an identity, and anything else, such as an unsubstituted `<ALIAS>`,

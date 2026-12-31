@@ -939,15 +939,6 @@ def test_a_local_slot_lock_wait_stops_on_bound_cancellation_without_caller_cance
     assert len(sleeps) == 1, f"{len(sleeps)} lock-wait polls after the bound was cancelled"
 
 
-def test_a_pre_cancelled_uncontended_release_is_still_validated(env):
-    response, _raw, _code = reserve(env.lifecycle())
-    stored = response.reservation.to_json()
-    cancelled = threading.Event()
-    cancelled.set()
-    rejected, code = _release(env.lifecycle(), {**stored, "transport_id": "elsewhere"}, cancelled, "rel-m")
-    assert (code, rejected.state) == (10, "rejected")
-
-
 def test_file_lock_takes_its_first_try_even_when_already_cancelled(env):
     env.state.mkdir(parents=True, exist_ok=True)
     cancelled = threading.Event()

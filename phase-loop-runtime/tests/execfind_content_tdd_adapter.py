@@ -96,6 +96,7 @@ EXPECTED_GREEN_NODES = frozenset({
     "phase-loop-runtime/tests/test_execfind_falsifier.py::test_unrelated_exception_propagates",
     "phase-loop-runtime/tests/test_execfind_falsifier.py::test_verify_rescans_red_log",
     "phase-loop-runtime/tests/test_governed_review.py::AutonomousShortCircuitTest::test_autonomous_makes_zero_panel_calls",
+    "phase-loop-runtime/tests/test_governed_review.py::GovernedGateTest::test_bare_pi_author_holds_both_gates_with_native_legs",
     "phase-loop-runtime/tests/test_governed_review.py::GovernedGateTest::test_block_finding_holds_promotion",
     "phase-loop-runtime/tests/test_governed_review.py::GovernedGateTest::test_deferred_claude_leg_is_a_warn_never_a_block",
     "phase-loop-runtime/tests/test_governed_review.py::GovernedGateTest::test_deferred_leg_does_not_mask_a_real_disagree",

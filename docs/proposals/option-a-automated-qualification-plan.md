@@ -1,5 +1,14 @@
 # Option A Automated Harness Self-Qualification & Newest-Version Enforcement Plan (Rev 5)
 
+> **Status (2026-12-26): plan record, mostly implemented; not a work queue or a runbook.** Most of
+> Stages 1–4A shipped in 0.7.50 and 0.7.51. "Now", "current" and every `file:line` anchor below
+> describe the tree before that work. The planned `phase-loop seat-qualify run` and
+> `phase-loop seat-qualify-worker` commands were not added; the worker exists only as the module
+> `phase_loop_runtime.seat_qualify_worker`. Live qualification stays off by default: without an
+> active standing grant the fence refuses with `live_qualification_grant_disabled`. For the gates
+> still to be retired, use `entries` in
+> `phase-loop-runtime/tests/data/per_build_vendor_gate_allowlist.json`, not the table in §9.
+
 **Owner decisions implemented (`2026-12-01`)**:
 1. **Option A (`A: test tools too`)** — policy-based jail + automated offline loopback preflight + standing capped live tool-surface qualification + mandatory authenticated upstream sharing.
 2. **Build now, confirm before switching on (`Agree terms, confirm later`)** — Grok standing grant on **`dev0`** built to exact caps (`<=4` Grok requests/new canonical version [3 planned: `pilot`, `planted`, `confirm` + max 1 proxy-proven connection-failure retry], `<=15`/UTC day with explicit owner notice whenever cap shortage delays any permitted step, 30-day TTL, auto-void on sandbox-rule change, fail closed on sign-in expiry with one deduplicated sign-in request), **authoritatively disabled by default** until the owner gives one final yes/no after code review with **both required measurements** (measured Grok sign-in lifetime AND measured row-window board HTTP POST cost, unless the owner explicitly waives a prerequisite).

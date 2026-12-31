@@ -154,6 +154,17 @@
           }
         }
       }
+    },
+    "review_seat_private_endpoints": {
+      "type": "object",
+      "description": "State of the operator's `[sandbox] allow_private_endpoints`. A count only, never an address.",
+      "additionalProperties": false,
+      "required": ["status"],
+      "properties": {
+        "status": { "type": "string", "enum": ["none", "set", "malformed"] },
+        "count": { "type": "integer", "minimum": 0 },
+        "fix": { "type": "string" }
+      }
     }
   }
 }

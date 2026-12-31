@@ -88,9 +88,12 @@ def test_codex_tier_matrix():
 
 
 def test_collateral_default_profiles_consumers_follow_the_heavy_model():
-    # maintain-skills resolves "skill-maintenance" straight from DEFAULT_PROFILES.
+    # maintain-skills resolves "skill-maintenance" (planning) or "skill-edit" (applying an
+    # approved plan) straight from DEFAULT_PROFILES.
     selection = profiles.resolve_profile("skill-maintenance")
     assert (selection.model, selection.effort) == (ASTRA, "high")
+    selection = profiles.resolve_profile("skill-edit")
+    assert (selection.model, selection.effort) == (SOL, "medium")
     # The `command` executor has no tier vendor, so it stays on DEFAULT_PROFILES.
     for action in ("roadmap", "plan", "execute", "repair", "review"):
         selection = profiles.resolve_profile_for_executor(action=action, executor="command")

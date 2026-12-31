@@ -1,6 +1,7 @@
 """Durable coordinator lifecycle proofs; fakes confer no live qualification."""
 import asyncio
 from copy import deepcopy
+from dataclasses import replace
 import json
 import threading
 from uuid import UUID
@@ -17,7 +18,9 @@ from phase_loop_runtime.sandbox_placement import OperationBound
 REF = '11111111-1111-4111-8111-111111111111'
 
 
-def bound(seconds=3):
+def bound(seconds=30):
+    # No test here waits for this budget to end, so a slow host must not reach it
+    # (agent-harness#2815).
     return OperationBound(seconds, threading.Event())
 
 
@@ -285,15 +288,18 @@ def test_snapshot_clock_over_60s_expires_then_restarts(mtls_material):
     async def run():
         clock = [100.0]
         page = wire('first-page')
-        # No lease changes: the only failure is snapshot age at the next page.
-        expired = dict(code='snapshot_expired', reason=None, lease_id=None)
+        # A valid last page of the same snapshot: only its age makes the client restart.
+        last = deepcopy(page)
+        last['next_page_token'] = None
         async def after_sixty_seconds():
             clock[0] += 61
-            return 409, expired
+            return last
         complete = deepcopy(page)
         complete['next_page_token'] = None
         complete['snapshot'] = 'fresh-snapshot'
         async with json_coordinator(mtls_material, [page, after_sixty_seconds, complete]) as (config, calls):
+            # A slow host must not reach the connection limit.
+            config = replace(config, connect_timeout_s=5)
             client = CoordinatorClient(config, local_owner_id='journal-owner', clock=lambda: clock[0])
             values = await client.list_owned(allowance())
             assert values == tuple(complete['items'])

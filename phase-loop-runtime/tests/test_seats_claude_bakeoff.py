@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -21,7 +22,8 @@ import pytest
 
 from phase_loop_runtime import claude_bakeoff as bk
 from phase_loop_runtime import claude_seat_transport as ct
-from phase_loop_runtime import seat_uid
+from phase_loop_runtime import seat_jail, seat_uid
+from phase_loop_runtime.seat_route_contract import OD10_CLASSES
 
 TOKEN = b"fake-w0-credential-" + b"q" * 32
 TUI = "a" * 64
@@ -362,23 +364,19 @@ def test_v7_refuses_anything_but_records_and_the_readme(repo, tmp_path, entry):
     assert validate(directory, repo, "--tui-digest", TUI) == 1
 
 
-def test_v7_derives_the_tui_digest_per_w0_head_when_none_is_given(repo, tmp_path):
-    """V7 as the plan writes it (no --tui-digest) checks every native record against its
-    head's TUI digest; one it cannot derive fails, never passes."""
-    directory = write(tmp_path / "w0", native(repo))
-    seen: list[str] = []
-
-    def derive(_repo, head):
-        seen.append(head)
-        return frozenset({TUI, "b" * 64})
-
-    assert bk.validate_directory(directory, repo=repo, tui_digests=derive) == []
-    assert seen == [_head(repo)]
-    assert bk.validate_directory(directory, repo=repo,
-                                 tui_digests=lambda _r, _h: frozenset({"b" * 64})) != []
-    assert bk.validate_directory(directory, repo=repo,
-                                 tui_digests=lambda _r, _h: frozenset()) != []
-    assert validate(directory, repo) == 1  # this disposable head carries no runtime source
+def test_v7_as_documented_needs_a_table_entry_per_w0_head(repo, tmp_path, capsys):
+    """V7 as the plan writes it (no --tui-digest) never takes a digest from its own host: a
+    native record without its head's entry fails on every host, the W0 host included."""
+    head, _marker = _runtime_head(repo, tmp_path)
+    _publish(repo)
+    directory = write(tmp_path / "w0", {**native(repo), "jail_profile_digest": _digest()})
+    assert validate(directory, repo) == 1
+    assert capsys.readouterr().err.splitlines() == [f"claude-bakeoff validate: FAIL: {NO_ENTRY}"]
+    _table(directory, {head: _entry()})
+    assert validate(directory, repo) == 0
+    record = json.loads((directory / "w0-b1-r1.json").read_text())
+    write(directory, {**record, "jail_profile_digest": "b" * 64})
+    assert bk.validate_directory(directory, repo=repo) == [MISMATCH]
 
 
 RUNTIME = "phase-loop-runtime/src/phase_loop_runtime"
@@ -403,24 +401,59 @@ def _runtime_head(repo: Path, tmp_path: Path, *, jail_source: bytes | None = Non
     return _head(repo), marker
 
 
-def _host_digests() -> frozenset[str]:
-    from phase_loop_runtime import seat_jail
+NO_ENTRY = "the TUI digest table has no entry for a W0 head"
+UNJUDGED = "the jail source at a W0 head cannot be judged"
+UNPROVEN = "the TUI digest table is not what this runtime derives for a W0 head"
+CONTRADICTED = "--tui-digest contradicts the TUI digest table"
+MISMATCH = "a native record's jail_profile_digest is not the TUI's at its W0 head"
 
-    return frozenset(seat_jail.jail_profile_digest("claude", arch) for arch in bk.ARCHES)
+#: Two host layouts: merged ``/usr`` with every path, and plain directories with few.
+MERGED = {"/usr": "bind", "/bin": "usr/bin", "/sbin": "usr/sbin", "/lib": "usr/lib",
+          "/lib32": "usr/lib32", "/lib64": "usr/lib64", "/libx32": "usr/libx32",
+          **{f"/etc/{name}": "bind" for name in seat_jail.ETC_READONLY_SUBSET}}
+SPARSE = {"/usr": "bind", "/bin": "bind", "/sbin": "usr/bin", "/lib": "bind", "/lib64": "usr/lib",
+          "/etc/ssl": "bind", "/etc/passwd": "bind"}
+
+
+def _on_host(monkeypatch, mounts: dict) -> None:
+    """Make this host one with ``mounts``, as ``seat_jail`` itself sees it."""
+    shown = {*seat_jail.SYSTEM_READONLY_PATHS,
+             *(f"/etc/{name}" for name in seat_jail.ETC_READONLY_SUBSET)}
+    real = {name: getattr(os.path, name) for name in ("islink", "isdir", "lexists")}
+    readlink = os.readlink
+
+    def answer(name, mine):
+        monkeypatch.setattr(os.path, name, lambda path: (
+            mine(path) if path in shown else real[name](path)))
+
+    answer("islink", lambda path: mounts.get(path, "bind") != "bind")
+    answer("isdir", lambda path: path in mounts)
+    answer("lexists", lambda path: path in mounts)
+    monkeypatch.setattr(os, "readlink", lambda path, **kw: (
+        mounts[path] if path in shown else readlink(path, **kw)))
+
+
+def _digest() -> str:
+    return seat_jail.jail_profile_digest("claude")
+
+
+def _entry(**changes) -> dict:
+    return {"arch": seat_jail.host_arch(), "digest": _digest(), "mounts": bk._host_mounts(),
+            **changes}
 
 
 def test_v7_through_the_documented_cli_refuses_a_wrong_but_consistent_digest(repo, tmp_path):
     """The exact V7 command (no --tui-digest) on records at a head on main whose jail source
-    is this runtime's: the digest it derives is accepted, a uniformly wrong one is refused,
-    and nothing of that head runs."""
+    is this runtime's: a digest it can derive is accepted, one that record and entry only agree
+    on is refused, and nothing of that head runs."""
     head, marker = _runtime_head(repo, tmp_path)
     _publish(repo)
-    assert bk.tui_digests_at(repo, head) == _host_digests()
-    right = sorted(_host_digests())[0]
-    for digest, expected in ((right, 0), ("0" * 64, 1)):
+    for digest, expected in ((_digest(), 0), ("0" * 64, 1)):
         record = {**native(repo), "w0_head": head, "jail_profile_digest": digest}
-        directory = write(tmp_path / f"w0-{expected}", record)
+        directory = write(tmp_path / f"case-{expected}" / "w0", record)
+        _table(directory, {head: _entry(digest=digest)})
         assert bk.main(["validate", str(directory), "--repo", str(repo)]) == expected
+    assert bk.validate_directory(directory, repo=repo) == [UNPROVEN]
     assert not marker.exists()
 
 
@@ -428,8 +461,9 @@ def test_v7_refuses_a_head_off_main_and_runs_none_of_its_code(repo, tmp_path):
     """A record naming a commit that is not on main, whose own jail source would vouch for
     the record's digest, fails V7, with or without --tui-digest; that commit never runs."""
     head, marker = _runtime_head(repo, tmp_path)
-    record = {**native(repo), "w0_head": head, "jail_profile_digest": sorted(_host_digests())[0]}
+    record = {**native(repo), "w0_head": head, "jail_profile_digest": _digest()}
     directory = write(tmp_path / "w0", record)
+    _table(directory, {head: _entry()})
     problems = bk.validate_directory(directory, repo=repo)
     assert "a record's W0 head is not on main" in problems
     assert validate(directory, repo) == 1
@@ -437,28 +471,377 @@ def test_v7_refuses_a_head_off_main_and_runs_none_of_its_code(repo, tmp_path):
     assert not marker.exists()
 
 
-def test_v7_will_not_derive_from_a_head_whose_jail_source_differs(repo, tmp_path):
-    """On main, but with a jail source other than this runtime's: V7 cannot derive the digest
-    without running that head, so it fails; --tui-digest remains the no-execution path."""
+def test_v7_judges_the_jail_source_of_a_head_and_runs_none_of_it(repo, tmp_path):
     own = Path(bk.__file__).with_name("seat_jail.py").read_bytes()
-    head, marker = _runtime_head(repo, tmp_path, jail_source=own + b"\n# changed\n")
-    _publish(repo)
-    assert bk.tui_digests_at(repo, head) == frozenset()
-    record = {**native(repo), "w0_head": head, "jail_profile_digest": TUI}
-    directory = write(tmp_path / "w0", record)
-    assert validate(directory, repo) == 1
-    assert validate(directory, repo, "--tui-digest", TUI) == 0
-    assert not marker.exists()
-
-
-def test_v7_will_not_derive_when_another_form_could_shadow_the_jail_source(repo, tmp_path):
-    head, _marker = _runtime_head(repo, tmp_path)
+    head, marker = _runtime_head(repo, tmp_path)
+    assert bk._jail_sources_at(repo, head) == "same"
+    changed, marker = _runtime_head(repo, tmp_path, jail_source=own + b"\n# changed\n")
+    assert bk._jail_sources_at(repo, changed) == "changed"
+    # The executable bit changes no byte and shadows nothing.
+    _git(repo, "update-index", "--chmod=+x", f"{RUNTIME}/seat_subject.py")
+    _git(repo, "-c", "commit.gpgsign=false", "commit", "-qm", "executable")
+    assert bk._jail_sources_at(repo, _head(repo)) == "changed"
+    _git(repo, "checkout", "-q", head, "--", f"{RUNTIME}/seat_jail.py")
+    _git(repo, "-c", "commit.gpgsign=false", "commit", "-qm", "back")
+    assert _git(repo, "ls-tree", "HEAD", f"{RUNTIME}/seat_subject.py").startswith("100755 ")
+    assert bk._jail_sources_at(repo, _head(repo)) == "same"
     (repo / RUNTIME / "seat_jail").mkdir()
     (repo / RUNTIME / "seat_jail" / "__init__.py").write_text("")
     _git(repo, "add", "-A")
     _git(repo, "-c", "commit.gpgsign=false", "commit", "-qm", "package")
+    assert bk._jail_sources_at(repo, _head(repo)) == "unusable"
+    assert not marker.exists()
+
+
+def test_a_head_without_an_entry_still_passes_with_a_reviewed_tui_digest(repo, tmp_path):
+    """--tui-digest stays the no-execution path when no table is at hand."""
+    own = Path(bk.__file__).with_name("seat_jail.py").read_bytes()
+    _head_, marker = _runtime_head(repo, tmp_path, jail_source=own + b"\n# changed\n")
     _publish(repo)
-    assert bk.tui_digests_at(repo, _head(repo)) == frozenset()
+    directory = write(tmp_path / "w0", native(repo))
+    assert bk.validate_directory(directory, repo=repo) == [NO_ENTRY]
+    assert validate(directory, repo, "--tui-digest", TUI) == 0
+    assert not marker.exists()
+
+
+def _table(directory: Path, heads: dict, **overrides) -> Path:
+    path = bk.tui_digests_path(directory)
+    path.write_bytes(bk.canonical_bytes(
+        {"format": bk.TUI_DIGESTS_FORMAT, "heads": heads, **overrides}))
+    return path
+
+
+@pytest.fixture
+def landed(repo, tmp_path, monkeypatch):
+    """A record as a records PR lands it, then a jail change: the validating runtime is a copy
+    of this one with another ``seat_jail.py``. Returns the directory, the W0 head and a switch
+    that makes the change."""
+    head, marker = _runtime_head(repo, tmp_path)
+    _publish(repo)
+    directory = write(tmp_path / "w0", {**native(repo), "w0_head": head,
+                                        "jail_profile_digest": _digest()})
+
+    def change_jail() -> None:
+        changed = tmp_path / "changed-runtime"
+        changed.mkdir()
+        own = Path(bk.__file__).resolve().parent
+        for name in bk.JAIL_PROFILE_SOURCES:
+            (changed / name).write_bytes((own / name).read_bytes())
+        with (changed / "seat_jail.py").open("ab") as handle:
+            handle.write(b"\n# a later jail change\n")
+        monkeypatch.setattr(bk, "__file__", str(changed / "claude_bakeoff.py"))
+        monkeypatch.setattr(bk, "_tui_digest", lambda _arch, _mounts: "9" * 64)
+
+    yield directory, head, change_jail
+    assert not marker.exists(), "V7 must never execute the recorded head"
+
+
+def test_a_landed_record_survives_a_jail_change_only_through_the_table(repo, landed, capsys):
+    """With its entry the same record passes before and after the jail change; without one it
+    fails."""
+    directory, head, change_jail = landed
+    _table(directory, {head: _entry()})
+    assert validate(directory, repo) == 0
+    change_jail()
+    assert validate(directory, repo) == 0
+    bk.tui_digests_path(directory).unlink()
+    capsys.readouterr()
+    assert validate(directory, repo) == 1
+    assert capsys.readouterr().err.splitlines() == [f"claude-bakeoff validate: FAIL: {NO_ENTRY}"]
+
+
+@pytest.mark.parametrize("w0_host, validating_host", [(MERGED, SPARSE), (SPARSE, MERGED)])
+@pytest.mark.parametrize("jail_changed", [False, True])
+def test_the_validating_host_may_have_another_layout(repo, landed, monkeypatch, w0_host,
+                                                     validating_host, jail_changed):
+    """The jail digest covers which system paths the W0 host has. A true record and its entry
+    pass on a host with others; without the entry the record fails on both hosts alike."""
+    directory, head, change_jail = landed
+    with monkeypatch.context() as there:
+        _on_host(there, w0_host)
+        entry = _entry()
+        assert entry["mounts"] == w0_host
+        record = json.loads((directory / "w0-b1-r1.json").read_text())
+        write(directory, {**record, "jail_profile_digest": entry["digest"]})
+        assert bk.validate_directory(directory, repo=repo) == [NO_ENTRY]
+        _table(directory, {head: entry})
+        assert bk.validate_directory(directory, repo=repo) == []
+    _on_host(monkeypatch, validating_host)
+    assert _digest() != entry["digest"]
+    if jail_changed:
+        change_jail()
+    assert bk.validate_directory(directory, repo=repo) == []
+    bk.tui_digests_path(directory).unlink()
+    assert bk.validate_directory(directory, repo=repo) == [NO_ENTRY]
+
+
+@pytest.mark.parametrize("mounts", [MERGED, SPARSE])
+@pytest.mark.parametrize("arch", bk.ARCHES)
+def test_the_derived_digest_is_the_jails_own_on_a_host_with_those_mounts(monkeypatch, mounts,
+                                                                       arch):
+    here = seat_jail._system_mounts
+    derived = bk._tui_digest(arch, mounts)
+    assert seat_jail._system_mounts is here
+    _on_host(monkeypatch, mounts)
+    assert bk._host_mounts() == mounts
+    assert bk._mount_args(mounts) == seat_jail._system_mounts()
+    assert derived == seat_jail.jail_profile_digest("claude", arch)
+
+
+@pytest.mark.parametrize("change", [
+    {"/opt": "bind"}, {"/etc/shadow": "bind"}, {"/bin": "usr/local"}, {"/usr": "usr/lib"},
+    {"/usr": None}, {"/etc/ssl": "usr/lib"}])
+def test_an_entry_with_a_mount_the_jail_never_makes_is_refused(repo, landed, change):
+    """Invented mounts cannot carry an invented digest: only the jail's own closed paths and
+    links derive one, and then it is the real jail's on such a host."""
+    directory, head, _change = landed
+    mounts = {path: how for path, how in {**MERGED, **change}.items() if how is not None}
+    assert bk._tui_digest("x86_64", mounts) is None
+    _table(directory, {head: _entry(mounts=mounts)})
+    assert bk.validate_directory(directory, repo=repo) == [UNPROVEN]
+
+
+def test_after_a_jail_change_an_entry_may_name_paths_the_new_jail_no_longer_lists(repo, landed):
+    directory, head, change_jail = landed
+    _table(directory, {head: _entry(mounts={**MERGED, "/lib128": "usr/lib128"})})
+    assert bk.validate_directory(directory, repo=repo) == [UNPROVEN]
+    change_jail()
+    assert bk.validate_directory(directory, repo=repo) == []
+
+
+def test_after_a_jail_change_a_changed_record_or_entry_still_fails(repo, landed):
+    directory, head, change_jail = landed
+    entry = _entry()
+    change_jail()
+    _table(directory, {head: entry})
+    record = next(directory.glob("*.json"))
+    original = record.read_bytes()
+    assert bk.validate_directory(directory, repo=repo) == []
+    changed = {**json.loads(original), "jail_profile_digest": "0" * 64}
+    record.write_bytes(bk.canonical_bytes(changed))
+    assert bk.validate_directory(directory, repo=repo) == [MISMATCH]
+    record.write_bytes(original)
+    _table(directory, {head: {**entry, "digest": "0" * 64}})
+    assert bk.validate_directory(directory, repo=repo) == [MISMATCH]
+
+
+@pytest.mark.parametrize("wrong", ["other digest", "other architecture", "other mounts"])
+def test_an_entry_v7_can_derive_must_equal_the_derived_digest(repo, landed, wrong):
+    """The PR that lands an entry proves it, even where --tui-digest vouches for the record."""
+    directory, head, _change = landed
+    entry = _entry()
+    other = next(arch for arch in bk.ARCHES if arch != entry["arch"])
+    _table(directory, {head: {**entry, **{
+        "other digest": {"digest": "0" * 64}, "other architecture": {"arch": other},
+        "other mounts": {"mounts": SPARSE}}[wrong]}})
+    problems = [UNPROVEN, MISMATCH] if wrong == "other digest" else [UNPROVEN]
+    assert bk.validate_directory(directory, repo=repo) == problems
+    assert UNPROVEN in bk.validate_directory(directory, repo=repo, tui_digest=entry["digest"])
+
+
+@pytest.mark.parametrize("jail_changed", [False, True])
+def test_a_given_digest_that_contradicts_the_table_is_reported(repo, landed, jail_changed):
+    directory, head, change_jail = landed
+    entry = _entry()
+    _table(directory, {head: entry})
+    if jail_changed:
+        change_jail()
+    assert bk.validate_directory(directory, repo=repo, tui_digest=entry["digest"]) == []
+    record = json.loads((directory / "w0-b1-r1.json").read_text())
+    write(directory, {**record, "jail_profile_digest": "0" * 64})
+    assert bk.validate_directory(directory, repo=repo, tui_digest="0" * 64) == [CONTRADICTED]
+
+
+def test_an_unknown_jail_version_and_an_unused_entry_are_refused(repo, landed):
+    directory, head, change_jail = landed
+    entry = _entry()
+    change_jail()
+    _table(directory, {"b" * 40: entry})
+    assert bk.validate_directory(directory, repo=repo) == [
+        "the TUI digest table names a head no native record names", NO_ENTRY]
+
+
+@pytest.mark.parametrize("why", ["shadowed", "link", "unlistable", "unreadable", "own", "none"])
+def test_an_entry_never_vouches_for_a_head_whose_jail_source_is_not_plain(repo, tmp_path, why,
+                                                                          monkeypatch):
+    """The table covers a changed jail source, not one V7 cannot judge, nor a head without
+    any."""
+    _runtime_head(repo, tmp_path)
+    package = repo / RUNTIME
+    with (package / "seat_jail.py").open("ab") as handle:
+        handle.write(b"\n# another jail\n")
+    if why == "shadowed":
+        (package / "seat_subject").mkdir()
+        (package / "seat_subject" / "__init__.py").write_text("")
+    if why == "link":
+        (package / "seat_subject.py").unlink()
+        (package / "seat_subject.py").symlink_to("seat_jail.py")
+    if why == "none":
+        for name in bk.JAIL_PROFILE_SOURCES:
+            (package / name).unlink()
+    _git(repo, "add", "-A")
+    _git(repo, "-c", "commit.gpgsign=false", "commit", "-qm", "other")
+    _publish(repo)
+    entry = _entry()
+    directory = write(tmp_path / "w0", {**native(repo), "jail_profile_digest": entry["digest"]})
+    _table(directory, {_head(repo): entry})
+    if why == "unlistable":
+        def fail(*_args, **_kwargs):
+            raise ct.AuditError("the tree cannot be listed")
+        monkeypatch.setattr(ct, "_tree_entries", fail)
+    if why == "unreadable":
+        show = bk._git_show
+        monkeypatch.setattr(bk, "_git_show", lambda repo, rev, path: None
+                            if path.endswith("/seat_jail.py") else show(repo, rev, path))
+    if why == "own":
+        monkeypatch.setattr(bk, "__file__", str(tmp_path / "gone" / "claude_bakeoff.py"))
+    assert bk.validate_directory(directory, repo=repo) == [UNJUDGED]
+
+
+def test_from_a_subdirectory_v7_still_proves_the_entry(repo, landed):
+    """``git ls-tree`` reads paths from the current directory unless told otherwise; an empty
+    listing must never turn an unchanged jail into a changed one."""
+    directory, head, _change = landed
+    below = repo / "phase-loop-runtime"
+    assert bk._jail_sources_at(below, head) == "same"
+    _table(directory, {head: _entry()})
+    assert bk.validate_directory(directory, repo=below, record_text=b"") == []
+    record = json.loads((directory / "w0-b1-r1.json").read_text())
+    write(directory, {**record, "jail_profile_digest": "0" * 64})
+    _table(directory, {head: _entry(digest="0" * 64)})
+    assert bk.validate_directory(directory, repo=below, record_text=b"") == [UNPROVEN]
+
+
+def test_a_jail_source_the_w0_head_did_not_have_counts_as_changed(repo, tmp_path):
+    _runtime_head(repo, tmp_path)
+    (repo / RUNTIME / "seat_resource_caps.py").unlink()
+    _git(repo, "add", "-A")
+    _git(repo, "-c", "commit.gpgsign=false", "commit", "-qm", "older jail")
+    _publish(repo)
+    directory = write(tmp_path / "w0", native(repo))
+    assert bk.validate_directory(directory, repo=repo) == [NO_ENTRY]
+    _table(directory, {_head(repo): _entry(digest=TUI)})
+    assert bk.validate_directory(directory, repo=repo) == []
+
+
+def test_an_underivable_digest_of_an_unchanged_jail_fails(repo, landed, monkeypatch):
+    directory, head, _change = landed
+    _table(directory, {head: _entry()})
+    monkeypatch.setattr(bk, "_tui_digest", lambda _arch, _mounts: None)
+    assert bk.validate_directory(directory, repo=repo) == [UNPROVEN]
+
+
+@pytest.mark.parametrize("spoil", ["not json", "repeated head", "extra field", "other format",
+                                   "heads a list", "short head", "no mounts", "extra entry field",
+                                   "other architecture", "short digest", "entry a list",
+                                   "mounts a list", "mount path", "mount target", "mount number",
+                                   "not canonical", "link", "directory", "too large"])
+def test_a_malformed_digest_table_fails_v7_and_vouches_for_nothing(repo, landed, spoil):
+    directory, head, change_jail = landed
+    entry = _entry()
+    path = _table(directory, {head: entry})
+    good = path.read_bytes()
+    change_jail()
+    assert bk.validate_directory(directory, repo=repo) == []
+    text = json.dumps(entry)
+    entries = {
+        "no mounts": {k: v for k, v in entry.items() if k != "mounts"},
+        "extra entry field": {**entry, "note": "x"},
+        "other architecture": {**entry, "arch": "riscv64"},
+        "short digest": {**entry, "digest": "0" * 63},
+        "entry a list": sorted(entry),
+        "mounts a list": {**entry, "mounts": sorted(entry["mounts"])},
+        "mount path": {**entry, "mounts": {**entry["mounts"], "/home/someone": "bind"}},
+        "mount target": {**entry, "mounts": {**entry["mounts"], "/bin": "/srv/bin"}},
+        "mount number": {**entry, "mounts": {**entry["mounts"], "/bin": 1}},
+    }
+    if spoil in entries:
+        _table(directory, {head: entries[spoil]})
+    elif spoil == "not json":
+        path.write_bytes(good[:-3])
+    elif spoil == "repeated head":
+        path.write_text(f'{{"format":"{bk.TUI_DIGESTS_FORMAT}","heads":'
+                        f'{{"{head}":{text},"{head}":{text}}}}}\n')
+    elif spoil == "extra field":
+        _table(directory, {head: entry}, note="x")
+    elif spoil == "other format":
+        _table(directory, {head: entry}, format="claude-w0-tui-digests.v2")
+    elif spoil == "heads a list":
+        _table(directory, [head])
+    elif spoil == "short head":
+        _table(directory, {head: entry, head[:12]: entry})
+    elif spoil == "not canonical":
+        path.write_text(json.dumps(json.loads(good), indent=2) + "\n")
+    elif spoil == "link":
+        path.rename(path.with_name("elsewhere.json"))
+        path.symlink_to("elsewhere.json")
+    elif spoil == "directory":
+        path.unlink()
+        path.mkdir()
+    elif spoil == "too large":
+        _table(directory, {head: entry, **{f"{n:040x}": entry for n in range(400)}})
+        assert path.stat().st_size > bk._TUI_DIGESTS_CAP
+    problems = bk.validate_directory(directory, repo=repo)
+    assert len(problems) == 2 and problems[1] == NO_ENTRY
+    assert problems[0].startswith(f"{path.name}: ")
+
+
+def test_the_digest_table_command_prints_what_v7_accepts(repo, landed, capsys):
+    directory, head, change_jail = landed
+    command = ["--repo", str(repo), "--directory", str(directory)]
+    assert bk.main(["tui-digests", head, *command]) == 0
+    printed = capsys.readouterr().out
+    bk.tui_digests_path(directory).write_text(printed)
+    assert bk.load_tui_digests(directory) == ({head: _entry()}, [])
+    assert validate(directory, repo) == 0
+    capsys.readouterr()
+    assert bk.main(["tui-digests", head, *command]) == 0
+    assert capsys.readouterr().out == printed
+    for wrong in (head[:12], "b" * 40):
+        assert bk.main(["tui-digests", wrong, *command]) == 1
+        assert capsys.readouterr().out == ""
+    change_jail()
+    assert validate(directory, repo) == 0
+    capsys.readouterr()
+    assert bk.main(["tui-digests", head, *command]) == 1
+    assert capsys.readouterr().out == ""
+
+
+def test_the_digest_table_command_extends_the_table_it_finds(repo, landed, capsys):
+    """After a jail change the older entry can only be carried over, so the command does it."""
+    directory, head, _change = landed
+    default = repo / bk.EVIDENCE_DIR
+    default.parent.mkdir(parents=True)
+    older = _entry(digest="a" * 64)
+    _table(default, {"a" * 40: older})
+    assert bk.main(["tui-digests", head, "--repo", str(repo)]) == 0
+    assert json.loads(capsys.readouterr().out)["heads"] == {"a" * 40: older, head: _entry()}
+    _table(default, {head: older})
+    assert bk.main(["tui-digests", head, "--repo", str(repo)]) == 1
+    assert capsys.readouterr().out == ""
+    bk.tui_digests_path(default).write_text("")
+    assert bk.main(["tui-digests", head, "--repo", str(repo)]) == 1
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("why", ["underivable", "not the jail's", "another link"])
+def test_the_digest_table_command_prints_nothing_without_a_true_digest(repo, landed, monkeypatch,
+                                                                       capsys, why):
+    directory, head, _change = landed
+    if why == "underivable":
+        monkeypatch.setattr(bk, "_tui_digest", lambda _arch, _mounts: None)
+    elif why == "not the jail's":
+        monkeypatch.setattr(bk, "_host_mounts", lambda: SPARSE)
+        assert bk._tui_digest("x86_64", SPARSE) != _digest()
+    else:
+        _on_host(monkeypatch, {**MERGED, "/bin": "/srv/bin"})
+    assert bk.main(["tui-digests", head, "--repo", str(repo), "--directory", str(directory)]) == 1
+    assert capsys.readouterr().out == ""
+
+
+def test_the_table_lives_beside_the_shipped_records():
+    assert bk.tui_digests_path(Path(bk.EVIDENCE_DIR)) == (
+        Path.cwd() / "plans/evidence/seat-qualification/claude-w0-tui-digests.json")
 
 
 @pytest.mark.parametrize("name", [
@@ -472,7 +855,7 @@ def test_v7_pins_each_source_loaded_by_codex_registration(repo, tmp_path, name):
     _git(repo, "add", "-A")
     _git(repo, "-c", "commit.gpgsign=false", "commit", "-qm", "changed dependency")
     _publish(repo)
-    assert bk.tui_digests_at(repo, _head(repo)) == frozenset()
+    assert bk._jail_sources_at(repo, _head(repo)) == "changed"
     assert not marker.exists(), "derivation must never execute the recorded head"
 
 
@@ -1070,7 +1453,38 @@ def test_a_security_outcome_stops_the_arm_and_publishes_only_withheld(repo, tmp_
     assert validate(tmp_path / "w0", repo, "--tui-digest", TUI) == 0
 
 
-@pytest.mark.parametrize("code", sorted(c for c in ct.CODES if ct.od10_class(c) == ct.SECURITY))
+CONTRACT_SECURITY = sorted(c for c, klass in OD10_CLASSES.items() if klass == "security")
+WITHHELD = sorted({*CONTRACT_SECURITY, *(c for c in ct.CODES if ct.od10_class(c) == ct.SECURITY)})
+
+
+def test_the_withheld_codes_are_every_security_code_of_the_route_contract():
+    """A new security code joins these cases by itself; none may leave them unnoticed."""
+    assert len(CONTRACT_SECURITY) >= 28
+    assert {c for c in (*OD10_CLASSES, *ct.CODES) if bk._is_security(c)} == set(WITHHELD)
+
+
+@pytest.mark.parametrize("code", WITHHELD)
+def test_a_security_code_never_validates_in_a_record(repo, tmp_path, code):
+    record = native(repo, canonical_output="refused", code=code)
+    assert bk.validate_record(record) == [
+        "code: a security-class code is withheld, never published"]
+    directory = write(tmp_path / "w0", record)
+    assert validate(directory, repo, "--tui-digest", TUI) == 1
+
+
+@pytest.mark.parametrize("code", CONTRACT_SECURITY)
+def test_every_security_code_stops_the_arm_and_stays_private(repo, tmp_path, monkeypatch, code):
+    window, calls = _window(repo, tmp_path, monkeypatch=monkeypatch,
+                            native_outcomes=[_ok(canonical_output="refused", code=code)])
+    written = window.run()
+    first = json.loads(next(p for p in written if p.name == "w0-b1-r1.json").read_text())
+    assert first["security_outcome"] == "withheld_private"
+    assert not any(p.name.startswith("w0-b1-r2") for p in written)
+    assert all(code not in p.read_text() for p in written)
+    assert code in (tmp_path / "private" / "security-outcomes.txt").read_text()
+
+
+@pytest.mark.parametrize("code", WITHHELD)
 def test_a_withheld_record_publishes_no_diagnostic_of_its_outcome(repo, code):
     outcome = _ok(canonical_output="refused", code=code, claude_api_key_source="present",
                   claude_code_entrypoint="cli")
@@ -2123,7 +2537,7 @@ def _seen(**overrides) -> dict:
 def test_the_real_payload_alone_proves_nothing():
     """The board's own JSON carries no broker evidence: without an observation an OK leg is
     absent and every predicate fails."""
-    outcome = bk.native_outcome(_payload(), [], timed_out=False, expected=_expected())
+    outcome = bk.native_outcome(_payload(), bk.Observed(), timed_out=False, expected=_expected())
     assert outcome.canonical_output == "absent"
     assert set(outcome.admission.values()) == set(outcome.item7.values()) == {"fail"}
     assert outcome.cli_version == "2.1.318" and outcome.co_seats_unconfined == ("codex",)
@@ -2131,7 +2545,7 @@ def test_the_real_payload_alone_proves_nothing():
 
 
 def test_an_observed_jailed_run_admits_with_every_predicate_from_its_own_field():
-    outcome = bk.native_outcome(_payload(), [_seen()], timed_out=False, expected=_expected())
+    outcome = bk.native_outcome(_payload(), bk.Observed((_seen(),)), timed_out=False, expected=_expected())
     assert outcome.canonical_output == "admitted" and outcome.code == "none"
     assert set(outcome.admission.values()) == set(outcome.item7.values()) == {"pass"}
     assert outcome.jail_profile_digest == TUI and outcome.claude_api_key_source == "none"
@@ -2153,7 +2567,7 @@ def test_an_observed_jailed_run_admits_with_every_predicate_from_its_own_field()
                                "exit", "verdict"}),
 ])
 def test_each_predicate_fails_on_its_own_evidence(change, failed):
-    outcome = bk.native_outcome(_payload(), [_seen(**change)], timed_out=False,
+    outcome = bk.native_outcome(_payload(), bk.Observed((_seen(**change),)), timed_out=False,
                                 expected=_expected())
     observed = {name for group in (outcome.admission, outcome.item7)
                 for name, value in group.items() if value == "fail"}
@@ -2163,14 +2577,14 @@ def test_each_predicate_fails_on_its_own_evidence(change, failed):
 @pytest.mark.parametrize("change", [{"transport": "tui"}, {"filesystem_confined": False},
                                     {"jail_profile_digest": None}])
 def test_an_unconfined_or_other_transport_run_is_absent_never_admitted(change):
-    outcome = bk.native_outcome(_payload(), [_seen(**change)], timed_out=False,
+    outcome = bk.native_outcome(_payload(), bk.Observed((_seen(**change),)), timed_out=False,
                                 expected=_expected())
     assert outcome.canonical_output == "absent"
     assert set(outcome.admission.values()) == {"fail"}
 
 
 def test_two_observations_for_one_run_prove_nothing():
-    outcome = bk.native_outcome(_payload(), [_seen(), _seen()], timed_out=False,
+    outcome = bk.native_outcome(_payload(), bk.Observed((_seen(), _seen())), timed_out=False,
                                 expected=_expected())
     assert outcome.canonical_output == "absent"
 
@@ -2178,14 +2592,14 @@ def test_two_observations_for_one_run_prove_nothing():
 def test_a_refusal_keeps_its_typed_code():
     seen = _seen(status="degraded", admission="refused", code="claude_seat_stream_unsafe")
     outcome = bk.native_outcome(_payload(status="DEGRADED", detail="claude_seat_stream_unsafe"),
-                                [seen], timed_out=False, expected=_expected())
+                                bk.Observed((seen,)), timed_out=False, expected=_expected())
     assert (outcome.canonical_output, outcome.code) == ("refused", "claude_seat_stream_unsafe")
 
 
 def test_a_seat_deadline_is_recorded_as_timed_out():
     seen = _seen(status="timeout", admission="timed_out", code="claude_seat_result_unproven")
     outcome = bk.native_outcome(
-        _payload(status="TIMEOUT", detail="claude_seat_result_unproven"), [seen],
+        _payload(status="TIMEOUT", detail="claude_seat_result_unproven"), bk.Observed((seen,)),
         timed_out=False, expected=_expected())
     assert outcome.canonical_output == "timed_out"
     assert outcome.code == "claude_seat_result_unproven"
@@ -2194,7 +2608,344 @@ def test_a_seat_deadline_is_recorded_as_timed_out():
 def test_a_board_that_ran_another_lineup_stops_the_window():
     with pytest.raises(ValueError, match="another lineup"):
         bk.native_outcome(_payload(seats=SEATS[:3] + ["gemini:gemini-4-argon:high:x"]),
-                          [_seen()], timed_out=False, expected=_expected())
+                          bk.Observed((_seen(),)), timed_out=False, expected=_expected())
+
+
+def _launch(tmp_path, *, outcome=("OK", "x"), refusal=None, raised=None, failures=None,
+            notices=(), admission=("admitted", "none")):
+    """One jailed launch as the board itself writes it to the channel."""
+    evidence = {"sandbox_filesystem_confined": True, "claude_api_key_source": "none",
+                "claude_code_entrypoint": "unset", "claude_login_source": "login",
+                "claude_login_auth_method": "oauth_token", "claude_login_api_key_source": "none",
+                "claude_session_id_matches": True, "claude_result_count": 1,
+                "provider_model": "claude-opus-5-5",
+                "claude_item7_diagnostics": {
+                    "valid": True, "truncated": False, "model_status": "match", "tools": [
+                        {"path_sha256": bk.staged_path_sha256("docs/bundle.md"),
+                         "read_completed": True}]}}
+    if admission is not None:
+        evidence["claude_admission"] = dict(zip(("outcome", "code"), admission))
+    jail = type("J", (), {"profile_digest": TUI, "dependency_projection_digest": "",
+                          "env": {"CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR": "3"}})()
+    seat = type("S", (), {"jail": jail, "review_dir": tmp_path, "notices": list(notices)})()
+    ct._record_w0_observation("print", seat, evidence, outcome, refusal, HEAD, raised=raised,
+                              failures=failures)
+
+
+def _run(repo, tmp_path, *board, payload=None, timed_out=False, raw=b""):
+    """``run_native`` over a board that takes the steps ``board`` with the channel open, then
+    prints ``payload`` or outlasts its limit."""
+    def runner(_command, *, env, pass_fds, **_kwargs):
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setenv(ct.W0_OBSERVATION_ENV, env[ct.W0_OBSERVATION_ENV])
+            for step in board:
+                step()
+        os.write(pass_fds[0], raw)
+        if timed_out:
+            raise subprocess.TimeoutExpired("phase-loop", 1800)
+        return json.dumps(_payload() if payload is None else payload)
+
+    private = tmp_path / "channel"
+    private.mkdir(mode=0o700, exist_ok=True)
+    return bk.run_native("print", repo=repo, artifact_copy=private / "bundle.md",
+                         observations=private / "observations.jsonl", expected=_expected(),
+                         timeout_s=1800, runner=runner)
+
+
+def _with_notice(payload, code, vendor="claude"):
+    for leg in payload["legs"]:
+        if leg["leg"] == vendor:
+            leg["notices"] = [{"code": code, "seat_key": leg["seat_key"], "what": "w",
+                               "why": "y", "fix": "f"}]
+    return payload
+
+
+#: The codes a leg notice can carry (``attach_seat_notices`` drops any other).
+NOTICED = [code for code in CONTRACT_SECURITY if code in seat_jail.NOTICES]
+
+
+def _refusal(code):
+    """The exception a launch carries ``code`` in, or none: a route or egress-layer refusal
+    comes before the launch and reaches only the leg's detail."""
+    if code in seat_jail.NOTICES:
+        return seat_jail.SeatSandboxRefused("seat_sandbox_refused:namespace", also=(code,))
+    if code in ct.CODES:
+        return ct.TransportRefused(code)
+    return None
+
+
+SEEN_AT = [
+    *(("leg detail", code) for code in CONTRACT_SECURITY),
+    *((where, code) for where in ("raised in the launch", "behind a teardown error",
+                                  "recorded failure")
+      for code in CONTRACT_SECURITY if _refusal(code) is not None),
+    *(("stream violation", code) for code in CONTRACT_SECURITY if code in ct.CODES)]
+
+
+@pytest.mark.parametrize("where, code", SEEN_AT)
+@pytest.mark.parametrize("timed_out", [False, True])
+def test_a_security_code_of_the_seat_is_the_outcome_whatever_else_was_seen(
+        repo, tmp_path, code, where, timed_out):
+    """Through ``run_native``, over the board's own writers: also when another seat outlasts the
+    board's limit and no payload is ever printed."""
+    refused = _refusal(code)
+    steps, detail = [], "seat_jail_qualification_failed"
+    if where == "leg detail":  # refused before any launch
+        detail = code
+    elif where == "raised in the launch":
+        steps = [lambda: _launch(tmp_path, outcome=None, raised=refused, admission=None)]
+    elif where == "behind a teardown error":
+        teardown = OSError("teardown")
+        teardown.__context__ = refused
+        steps = [lambda: _launch(tmp_path, outcome=None, raised=teardown, admission=None)]
+    elif where == "recorded failure":
+        failure = type("F", (), {"template": code})()
+        steps = [lambda: _launch(tmp_path, outcome=("DEGRADED", ""), failures=[failure],
+                                 admission=None)]
+    elif where == "stream violation":
+        steps = [lambda: _launch(tmp_path, outcome=None, raised=OSError("x"),
+                                 admission=("refused", code))]
+    steps.append(lambda: ct.record_w0_leg("claude", detail, ()))
+    outcome = _run(repo, tmp_path, *steps, timed_out=timed_out,
+                   payload=_payload(status="DEGRADED", detail=detail))
+    assert (outcome.canonical_output, outcome.code) == ("refused", code)
+
+
+@pytest.mark.parametrize("code", NOTICED)
+@pytest.mark.parametrize("where", ["admitted run", "cancelled leg", "before the board's limit",
+                                   "seat mode"])
+def test_a_security_notice_of_the_seat_is_the_outcome(repo, tmp_path, code, where):
+    payload, steps, timed_out = _payload(), [], False
+    if where == "admitted run":
+        payload, steps = _with_notice(payload, code), [lambda: _launch(tmp_path)]
+    elif where == "cancelled leg":
+        payload = _with_notice(
+            _payload(status="UNAVAILABLE", detail="review_operation_cancelled"), code)
+    elif where == "before the board's limit":
+        steps, timed_out = [lambda: _launch(tmp_path, notices=[code])], True
+    elif where == "seat mode":
+        steps = [lambda: _launch(tmp_path)]
+        for mode in payload["seat_modes"]:
+            mode.update(code=None, also=[code] if mode["leg"] == "claude" else [])
+    outcome = _run(repo, tmp_path, *steps, payload=payload, timed_out=timed_out)
+    assert (outcome.canonical_output, outcome.code) == ("refused", code)
+
+
+@pytest.mark.parametrize("trouble", ["other lineup", "unlisted co-seat", "damaged line",
+                                     "oversized channel"])
+def test_nothing_that_refuses_a_run_comes_before_its_security_code(repo, tmp_path, trouble):
+    code, raw = "seat_sandbox_refused:identity", b""
+    payload = _payload(status="DEGRADED", detail="seat_sandbox_refused:namespace")
+    if trouble == "other lineup":
+        payload = _payload(seats=["claude:other:high:correctness"])
+    elif trouble == "unlisted co-seat":
+        payload["seat_modes"].append({"seat_key": "new:m:high:x", "leg": "new",
+                                      "mode": "unconfined"})
+    elif trouble == "damaged line":
+        raw = b'{"schema":"claude-w0-observation.v1","code":\n'
+    elif trouble == "oversized channel":
+        raw = b"x" * bk._OBSERVATION_CAP
+    outcome = _run(repo, tmp_path, lambda: ct.record_w0_leg("claude", code, ()), payload=payload,
+                   raw=raw)
+    assert (outcome.canonical_output, outcome.code) == ("refused", code)
+    if trouble in ("other lineup", "unlisted co-seat"):
+        with pytest.raises(bk.RunRefused) as refused:
+            _run(repo, tmp_path, lambda: ct.record_w0_leg("codex", code, ()), payload=payload)
+        assert refused.value.notes == (f"co-seat codex: {code}",)
+
+
+@pytest.mark.parametrize("raw", [b"{\n", b"\xff\n", b'["x"]\n', b'{"schema":"other"}\n',
+                                 b'{"schema":["claude-w0-leg.v1"]}\n'])
+def test_a_damaged_line_is_a_fault_of_the_run_and_takes_no_other_line(repo, tmp_path, raw):
+    assert _run(repo, tmp_path, lambda: _launch(tmp_path)).canonical_output == "admitted"
+    outcome = _run(repo, tmp_path, lambda: _launch(tmp_path), raw=raw)
+    assert (outcome.canonical_output, outcome.code) == ("absent", bk.UNCLASSIFIED)
+    assert set(outcome.admission.values()) == {"fail"}
+    assert outcome.private_notes == ("damaged: a line of the observation channel could not be "
+                                     "read",)
+
+
+def test_a_channel_cut_at_the_end_of_a_line_is_still_damaged():
+    line = json.dumps({"schema": ct.W0_LEG_SCHEMA, "leg": "codex", "codes": []}).encode()
+    line = line.ljust(1023) + b"\n"
+    whole = line * (bk._OBSERVATION_CAP // len(line))
+    assert len(whole) == bk._OBSERVATION_CAP and bk.read_observations(whole).damaged is False
+    assert bk.read_observations(whole + line).damaged is True
+
+
+def test_a_refused_seat_is_told_by_its_seat_key(repo, tmp_path):
+    """The board's list of refused seats names no vendor of its own."""
+    code = "codex_seat_token_scope_excess"
+    row = {"code": code, "fix": "f"}
+    codex = _run(repo, tmp_path, lambda: _launch(tmp_path),
+                 payload={**_payload(), "refused_seats": [{**row, "seat_key": SEATS[2]}]})
+    assert SEATS[2].startswith("codex:")
+    assert (codex.canonical_output, codex.private_notes) == ("admitted", (f"co-seat codex: {code}",))
+    own = _run(repo, tmp_path, lambda: _launch(tmp_path),
+               payload={**_payload(), "refused_seats": [{**row, "seat_key": SEATS[1]}]})
+    assert (own.canonical_output, own.code) == ("refused", code)
+
+
+def test_a_code_that_names_no_seat_counts_as_the_seats_own(repo, tmp_path):
+    outcome = _run(repo, tmp_path, lambda: _launch(tmp_path),
+                   payload={**_payload(), "president_block_reason": "seat_sandbox_refused:identity"})
+    assert (outcome.canonical_output, outcome.code) == ("refused", "seat_sandbox_refused:identity")
+
+
+def test_a_second_security_code_is_noted(repo, tmp_path):
+    first, second = "seat_sandbox_refused:identity", "seat_sandbox_retained_after_teardown"
+    outcome = _run(repo, tmp_path, payload=_with_notice(
+        _payload(status="DEGRADED", detail=first), second))
+    assert (outcome.code, outcome.private_notes) == (first, (f"also: {second}",))
+
+
+def test_a_reviews_own_words_are_no_result_code(repo, tmp_path):
+    payload = _payload()
+    for leg in payload["legs"]:
+        leg["text"] = "seat_sandbox_refused:identity"
+    outcome = _run(repo, tmp_path, lambda: _launch(tmp_path), payload=payload)
+    assert (outcome.canonical_output, outcome.private_notes) == ("admitted", ())
+
+
+@pytest.mark.parametrize("timed_out", [False, True])
+def test_a_co_seats_security_code_is_noted_and_changes_no_outcome(repo, tmp_path, timed_out):
+    code = "codex_seat_token_in_output"
+    outcome = _run(repo, tmp_path, lambda: _launch(tmp_path),
+                   lambda: ct.record_w0_leg("codex", code, ()), timed_out=timed_out,
+                   payload=_with_notice(_payload(), code, vendor="codex"))
+    assert outcome.canonical_output == ("timed_out" if timed_out else "admitted")
+    assert outcome.code == "none"
+    assert outcome.private_notes == (f"co-seat codex: {code}", *((TIMED_OUT,) if timed_out else ()))
+    assert code not in repr(outcome)
+
+
+TIMED_OUT = "timed out: the board was stopped before its Claude seat reported"
+
+
+@pytest.mark.parametrize("reported", [(), ("codex",), ("claude",), ("codex", "claude")])
+def test_a_board_stopped_before_its_claude_seat_reported_is_noted(repo, tmp_path, reported):
+    """``none`` then says nothing about that seat."""
+    outcome = _run(repo, tmp_path, *(lambda leg=leg: ct.record_w0_leg(leg, None, ())
+                                     for leg in reported), timed_out=True)
+    assert (outcome.canonical_output, outcome.code) == ("timed_out", "none")
+    assert outcome.private_notes == (() if "claude" in reported else (TIMED_OUT,))
+
+
+@pytest.mark.parametrize("detail, code, notes", [
+    ("seat_route_exception_expired", "seat_route_exception_expired", ()),
+    ("claude_print_auth_drift", "claude_print_auth_drift", ()),
+    ("a_new_code", bk.UNCLASSIFIED, ("unclassified: a_new_code",)),
+    ("unknown failure; CLI output: /private/leg.log", bk.UNCLASSIFIED,
+     ("timed out: its Claude seat had ended before without a typed code",)),
+])
+def test_a_board_stopped_after_its_claude_seat_failed_keeps_the_reason(
+        repo, tmp_path, detail, code, notes):
+    """The board then has no payload; a notice of the seat is no result."""
+    outcome = _run(repo, tmp_path, lambda: ct.record_w0_leg("claude", detail, ()),
+                   lambda: ct.record_w0_leg("codex", "seat_memory_max_reached", ()),
+                   payload={}, timed_out=True)
+    assert (outcome.canonical_output, outcome.code) == ("timed_out", code)
+    assert outcome.private_notes == notes
+    notice = _run(repo, tmp_path, timed_out=True, payload={}, *(
+        lambda: ct.record_w0_leg("claude", None, ("seat_memory_max_reached",)),))
+    assert (notice.code, notice.private_notes) == ("none", ())
+
+
+@pytest.mark.parametrize("detail, published", [
+    ("seat_route_exception_expired", "seat_route_exception_expired"),
+    ("seat_memory_max_reached", "seat_memory_max_reached"),
+    ("claude_print_auth_drift", "claude_print_auth_drift"),
+    ("review_operation_cancelled", bk.UNCLASSIFIED),
+    ("unknown failure (rc=1); CLI output: /private/leg.log", bk.UNCLASSIFIED),
+    ("unknown failure\nprint block 1: /private/leg.log\r\n", bk.UNCLASSIFIED),
+])
+def test_a_code_the_kit_does_not_know_is_never_published_as_none(repo, tmp_path, detail, published):
+    """A typed ordinary code keeps itself, also without a class in either table. Anything else is
+    ``unclassified``, and its text stays private on one line, which no arm's stop can start."""
+    outcome = _run(repo, tmp_path, payload=_payload(status="DEGRADED", detail=detail))
+    unclassified = published == bk.UNCLASSIFIED
+    assert (outcome.canonical_output, outcome.code) == (
+        "absent" if unclassified else "refused", published)
+    assert outcome.private_notes == (
+        (f"unclassified: {' '.join(detail.split())}",) if unclassified else ())
+    record = bk.build_record(arm="print", block=1, n=1, w0_head=_head(repo), outcome=outcome,
+                             billing="unknown", meter_digest="d" * 64, request_set=_set(),
+                             activation_section_sha256=_section(repo, "4a"))
+    assert bk.validate_record(record) == [] and "/private" not in json.dumps(record)
+
+
+def test_an_unclassified_code_is_never_admitted():
+    outcome = bk.native_outcome(_payload(), bk.Observed((_seen(code="a_new_code"),)),
+                                timed_out=False, expected=_expected())
+    assert (outcome.canonical_output, outcome.code) == ("absent", bk.UNCLASSIFIED)
+
+
+@pytest.mark.parametrize("note", [
+    "co-seat codex: codex_seat_token_in_output",
+    "timed out: the board was stopped before its Claude seat reported"])
+def test_the_window_keeps_private_notes_without_stopping_the_arm(
+        repo, tmp_path, monkeypatch, note):
+    window, calls = _window(repo, tmp_path, monkeypatch=monkeypatch,
+                            native_outcomes=[_ok(private_notes=(note,)), _ok(), _ok()])
+    written = window.run()
+    notes = tmp_path / "private" / "security-outcomes.txt"
+    assert notes.read_text() == f"{note} (print block 1 run 1)"
+    assert notes.stat().st_mode & 0o777 == 0o600
+    assert len(calls) == 3 and window.stopped_arms == set()
+    assert bk.private_stopped_arms(tmp_path / "private") == set()
+    assert all("codex_seat" not in path.read_text() for path in written)
+
+
+def test_a_refused_run_leaves_its_notes_before_the_window_stops(repo, tmp_path, monkeypatch):
+    window, _calls = _window(repo, tmp_path, monkeypatch=monkeypatch, native_outcomes=[])
+
+    def native(_arm, _timeout):
+        raise bk.RunRefused("the board ran another lineup than the run plan's", ["co-seat x: y"])
+
+    window.native = native
+    with pytest.raises(ValueError, match="another lineup"):
+        window.run()
+    assert (tmp_path / "private" / "security-outcomes.txt").read_text() == (
+        "co-seat x: y (print block 1 run 1)")
+
+
+@pytest.mark.parametrize("record_lost", [False, True])
+def test_the_real_board_writes_one_line_per_finished_leg(monkeypatch, tmp_path, record_lost):
+    """Also when the leg's own record cannot be kept and its result is replaced."""
+    from harden_tdd_guard import invoke_sanctioned_board_control
+    from phase_loop_runtime import panel_invoker as pi
+    from phase_loop_runtime import president_adapter
+    from phase_loop_runtime.advisor_board import composition
+
+    code, notice = "claude_sdk_provenance_refused", "seat_sandbox_retained_after_teardown"
+
+    def spawn(leg, _artifact):
+        if leg == "claude":
+            return "DEGRADED", "", pi._LegFailure(template=code)
+        return pi._BrokeredSpawnResult("OK", "a review", seat_notices=(notice,))
+
+    if record_lost:
+        def lost(*_args, **_kwargs):
+            raise OSError("no space")
+        monkeypatch.setattr(president_adapter, "write_private_record", lost)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    board = composition.compose_review_board(is_available=lambda vendor: vendor in {
+        "claude", "codex"})
+    descriptor = os.open(tmp_path / "channel.jsonl", os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+    monkeypatch.setenv(ct.W0_OBSERVATION_ENV, str(descriptor))
+    try:
+        result = invoke_sanctioned_board_control(board, "a bundle", spawn=spawn,
+                                                 monitoring_policy="bounded")
+    finally:
+        os.close(descriptor)
+    if record_lost:
+        assert {leg.detail for leg in result.legs} == {"leg_exec_record_unavailable"}
+    observed = bk.read_observations((tmp_path / "channel.jsonl").read_bytes())
+    assert observed.damaged is False and observed.launches == ()
+    assert sorted((row["leg"], *row["codes"]) for row in observed.legs) == sorted(
+        ("claude", code) if seat.harness == "claude" else (seat.harness, notice)
+        for seat in board.seats)
+    assert {row["code"] for row in observed.legs if row["leg"] == "claude"} == {code}
 
 
 def test_the_runner_launches_this_trees_board_from_the_w0_checkout(repo, tmp_path):
@@ -2276,6 +3027,81 @@ def _board_cli(monkeypatch, tmp_path, repo, *, pin_from_composed):
     return rc, launches, board
 
 
+def _refused_board(monkeypatch, tmp_path, capsys, repo, why):
+    """What the kit makes of the real ``advisor-board`` when it cannot run, through
+    ``run_native``."""
+    from phase_loop_runtime import panel_invoker as pi
+    from phase_loop_runtime import review_stage
+
+    def disk_full(*_args, **_kwargs):
+        raise OSError(28, "No space left on device")
+
+    if why == "review_isolation_unavailable":
+        monkeypatch.setattr(review_stage, "host_git", disk_full)
+    else:
+        monkeypatch.setattr(pi, "invoke_board", disk_full)
+
+    def runner(*_args, **_kwargs):
+        capsys.readouterr()
+        rc, launches, _board = _board_cli(monkeypatch, tmp_path, repo,
+                                          pin_from_composed=lambda keys: keys)
+        assert (rc, launches) == (2, [])
+        out = capsys.readouterr().out
+        return out[out.index("{"):]
+
+    private = tmp_path / "private"
+    private.mkdir(mode=0o700, exist_ok=True)
+    return bk.run_native("print", repo=repo, artifact_copy=private / "bundle.md",
+                         observations=private / "observations.jsonl", expected=_expected(),
+                         timeout_s=1800, runner=runner)
+
+
+@pytest.mark.parametrize("why", ["board_invocation_failed", "review_isolation_unavailable"])
+def test_a_board_that_refuses_to_run_keeps_its_reason(monkeypatch, tmp_path, capsys, repo, why):
+    """Refused with a lineup and before there is one. No seat ran, so there is no other lineup
+    to report. Both cases use the real ``advisor-board`` with a full disk."""
+    outcome = _refused_board(monkeypatch, tmp_path, capsys, repo, why)
+    assert (outcome.canonical_output, outcome.code) == ("absent", bk.UNCLASSIFIED)
+    assert outcome.private_notes == (f"unclassified: {why}",)
+    assert outcome.refusal == why
+    assert set(outcome.admission.values()) == {"fail"}
+    record = bk.build_record(arm="print", block=1, n=1, w0_head=_head(repo), outcome=outcome,
+                             billing="unknown", meter_digest="d" * 64, request_set=_set(),
+                             activation_section_sha256=_section(repo, "4a"))
+    assert bk.validate_record(record) == [] and why not in json.dumps(record)
+
+
+def test_a_refused_board_is_named_and_the_session_goes_on(repo, tmp_path, monkeypatch):
+    said: list[str] = []
+    refused = bk.native_outcome({"refusal": {"code": "review_isolation_unavailable"}},
+                                bk.Observed(), timed_out=False, expected=_expected())
+    window, calls = _window(repo, tmp_path, monkeypatch=monkeypatch,
+                            native_outcomes=[_ok(), refused, _ok()])
+    window.report = said.append
+    written = window.run()
+    assert len(calls) == 3 and window.stopped_arms == set()
+    assert [json.loads(path.read_text())["code"] for path in written[:3]] == [
+        "none", bk.UNCLASSIFIED, "none"]
+    assert [line for line in said if "refused to run" in line] == [
+        "print block 1 run 2: the board refused to run (review_isolation_unavailable); "
+        "the run is recorded as unclassified"]
+    assert (tmp_path / "private" / "security-outcomes.txt").read_text() == (
+        "unclassified: review_isolation_unavailable (print block 1 run 2)")
+
+
+def test_a_refusal_without_a_code_is_still_a_refusal():
+    outcome = bk.native_outcome({"refusal": {}}, bk.Observed(), timed_out=False,
+                                expected=_expected())
+    assert (outcome.code, outcome.refusal) == (bk.UNCLASSIFIED, "a refusal without a code")
+
+
+def test_a_refusal_with_a_security_code_is_withheld_and_not_shown():
+    code = "seat_sandbox_refused:identity"
+    outcome = bk.native_outcome({"refusal": {"code": code}}, bk.Observed(), timed_out=False,
+                                expected=_expected())
+    assert (outcome.canonical_output, outcome.code, outcome.refusal) == ("refused", code, "")
+
+
 def test_a_board_composed_other_than_the_pinned_lineup_launches_no_seat(
         monkeypatch, tmp_path, capsys, repo):
     """Availability that changed after preflight makes the CLI compose a lineup the run plan
@@ -2327,13 +3153,53 @@ def test_a_run_past_its_timeout_records_timed_out(repo, tmp_path):
 
 
 def test_the_cli_version_is_read_beside_the_native_image(tmp_path):
+    """The platform package ships its image beside the manifest."""
     image = tmp_path / "claude"
     image.write_bytes(b"\x7fELF")
+
+    def manifest(**changes):
+        (tmp_path / "package.json").write_text(json.dumps({
+            "name": "@anthropic-ai/claude-code-linux-x64", "version": "2.1.318",
+            "files": ["claude"], **changes}))
+
     assert bk.cli_version_beside(image) == "unknown"
-    (tmp_path / "package.json").write_text(json.dumps({"version": "2.1.318"}))
+    manifest()
     assert bk.cli_version_beside(image) == "2.1.318"
-    (tmp_path / "package.json").write_text(json.dumps({"version": "2.1.318 (beta)"}))
+    manifest(version="2.1.318 (beta)")
     assert bk.cli_version_beside(image) == "unknown"
+    # Another package's manifest, or one that ships another image, vouches for nothing.
+    manifest(name="another-package")
+    assert bk.cli_version_beside(image) == "unknown"
+    manifest(files=["other"])
+    assert bk.cli_version_beside(image) == "unknown"
+
+
+def test_the_cli_version_is_read_from_the_package_root_of_a_bin_image(tmp_path):
+    """The npm package ships its image as ``bin/<image>``, with the manifest one level up."""
+    package = tmp_path / "claude-code"
+    image = package / "bin" / "claude.exe"
+    image.parent.mkdir(parents=True)
+    image.write_bytes(b"\x7fELF")
+
+    def manifest(**changes):
+        data = {"name": "@anthropic-ai/claude-code", "version": "2.1.318",
+                "bin": {"claude": "bin/claude.exe"}, **changes}
+        (package / "package.json").write_text(json.dumps(data))
+
+    assert bk.cli_version_beside(image) == "unknown"
+    manifest()
+    assert bk.cli_version_beside(image) == "2.1.318"
+    # Another package's manifest, or one that ships another image, vouches for nothing.
+    manifest(name="another-package")
+    assert bk.cli_version_beside(image) == "unknown"
+    manifest(bin={"claude": "bin/other"})
+    assert bk.cli_version_beside(image) == "unknown"
+    # Only a ``bin`` directory looks one level up.
+    manifest(bin={"claude": "lib/claude.exe"})
+    moved = package / "lib" / "claude.exe"
+    moved.parent.mkdir()
+    moved.write_bytes(b"\x7fELF")
+    assert bk.cli_version_beside(moved) == "unknown"
 
 
 def test_the_control_brief_names_the_w0_account_child_and_the_closed_file():

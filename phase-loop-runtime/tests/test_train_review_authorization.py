@@ -355,10 +355,10 @@ class TestProductionWiring:
         assert len(spawned) == 3 and revalidated and all(r == repo for r in revalidated)
 
     def test_negative_control_the_old_route_still_refuses_every_leg(self):
-        """Without any seam, the legacy panel route refuses at the boundary — and the
-        refusal text now reaches the loop's findings (D3)."""
+        """Select the legacy gate explicitly and keep its real authorization refusals (D3)."""
         result = run_governed_premerge_loop(
             artifact="bundle", author_executor="train-coordinator", run_mode="governed",
+            invoke=gr.governed_planning_gate, max_concurrency=1,
             max_rounds=1, available_legs=("codex", "gemini", "grok"),
         )
         assert result.mergeable is False and result.reason == "no_usable_review"

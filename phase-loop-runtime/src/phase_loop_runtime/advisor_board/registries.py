@@ -264,7 +264,8 @@ _MODEL_DEFS: tuple[tuple[str, str, str], ...] = (
     ("claude-opus-5-6", "claude", "max"),  # panel/board default Claude seat
     ("claude-opus-5-5", "claude", "max"),  # prior default, explicit seat
     ("claude-opus-5", "claude", "max"),
-    ("claude-haiku-4-5-20251001", "claude", "max"),
+    ("claude-haiku-5-5", "claude", "max"),  # lite tier; not a board default
+    ("claude-haiku-4-5-20251001", "claude", "max"),  # prior lite tier, explicit seat
     ("claude-fable-5-1", "claude", "max"),
     ("claude-fable-5", "claude", "max"),
     ("Gemini 3.1 Pro", "gemini", "max"),

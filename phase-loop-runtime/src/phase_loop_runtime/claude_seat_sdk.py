@@ -1467,6 +1467,7 @@ def run_jailed(
             broker_evidence["claude_admission"] = {"outcome": "refused", "code": code}
         return status, ""
 
+    bridge: SDKBridge | None = None
     try:
         if review_monitor is not None and review_monitor.cancel.is_set():  # type: ignore[attr-defined]
             return "UNAVAILABLE", "review_operation_cancelled"
@@ -1515,6 +1516,10 @@ def run_jailed(
         status = pi._classify_leg(0, value.strip(), "claude_print_result", "review")
         return (status, value.strip()) if status == "OK" else fail(RESULT_UNPROVEN)
     finally:
+        if sys.exception() is not None and bridge is not None:
+            seen = bridge.violation or bridge.admission.violation
+            if seen is not None:
+                fail(seen)  # the outcome is not reached: keep what the stream already showed
         pi._cleanup_jailed_seat(seat, primary=sys.exception())
 
 

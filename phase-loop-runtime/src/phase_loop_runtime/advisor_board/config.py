@@ -31,6 +31,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from importlib import resources
+from ipaddress import IPv4Address, IPv4Network
 import os
 from pathlib import Path
 import re
@@ -67,8 +68,12 @@ _KNOWN_PRESIDENT_KEYS: frozenset[str] = frozenset({"ladder"})
 _KNOWN_AGY_KEYS: frozenset[str] = frozenset({"self_qualification", "hold", "hold_deny"})
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 # agent-harness#896: the USER file's ``[sandbox]`` names one root per remote placement
-# backend and the order to try them in. Repositories may carry only driver tunables.
-_KNOWN_SANDBOX_KEYS: frozenset[str] = frozenset({"roots", "order", "driver"})
+# backend and the order to try them in, and the private endpoints a review seat may reach.
+# Repositories may carry only driver tunables.
+_KNOWN_SANDBOX_KEYS: frozenset[str] = frozenset({"roots", "order", "driver", "allow_private_endpoints"})
+_PRIVATE_ENDPOINT = re.compile(r"([0-9.]{7,15}):([1-9][0-9]{0,4})")
+_PRIVATE_ENDPOINT_NETWORKS = tuple(IPv4Network(cidr) for cidr in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"))
 _KNOWN_DRIVER_KEYS = frozenset({"admit_wait_s", "transfer_allowance_s", "max_live_workers", 'local_min_memory_bytes', 'local_max_load_per_cpu_percent', 'local_max_live_sandboxes', 'capacity_max_age_s'})
 # agent-harness#1333 PR2: the USER file's ``[qualification.<harness>] self_qualification``
 # opts that harness out of first-use CLI qualification. A repository file cannot carry it.
@@ -321,6 +326,38 @@ def _parse_driver(raw: object) -> dict[str, Any]:
         raise BoardConfigError("sandbox_config_invalid") from None
 
 
+def _parse_private_endpoints(raw: Mapping[str, Any], where: str) -> tuple[tuple[str, int], ...]:
+    """``[sandbox] allow_private_endpoints``: exact ``address:port`` strings, default none.
+
+    Only addresses in the private ranges the seat filter denies are accepted. The sandbox's
+    own uplink subnet is not: an address in it can stand for the host itself. An error names
+    the entry's position and never its value.
+    """
+    from ..sandbox_egress import SLIRP_UPLINK_CIDR
+
+    entries = raw.get("allow_private_endpoints", [])
+    if not isinstance(entries, list):
+        raise BoardConfigError(f"{where} [sandbox]: 'allow_private_endpoints' must be a list")
+    endpoints = []
+    for position, entry in enumerate(entries, 1):
+        match = _PRIVATE_ENDPOINT.fullmatch(entry) if isinstance(entry, str) else None
+        try:
+            address = IPv4Address(match[1]) if match else None
+        except ValueError:
+            address = None
+        if (
+            address is None or int(match[2]) > 65535
+            or not any(address in network for network in _PRIVATE_ENDPOINT_NETWORKS)
+            or address in IPv4Network(SLIRP_UPLINK_CIDR)
+        ):
+            raise BoardConfigError(
+                f"{where} [sandbox] allow_private_endpoints: entry {position} must be one private "
+                f"IPv4 address and port, as in \"10.1.2.3:8080\"; no name, range or wildcard, "
+                f"and no address in {SLIRP_UPLINK_CIDR}")
+        endpoints.append((str(address), int(match[2])))
+    return tuple(endpoints)
+
+
 def _parse_sandbox(
     data: Mapping[str, Any], where: str, *, repository: bool = False,
 ) -> tuple[tuple[str, str], ...]:
@@ -333,6 +370,7 @@ def _parse_sandbox(
     _reject_unknown(raw.keys(), frozenset({"driver"}) if repository else _KNOWN_SANDBOX_KEYS,
                     f"{where} [sandbox]")
     _parse_driver(raw.get("driver", {}))
+    _parse_private_endpoints(raw, where)
     roots = raw.get("roots", {})
     if not isinstance(roots, Mapping):
         raise BoardConfigError(f"{where} [sandbox]: 'roots' must be a table")
@@ -363,6 +401,25 @@ def load_sandbox_roots(*, path: Path | None = None) -> tuple[tuple[str, str], ..
         return ()
     _reject_unknown(user.keys(), _KNOWN_TOP_KEYS, str(user_path))
     return _parse_sandbox(user, str(user_path))
+
+
+def load_private_endpoints(*, path: Path | None = None) -> tuple[tuple[str, int], ...]:
+    """The private ``(address, port)`` endpoints a review seat may reach
+    (``[sandbox] allow_private_endpoints``, default none). Reads the user file only.
+
+    A malformed table raises ``BoardConfigError``. So does a setting found through a relative
+    ``$XDG_CONFIG_HOME``: that path could lie in the reviewed repository.
+    """
+    user_path = path if path is not None else board_config_path(None)
+    user = _load_toml(user_path)
+    if user is None:
+        return ()
+    _reject_unknown(user.keys(), _KNOWN_TOP_KEYS, str(user_path))
+    _parse_sandbox(user, str(user_path))
+    endpoints = _parse_private_endpoints(user.get("sandbox") or {}, str(user_path))
+    if endpoints and not user_path.is_absolute():
+        raise BoardConfigError(f"{user_path} [sandbox]: 'allow_private_endpoints' needs an absolute config path")
+    return endpoints
 
 
 def load_agy_self_qualification(*, path: Path | None = None) -> bool:

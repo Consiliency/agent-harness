@@ -1291,8 +1291,8 @@ def test_a_failed_pin_releases_the_gate_only_after_no_reader_remains(
     if case == "bad_json":
         real = tp._read_info
 
-        def read_info(fd, deadline):
-            real(fd, deadline)
+        def read_info(*args):
+            real(*args)
             raise tp.PinFailure("S2", "bwrap_info_malformed")
 
         monkeypatch.setattr(tp, "_read_info", read_info)
@@ -1331,8 +1331,8 @@ def test_an_unestablished_teardown_keeps_the_gate_held_through_collection(
     info = {}
     real = tp._read_info
 
-    def read_info(fd, deadline):
-        info.update(real(fd, deadline))
+    def read_info(*args):
+        info.update(real(*args))
         raise tp.PinFailure("S2", "bwrap_info_malformed")
 
     def no_group(pgid, signum):
@@ -1433,7 +1433,7 @@ def test_the_teardown_stage_table(monkeypatch, stage):
             os.write(witness.info_fd, json.dumps({"child-pid": sleeper.pid}).encode())
         else:
             monkeypatch.setattr(tp, "pin_bwrap_init",
-                                lambda pid, fd, deadline: os.pidfd_open(sleeper.pid))
+                                lambda pid, fd, **_kwargs: os.pidfd_open(sleeper.pid))
 
         def before_gate(_proc):
             if stage == "S5":

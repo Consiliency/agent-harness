@@ -30,7 +30,8 @@ from dataclasses import dataclass
 from dataclasses import replace
 from typing import Callable, Iterable, Iterator, Mapping, Sequence
 
-from .advisor_board.schema import vendor_family, vendor_of_harness
+from .advisor_board.schema import vendor_family, vendor_of_harness, vendor_of_model
+from .capability_registry import provider_policy_capabilities
 from .closeout_validators import ReviewFinding
 from .models import ROUTED_EXECUTORS, ROUTED_PROVIDER_EVENT_KEY, ROUTED_PROVIDER_REQUIRED_EVENT_KEY
 from pathlib import Path
@@ -85,6 +86,17 @@ def author_vendor_for_model(model_id: str) -> str:
 # author and a reviewer differ. Independence needs positive evidence of a different
 # vendor, carried by the typed ``AuthorVendors`` below and never by strings in a set.
 ROUTED_EXECUTOR_LANES: frozenset[str] = frozenset(ROUTED_EXECUTORS)
+# OpenCode is native to no vendor either: it runs the model the run selects. Its vendor is
+# read from the recorded model (``_dispatch_model_vendors``), never from its name or from
+# the shipped default model.
+MODEL_VENDOR_EXECUTORS: frozenset[str] = frozenset({"opencode"})
+# Agy (the Gemini executor) passes a model name that is not a Gemini name on unchanged, and
+# it serves models of other vendors too. With no name it runs its own Gemini default, so its
+# vendor is Gemini unless the recorded model says otherwise (``_executor_model_vendors``).
+_AGY_EXECUTOR = "gemini"
+# The launch-policy key a work-unit launch records the model of its built launch spec under.
+# ``model`` in a policy is only the phase's selection, which may belong to another executor.
+LAUNCHED_MODEL_POLICY_KEY = "launched_model"
 AUTHOR_PROVIDER_UNKNOWN = "author_provider_unknown"
 REVIEWER_PROVIDER_UNKNOWN = "reviewer_provider_unknown"
 AUTHOR_PROVIDER_OVERLAP = "governed_author_provider_overlap"
@@ -173,7 +185,8 @@ class AuthorVendors:
     ``vendors``: every vendor family the authors count as, plus each routed lane's own
     name, so the router's own review seat stays excluded.
     ``unresolved_lanes``: routed lanes with a dispatch that had to record its provider and
-    did not, or whose record conflicts. The governed gates hold on these with
+    did not, or whose record conflicts, and ``opencode`` or ``gemini`` when one of its launches records
+    a model of no recognised vendor (for ``opencode`` also no model). The governed gates hold on these with
     ``author_provider_unknown``.
     ``overlap_lanes``: routed lanes with a dispatch written before the cutover marker
     (``routed_provider_required``) and no provider. That provider can never be recorded
@@ -183,7 +196,7 @@ class AuthorVendors:
 
     Iterating yields ``vendors`` (sorted), so a caller that only reads the vendor set keeps
     working. A plain vendor set carries no provider record: ``coerce_author_vendors`` makes
-    every routed lane in it unresolved.
+    every routed lane, and ``opencode``, in it unresolved.
     """
 
     vendors: frozenset[str] = frozenset()
@@ -211,7 +224,8 @@ class AuthorVendors:
 
 def coerce_author_vendors(authors: "AuthorVendors | Iterable[str] | str | None") -> AuthorVendors:
     """``AuthorVendors`` as given; a vendor string or plain set becomes one whose routed
-    lanes are unresolved, because a bare lane name records no provider."""
+    lanes and OpenCode are unresolved, because a bare lane name records no provider and no
+    model."""
     if isinstance(authors, AuthorVendors):
         return authors
     if authors is None:
@@ -219,7 +233,22 @@ def coerce_author_vendors(authors: "AuthorVendors | Iterable[str] | str | None")
     if isinstance(authors, str):
         authors = (authors,)
     vendors = frozenset(str(a).lower() for a in authors if a)
-    return AuthorVendors(vendors=vendors, unresolved_lanes=vendors & ROUTED_EXECUTOR_LANES)
+    return AuthorVendors(
+        vendors=vendors, unresolved_lanes=vendors & (ROUTED_EXECUTOR_LANES | MODEL_VENDOR_EXECUTORS),
+    )
+
+
+def gate_author_evidence(
+    author_vendors: "AuthorVendors | Iterable[str] | None", author_executor: str | None,
+) -> AuthorVendors:
+    """The author evidence of a gate call: the recorded evidence when there is any, else the
+    vendor of the named executor. OpenCode's name alone gives no vendor, so it is unresolved."""
+    if author_vendors is not None:
+        return coerce_author_vendors(author_vendors)
+    executor = normalize_executor(author_executor)
+    if executor in MODEL_VENDOR_EXECUTORS:
+        return coerce_author_vendors(executor)
+    return coerce_author_vendors(author_vendor_for_executor(author_executor or ""))
 
 
 def _same_provider_record(first: object, second: object) -> bool:
@@ -273,6 +302,51 @@ def _work_unit_launch_policy(event: Mapping) -> Mapping | None:
     launch = work_unit.get("launch_metadata") if isinstance(work_unit, Mapping) else None
     policy = launch.get("policy") if isinstance(launch, Mapping) else None
     return policy if isinstance(policy, Mapping) else None
+
+
+def launched_model_policy(spec: object) -> dict[str, str]:
+    """The launch-policy entry naming the model a built launch spec launches; empty when the
+    spec binds none. It comes from the spec, never from a selection or executor output."""
+    model = getattr(spec, "selected_model", None)
+    return {LAUNCHED_MODEL_POLICY_KEY: model} if isinstance(model, str) and model.strip() else {}
+
+
+def _executor_model_vendors(executor: str, model: object) -> frozenset[str]:
+    """Vendor families ``model`` names on an executor that runs models of several vendors;
+    empty when it names none. The Gemini executor launches its Gemini default when no model
+    is given. It knows short and display names (``pro``, ``Gemini 4 Argon (High)``), and the
+    runtime's registered policy aliases (``phase-loop-execute-medium``) are Gemini settings."""
+    families = routed_provider_vendors(model)
+    if executor != _AGY_EXECUTOR:
+        return families
+    name = model.strip() if isinstance(model, str) else model
+    if name in (None, "", *provider_policy_capabilities()[_AGY_EXECUTOR].model_aliases.values()):
+        return frozenset({_AGY_EXECUTOR})
+    named = vendor_of_model(model) if isinstance(model, str) else ""
+    return families | ({named} if named else set())
+
+
+def _dispatch_model_vendors(executor: str, event: Mapping[str, object]) -> frozenset[str]:
+    """Vendor families of the model one OpenCode or Gemini dispatch ran; empty when a
+    recorded model names no recognised vendor.
+
+    A work-unit launch records it in its launch policy (``launched_model_policy``). Every
+    other event records it as the top-level ``model``, and a launch also as
+    ``selected_model`` of its launch metadata: each copy present must name a vendor, and
+    every vendor named counts. The phase event beside a work-unit launch carries the run's
+    own selection, which may belong to another executor: it records no launched model.
+    """
+    policy = _work_unit_launch_policy(event)
+    if policy is not None:
+        return _executor_model_vendors(executor, policy.get(LAUNCHED_MODEL_POLICY_KEY))
+    metadata = event.get("metadata")
+    metadata = metadata if isinstance(metadata, Mapping) else {}
+    models = [None if metadata.get("work_unit_mode") is True else event.get("model")]
+    launch = metadata.get("launch")
+    if isinstance(launch, Mapping) and launch.get("selected_model") is not None:
+        models.append(launch["selected_model"])
+    families = [_executor_model_vendors(executor, model) for model in models]
+    return frozenset().union(*families) if all(families) else frozenset()
 
 
 def legacy_work_unit_launch_executor(event: Mapping) -> str | None:
@@ -461,7 +535,9 @@ def author_vendors_for_dispatch_events(events: Iterable[object]) -> AuthorVendor
     A native executor contributes its vendor family. A routed executor contributes its
     lane plus every vendor its recorded provider names (``routed_provider_vendors``); see
     ``_routed_dispatch_evidence`` for when it is unresolved (the gates hold) or an
-    overlap (the review runs and records it).
+    overlap (the review runs and records it). OpenCode and Gemini contribute the vendors
+    their recorded model names, and are unresolved when that model is unknown, OpenCode also
+    when it is missing (``_dispatch_model_vendors``).
 
     Governed runs refuse to select a routed executor (``governed_executor_refusal``), so a
     Pi record reaches this reader only from an autonomous run or older history. With no
@@ -482,15 +558,20 @@ def author_vendors_for_dispatch_events(events: Iterable[object]) -> AuthorVendor
             continue
         executor = event.get("selected_executor")
         if not executor:
-            # An older work-unit launch: only a routed lane is restored from its runner
-            # launch policy, and it takes the same provider validation as a top-level
-            # selection (no marker and no record is the legacy overlap).
-            legacy = legacy_work_unit_launch_executor(event)
-            lane = author_vendor_for_executor(legacy) if legacy else ""
-            if lane not in ROUTED_EXECUTOR_LANES:
+            # An older work-unit launch: only a routed lane or OpenCode is restored from its
+            # runner launch policy, and it takes the same validation as a top-level
+            # selection (a routed lane with no marker and no record is the legacy overlap).
+            executor = legacy_work_unit_launch_executor(event)
+            if normalize_executor(executor) not in MODEL_VENDOR_EXECUTORS | ROUTED_EXECUTOR_LANES:
                 continue
-        else:
-            lane = author_vendor_for_executor(str(executor))
+        name = normalize_executor(executor)
+        if name in MODEL_VENDOR_EXECUTORS or name == _AGY_EXECUTOR:
+            families = _dispatch_model_vendors(name, event)
+            vendors.update(families or {name})
+            if not families:
+                unresolved.add(name)
+            continue
+        lane = author_vendor_for_executor(str(executor))
         if not lane:
             continue
         vendors.add(lane)
@@ -516,13 +597,16 @@ def reviewer_vendor_families(harness: object, model: object = "") -> frozenset[s
     (``routed_provider_vendors``). A native lane also keeps its model-first projection
     (``vendor_family``), or its lane vendor when no model is given. A routed lane is
     established only by a model id that names a vendor; the lane name alone, or
-    ``auto``, leaves the reviewer's provider unknown.
+    ``auto``, leaves the reviewer's provider unknown. The same holds for OpenCode, and for a
+    Gemini lane whose model names no vendor (``_executor_model_vendors``).
     """
     lane = str(harness or "").lower()
     model_id = model.strip() if isinstance(model, str) else ""
     named = routed_provider_vendors(model_id)
     if vendor_of_harness(lane) in ROUTED_EXECUTOR_LANES:
         return named
+    if (lane in MODEL_VENDOR_EXECUTORS or lane == _AGY_EXECUTOR) and not _executor_model_vendors(lane, model_id):
+        return frozenset()
     legacy = vendor_family(model_id, lane) if model_id else vendor_of_harness(lane)
     return named | ({legacy} if legacy else set())
 
@@ -548,10 +632,9 @@ def select_reviewer_pool(
     ``degraded_reason`` is set when no disjoint reviewer is available.
 
     ABDHOME (model-first fix): the disjointness compares VENDOR FAMILY to VENDOR
-    FAMILY, not leg-name to family. Each available leg is projected through the
-    frozen ``vendor_of_harness`` before exclusion, so a same-vendor breadth lane
-    (e.g. an ``opencode`` reviewer over a ``codex``-authored artifact — both the
-    ``codex`` family) is correctly excluded. For the built-3 / default panel the
+    FAMILY, not leg-name to family. Each available leg is projected through
+    ``reviewer_vendor_families`` before exclusion; a leg name that gives no vendor
+    (``pi``, ``opencode``) is never counted as independent. For the built-3 / default panel the
     leg name IS its family, so this is byte-neutral. The returned pool keeps the
     original leg NAMES (``invoke_panel`` dispatches on those).
     """
@@ -863,23 +946,70 @@ def _block_result(
     )
 
 
-def _author_provider_unknown_hold(lanes: Iterable[str]) -> GateResult:
-    """agent-harness#2051: fail-closed hold for an author whose routed provider is unknown."""
-    named = ", ".join(repr(lane) for lane in sorted(lanes))
+# Holds the authorized review routes return under their own reason. The pre-merge loop and
+# the train both report these verbatim instead of ``non_convergence`` or
+# ``readmission_refused``. For some of them a review has already run.
+GOVERNED_REVIEW_HOLD_REASONS: frozenset[str] = frozenset({
+    "review_isolation_unavailable",
+    "governed_tier_floor_conflict",
+    "governed_tier_lineup_unavailable",
+    "governed_review_policy_refused",
+    "governed_review_evidence_incomplete",
+    "governed_candidate_tree_mismatch",
+    "governed_candidate_changed",
+    "governed_plan_unusable",
+    "governed_plan_changed",
+    "governed_review_round_cap",
+    "governed_review_record_unavailable",
+    "governed_dissent_standing",
+    "governed_board_not_unanimous",
+    "governed_president_ruling_missing",
+    "governed_president_blocking",
+})
+
+
+def governed_hold(
+    reason: str, detail: str, *, extra_findings: tuple[ReviewFinding, ...] = (),
+) -> GateResult:
+    """A typed, non-human hold from ``GOVERNED_REVIEW_HOLD_REASONS``."""
+    if reason not in GOVERNED_REVIEW_HOLD_REASONS:
+        raise ValueError(f"unknown governed review hold: {reason!r}")
     return _block_result(
-        AUTHOR_PROVIDER_UNKNOWN,
-        "governed_author_provider_unknown",
-        (
-            f"governed mode cannot establish reviewer≠author: the phase has a selection of "
+        reason, reason, f"{detail}; holding (non-human)", extra_findings=extra_findings,
+    )
+
+
+def _author_provider_unknown_hold(lanes: Iterable[str]) -> GateResult:
+    """agent-harness#2051: fail-closed hold for an author whose vendor is unknown."""
+    routed = sorted(set(lanes) & ROUTED_EXECUTOR_LANES)
+    models = sorted(set(lanes) - ROUTED_EXECUTOR_LANES)
+    causes = []
+    if routed:
+        named = ", ".join(repr(lane) for lane in routed)
+        causes.append(
+            f"the phase has a selection of "
             f"routed executor lane(s) {named} whose provider record is missing, malformed "
             f"or conflicting. A router label is not a vendor, so no reviewer is provably a "
             f"different vendor. Governed runs cannot use the Pi executor until its routed "
             f"provider is recorded, so this comes from older history: required evidence is "
             f"a valid top-level {ROUTED_PROVIDER_EVENT_KEY!r} on each event marked "
             f"{ROUTED_PROVIDER_REQUIRED_EVENT_KEY!r}, with no differing 'metadata' copy. "
-            f"A later dispatch cannot clear it; use a native executor for governed phases; "
-            f"holding (non-human)"
-        ),
+            f"A later dispatch cannot clear it; use a native executor for governed phases"
+        )
+    if models:
+        named = ", ".join(repr(lane) for lane in models)
+        causes.append(
+            f"the phase has a selection of executor(s) {named}, which run models of several "
+            f"vendors, whose recorded model is missing or names no recognised vendor. A later "
+            f"dispatch cannot clear it: a person reviews the work, commits it, and records "
+            f"the phase with 'phase-loop reconcile --phase <alias> --verification-status "
+            f"passed'"
+        )
+    return _block_result(
+        AUTHOR_PROVIDER_UNKNOWN,
+        "governed_author_provider_unknown",
+        f"governed mode cannot establish reviewer≠author: {'; '.join(causes)}; "
+        f"holding (non-human)",
     )
 
 
@@ -943,10 +1073,7 @@ def governed_planning_gate(
     if run_mode != "governed":
         return GateResult(ran=False, promoted=True)
 
-    evidence = coerce_author_vendors(
-        author_vendors if author_vendors is not None
-        else author_vendor_for_executor(author_executor or "")
-    )
+    evidence = gate_author_evidence(author_vendors, author_executor)
     if evidence.unresolved_lanes:
         return _author_provider_unknown_hold(evidence.unresolved_lanes)
     authors = evidence.vendors
@@ -1040,6 +1167,182 @@ def _gate_result_from_panel(
     )
 
 
+def author_evidence_hold(evidence: AuthorVendors) -> GateResult | None:
+    """Hold when the evidence cannot establish reviewer≠author."""
+    if evidence.unresolved_lanes:
+        return _author_provider_unknown_hold(evidence.unresolved_lanes)
+    if not evidence.vendors:
+        return _block_result(
+            "unknown_author",
+            "governed_unknown_author",
+            "governed mode could not determine the authoring vendor(s) for "
+            "reviewer≠author exclusion; holding (non-human) rather than risk a "
+            "self-review",
+        )
+    return None
+
+
+@dataclass(frozen=True)
+class GovernedComposition:
+    """One composed board after author exclusion. ``hold`` is set when it is below the
+    composition floor; ``board`` then still names the seats that were left."""
+
+    board: object
+    dropped: tuple[object, ...]
+    findings: tuple[ReviewFinding, ...]
+    unavailable: tuple[object, ...] = ()
+    hold: GateResult | None = None
+
+
+def _independent_review_seat(seat: object, authors: frozenset[str]) -> bool:
+    # agent-harness#2051 requires positive evidence for the lane and its model family.
+    harness = getattr(seat, "harness", None)
+    if str(harness or "").lower() in authors:
+        return False
+    families = reviewer_vendor_families(harness, getattr(seat, "model", ""))
+    return bool(families) and not families.intersection(authors)
+
+
+def compose_governed_board(
+    evidence: AuthorVendors,
+    compose_fn: Callable[[], object],
+    *,
+    reviewed_sha: str | None = None,
+) -> GovernedComposition:
+    """Compose once, drop every seat that is not independent of the author, apply the
+    composition floor. Launches nothing. Raises what ``compose_fn`` raises."""
+    from .advisor_board import backing as _backing
+    from .advisor_board.composition import FLOOR_SEATS, composition_exclusions
+
+    authors = evidence.vendors
+    _backing.prepare_review_composition_authorization()
+    try:
+        board = compose_fn()
+    finally:
+        _backing.clear_review_composition_authorization()
+
+    seats = tuple(s for s in board.seats if _independent_review_seat(s, authors))
+    dropped = tuple(s for s in board.seats if not _independent_review_seat(s, authors))
+    dropped_keys = {getattr(s, "seat_key", None) for s in dropped}
+    # agent-harness#1431 / agent-harness#1523: a seat composition left out is never silent.
+    # Filter author-vendor seats before rendering exclusions so a hold or finding never
+    # claims an excluded seat was "replaced by" a backfilled seat the gate just removed.
+    unavailable = tuple(
+        replace(item, replaced_by=None)
+        if item.replaced_by is not None and item.replaced_by in dropped_keys
+        else item
+        for item in composition_exclusions(board)
+    )
+    for item in unavailable:
+        print(f"governed board: composition: {item.render()}", file=sys.stderr)
+    composition_findings = tuple(
+        ReviewFinding(code=item.code, reason=f"board composition: {item.render()}",
+                      severity="warn", reviewed_sha=reviewed_sha)
+        for item in unavailable)
+    hold = None
+    if len(seats) < FLOOR_SEATS:
+        composed = sorted({getattr(s, "harness", "?") for s in seats})
+        excluded = sorted({getattr(s, "harness", "?") for s in dropped})
+        why_missing = "".join(f" {item.render()}." for item in unavailable)
+        hold = _block_result(
+            "below_reviewer_floor" if seats else "no_disjoint_reviewer",
+            "governed_board_below_floor",
+            (
+                f"authorized review board composed {len(seats)} seat(s) {composed} "
+                f"disjoint from author vendor(s) {sorted(authors)} (excluded {excluded}); "
+                f"the composition floor is {FLOOR_SEATS}. Authenticate or install the "
+                f"missing vendor CLIs;{why_missing} holding (non-human)"
+            ),
+            extra_findings=composition_findings,
+        )
+    if dropped:
+        board = replace(board, seats=seats)
+    return GovernedComposition(board, dropped, composition_findings, unavailable, hold)
+
+
+def landing_tier_hold(landing_tier: str) -> GateResult | None:
+    """The tier policies that no governed board can satisfy, refused before composition:
+    a one-seat tier can never clear the governed composition floor. The tier is not
+    raised and the policy is not replaced."""
+    from .advisor_board.composition import FLOOR_SEATS
+    from .panel_invoker import PresidentPolicyError, review_policy_for_tier
+
+    try:
+        policy = review_policy_for_tier(landing_tier)
+    except PresidentPolicyError as exc:
+        return governed_hold("governed_review_policy_refused", f"{exc.code}: {exc}")
+    if len(policy.required_seats) < FLOOR_SEATS:
+        return governed_hold(
+            "governed_tier_floor_conflict",
+            f"the repository's {landing_tier} review policy requires "
+            f"{len(policy.required_seats)} seat(s), below the governed composition floor of "
+            f"{FLOOR_SEATS}; no governed board can satisfy both",
+        )
+    return None
+
+
+def landing_lineup_hold(
+    board: object, landing_tier: str, *, extra_findings: tuple[ReviewFinding, ...] = (),
+) -> GateResult | None:
+    """Require the unmodified tier policy's exact seats on the author-disjoint board."""
+    from .panel_invoker import (
+        PresidentPolicyError, _validate_review_board_policy, review_policy_for_tier,
+    )
+
+    try:
+        _validate_review_board_policy(board, review_policy_for_tier(landing_tier), None)
+    except PresidentPolicyError as exc:
+        return governed_hold(
+            "governed_tier_lineup_unavailable",
+            f"after author exclusion the board cannot meet the repository's {landing_tier} "
+            f"review policy: {exc}",
+            extra_findings=extra_findings,
+        )
+    return None
+
+
+def _landing_result(result: GateResult, panel: PanelResult, landing_tier: str) -> GateResult:
+    """A switched-repository landing: every required seat present, counted and AGREE, and a
+    non-blocking president ruling. The ordinary reduction already ran and is not enough."""
+    from .agy_qualification import counts_toward_landing
+    from .panel_invoker import president_blocks_landing, review_policy_for_tier
+    from .seat_preflight import counts_as_grounded_vote
+
+    def held(reason: str, detail: str) -> GateResult:
+        return governed_hold(reason, detail, extra_findings=result.findings)
+
+    policy = review_policy_for_tier(landing_tier)
+    refusal = president_refusal(panel)
+    if refusal is not None:
+        return held("governed_president_ruling_missing", f"no president ruling exists ({refusal})")
+    if len(panel.legs) != len(policy.required_seats) or any(
+        not counts_as_grounded_vote(leg, counts_toward_landing)
+        or terminal_verdict(leg.text) != "AGREE"
+        for leg in panel.legs
+    ):
+        return held(
+            "governed_board_not_unanimous",
+            f"the {landing_tier} board did not unanimously AGREE with every required seat counted",
+        )
+    if policy.requires_president:
+        if panel.president is None:
+            return held("governed_president_ruling_missing", "the board returned no president ruling")
+        if president_blocks_landing(panel.president):
+            return held("governed_president_blocking", "the president ruled a finding BLOCKING")
+    if not result.promoted:
+        return held("governed_dissent_standing", "a blocking finding stands under the board's verdicts")
+    return result
+
+
+def president_refusal(panel: PanelResult) -> str | None:
+    """The typed refusal that replaced every leg when no valid ruling exists."""
+    return next(
+        (str(leg.detail) for leg in panel.legs
+         if str(leg.detail or "").startswith("president_ruling_missing:")),
+        None,
+    )
+
+
 _UNSET: object = object()  # "no digest bound" — distinct from any token value
 
 
@@ -1070,6 +1373,12 @@ def governed_board_gate(
     monitoring_policy: str = "bounded",
     falsifier_policy: str = "optional",
     pointer_brief: bool = False,
+    landing_tier: str | None = None,
+    middle_seats: Sequence[int] | None = None,
+    expected_tree_manifest: str | None = None,
+    governance_repo: "Path | str | None" = None,
+    composition: GovernedComposition | None = None,
+    on_panel: Callable[[object, PanelResult, Sequence[object]], None] | None = None,
 ) -> "GateResult | dict[str, object]":
     """A governed gate backed by the broker-AUTHORIZED review board (agent-harness#906).
 
@@ -1101,10 +1410,25 @@ def governed_board_gate(
     authorization over the EXACT artifact bytes staged for the invoker -> ``invoke_board``
     with a throwaway scratch ``repo_dir`` -> reset the digest on every exit.
 
-    Never passes ``landing_tier``/``president_invoke``/``mode``: ``invoke_board`` decides
-    the authority switch over ``repo_dir`` (scratch here, exactly as the CLI), so a
-    tierless call is never refused, while forcing a tier onto a live-composed board
-    would demand seats the composition may have backfilled (board PR #913 r1).
+    With the arguments below unset it never passes ``landing_tier``/``president_invoke``/
+    ``mode``: ``invoke_board`` decides the authority switch over ``repo_dir`` (scratch here,
+    exactly as the CLI), so a tierless call is never refused, while forcing a tier onto a
+    live-composed board would demand seats the composition may have backfilled
+    (agent-harness#913 r1).
+
+    Used by ``review_rounds`` for the planning, closeout and train-delta routes:
+
+    - ``landing_tier``: the governance repository has switched. The unmodified tier policy
+      must match the author-disjoint board before minting, the president is built from
+      ``governance_repo``'s ladder, and a promotion needs every required seat to AGREE and a
+      non-blocking ruling.
+    - ``middle_seats``: positions on the full checked board to ask again. Never a landing:
+      the result is always ``promoted=False`` with ``panel=None``.
+    - ``expected_tree_manifest``: a staged seat tree with any other manifest holds.
+    - ``composition``: a board already composed by ``compose_governed_board`` for this round.
+    - ``on_panel``: receives the board, the raw panel and the president attempts before any
+      reduction, so per-seat outcomes survive a suppressed panel.
+
     ``spawn`` is forwarded as received: production passes ``None``; a hermetic test
     passes a callback that the invoker accepts only under the sanctioned
     factory-replacement seam. The backing factory is resolved DYNAMICALLY at call time
@@ -1115,7 +1439,6 @@ def governed_board_gate(
     import shutil
     import subprocess
     import tempfile
-    from dataclasses import replace as _replace
 
     if run_mode != "governed":
         return GateResult(ran=False, promoted=True)
@@ -1124,21 +1447,9 @@ def governed_board_gate(
             "invalid_falsifier_policy", "governed_invalid_falsifier_policy",
             f"unsupported falsifier policy {falsifier_policy!r}; holding (non-human)",
         )
-    evidence = coerce_author_vendors(
-        author_vendors if author_vendors is not None
-        else author_vendor_for_executor(author_executor or "")
-    )
-    if evidence.unresolved_lanes:
-        return _author_provider_unknown_hold(evidence.unresolved_lanes)
-    authors = evidence.vendors
-    if not authors:
-        return _block_result(
-            "unknown_author",
-            "governed_unknown_author",
-            "governed mode could not determine the authoring vendor(s) for "
-            "reviewer≠author exclusion; holding (non-human) rather than risk a "
-            "self-review",
-        )
+    evidence = gate_author_evidence(author_vendors, author_executor)
+    if (author_hold := author_evidence_hold(evidence)) is not None:
+        return author_hold
     if canonical_repo_authority is None:
         return _block_result(
             "review_isolation_unavailable",
@@ -1185,71 +1496,40 @@ def governed_board_gate(
     from .advisor_board.composition import FLOOR_SEATS, compose_review_board
     from .advisor_board.fixtures import DEFAULT_BOARD
 
+    if landing_tier is not None and (tier_hold := landing_tier_hold(landing_tier)) is not None:
+        return tier_hold
     # heartbeat_only seats the frozen default board, as the advisor-board CLI does: an
     # unavailable vendor then fails its own seat instead of being silently backfilled.
     compose_fn = compose if compose is not None else (
         (lambda: DEFAULT_BOARD) if heartbeat_only else compose_review_board
     )
-    try:
-        _backing.prepare_review_composition_authorization()
+    if composition is None:
         try:
-            board = compose_fn()
-        finally:
-            _backing.clear_review_composition_authorization()
-    except (OSError, subprocess.SubprocessError, UnicodeError, ValueError) as exc:
+            composition = compose_governed_board(evidence, compose_fn, reviewed_sha=reviewed_sha)
+        except (OSError, subprocess.SubprocessError, UnicodeError, ValueError) as exc:
+            return _block_result(
+                "review_isolation_unavailable",
+                "governed_board_composition_unavailable",
+                f"review board composition unavailable: {exc}; holding (non-human)",
+            )
+    if composition.hold is not None:
+        return composition.hold
+    board = composition.board
+    composition_findings = composition.findings
+    # Recheck the full lineup before selecting middle-round positions. Dropping a
+    # seat here would silently change which reviewer each persisted position names.
+    if len(board.seats) < FLOOR_SEATS:
         return _block_result(
-            "review_isolation_unavailable",
-            "governed_board_composition_unavailable",
-            f"review board composition unavailable: {exc}; holding (non-human)",
-        )
-    # agent-harness#1431 / agent-harness#1523: a seat composition left out is never silent.
-    # Filter author-vendor seats before rendering exclusions so a hold or finding never
-    # claims an excluded seat was "replaced by" a backfilled seat the gate just removed.
-    from .advisor_board.composition import composition_exclusions
-
-    # agent-harness#2051: a seat is independent only on positive evidence. It is dropped
-    # when its lane OR its model-first vendor family is an author (the same vendor
-    # reached through another route), and when it sits on a routed lane whose model
-    # does not name a vendor (unknown reviewer provider).
-    def _seat_not_independent(seat: object) -> bool:
-        harness = getattr(seat, "harness", None)
-        if str(harness or "").lower() in authors:
-            return True
-        families = reviewer_vendor_families(harness, getattr(seat, "model", ""))
-        return not families or bool(families & authors)
-
-    seats = tuple(s for s in board.seats if not _seat_not_independent(s))
-    dropped = tuple(s for s in board.seats if _seat_not_independent(s))
-    dropped_keys = {getattr(s, "seat_key", None) for s in dropped}
-    unavailable = tuple(
-        replace(item, replaced_by=None)
-        if item.replaced_by is not None and item.replaced_by in dropped_keys
-        else item
-        for item in composition_exclusions(board)
-    )
-    for item in unavailable:
-        print(f"governed board: composition: {item.render()}", file=sys.stderr)
-    composition_findings = tuple(
-        ReviewFinding(code=item.code, reason=f"board composition: {item.render()}",
-                      severity="warn", reviewed_sha=reviewed_sha)
-        for item in unavailable)
-    if len(seats) < FLOOR_SEATS:
-        composed = sorted({getattr(s, "harness", "?") for s in seats})
-        excluded = sorted({getattr(s, "harness", "?") for s in dropped})
-        why_missing = "".join(f" {item.render()}." for item in unavailable)
-        return _block_result(
-            "below_reviewer_floor" if seats else "no_disjoint_reviewer",
-            "governed_board_below_floor",
-            (
-                f"authorized review board composed {len(seats)} seat(s) {composed} "
-                f"disjoint from author vendor(s) {sorted(authors)} (excluded {excluded}); "
-                f"the composition floor is {FLOOR_SEATS}. Authenticate or install the "
-                f"missing vendor CLIs;{why_missing} holding (non-human)"
-            ),
+            "below_reviewer_floor", "governed_board_below_floor",
+            f"the prepared review board has fewer than {FLOOR_SEATS} seats",
             extra_findings=composition_findings,
         )
-    if dropped:
-        board = _replace(board, seats=seats)
+    if any(not _independent_review_seat(seat, evidence.vendors) for seat in board.seats):
+        return governed_hold(
+            "governed_review_policy_refused",
+            "the prepared review board is not independent of the current authors",
+            extra_findings=composition_findings,
+        )
     if heartbeat_only:
         if board != DEFAULT_BOARD:
             # Frozen composition, whatever produced it: an injected composer or author
@@ -1266,6 +1546,44 @@ def governed_board_gate(
             return _block_result(
                 "review_isolation_unavailable", "governed_board_monitoring_policy_refused",
                 f"review monitoring policy refused before any launch: {exc}; holding (non-human)",
+            )
+    landing_policy = None
+    president_ladder: tuple[str, ...] | None = None
+    if landing_tier is not None:
+        lineup_hold = landing_lineup_hold(
+            board, landing_tier, extra_findings=composition_findings,
+        )
+        if lineup_hold is not None:
+            return lineup_hold
+        landing_policy = _pi.review_policy_for_tier(landing_tier)
+    if middle_seats is not None:
+        positions = tuple(middle_seats)
+        if (not positions or len(set(positions)) != len(positions)
+                or any(type(i) is not int or not 0 <= i < len(board.seats) for i in positions)):
+            return governed_hold(
+                "governed_review_policy_refused", "a middle round named seats the board does not hold",
+            )
+        board = replace(board, seats=tuple(board.seats[i] for i in sorted(positions)))
+        if landing_policy is not None:
+            # CONTRACTS.md, standalone launcher: a caller that lands nothing states its exact
+            # seats and no president. The full lineup was checked above.
+            landing_policy = _pi.ReviewLandingPolicy(
+                required_seats=tuple(
+                    _pi.DEFAULT_REVIEW_SEAT_ALIASES.get(seat.model, seat.model)
+                    for seat in board.seats
+                ),
+                requires_president=False,
+            )
+    elif landing_policy is not None and landing_policy.requires_president:
+        from .advisor_board.config import BoardConfigError, load_president_ladder
+
+        try:
+            president_ladder = _pi.validate_president_ladder(load_president_ladder(
+                Path(governance_repo or canonical_repo_authority), review_base=True,
+            ))
+        except (BoardConfigError, _pi.PresidentPolicyError) as exc:
+            return governed_hold(
+                "governed_review_policy_refused", f"the president ladder is unusable: {exc}",
             )
     policy_kwargs: dict[str, object] = {"monitoring_policy": monitoring_policy} if heartbeat_only else {}
     invoke_fn = invoke if invoke is not None else _pi.invoke_board
@@ -1311,7 +1629,7 @@ def governed_board_gate(
             )
             payload["artifact_path"] = str(artifact_path)
             payload["instructions_path"] = str(instructions_path)
-            payload["composition_excluded"] = [item.as_json() for item in unavailable]
+            payload["composition_excluded"] = [item.as_json() for item in composition.unavailable]
             request_path = out_dir / _pi.NATIVE_FILL_REQUEST_FILE
             write_private_atomic(
                 out_dir,
@@ -1336,6 +1654,7 @@ def governed_board_gate(
     # scratch allocated without a digest).
     scratch: Path | None = None
     token: object = _UNSET
+    president_invoke = None
     published_preflight: list = []
 
     def _publish_governed_preflight(notices) -> None:
@@ -1380,6 +1699,13 @@ def governed_board_gate(
             canonical_repo_authority=canonical_repo_authority,
             **policy_kwargs,
         )
+        staged_manifest = getattr(authorization, "staged_tree_sha256", None)
+        if expected_tree_manifest is not None and staged_manifest != expected_tree_manifest:
+            _backing.close_review_isolation_authorization(authorization)
+            return governed_hold(
+                "governed_candidate_tree_mismatch",
+                "the seat tree is not the exact candidate under review",
+            )
         invoke_kwargs: dict[str, object] = {
             "repo_dir": provider_scratch,
             "artifact_ref": str(artifact_path),
@@ -1400,7 +1726,24 @@ def governed_board_gate(
             # so a hold before any leg returns still carries them as findings.
             invoke_kwargs["pointer_brief"] = True
             invoke_kwargs["on_seat_preflight"] = _publish_governed_preflight
+        if middle_seats is not None:
+            if landing_policy is not None:
+                invoke_kwargs["review_policy"] = landing_policy
+        elif landing_tier is not None:
+            invoke_kwargs["landing_tier"] = landing_tier
+            if president_ladder is not None:
+                from .president_adapter import build_president_invoke
+
+                stream_dir = scratch / "president"
+                president_invoke = build_president_invoke(
+                    board, repo_dir=Path(governance_repo or canonical_repo_authority),
+                    stream_dir=stream_dir, ladder=president_ladder,
+                )
+                invoke_kwargs["stream_dir"] = stream_dir
+                invoke_kwargs["president_invoke"] = president_invoke
         panel = invoke_fn(board, staged_artifact, **invoke_kwargs)
+        if on_panel is not None:
+            on_panel(board, panel, tuple(getattr(president_invoke, "attempts", None) or ()))
     except (OSError, subprocess.SubprocessError, UnicodeError, ValueError) as exc:
         return _block_result(
             "review_isolation_unavailable",
@@ -1508,7 +1851,14 @@ def governed_board_gate(
         result = replace(result, findings=(*result.findings, *missing_preflight))
     if composition_findings:
         result = replace(result, findings=(*result.findings, *composition_findings))
-    return _with_findings(result, overlap_findings)
+    result = _with_findings(result, overlap_findings)
+    if middle_seats is not None:
+        return replace(
+            result, promoted=False, panel=None, reason=result.reason or "governed_middle_round",
+        )
+    if landing_tier is not None:
+        return _landing_result(result, panel, landing_tier)
+    return result
 
 
 # agent-harness#802: the landing-brief pin re-enters the real gate with the same arguments.

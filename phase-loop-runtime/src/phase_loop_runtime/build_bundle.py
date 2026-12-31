@@ -341,7 +341,8 @@ PRESERVE_LITERALS: tuple[str, ...] = (
     "claude-opus-5",  # model-id-source: verbatim prior planning default
     "claude-fable-5-1",  # model-id-source: verbatim literal preserved through brand-collapse (explicit, non-default id)
     "claude-sonnet-5",  # model-id-source: verbatim literal preserved through brand-collapse
-    "claude-haiku-4-5-20251001",  # model-id-source: verbatim literal preserved through brand-collapse (lite tier, DATED pin)
+    "claude-haiku-5-5",  # model-id-source: verbatim literal preserved through brand-collapse (lite tier)
+    "claude-haiku-4-5-20251001",  # model-id-source: verbatim literal preserved through brand-collapse (prior lite tier, DATED pin)
     "gemini-4-neon",  # model-id-source: cross-vendor advisor-board default, never a harness placeholder
     "gemini-4-argon",  # model-id-source: cross-vendor advisor-board explicit seat (the prior default)
     "gemini-3.8-flash",  # model-id-source: cross-vendor advisor-board explicit seat (an earlier default)

@@ -49,16 +49,15 @@ Verdicts (emitted on stdout; details on stderr):
   1. Verify byte-equality: for each leaked path, `git diff <lane-sha> -- <path>` must be zero lines (confirms the leak is a redundant copy of committed lane work). If non-zero, treat as independent uncommitted work and STOP.
   2. Clean the parent: `git checkout -- <modified>` for tracked changes; `rm <untracked>` for new files. Do NOT `git stash`.
   3. Record in `.claude/claude-execute-phase-state.json` under the lane's `notes`.
-  4. Proceed to Step 7.
-- **`UNRELATED_DIRTY_TREE`** (dirty files outside the lane's globs) → STOP. Ask via `AskUserQuestion` whether to stash, commit, or abort.
+  4. If `git status --porcelain` still prints anything, follow `UNRELATED_DIRTY_TREE`. Otherwise confirm that `git branch --show-current` prints the merge target, because this verdict hides a wrong branch. If it does, proceed to Step 7; otherwise follow `PARENT_ON_WRONG_BRANCH`.
+- **`UNRELATED_DIRTY_TREE`** (dirty files outside the lane's globs) → STOP. Ask via `AskUserQuestion` whether to stash, commit, or abort. Do not commit a file that matches `specs/phase-plans-*.md` (`*` also matches `/`) in a repo that has the registry `specs/roadmap-status.json`, unless the registry lists it: once tracked, it makes the runner refuse every roadmap in the repo. The script has no allowlist, so it also returns this for `.claude/worktrees/` and `.claude/claude-execute-phase-state.json` when Git does not ignore them. If those are the only entries, say so. This verdict hides a wrong branch: if the user lets you continue, first confirm that `git branch --show-current` prints the merge target. If it does not, STOP.
 - **`PARENT_ON_WRONG_BRANCH`** (tree clean but parent on a non-merge-target branch — `EnterWorktree` fell back to in-place branch creation):
-  1. Merge by SHA per Step 7.
-  2. Run `git checkout <merge-target>` in the parent BEFORE Step 7's worktree cleanup — otherwise `git worktree remove` refuses.
-  3. Record parent-fallback note in state.
-- **`PARENT_ON_MERGE_TARGET`** (alias `LANE_BYPASSED_ISOLATION`) — resolve the reply envelope's `commit_sha`; if `git merge-base --is-ancestor <sha> <merge-target>` is already true before any merge step, the commit landed directly on the target via an `EnterWorktree` fallback:
-  1. Skip the merge (already merged).
-  2. Clean up the worktree and branch per Step 7's post-merge cleanup.
-  3. Record the fallback in `.claude/claude-execute-phase-state.json` and note it in the close-out.
+  1. STOP. Do not merge, switch branches or clean up. A merge now would merge the lane into its own branch and leave the target unchanged, and a switch or a merge in the parent can overwrite files that Git ignores.
+  2. Report the parent's current branch, the lane's `commit_sha` and the merge target, and ask via `AskUserQuestion` how to continue. Keep the lane's worktree and branch until `git merge-base --is-ancestor <lane-sha> refs/heads/<merge-target>` succeeds, and do not use Step 7's `CONFLICT` salvage for this lane without asking again.
+  3. Record the parent-fallback note in state.
+- **`PARENT_ON_MERGE_TARGET`** (alias `LANE_BYPASSED_ISOLATION`) — the script never prints this one. It means that the lane's commit landed directly on the target via an `EnterWorktree` fallback. You see it in Step 7, when `git merge` reports that it is already up to date:
+  1. There is nothing to merge or commit. Everything else in Step 7 still applies: the checks before the merge, the post-merge import smoke and the cleanup checks.
+  2. Record the fallback in `.claude/claude-execute-phase-state.json` and note it in the close-out.
 
 ## Step 7 — Auto-merge
 
@@ -77,7 +76,7 @@ unknown lane is an error, not a verdict.
 
 Verdicts:
 
-- **`CLEAN`** → every touched file is within this lane's `Owned files` globs. Proceed.
+- **`CLEAN`** → every file in the lane's **last commit** is within this lane's `Owned files` globs. Earlier commits and the old path of a rename are not checked, so also run `git diff --no-renames --name-only "$(git merge-base refs/heads/<merge-target> <lane-sha>)" <lane-sha>`. If that command fails, STOP; treat a path this lane does not own as `PEER_INTRUSION` or `ORPHAN_FILES`. Otherwise proceed.
 - **`PEER_INTRUSION`** → the lane touched files owned by another lane. Stderr lists peer + files. Pause on `AskUserQuestion`: merge anyway, bounce the lane, or ask the teammate to revert the peer edits.
 - **`ORPHAN_FILES`** → the lane touched files outside every lane's globs. Surface to user — likely plan or impl bug.
 
@@ -93,6 +92,9 @@ The shipped helper compares deletion lists only; it does not implement an
 addition-count or added-line threshold. Use the owned-file auditor for scope.
 Validate both Git refs and the merge base before invoking the deletion helper;
 its verdict alone is not proof that a three-way merge is safe.
+
+The helper does not list a file that the lane renamed away. Before you act on `SAFE` or
+`STALE_BASE_DETECTED`, run `git diff --no-renames --diff-filter=D --name-only "$(git merge-base refs/heads/<merge-target> <lane-sha>)" <lane-sha>`. If it fails, or lists a path that the plan does not remove or rename, STOP and ask the user; do not use the `CONFLICT` salvage for it.
 
 Verdicts:
 
@@ -130,7 +132,7 @@ fi
 
 On non-zero exit, diagnose the import failure against the merge and base. Preserve the failed state and report it; do not reset away work. Repair within the active lane or follow explicitly authorized recovery, then re-run the same check. A second failure halts the phase.
 
-**Post-merge cleanup.** First, `cd "$(git rev-parse --show-toplevel)"` so subsequent Bash calls survive. Then `git worktree remove --force` any worktrees the lane used. `git branch -D` (not `-d`) every lane branch — salvaged work leaves branches unreachable from the merge target. If Step 6.5 returned `PARENT_ON_WRONG_BRANCH`, `git checkout <merge-target>` in the parent BEFORE removing worktrees.
+**Post-merge cleanup.** First, `cd "$(git rev-parse --show-toplevel)"` so subsequent Bash calls survive. Then check each worktree the lane used, because the parent's status does not show uncommitted work inside one: `git worktree list` must show no other worktree inside it; `git -C <path> rev-parse HEAD` and `git rev-parse refs/heads/<lane-branch>` must each print the lane's `commit_sha` that you merged or salvaged, or a commit already on `refs/heads/<merge-target>`; and `git -C <path> status --porcelain --untracked-files=normal --ignore-submodules=none` must succeed and print nothing. If any check fails, keep that worktree and its branch, STOP and report what is in it. Otherwise run `git worktree remove --force <path>` and then `git branch -D` (not `-d`) every lane branch — salvaged work leaves branches unreachable from the merge target. If Step 6.5 returned `PARENT_ON_WRONG_BRANCH`, do this only after the check in its step 2 has confirmed that the lane's work is on the merge target.
 
 ## Step 8 — Retry-once, then halt
 
@@ -156,7 +158,7 @@ After all lanes merged:
 
 1. Run every command under the plan doc's `## Verification` section against the merged tree.
 2. Run every assertion under `## Acceptance Criteria` that can be mechanically checked.
-3. **Team teardown**. Try `TeamDelete` first. If it blocks (in-process teammates ignore `shutdown_request`), fall back to filesystem cleanup: `bash "$SKILL_DIR/scripts/team_teardown.sh" phase-<alias>` (rm on `the Claude home directory/teams/<team>/` + `the Claude home directory/tasks/<team>/`).
+3. **Lane agent shutdown**. Stop any lane agent that is still running with `TaskStop`, by name or ID. `TeamDelete` no longer exists, and `team_teardown.sh phase-<alias>` finds nothing: Claude Code names team directories after the session.
 4. **Kill leftover background processes**. Stop only recorded process/job handles created by this run; do not identify ownership from a broad process-name match.
 5. **Clean-tree verification**. Run `git status`. After successful completion the tree must be clean (lane merges are the only changes, and they're committed). Allowlist: `.claude/worktrees/`, `.claude/claude-execute-phase-state.json`. Anything else → stop and surface.
 6. Emit final summary:
@@ -171,23 +173,20 @@ After all lanes merged:
 
 ## Worktree lifecycle — prune after merge (standing rule)
 
-**Standing rule: prune a lane's git worktree — and delete its now-dead branch — as soon as its PR merges. Never leave merged or abandoned worktrees behind.** Step 2a and Step 7 only cover the *in-run* `.claude/worktrees/` lanes. This rule covers the **sibling worktrees under the shared workspace volume** (`/mnt/workspace/worktrees/<project>-<branch>`, or the repo-sibling `../<project>-<branch>` fallback on hosts without it) that outlive a single run. Left unpruned, these accumulate without bound — the shared volume has reached thousands of stale merged worktrees because nothing swept them.
+**Standing rule: prune a lane's git worktree — and delete its now-dead branch — as soon as its PR merges. Never leave merged or abandoned worktrees behind.** Step 7 covers only this run's lanes, and Step 2a removes only worktrees whose HEAD is already in the current branch. This rule covers the **sibling worktrees under the shared workspace volume** (`/mnt/workspace/worktrees/<project>-<branch>`, or the repo-sibling `../<project>-<branch>` fallback on hosts without it) that outlive a single run. Left unpruned, these accumulate without bound — the shared volume has reached thousands of stale merged worktrees because nothing swept them.
 
 This is a **sweep**, not a "delete the tree you're standing in." At closeout you have just *opened* this run's PR, so the current run's own branch/worktree is still unmerged — it is KEPT by the criterion below, which is exactly what you want. Run the sweep at closeout (and, cheaply, at phase start).
 
 For each sibling worktree from `git worktree list` (excluding the primary checkout and this run's own worktree), classify:
 
-- **SAFE to prune** — the branch is MERGED **and** the tree is CLEAN. MERGED means either `git merge-base --is-ancestor <branch> origin/main` (fetch first) OR `gh pr view <branch> --json state -q .state` reports `MERGED`. CLEAN means `git -C <path> status --porcelain` is empty.
-- **KEEP** — unmerged (work not yet on `origin/main` and no merged PR) OR dirty (`--porcelain` non-empty). Leave it and log one line. This preserves the current run's own worktree and any in-flight peer work.
+- **SAFE to prune** — the branch is MERGED, the tree is CLEAN **and** the worktree is INACTIVE. MERGED means the local tip is in the commit that `git ls-remote origin refs/heads/main` reports now (the local `origin/main` can be wrong and is not proof), or `gh pr view <branch> --json state,headRefOid` reports `MERGED` and the local tip is that `headRefOid` or an ancestor of it; a reused branch name is not MERGED. CLEAN means `git -C <path> status --porcelain --untracked-files=normal` succeeds with empty output. INACTIVE means no git lock, no `.keep` file, no process found with its working folder inside, and no change to its HEAD, index or top folder for 24 hours.
+- **KEEP** — anything else: unmerged, reused branch, dirty, locked, pinned, live or recently active, containing another `.git` entry or a file named `HEAD` (another worktree, clone or submodule), holding a submodule's files or repository, or a check that could not run. While `core.worktree` is set for any checkout of the repository, the helper keeps every worktree. Leave it and log one line. This preserves the current run's own worktree and any in-flight peer work.
 
-To prune a SAFE worktree:
+Prune SAFE worktrees with the helper named below, not by hand. It removes the worktree, then deletes the branch only if its tip is still the proven one and no other worktree uses it; `git branch -D` does not check the tip. **This is distinct from Step 2a**, which keeps human-named branches (`skills/*`, `feature/*`, `fix/*`) precisely because that case is *local incorporation before the PR merges* and the ref may still be wanted. Once the proven tip is merged on `origin`, the helper deletes the branch regardless of naming.
 
-1. `git worktree remove --force <path>`.
-2. `git branch -D <branch>` — the branch is dead once its PR merged to `origin/main`, so deleting it is correct. **This is distinct from Step 2a**, which keeps human-named branches (`skills/*`, `feature/*`, `fix/*`) precisely because that case is *local incorporation before the PR merges* and the ref may still be wanted. Once the PR is MERGED on `origin`, delete the branch regardless of naming.
+**Permission-locked fallback (gotcha).** Worktrees whose `node_modules` (or other build output) was installed under a **different uid** — e.g. CI-offload / rootless-docker runs — are permission-locked. `git worktree remove` and a plain `rm -rf` will FAIL with `Permission denied`. When removal fails on permissions, the helper uses `sudo -n rm -rf` only for a path strictly under its approved worktree base (`PHASE_LOOP_WORKTREES_BASE`, by default the parent of the current worktree). Git has already removed the worktree's administrative entry by then. Do not run `sudo rm -rf` or `git branch -D` by hand. If the helper refuses, leave the tree and report it.
 
-**Permission-locked fallback (gotcha).** Worktrees whose `node_modules` (or other build output) was installed under a **different uid** — e.g. CI-offload / rootless-docker runs — are permission-locked. `git worktree remove --force` and a plain `rm -rf` will FAIL with `Permission denied`. When removal fails on permissions, fall back to `sudo rm -rf <path>` (or re-run the cleanup as the installing uid), then `git worktree prune` to drop the now-dangling administrative entry, then `git branch -D <branch>`. Do not treat a permission-denied removal as "KEEP" — it is still SAFE; it just needs the elevated path.
-
-An idempotent helper is available: `bash "$SKILL_DIR/scripts/prune_merged_worktrees.sh"` (pass `--dry-run` to preview). It applies its MERGED+CLEAN checks and confines the permission-only `sudo -n` fallback to its approved worktree base; intentional locks and other errors are preserved.
+An idempotent helper is available: `bash "$SKILL_DIR/scripts/prune_merged_worktrees.sh" --min-age-hours 24` (pass `--dry-run` to preview; use a larger number if `PHASE_LOOP_WORKTREE_MIN_AGE_HOURS` sets one). It checks origin's `main` only. It applies the MERGED, CLEAN and INACTIVE checks above to every linked worktree except the primary and current ones and confines the permission-only `sudo -n` fallback to its approved worktree base; intentional locks and other errors are preserved.
 
 
 ## Output contract
@@ -198,7 +197,7 @@ On successful completion:
 2. All lane worktrees removed; lane branches deleted.
 3. All `TaskCreate`'d lane tasks marked `completed`.
 4. `.claude/claude-execute-phase-state.json` deleted (or the `status` field set to `complete`).
-5. Team torn down via `TeamDelete` or `team_teardown.sh`.
+5. No lane agent of this run is still running.
 6. Final summary message to the user.
 
 On halt:
@@ -226,7 +225,7 @@ Read this at plan intake, in adapter and interactive mode, before implementation
 
 When a plan's `## Verification` section includes Playwright/e2e commands or lane tasks ask for browser smoke-testing, run them:
 
-- **Playwright via PMCP** — `pmcp_invoke(tool_id="playwright::browser_navigate", ...)` and related `playwright::*` tools. Default.
+- **Playwright via PMCP** — `gateway_invoke(tool_id="playwright::browser_navigate", ...)` and related `playwright::*` tools. Default.
 - **Chrome DevTools Protocol (CDP)** — low-level debugging (performance traces, CPU profiling).
 - **`claude-in-chrome`** — extension-context automation only.
 

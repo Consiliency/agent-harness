@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import subprocess
 import types
 
 import pytest
@@ -96,6 +97,56 @@ def drive(monkeypatch, script, *, rc=0, stderr="", chunk=None, evidence=None,
 # --------------------------------------------------------------------------------------
 # §4a item 4: the argv.
 # --------------------------------------------------------------------------------------
+
+def test_jailed_print_propagates_discovery_timeout(monkeypatch):
+    from phase_loop_runtime.seat_provider_compatibility import CompatibilityTimedOut
+
+    def timeout(session):
+        raise CompatibilityTimedOut(15)
+
+    with pytest.raises(CompatibilityTimedOut):
+        drive(monkeypatch, timeout)
+
+
+def test_jailed_print_keeps_ordinary_review_timeout(monkeypatch):
+    def timeout(session):
+        raise subprocess.TimeoutExpired("claude", 60)
+
+    status, text, codes, _, _ = drive(monkeypatch, timeout)
+    assert (status, text, codes) == ("TIMEOUT", "", [cp.RESULT_UNPROVEN])
+
+
+@pytest.mark.parametrize("violated", [True, False])
+def test_a_violation_is_kept_when_the_run_then_raises(monkeypatch, violated):
+    """The provider's group cannot be proven gone after the stream was stopped."""
+    def runner(command, *, stdout_guard, **kwargs):
+        session = command[command.index("--session-id") + 1]
+        if violated:
+            assert stdout_guard(_lines(_init(session), {"type": "assistant",
+                                                        "x": TOKEN.decode()}))
+        raise pi.ProviderProcessGroupQuiescenceError("not gone")
+
+    monkeypatch.setattr(pi, "_run_leg_with_liveness", runner)
+    monkeypatch.setattr(pi, "_cleanup_jailed_seat", lambda seat, **k: None)
+    evidence: dict = {}
+    with pytest.raises(pi.ProviderProcessGroupQuiescenceError):
+        cp.run_jailed(_seat(), timeout_s=60, backstop_s=60, model=None, effort=None, prompt="P",
+                      broker_evidence=evidence)
+    assert evidence.get("claude_admission") == (
+        {"outcome": "refused", "code": cp.TOKEN_IN_OUTPUT} if violated else None)
+
+
+def test_a_seat_cancelled_before_its_stream_exists_only_ends(monkeypatch):
+    torn: list = []
+    monkeypatch.setattr(pi, "_cleanup_jailed_seat", lambda seat, **k: torn.append(seat))
+    cancelled = types.SimpleNamespace(
+        cancel=types.SimpleNamespace(is_set=lambda: True))
+    evidence: dict = {}
+    assert cp.run_jailed(_seat(), timeout_s=60, backstop_s=60, model=None, effort=None,
+                         prompt="P", broker_evidence=evidence, review_monitor=cancelled) == (
+        "UNAVAILABLE", "review_operation_cancelled")
+    assert len(torn) == 1 and evidence == {}
+
 
 def test_the_argv_is_the_jailed_tui_command_plus_the_declared_delta(monkeypatch):
     _s, _t, _c, _e, seen = drive(monkeypatch, lambda s: _lines(_init(s), _result(s)))

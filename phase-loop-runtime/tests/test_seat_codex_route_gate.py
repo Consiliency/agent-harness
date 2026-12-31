@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from phase_loop_runtime import panel_invoker as pi, seat_admission, seat_codex_credential as cred
-from phase_loop_runtime import seat_egress_proxy, seat_jail, seat_profiles, seat_route, seat_subject
+from phase_loop_runtime import seat_egress_proxy, seat_jail, seat_profile_codex, seat_profiles, seat_route, seat_subject
 from phase_loop_runtime.seat_route_contract import NamedException
 from test_seat_route import Capacity, Native, Remote, _admitted_projection, policy, request
 from test_seat_codex_credential import NOW, _claims, _login
@@ -163,6 +163,50 @@ def test_doctor_and_launch_agree_on_each_codex_prelaunch_refusal(ready_codex, mo
     if step != "gate":
         decision = seat_route.resolve(request("codex"), policy=policy(), remote=Remote(), native=Native(), capacity=Capacity())
         assert decision.code == code and decision.steps[-1].step == step
+
+
+@pytest.mark.parametrize("step", ["owner", "help"])
+def test_a_codex_check_that_times_out_says_so(ready_codex, monkeypatch, step):
+    """Not that another qualification holds the lock, or that the jail is at fault."""
+    from phase_loop_runtime import seat_provider_compatibility as compatibility
+
+    def check(*args, **kwargs):
+        if step == "owner":
+            raise pi._sandbox_egress.SeatIdentityUnverified("seat_owner_unavailable") from (
+                subprocess.TimeoutExpired("identity probe", 1))
+        raise compatibility.CompatibilityTimedOut(60)
+
+    monkeypatch.setattr(pi, "run_provider", check)
+    monkeypatch.setattr(pi, "_approved_stage_or_refuse", lambda *a: ready_codex.parent)
+    monkeypatch.setattr(pi, "_validate_jail_dependency", lambda *a: None)
+    seat_dir = ready_codex.parents[1] / "refused-seat"
+    action = compatibility.ACTIONS["timed_out"]
+    doctor = seat_admission.verdict("codex", {}, execute=True)
+    assert (doctor.status, doctor.code, doctor.fix) == ("refuses", "provider_compatibility_timed_out", action)
+    with pytest.raises(compatibility.CompatibilityTimedOut) as refused:
+        pi._prepare_jailed_codex(ready_codex.parent, seat_dir, object(), 1, 1,
+                                ("bundle", "instructions"), object(), env={})
+    assert not seat_dir.exists()
+    assert pi._exception_failure(refused.value) == f"provider_compatibility_timed_out ({action})"
+    assert pi._window_launch_error(refused.value) == "jail_unavailable"
+
+
+def test_a_codex_check_not_proven_gone_is_not_a_refusal(ready_codex, monkeypatch):
+    def check(*args, **kwargs):
+        try:
+            raise pi.ProviderProcessGroupQuiescenceError("not proven gone")
+        finally:
+            raise OSError("closing the runtime")
+
+    monkeypatch.setattr(seat_profile_codex, "codex_admission_gate", check)
+    monkeypatch.setitem(seat_admission._GATES, "codex", [check])
+    with pytest.raises(pi.ProviderProcessGroupQuiescenceError, match="not proven gone"):
+        seat_admission.verdict("codex", {}, execute=True)
+    monkeypatch.setattr(pi, "_approved_stage_or_refuse", lambda *a: ready_codex.parent)
+    monkeypatch.setattr(pi, "_validate_jail_dependency", lambda *a: None)
+    with pytest.raises(pi.ProviderProcessGroupQuiescenceError, match="not proven gone"):
+        pi._prepare_jailed_codex(ready_codex.parent, ready_codex.parents[1] / "refused-seat", object(), 1, 1,
+                                ("bundle", "instructions"), object(), env={})
 
 
 @pytest.mark.parametrize("remote_required", [False, True])

@@ -67,7 +67,7 @@ class TestTheGrantMatchesWhatIsEnforced:
 
         policy = sandbox_policy.egress_allowlist()
         assert not policy.allows("10.0.0.5", 443), "prose says RFC1918 denied"
-        assert not policy.allows("100.84.171.76", 22), "prose says the tailnet denied"
+        assert not policy.allows("100.64.0.1", 22), "prose says the tailnet denied"
         assert not policy.allows("127.0.0.1", 8080), "prose says loopback denied"
         assert not policy.allows("169.254.169.254", 80), "prose says metadata denied"
         assert policy.allows("140.82.121.4", 443), "prose says the public internet reachable"

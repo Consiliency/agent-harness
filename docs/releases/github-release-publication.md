@@ -239,15 +239,15 @@ reports `evaluator_sandbox_launch_failed` if it cannot start the evaluator.
 | Codex | Disabled features, config and rules suppression, ephemeral execution, cwd, sandbox and approval policy, and credential-store selection. [Callback][codex-callback] | Jailed dispatch uses the callback directly. Runtime configuration, credential and projection enforcement are outside the argv digest. [Dispatch][codex-dispatch] |
 | Grok | The staged callback supplies permission mode, allowed and disallowed tools, and disables web search, memory and subagents. [Callback][grok-callback] [Staged form][grok-staged] | Jailed dispatch uses the callback directly. Tool configuration, credentials and launch admission are outside the argv digest. [Dispatch][grok-dispatch] |
 
-[claude-callback]: ../../phase-loop-runtime/src/phase_loop_runtime/seat_profiles.py#L279
-[gemini-callback]: ../../phase-loop-runtime/src/phase_loop_runtime/seat_profiles.py#L290
-[claude-builder]: ../../phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py#L12528
-[gemini-builder]: ../../phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py#L10639
+[claude-callback]: ../../phase-loop-runtime/src/phase_loop_runtime/seat_profiles.py#L282
+[gemini-callback]: ../../phase-loop-runtime/src/phase_loop_runtime/seat_profiles.py#L293
+[claude-builder]: ../../phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py#L13872
+[gemini-builder]: ../../phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py#L11913
 [codex-callback]: ../../phase-loop-runtime/src/phase_loop_runtime/seat_profile_codex.py#L31
-[codex-dispatch]: ../../phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py#L19818
+[codex-dispatch]: ../../phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py#L21233
 [grok-callback]: ../../phase-loop-runtime/src/phase_loop_runtime/seat_profile_grok.py#L209
-[grok-staged]: ../../phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py#L10733
-[grok-dispatch]: ../../phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py#L20239
+[grok-staged]: ../../phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py#L12008
+[grok-dispatch]: ../../phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py#L21658
 
 Candidate code computes the fixed profiles, target filters, allowlist references
 and argv results and can misreport them. A successful reproduction cannot

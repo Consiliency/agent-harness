@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import gc
 import hashlib
 import json
 import os
@@ -28,6 +29,7 @@ import sys
 import textwrap
 import time
 import types
+import weakref
 from pathlib import Path
 
 import pytest
@@ -601,6 +603,103 @@ def test_a_refused_w0_launch_is_observed_with_its_code(monkeypatch, tmp_path):
         os.close(descriptor)
     assert (seen["status"], seen["code"], seen["admission"]) == ("refused", sc.LOGIN_UNPROVEN, None)
     assert seen["staged_source_commit"] is None  # no commit is claimed for an unreadable stage
+
+
+def test_a_launch_that_raises_is_observed_with_every_code_it_met(monkeypatch, tmp_path):
+    """The seat's notices and the refusal behind a teardown error reach the W0 channel."""
+    def run(seat, **kwargs):
+        seat.notices.append("seat_sandbox_retained_after_teardown")
+        try:
+            raise seat_jail.SeatSandboxRefused("seat_sandbox_refused:output_unsafe")
+        except seat_jail.SeatSandboxRefused as exc:
+            error = OSError(ACCESS)
+            error.code = ACCESS  # never written: not one of the contract's codes
+            raise error from exc
+
+    _install(monkeypatch, "print", run=run)
+    path = tmp_path / "observations.jsonl"
+    descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+    monkeypatch.setenv(ct.W0_OBSERVATION_ENV, str(descriptor))
+    monkeypatch.setattr(pi, "_cleanup_jailed_seat", lambda seat, **k: None)
+    seat = _observed_seat(tmp_path)
+    seat.notices = []
+    failures = [pi._LegFailure(template="claude_seat_token_in_output")]
+    try:
+        with pytest.raises(OSError):
+            ct.launch_jailed("print", seat, prove_login=lambda: PROVEN, broker_evidence={},
+                             failure_detail_sink=failures)
+    finally:
+        os.close(descriptor)
+    assert ACCESS not in path.read_text()
+    assert json.loads(path.read_text())["codes"] == [
+        "claude_seat_token_in_output", "seat_sandbox_refused:output_unsafe",
+        "seat_sandbox_retained_after_teardown"]
+
+
+class _Seat(types.SimpleNamespace):
+    """A seat a weak reference can follow."""
+
+
+@pytest.mark.parametrize("fails", ["proof", "launch"])
+@pytest.mark.parametrize("observed", [False, True])
+def test_a_failed_launch_keeps_no_reference_to_its_seat(monkeypatch, tmp_path, fails, observed):
+    """The seat holds the token's bytes: they go with the failure, not with a later collection."""
+    def fail(*_args, **_kwargs):
+        raise OSError("failed")
+
+    _install(monkeypatch, "print", run=fail)
+    monkeypatch.setattr(pi, "_cleanup_jailed_seat", lambda seat, **k: None)
+    monkeypatch.delenv(ct.W0_OBSERVATION_ENV, raising=False)
+    descriptor = os.open(tmp_path / "observations.jsonl", os.O_RDWR | os.O_CREAT, 0o600)
+    if observed:
+        monkeypatch.setenv(ct.W0_OBSERVATION_ENV, str(descriptor))
+    seat = _Seat(**vars(_observed_seat(tmp_path)))
+    gone = weakref.ref(seat)
+    collecting = gc.isenabled()
+    gc.disable()
+    try:
+        try:
+            ct.launch_jailed("print", seat, broker_evidence={},
+                             prove_login=fail if fails == "proof" else lambda: PROVEN)
+        except OSError:
+            failed = True
+        del seat
+        assert failed and gone() is None
+    finally:
+        os.close(descriptor)
+        if collecting:
+            gc.enable()
+    assert bool((tmp_path / "observations.jsonl").read_text()) is observed
+
+
+@pytest.mark.parametrize("error", [None, OSError("the launch's own error")])
+def test_a_line_that_cannot_be_built_changes_no_launch(monkeypatch, tmp_path, error):
+    """Whatever breaks while a line is built, the launch's result or error is what comes out."""
+    def run(_seat, **_kwargs):
+        if error is not None:
+            raise error
+        return "OK", "a review"
+
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("no line")
+
+    _install(monkeypatch, "print", run=run)
+    monkeypatch.setattr(pi, "_cleanup_jailed_seat", lambda seat, **k: None)
+    monkeypatch.setattr(ct, "w0_observation", broken)
+    monkeypatch.setattr(ct, "_typed_codes", broken)
+    path = tmp_path / "observations.jsonl"
+    descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    monkeypatch.setenv(ct.W0_OBSERVATION_ENV, str(descriptor))
+    try:
+        outcome = ct.launch_jailed("print", _observed_seat(tmp_path), broker_evidence={},
+                                   prove_login=lambda: PROVEN)
+    except OSError as exc:
+        outcome = exc
+    finally:
+        ct.record_w0_leg("claude", None, ())
+        os.close(descriptor)
+    assert outcome == (error if error is not None else ("OK", "a review"))
+    assert path.read_text() == ""
 
 
 @pytest.mark.parametrize("where", ["unset", "path", "pipe", "world-readable"])
@@ -1788,6 +1887,45 @@ def test_run_jailed_needs_the_seats_prepared_launch_and_never_rereads_it(sealed_
             "DEGRADED", "")
         assert sink[0].template == code
     assert sdk.still_current(prepared) is prepared
+
+
+@pytest.mark.parametrize("seen", ["bridge", "admission"])
+def test_an_sdk_violation_is_kept_when_the_run_then_raises(monkeypatch, seen):
+    monkeypatch.setattr(pi, "_cleanup_jailed_seat", lambda seat, **k: None)
+    prepared = types.SimpleNamespace(install=None)
+    monkeypatch.setattr(sdk, "still_current", lambda _prepared: prepared)
+    monkeypatch.setattr(sdk, "worker_launch_spec", lambda _install: None)
+    code = "claude_seat_token_in_output"
+
+    def helper(_command, *, bridge, **_kwargs):
+        (bridge if seen == "bridge" else bridge.admission).violation = code
+        raise pi.ProviderProcessGroupQuiescenceError("not gone")
+
+    monkeypatch.setattr(pi, sdk.PARENT_LEG_HELPER, helper)
+    seat = types.SimpleNamespace(jail=sdk_tests.fake_jail(), token=sdk_tests.SEAT_TOKEN,
+                                 sdk_prepared=prepared)
+    evidence: dict = {}
+    sink: list = []
+    with pytest.raises(pi.ProviderProcessGroupQuiescenceError):
+        sdk.run_jailed(seat, timeout_s=1, backstop_s=1, model=None, effort=None, prompt="p",
+                       broker_evidence=evidence, failure_detail_sink=sink)
+    assert evidence["claude_admission"] == {"outcome": "refused", "code": code}
+    assert [failure.template for failure in sink] == [code]
+
+
+def test_an_sdk_run_that_raises_before_its_bridge_keeps_its_own_error(monkeypatch):
+    monkeypatch.setattr(pi, "_cleanup_jailed_seat", lambda seat, **k: None)
+
+    def gone(_prepared):
+        raise OSError("gone")
+
+    monkeypatch.setattr(sdk, "still_current", gone)
+    sink: list = []
+    with pytest.raises(OSError, match="gone"):
+        sdk.run_jailed(types.SimpleNamespace(sdk_prepared=None), timeout_s=1, backstop_s=1,
+                       model=None, effort=None, prompt="p", broker_evidence={},
+                       failure_detail_sink=sink)
+    assert sink == []
 
 
 def dataclasses_replace(value, **changes):

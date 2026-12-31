@@ -11,8 +11,13 @@ import os
 import uuid
 import re
 import secrets
+import shlex
+import shutil
+import signal
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from dataclasses import asdict, replace
 from pathlib import Path, PurePosixPath
@@ -111,6 +116,7 @@ class _DispatchPrep(NamedTuple):
     launch_action: str
     plan: object
     pre_launch_dirty_paths: object
+    own_earlier_files: object
     repair_loop_pivot: object
     request: object
     rotation_policy_pin: object
@@ -125,6 +131,11 @@ class _DispatchPrep(NamedTuple):
     # agent-harness#2051: the serialized scheduler's ready-wave decision, planned and
     # governed-checked before launch construction (``_plan_ready_lane_wave``).
     serialized_lane_wave: object = None
+    governed_plan_sha256: str | None = None
+    # The write limits that hold when a planning launch starts.
+    planning_source_bundle: object = None
+    # Set when this planning launch replaces a plan whose source bundle cannot be used.
+    replan_note: str | None = None
 
 from .agent_view_cleanup import stop_verified_session as stop_verified_agent_view_session
 from .broker import validate_delegation_request
@@ -145,6 +156,9 @@ from .roadmap_authority import active_authorized_roadmap
 from .closeout_validation import validate_produced_gates
 from .discovery import (
     PLAN_RE,
+    _path_for_a_message,
+    _read_phase_source_bundle,
+    _resolve_bundle_path,
     dispatch_hints_for_action,
     execution_policy_dispatch_hints,
     execution_policy_for_action,
@@ -181,11 +195,15 @@ from .evidence_audit import run_tier3_runner_audit
 from .evidence_audit_config import EvidenceAuditConfigError, load_evidence_audit_config
 from .events import append_work_unit_event, read_work_unit_events
 from .fab_provenance import atomic_write_text_durable, fsync_run_store_durable
-from .git_ops import expand_dir_dirty_paths, pipeline_write_boundary_diagnostic
+from .git_ops import (
+    GitStatusEntry, both_sides, escaped_path_name, expand_dir_dirty_paths, live_path_names,
+    pipeline_write_boundary_diagnostic, read_git_status, shown_paths,
+)
 from .git_topology import collect_git_topology, resolve_closeout_push_target
-from .handoff import tui_handoff_path, write_tui_handoff
+from .handoff import PUSH_FAILED_BLOCKER_CLASS, PUSH_FAILED_REASON, tui_handoff_path, write_tui_handoff
 from . import launcher as _launcher_module
 from .launcher import (
+    EXECUTOR_CLI_MISSING,
     LaunchResult,
     build_launch_request,
     build_launch_spec,
@@ -215,6 +233,7 @@ from .models import (
     PHASE_STATUSES,
     ParentChildRunMetadata,
     PRODUCT_LOOP_ACTIONS,
+    STICKY_BLOCKER_CLASSES,
     StateSnapshot,
     VISUAL_EVIDENCE_OPT_OUT_REASONS,
     derive_visual_observation_or_error,
@@ -227,6 +246,8 @@ from .models import (
     require_literal,
     metadata_command,
     utc_now,
+    PhaseSourceBundle,
+    PipelineMetadataDiagnostic,
 )
 from .observability import (
     apply_child_terminal_summary_overlay,
@@ -258,7 +279,7 @@ from .phase_worktree_executor import (
     teardown_phase_worktree,
     transfer_phase_worktree_dirty,
 )
-from .plan_ir import iter_waves
+from .plan_ir import _roadmap_phase_dependencies, iter_waves
 from .pipeline_adapter.sibling_matcher import validate_phase_owned_evidence
 from .profiles import (
     apply_model_class_escalation,
@@ -281,7 +302,8 @@ from .governed_review import (
     author_vendors_for_dispatch_events,
     checked_run_mode,
     governed_executor_refusal,
-    governed_planning_gate,
+    governed_hold,
+    launched_model_policy,
     require_executor_allowed,
     run_mode_scope,
 )
@@ -293,11 +315,22 @@ from .governed_premerge import (
     run_governed_premerge_loop,
 )
 from .governed_bundle import render_governed_bundle, staged_index_diff
+from .review_rounds import (
+    CloseoutReview,
+    PlanReview,
+    ReviewHold,
+    approved_plan_sha256,
+    plan_sha256,
+    review_round_scope,
+    run_review_round,
+)
 from .panel_invoker import available_panel_legs, invoke_board as _PRODUCTION_INVOKE_BOARD
 from .reconcile import (
     DIAGNOSTIC_EVENT_ACTIONS,
     pending_run_scratch_for_phase,
     reconcile,
+    _event_only_repeats_status,
+    _event_refused_before_launch,
     trusted_work_unit_state_for_phase,
 )
 from .run_scratch import (
@@ -325,6 +358,7 @@ from .runtime_paths import (
     mkdir_non_group_writable,
     normalize_roadmap_path,
     phase_loop_dir,
+    roadmap_paths_match,
     work_unit_roadmap_matches,
 )
 from .harness_env_signatures import child_executor_env as _child_executor_env
@@ -1111,25 +1145,264 @@ def _pipeline_boundary_blocker(
     plan: Path | None,
     bundle,
     dirty_paths: list[str] | tuple[str, ...],
+    *,
+    phase: str,
+    changed_before: set[str] | frozenset[str] = frozenset(),
+    why_a_person: str = "The file was already changed before this launch",
 ) -> dict[str, object] | None:
-    if plan is None or bundle is None:
+    """``changed_before``: files that were already changed before the launch, and not by the phase. They
+    may be a person's work, so they are judged first, and no repair is asked to undo them.
+
+    Without a plan nothing owns a file, so every protected one is refused. A caller whose plan may be out of
+    date, for example because of the changed file itself, gives the plan of the phase's last launch."""
+    if bundle is None:
         return None
-    diagnostic = pipeline_write_boundary_diagnostic(
-        repo,
-        tuple(dirty_paths),
-        plan_ownership=parse_plan_ownership(repo, roadmap, plan),
-        bundle=bundle,
+    for_person = tuple(path for path in dirty_paths if path in changed_before)
+    for paths in (for_person, tuple(dirty_paths)):
+        diagnostic = pipeline_write_boundary_diagnostic(
+            repo,
+            paths,
+            plan_ownership=parse_plan_ownership(repo, roadmap, plan),
+            bundle=bundle,
+        )
+        if diagnostic is not None:
+            break
+    else:
+        return None
+    by_person = paths is for_person
+    again = f"run `{_reopen_with_new_limits(repo, roadmap, phase)}` and then the phase"
+    source_bundle, record_it = "the source bundle", ""
+    if _names_a_source_bundle(plan) and _resolve_bundle_path(repo, bundle.path) == _resolve_bundle_path(
+        repo, plan_metadata(plan)["source_bundle"]
+    ):
+        source_bundle = f"the plan's source bundle {_path_for_a_message(repo, bundle.path)}"
+        record_it = ", record the bundle's new SHA-256 in the plan as `source_bundle_sha256`"
+    what_to_do = (
+        f"{why_a_person}, so a person must decide. Commit it, stash it or undo it. "
+        f"After a commit, make {source_bundle} again, because it records the file's hash{record_it}. Then {again}."
+        if by_person else
+        "Undo this change. Only a person may allow it: list the file in the plan's owned files and in "
+        f"`delegated_write_policy.owned_files` of {source_bundle}{record_it}, commit, {again}."
     )
-    if diagnostic is None:
-        return None
     return {
-        "human_required": diagnostic.human_required,
+        "human_required": diagnostic.human_required or by_person,
         "blocker_class": diagnostic.blocker_class,
-        "blocker_summary": f"Pipeline write-boundary validation failed: {diagnostic.kind} ({diagnostic.path})",
-        "required_human_inputs": (),
+        "blocker_summary": (
+            f"Pipeline write-boundary validation failed: {diagnostic.kind} ({diagnostic.path}). {what_to_do}"
+        ),
+        "required_human_inputs": (f"Decide about the change in {diagnostic.path}",) if by_person else (),
         "access_attempts": (),
         "diagnostic": diagnostic.to_json(),
     }
+
+
+def _names_a_source_bundle(plan: Path | None) -> bool:
+    return plan is not None and bool(plan_metadata(plan).get("source_bundle"))
+
+
+def _reopen_with_new_limits(repo: Path, roadmap: Path, phase: str) -> str:
+    """The command after which the phase takes its write limits from the bundle of the next run."""
+    roadmap_arg = shlex.quote(roadmap_repo_relative_path(repo, roadmap))
+    return f"phase-loop reopen --roadmap {roadmap_arg} --phase {phase} --reason \"<why>\""
+
+
+def _ends_the_limits(event: dict[str, object]) -> bool:
+    """The phase was reopened or completed. What only the executor reports does not complete it, and
+    neither does the step to ``complete`` that is written down before the runner checks that report."""
+    return event.get("action") == "phase_reopen" or (
+        event.get("status") == "complete" and event.get("action") not in {"executor.closeout", "state_transition"})
+
+
+def _bundle_of_the_execution(repo: Path, roadmap: Path, phase: str) -> tuple[PhaseSourceBundle | None, str]:
+    """The source bundle that the phase's newest execution was checked with, or a repair of a phase without
+    one, as recorded then. Without one, why: ``broken`` if there is a record that says nothing, ``lost`` if
+    nobody can tell whether there was one, ``refused`` if the start was refused for its bundle. A ``reopen``
+    ends it, and so does the completion of the phase: the next execution brings a bundle of its own."""
+    problem = ""
+    for event in reversed(read_events(repo)):
+        if (
+            str(event.get("phase", "")).upper() != phase.upper()
+            or not roadmap_paths_match(event.get("repo"), event.get("roadmap"), repo, roadmap)[0]
+        ):
+            continue
+        if _ends_the_limits(event):
+            break
+        metadata = event.get("metadata")
+        metadata = metadata if isinstance(metadata, dict) else {}
+        if "pipeline_execution_preflight" in metadata:
+            problem = "refused"
+        record = metadata.get("pipeline_source_bundle")
+        if record is None:
+            launch, request = metadata.get("launch"), metadata.get("launch_request")
+            if (
+                not isinstance(launch, dict) or launch.get("dry_run")
+                or not isinstance(request, dict) or request.get("action") != "execute"
+            ):
+                continue
+            # Earlier releases kept the record only next to the log of the launch.
+            artifacts = metadata.get("artifacts")
+            saved = read_launch_metadata(artifacts.get("metadata") if isinstance(artifacts, dict) else None)
+            if saved is None:
+                return None, "lost"
+            record = saved.get("pipeline_source_bundle")
+            if record is None:
+                return None, ""
+        try:
+            return PhaseSourceBundle.from_json(record), ""
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return None, "broken"
+    return None, problem
+
+
+def _present_write_limits(
+    repo: Path, roadmap: Path, phase: str, plan: Path | None, *,
+    source_bundle_path: str | Path | None, pipeline_mode: str | None,
+) -> PhaseSourceBundle | None:
+    """The write limits of the bundle that the run is given or, if that gives none for the phase, of the
+    one that the plan names."""
+    given = load_phase_source_bundle(
+        repo, source_bundle_path, phase=phase, roadmap=roadmap, pipeline_mode=pipeline_mode, limits_only=True)
+    if given is not None or plan is None:
+        return given
+    return load_execution_phase_source_bundle(repo, plan, phase=phase, roadmap=roadmap, limits_only=True)
+
+
+def _write_limits_of_a_started_phase(
+    repo: Path, roadmap: Path, phase: str, plan: Path | None, *,
+    source_bundle_path: str | Path | None, pipeline_mode: str | None, waiting: bool = False,
+) -> tuple[PhaseSourceBundle | None, str]:
+    """The write limits for finishing or repairing a phase, or why they are unknown: those of
+    its own execution, whatever this run is given and whatever is in the file by now.
+    ``waiting``: there are files to commit now."""
+    recorded, problem = _bundle_of_the_execution(repo, roadmap, phase)
+    if recorded is not None:
+        return recorded, ""
+    launch_plan = plan or _latest_launch_plan_path(repo, roadmap, phase)
+    # An old plan matters only for files that its launch left to commit. Else the phase is planned again.
+    plan_names_one = _names_a_source_bundle(launch_plan) and (
+        plan is not None or waiting or _finishable_report(repo, roadmap, phase, launch_plan, None) is not None
+    )
+    if problem == "broken" or (problem == "lost" and (source_bundle_path or plan_names_one)):
+        return None, problem
+    given = _present_write_limits(
+        repo, roadmap, phase, launch_plan, source_bundle_path=source_bundle_path, pipeline_mode=pipeline_mode)
+    if given is None and plan_names_one:
+        return None, "plan"
+    if problem == "refused" and given is None and source_bundle_path:
+        return None, problem
+    return given, ""
+
+
+def _write_limits_of_the_planning(repo: Path, roadmap: Path, phase: str) -> tuple[PhaseSourceBundle | None, str]:
+    """The write limits that held when the phase's newest planning started, as recorded then. The planner
+    may have changed the bundle or the plan that names it."""
+    for event in reversed(read_events(repo)):
+        if (
+            str(event.get("phase", "")).upper() != phase.upper()
+            or not roadmap_paths_match(event.get("repo"), event.get("roadmap"), repo, roadmap)[0]
+        ):
+            continue
+        if _ends_the_limits(event):
+            break
+        metadata = event.get("metadata")
+        metadata = metadata if isinstance(metadata, dict) else {}
+        request = metadata.get("launch_request")
+        if not isinstance(request, dict) or request.get("action") != "plan":
+            continue
+        record = metadata.get("planning_source_bundle")
+        try:
+            return (None if record is None else PhaseSourceBundle.from_json(record)), ""
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return None, "broken"
+    return None, ""
+
+
+def _unknown_limits_stop(
+    repo: Path, roadmap: Path, phase: str, plan: Path | None, problem: str, pipeline_mode: str | None
+) -> tuple[dict[str, object], str]:
+    """The blocker for write limits that nobody can tell, and the ways on."""
+    ways_on = ""
+    if problem == "plan":
+        plan = plan or _latest_launch_plan_path(repo, roadmap, phase)
+        diagnostic = pipeline_execution_plan_diagnostic(
+            repo, plan, phase=phase, roadmap=roadmap, pipeline_mode=pipeline_mode)
+        summary = (
+            f"The plan of {phase} names the source bundle {_path_for_a_message(repo, plan_metadata(plan)['source_bundle'])}, "
+            f"which cannot be used: {diagnostic.kind}. So the write limits of {phase} are unknown."
+        )
+        ways_on = _after_a_plan_bundle_stop(repo, roadmap, phase, plan, diagnostic)
+    elif problem == "refused":
+        summary = (
+            f"The start of {phase} was refused for its source bundle, and the bundle of this run does not "
+            f"fit {phase} either, so its write limits are unknown. Give the run the source bundle of {phase}."
+        )
+    else:
+        summary = (
+            f"The record of the source bundle that {phase} was executed with cannot be read, so its write "
+            f"limits are unknown. Run `{_reopen_with_new_limits(repo, roadmap, phase)}` and then the phase "
+            "with its source bundle."
+        )
+    return {
+        "human_required": False, "blocker_class": "contract_bug", "blocker_summary": summary,
+        "required_human_inputs": (), "access_attempts": (),
+    }, ways_on
+
+
+def _plans_in_the_folder(repo: Path, roadmap: Path, phase: str) -> list[Path]:
+    """The phase's plans for this roadmap, also if they were made for an older text of it."""
+    found = []
+    for path in sorted((repo / "plans").glob("phase-plan-v*-*.md")):
+        metadata, match = plan_metadata(path), PLAN_RE.search(path.name)
+        named = metadata.get("roadmap")
+        if (metadata.get("phase") or (match.group(2) if match else "")).upper() == phase.upper() and (
+            not named or normalize_roadmap_ref(named) == roadmap_repo_relative_path(repo, roadmap)
+        ):
+            found.append(path)
+    return found
+
+
+def _refuse_a_commit_outside_the_limits(
+    repo: Path, roadmap: Path, phase: str, tree: str, *,
+    plan_step: bool, source_bundle_path: str | Path | None, pipeline_mode: str | None,
+) -> tuple[dict[str, object], str] | None:
+    """Every commit of a phase passes here: the files that ``tree`` changes, held to the write limits of
+    the phase. Returns the blocker and the ways on. Raises if Git cannot tell the files.
+
+    A plan step may always write its own plan, also if the bundle protects it, but not the roadmap."""
+    listed = subprocess.run(
+        ["git", "-C", str(repo), "diff-tree", "-r", "--no-renames", "--name-only", "-z", "HEAD", tree],
+        capture_output=True, check=True,
+    ).stdout
+    paths = {os.fsdecode(name) for name in listed.split(b"\0") if name}
+    current = find_plan_artifact(repo, phase, roadmap=roadmap)
+    plans = [current or _latest_launch_plan_path(repo, roadmap, phase)]
+    if plan_step and current is None:
+        # The roadmap may have changed since the step wrote its plan, and no launch names that plan.
+        # If there are several, all of them must allow the files.
+        plans = _plans_in_the_folder(repo, roadmap, phase) or plans
+    limits = [(plan, *_write_limits_of_a_started_phase(
+        repo, roadmap, phase, plan, waiting=True,
+        source_bundle_path=source_bundle_path, pipeline_mode=pipeline_mode)) for plan in plans]
+    if plan_step:
+        for plan in plans:
+            paths -= set(parse_plan_ownership(repo, roadmap, plan).control_paths) - {
+                roadmap_repo_relative_path(repo, roadmap)}
+        planned_with = _write_limits_of_the_planning(repo, roadmap, phase)
+        limits += [(plan, *planned_with) for plan in plans]
+    if not paths:
+        return None
+    for plan, _bundle, problem in limits:
+        if problem:
+            return _unknown_limits_stop(repo, roadmap, phase, plan, problem, pipeline_mode)
+    for plan, bundle, _problem in limits:
+        blocker = _pipeline_boundary_blocker(
+            repo, roadmap, plan, bundle, sorted(paths), phase=phase,
+            changed_before=paths - _own_earlier_files(repo, roadmap, phase),
+            why_a_person="Nothing shows that the phase itself left the file like this",
+        )
+        if blocker is not None:
+            return blocker, ""
+    return None
 
 
 def _stale_pipeline_plan_candidate(repo: Path, roadmap: Path, phase: str):
@@ -1137,10 +1410,28 @@ def _stale_pipeline_plan_candidate(repo: Path, roadmap: Path, phase: str):
         match = PLAN_RE.search(candidate.name)
         if not match or match.group(2).lower() != phase.lower():
             continue
+        plan_roadmap = plan_metadata(candidate).get("roadmap")
+        if plan_roadmap and normalize_roadmap_ref(plan_roadmap) != roadmap_repo_relative_path(repo, roadmap):
+            continue  # the plan of another roadmap, with a bundle of its own
         diagnostic = pipeline_execution_plan_diagnostic(repo, candidate, phase=phase, roadmap=roadmap)
+        if diagnostic is None and plan_artifact_diagnostic(repo, candidate, roadmap, phase) == "mismatched_roadmap_sha256":
+            metadata = parse_pipeline_plan_metadata(candidate)
+            if metadata.required:
+                diagnostic = PipelineMetadataDiagnostic(
+                    kind="mismatched_roadmap_sha256",
+                    message="The plan was made for another version of the selected roadmap, but its Pipeline source bundle fits",
+                    metadata=metadata,
+                )
         if diagnostic is not None:
             return candidate, diagnostic
     return None
+
+
+def _other_roadmap_only(diagnostic):
+    """For a launch that continues a phase: a repair, or a work unit with a bundle given to the run.
+    The phase's own work may have changed protected files by then, so only a bundle made for
+    another roadmap stops it."""
+    return diagnostic if diagnostic is not None and diagnostic.kind == "mismatched_roadmap_sha256" else None
 
 
 def status_snapshot(repo: Path, roadmap: Path, pipeline_mode: str = "standalone", *, read_only: bool = True) -> StateSnapshot:
@@ -1234,8 +1525,9 @@ def _start_gate_recovery_actions(offending_phase: str, offending_status: str) ->
     actions = [
         'rerun with `phase-loop run --allow-cross-phase-dirty "<reason>"` to '
         "bypass the gate (records an audited start_gate_bypassed event)",
-        "commit the overlapping path(s), or set them aside with `git stash -u` "
-        "(untracked output is counted as dirty)",
+        "commit the overlapping path(s): `git add -- <path>` for each that exists, then "
+        "`git commit -m \"<message>\" -- <path> <path>` with all of them, also the old name of a rename; "
+        "or set them aside with `git stash -u` (untracked output is counted as dirty)",
     ]
     if offending_status == "blocked":
         actions.append(
@@ -1245,32 +1537,82 @@ def _start_gate_recovery_actions(offending_phase: str, offending_status: str) ->
     return actions
 
 
+def _last_recorded_dirty_owners(events: list[dict]) -> dict[str, str]:
+    """The phase that last recorded each path as its own. A start-gate refusal never counts."""
+    owners: dict[str, str] = {}
+    for event in events:
+        if event.get("action") == "start_gate_refused":
+            continue
+        evidence = _dirty_evidence_from_metadata(event.get("metadata")) or {}
+        for key in ("phase_owned_dirty_paths", "previous_phase_owned_paths"):
+            owners.update((str(path), str(event.get("phase", "")).upper()) for path in evidence.get(key, ()))
+    return owners
+
+
+def _refused_start_evidence(
+    event: dict, recorded_by: dict[str, str], other_owners: set[str], current_dirty: dict[str, str]
+) -> tuple[str, dict[str, object] | None]:
+    """The still dirty paths of one of ``other_owners`` in a start-gate refusal, as its evidence."""
+    metadata = event.get("metadata")
+    gate = metadata.get("start_gate") if isinstance(metadata, dict) else None
+    paths = gate.get("overlapping_dirty_paths") if isinstance(gate, dict) else None
+    named = str(gate.get("offending_phase") or "").upper() if isinstance(gate, dict) else ""
+    for path in paths if isinstance(paths, list) else ():
+        owner = recorded_by.get(str(path), named)
+        if owner in other_owners and path in current_dirty:
+            owned = [str(item) for item in paths if recorded_by.get(str(item), named) == owner]
+            return owner, {"source": "start_gate", "phase_owned_dirty_paths": owned}
+    return named, None
+
+
 def _cross_phase_dirty_start_gate(
     repo: Path,
     current_phase: str,
     phase_status: dict[str, str] | None = None,
 ) -> dict[str, object] | None:
     current_phase = current_phase.upper()
-    current_dirty = set(_dirty_paths(repo))
+    current_dirty = live_path_names(_dirty_paths(repo))
     if not current_dirty:
         return None
     status_by_phase = {
         str(alias).upper(): str(status)
         for alias, status in (phase_status or {}).items()
     }
+    events = [event for event in read_events(repo) if isinstance(event, dict)]
+    recorded_by = _last_recorded_dirty_owners(events)
+    other_owners = {
+        alias for alias, status in status_by_phase.items()
+        if alias != current_phase and status not in _INACTIVE_DIRTY_OWNER_STATUSES
+    }
     scanned_events = 0
     phases_seen: set[str] = set()
-    for event in list(reversed(read_events(repo)))[:50]:
-        scanned_events += 1
-        if not isinstance(event, dict):
+    for event in reversed(events):
+        # Notes that repeat a status and runs that never started say nothing new about ownership,
+        # so they do not use up the window (agent-harness#2749). A refusal in it is still read.
+        if _event_only_repeats_status(event):
             continue
+        if scanned_events == 50:
+            break
+        if not _event_refused_before_launch(event):
+            scanned_events += 1
         prior_phase = str(event.get("phase", "")).upper()
-        if not prior_phase or prior_phase == current_phase or prior_phase in phases_seen:
+        if not prior_phase or prior_phase == current_phase:
             continue
-        evidence = _dirty_evidence_from_metadata(event.get("metadata"))
-        if evidence is None:
+        if event.get("action") == "start_gate_refused":
+            # agent-harness#2743: a refusal lists the paths of the phase that caused it, not
+            # of the phase it refused. Hold them for the phase that recorded them, and keep
+            # looking for the refused phase's own record.
+            prior_phase, evidence = _refused_start_evidence(event, recorded_by, other_owners, current_dirty)
+            if evidence is None:
+                continue
+        elif _event_refused_before_launch(event):
+            # Nothing ran, so its empty path lists say nothing about the phase's files.
             continue
-        phases_seen.add(prior_phase)
+        else:
+            evidence = None if prior_phase in phases_seen else _dirty_evidence_from_metadata(event.get("metadata"))
+            if evidence is None:
+                continue
+            phases_seen.add(prior_phase)
         # Only an in-flight phase can hold a dirty-path lien. A phase that is
         # unplanned/complete/unknown — or no longer in the roadmap at all (status
         # absent) — has no live claim on the tree, so its stale ownership must not
@@ -1286,7 +1628,7 @@ def _cross_phase_dirty_start_gate(
             )
             if str(path)
         ]
-        overlapping = sorted(path for path in dict.fromkeys(candidate_paths) if path in current_dirty)
+        overlapping = sorted({current_dirty[path] for path in candidate_paths if path in current_dirty})
         if not overlapping:
             continue
         return {
@@ -1298,7 +1640,7 @@ def _cross_phase_dirty_start_gate(
             "overlapping_dirty_paths": overlapping,
             "scanned_events": scanned_events,
             "dirty_evidence_source": evidence.get("source"),
-            "current_dirty_paths": sorted(current_dirty),
+            "current_dirty_paths": sorted(set(current_dirty.values())),
             "next_actions": _start_gate_recovery_actions(prior_phase, offending_status),
         }
     return None
@@ -1323,7 +1665,7 @@ def _start_gate_refused_event(
             + " or ".join(str(item) for item in start_gate["next_actions"])
         ),
         dirty_paths=tuple(start_gate["overlapping_dirty_paths"]),
-        previous_phase_owned_paths=tuple(start_gate["overlapping_dirty_paths"]),
+        unowned_dirty_paths=tuple(start_gate["overlapping_dirty_paths"]),
     )
     return LoopEvent(
         timestamp=utc_now(),
@@ -1462,15 +1804,27 @@ def _in_run_mode_scope(effective_mode: Callable[[Mapping[str, Any]], str | None]
     return decorate
 
 
-def _admission_snapshot(repo: Path, roadmap: Path) -> StateSnapshot:
+def _in_review_round_scope(fn):
+    """Count governed review rounds per run: each ``run_loop`` starts its own count."""
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with review_round_scope():
+            return fn(*args, **kwargs)
+
+    return wrapper
+
+
+def _admission_snapshot(repo: Path, roadmap: Path, *, read_only: bool = False) -> StateSnapshot:
     # Later reconciliations may follow real work. Never label those safe to retry.
     try:
-        return reconcile(repo, roadmap)
+        return reconcile(repo, roadmap, read_only=read_only)
     except PendingPublication as exc:
         raise PendingPublicationAtAdmission(*exc.args) from exc
 
 
 @_in_run_mode_scope(lambda args: args["run_mode"] if args["run_mode"] in RUN_MODES else None)
+@_in_review_round_scope
 def run_loop(
     repo: Path,
     roadmap: Path,
@@ -1656,7 +2010,7 @@ def run_loop(
             "blocker_summary": f"Invalid executor rotation options: {exc}",
             "required_human_inputs": (),
         }
-        snapshot = _admission_snapshot(repo, roadmap)
+        snapshot = _admission_snapshot(repo, roadmap, read_only=dry_run)
         selected = _select_ready_phase(repo, roadmap, snapshot.phases, phase)
         snapshot = StateSnapshot(
             timestamp=utc_now(),
@@ -1745,7 +2099,7 @@ def run_loop(
             heartbeat_enabled=heartbeat_enabled,
         )
 
-    snapshot = _admission_snapshot(repo, roadmap)
+    snapshot = _admission_snapshot(repo, roadmap, read_only=dry_run)
     classifications = snapshot.phases
     if pi_plan is not None and classifications.get(phase) != "unplanned":
         raise ValueError("offline Pi planning requires an unplanned phase")
@@ -1873,6 +2227,7 @@ def run_loop(
                 source=selection.source,
                 override_reason=selection.override_reason,
                 blocker=blocker.to_json(),
+                metadata={"active_loop": {"status": "blocked"}},
                 **event_provenance(roadmap, selected or "UNKNOWN"),
             ),
         )
@@ -1883,6 +2238,24 @@ def run_loop(
     phase_cycles_completed = 0
     coordinator_waves = tuple(iter_waves(roadmap)) if parallel_dispatch and phase is None else ()
     coordinator_started_waves: set[int] = set()
+    # Blocked phases the concurrent scheduler already gave a serial turn in this run,
+    # ahead of independent work (agent-harness#2737) or because no phase was ready
+    # (agent-harness#2783).
+    serial_turn_taken: set[str] = set()
+    # Phases that were blocked and whose repair was started in this run, and those that were
+    # started again because their blocker no longer applied, for example after a repair of the
+    # plan. The concurrent scheduler repairs a phase at most once per run and starts it again
+    # at most once before and once after that (agent-harness#2785).
+    repaired_this_run: set[str] = set()
+    restarted_this_run: set[str] = set()
+    # The phases that were already blocked at this run's first scheduling step.
+    blocked_at_start: frozenset[str] | None = None
+    # agent-harness#2824: closeouts of earlier runs whose commit still waits for a push. A run
+    # tries each of them once.
+    unpushed_closeouts: dict[str, dict[str, object]] = {
+        item: closeout for item, status in classifications.items() if status == "blocked"
+        and (closeout := _failed_closeout_push(repo, roadmap, item)) is not None
+    } if closeout_mode == "push" and not dry_run else {}
     # Set per-phase by the concurrent scheduler so _prepare_phase_launch targets
     # the phase's isolated worktree; None for the serial/coordinator paths.
     concurrent_exec_repo: Path | None = None
@@ -1930,10 +2303,22 @@ def run_loop(
         except PendingPublication as exc:
             raise PendingPublicationAtAdmission(*exc.args) from exc
 
+        def _execution_source_bundle(phase_alias: str, phase_plan: Path | None):
+            # Asked after the full check of an execution, or to finish what a phase has started.
+            return _present_write_limits(
+                repo, roadmap, phase_alias, phase_plan,
+                source_bundle_path=effective_source_bundle_path, pipeline_mode=effective_pipeline_mode)
+
+        def _bundle_of_a_started_phase(phase_alias: str, phase_plan: Path | None):
+            return _write_limits_of_a_started_phase(
+                repo, roadmap, phase_alias, phase_plan,
+                source_bundle_path=effective_source_bundle_path, pipeline_mode=effective_pipeline_mode)
+
         def _run_deferred_phase_closeout(
             phase_alias: str,
             closeout_snapshot: StateSnapshot,
             closeout_selection,
+            failed_push: dict[str, object] | None = None,
         ) -> tuple[str, LoopEvent]:
             pending_meta = pending_run_scratch_for_phase(repo, phase_alias, roadmap=roadmap)
             pending_handle = RunScratchHandle.from_metadata(repo, pending_meta) if pending_meta else None
@@ -1953,6 +2338,9 @@ def run_loop(
                     closeout_mode=closeout_mode,
                     allow_unowned_reason=allow_unowned_reason,
                     run_mode=run_mode,
+                    failed_push=failed_push,
+                    source_bundle_path=effective_source_bundle_path,
+                    pipeline_mode=effective_pipeline_mode,
                 )
             cleanup_result: dict[str, object] = {}
             if pending_handle is not None:
@@ -2027,12 +2415,18 @@ def run_loop(
             ))
             return _DispatchOutcome("break", None)
 
-        def _prepare_phase_launch() -> "tuple[_DispatchOutcome | None, _DispatchPrep | None]":
+        def _prepare_phase_launch(
+            *, start_lanes: bool = False,
+        ) -> "tuple[_DispatchOutcome | None, _DispatchPrep | None]":
+            """``start_lanes``: treat a blocked phase as planned, because its lanes have yet to run."""
             nonlocal blocker, current, executor, phase_aliases, selection, snapshot, wave_index
             from .lane_wave_executor import lane_recovery_blocker
             if recovery_details := lane_recovery_blocker(repo, alias):
                 recovery = {"human_required": False, "blocker_class": "contract_bug",
                             "blocker_summary": "lane_recovery_required", "required_human_inputs": ()}
+                if _pi_lanes_go_to_openshell():
+                    recovery["blocker_summary"] = _lane_recovery_text(
+                        repo, roadmap, alias, "lane_recovery_required", recovery_details)
                 classifications[alias] = "blocked"
                 append_event(repo, LoopEvent(
                     timestamp=utc_now(), repo=str(repo), roadmap=str(roadmap), phase=alias,
@@ -2047,6 +2441,16 @@ def run_loop(
             resolved_operator_approval: dict[str, object] | None = None
             # The selection for the deferred governed planning gate (None: no gate).
             planning_gate_selection = None
+            # Digest of the plan a governed planning approval covers. Execution must launch
+            # exactly this plan (None: no approval applies to this launch).
+            governed_plan_sha256: str | None = None
+
+            def _arm_planning_gate() -> None:
+                # Decided once, after the action is known, for every branch that executes.
+                nonlocal planning_gate_selection, governed_plan_sha256
+                needed, governed_plan_sha256 = _planning_review_needed(repo, roadmap, alias, plan)
+                if needed:
+                    planning_gate_selection = selection
 
             def _governed_executor_refused(candidate: object) -> "tuple[_DispatchOutcome, None] | None":
                 # agent-harness#2051: the one choke point for a phase's executor. A governed
@@ -2062,11 +2466,11 @@ def run_loop(
                 return (_governed_refusal_outcome(refusal), None)
 
             def _deferred_planning_gate() -> "tuple[_DispatchOutcome, None] | None":
-                # model-routing-v2 P3: the governed plan-stage gate, first attempt only.
                 # agent-harness#2051: deferred until the executor checks (and, with a host
                 # integration, the host-prepared executor) are accepted.
                 _pgate = _governed_planning_gate(
-                    repo, roadmap, alias, plan, snapshot, planning_gate_selection, action
+                    repo, roadmap, alias, plan, snapshot, planning_gate_selection, action,
+                    governed_plan_sha256,
                 )
                 if _pgate is None:
                     return None
@@ -2202,8 +2606,22 @@ def run_loop(
                         "phase_aliases": list(phase_aliases),
                     },
                 )
+            if classifications.get(alias) in {"awaiting_phase_closeout", "blocked"} and alias != snapshot.current_phase:
+                # agent-harness#2738: this phase is not the current one, so read its own blocker
+                # and paths for the closeout or repair below. Read them before the bypass event,
+                # which records the phase as planned and drops its paths.
+                snapshot = reconcile(repo, roadmap, read_only=dry_run, blocker_for=alias)
             start_gate = _cross_phase_dirty_start_gate(repo, alias, classifications)
             if start_gate is not None and allow_cross_phase_dirty_reason is None:
+                if classifications.get(alias) == "blocked" and snapshot.human_required:
+                    # agent-harness#2743: this phase stops for a person either way. A refusal
+                    # event would replace that blocker with one that needs no person.
+                    print(
+                        f"phase-loop: {alias} also cannot start while {start_gate['offending_phase']} "
+                        f"owns dirty path(s): {shown_paths(start_gate['overlapping_dirty_paths'])}",
+                        file=sys.stderr,
+                    )
+                    return (_DispatchOutcome("break", None), None)
                 classifications[alias] = "blocked"
                 blocker = {
                     "human_required": False,
@@ -2245,6 +2663,8 @@ def run_loop(
                         start_gate=start_gate,
                     ),
                 )
+            if start_lanes:
+                classifications[alias] = "planned"
             status = classifications.get(alias, "unknown")
             plan = find_plan_artifact(repo, alias, roadmap=roadmap)
             stale_pipeline_plan = _stale_pipeline_plan_candidate(repo, roadmap, alias) if plan is None else None
@@ -2346,7 +2766,26 @@ def run_loop(
                         next_action="Resolve the pipeline branch governance blocker before dispatch.",
                     )
                     return (_DispatchOutcome("break", None), None)
-            if (status in {"planned", "executed"} or explicit_product_action in {"execute", "review"}) and stale_pipeline_plan is not None:
+            # agent-harness#2749: a phase that waits for a person stops below with its own blocker.
+            waits_for_person = status == "blocked" and snapshot.human_required
+            # A plan that requires a source bundle never loses it unasked: a new plan needs a bundle from
+            # this run, which the planning below holds to the same requirement, or a person who asks for it.
+            requires_bundle = effective_pipeline_mode == "pipeline_required" or _plan_requires_a_bundle(plan, stale_pipeline_plan)
+            plans_again = stale_pipeline_plan is not None and explicit_product_action not in {"execute", "review"} and (
+                force_replan or explicit_product_action == "plan" or bool(effective_source_bundle_path)
+            )
+            if (
+                (
+                    status in {"planned", "executed"} or explicit_product_action in {"execute", "review"}
+                    or (requires_bundle and status not in {"blocked", "awaiting_phase_closeout"})
+                    # Its blocker is gone, so the phase would start again below.
+                    or (requires_bundle and status == "blocked" and repair_precondition_for_snapshot(
+                        repo, roadmap, alias, plan, snapshot)["status"] == "cleared")
+                )
+                and stale_pipeline_plan is not None
+                and not plans_again
+                and not waits_for_person
+            ):
                 stale_plan, execution_diagnostic = stale_pipeline_plan
                 classifications[alias] = "blocked"
                 execution_blocker = pipeline_execution_blocker(execution_diagnostic)
@@ -2369,7 +2808,7 @@ def run_loop(
                                 "status": "blocked",
                                 "diagnostic": execution_diagnostic.to_json(),
                                 "plan": str(stale_plan),
-                                "next_action": "Repair or replan the Pipeline-aware phase before launching child execution.",
+                                "next_action": _after_a_plan_bundle_stop(repo, roadmap, alias, stale_plan, execution_diagnostic),
                             },
                             "terminal_summary": _pipeline_blocked_terminal_summary(
                                 repo=repo,
@@ -2378,7 +2817,7 @@ def run_loop(
                                 phase=alias,
                                 blocker=execution_blocker,
                                 diagnostic=execution_diagnostic,
-                                next_action="Repair or replan the Pipeline-aware phase before launching child execution.",
+                                next_action=_after_a_plan_bundle_stop(repo, roadmap, alias, stale_plan, execution_diagnostic),
                             ),
                         },
                         **event_provenance(roadmap, alias),
@@ -2439,7 +2878,12 @@ def run_loop(
                     )
                     return (_DispatchOutcome("break", None), None)
             if work_unit_mode and status in {"planned", "executed"} and plan is not None:
-                execution_diagnostic = pipeline_execution_plan_diagnostic(repo, plan, phase=alias, roadmap=roadmap)
+                supplied_bundle_diagnostic = _other_roadmap_only(phase_source_bundle_diagnostic(
+                    repo, effective_source_bundle_path, phase=alias, roadmap=roadmap,
+                    pipeline_mode=effective_pipeline_mode,
+                ))
+                execution_diagnostic = supplied_bundle_diagnostic or pipeline_execution_plan_diagnostic(
+                    repo, plan, phase=alias, roadmap=roadmap, pipeline_mode=effective_pipeline_mode)
                 if execution_diagnostic is not None:
                     classifications[alias] = "blocked"
                     execution_blocker = pipeline_execution_blocker(execution_diagnostic)
@@ -2471,7 +2915,11 @@ def run_loop(
                                     phase=alias,
                                     blocker=execution_blocker,
                                     diagnostic=execution_diagnostic,
-                                    next_action="Repair or replan the Pipeline-aware phase before launching child work units.",
+                                    next_action=(
+                                        _after_a_bundle_stop(repo, roadmap, alias, execution_diagnostic)
+                                        if supplied_bundle_diagnostic is not None
+                                        else _after_a_plan_bundle_stop(repo, roadmap, alias, plan, execution_diagnostic)
+                                    ),
                                 ),
                             },
                             **event_provenance(roadmap, alias),
@@ -2537,6 +2985,18 @@ def run_loop(
                     )
                 if (refused := _governed_executor_refused(work_unit_selected_executor)) is not None:
                     return refused
+                if run_mode == "governed" and not dry_run:
+                    # A work unit launches execution here, before any action is selected.
+                    _arm_planning_gate()
+                    if planning_gate_selection is not None:
+                        if (gated := _deferred_planning_gate()) is not None:
+                            return gated
+                    if (changed := _governed_plan_changed(
+                        repo, roadmap, alias, plan, selection, action, governed_plan_sha256,
+                    )) is not None:
+                        classifications[alias], _changed_event = changed
+                        append_event(repo, _changed_event)
+                        return (_DispatchOutcome("break", None), None)
                 unit_artifacts = _work_unit_phase_artifacts(repo, roadmap, plan, alias)
                 work_unit_policy["phase_test_context"] = unit_artifacts.phase_test_context
                 launched = launch_work_unit_attempt(
@@ -2608,6 +3068,14 @@ def run_loop(
             launch_action = None
             if explicit_product_action == "repair" or status == "blocked":
                 if snapshot.human_required:
+                    failed_push = unpushed_closeouts.pop(alias, None)
+                    if failed_push is not None and snapshot.blocker_class == PUSH_FAILED_BLOCKER_CLASS:
+                        classifications[alias], closeout_event = _run_deferred_phase_closeout(
+                            alias, snapshot, selection, failed_push=failed_push
+                        )
+                        if phase:
+                            return (_DispatchOutcome("break", None), None)
+                        return (_DispatchOutcome("continue", None), None)
                     # BREAKGLASS (#71): a non-empty operator
                     # ``--closeout-allow-unowned`` reason breaks through a sticky
                     # human-required ``closeout_scope_violation`` — route into
@@ -2625,6 +3093,11 @@ def run_loop(
                         and snapshot.blocker_class == "closeout_scope_violation"
                         and closeout_mode != "manual"
                         and not dry_run
+                        # agent-harness#2749: no closeout under a plan the check above would refuse.
+                        and not (
+                            stale_pipeline_plan is not None
+                            and explicit_product_action in {"execute", "review"}
+                        )
                     ):
                         classifications[alias], closeout_event = _run_deferred_phase_closeout(
                             alias, snapshot, selection
@@ -2632,6 +3105,39 @@ def run_loop(
                         if phase:
                             return (_DispatchOutcome("break", None), None)
                         return (_DispatchOutcome("continue", None), None)
+                    return (_DispatchOutcome("break", None), None)
+                started_with_bundle, limits_unknown = _bundle_of_a_started_phase(alias, plan)
+                if limits_unknown:
+                    limits_blocker, after_limits_stop = _unknown_limits_stop(
+                        repo, roadmap, alias, plan, limits_unknown, effective_pipeline_mode)
+                    if dry_run:
+                        print(f"phase-loop: {limits_blocker['blocker_summary']} {after_limits_stop}".rstrip(), file=sys.stderr)
+                        return (_DispatchOutcome("break", None), None)
+                    append_event(
+                        repo,
+                        LoopEvent(
+                            timestamp=utc_now(),
+                            repo=str(repo),
+                            roadmap=str(roadmap),
+                            phase=alias,
+                            action=action,
+                            status="blocked",
+                            model=selection.model,
+                            reasoning_effort=selection.effort,
+                            source=selection.source,
+                            override_reason=selection.override_reason,
+                            blocker=limits_blocker,
+                            metadata={
+                                "terminal_summary": build_terminal_summary(
+                                    terminal_status="blocked",
+                                    terminal_blocker=limits_blocker,
+                                    verification_status="not_run",
+                                    next_action=after_limits_stop or str(limits_blocker["blocker_summary"]),
+                                ),
+                            },
+                            **event_provenance(roadmap, alias),
+                        ),
+                    )
                     return (_DispatchOutcome("break", None), None)
                 recovered = _recover_verified_dirty_closeout(
                     repo,
@@ -2641,6 +3147,7 @@ def run_loop(
                     snapshot,
                     selection,
                     action=action,
+                    source_bundle=started_with_bundle,
                 )
                 if recovered is not None:
                     recovered_status, recovered_event = recovered
@@ -2654,7 +3161,7 @@ def run_loop(
                     append_event(repo, recovered_event)
                     classifications[alias] = recovered_status
                     if recovered_status == "awaiting_phase_closeout" and closeout_mode != "manual":
-                        closeout_snapshot = reconcile(repo, roadmap)
+                        closeout_snapshot = reconcile(repo, roadmap, blocker_for=alias)
                         classifications[alias], closeout_event = _run_deferred_phase_closeout(
                             alias, closeout_snapshot, selection
                         )
@@ -2664,6 +3171,7 @@ def run_loop(
                     return (_DispatchOutcome("break", None), None)
                 repair_precondition = repair_precondition_for_snapshot(repo, roadmap, alias, plan, snapshot)
                 if repair_precondition["status"] == "cleared":
+                    restarted_this_run.add(alias)
                     status = "planned" if plan is not None else "unplanned"
                     set_phase_status(
                         repo,
@@ -2682,6 +3190,13 @@ def run_loop(
                 if repair_precondition["status"] != "cleared":
                     repair_context, repair_missing = _build_repair_context(repo, alias, plan, snapshot)
                     if repair_missing:
+                        forbidden = None
+                        if plan is None:  # perhaps because the phase changed a protected file: then name that file
+                            changed = _dirty_paths(repo)
+                            forbidden = _pipeline_boundary_blocker(
+                                repo, roadmap, _latest_launch_plan_path(repo, roadmap, alias), started_with_bundle, changed,
+                                changed_before=set(changed) - _own_earlier_files(repo, roadmap, alias), phase=alias,
+                            )
                         append_event(
                             repo,
                             LoopEvent(
@@ -2695,13 +3210,20 @@ def run_loop(
                                 reasoning_effort=selection.effort,
                                 source=selection.source,
                                 override_reason=selection.override_reason,
-                                blocker={
+                                blocker=forbidden or {
                                     "human_required": False,
                                     "blocker_class": snapshot.blocker_class,
                                     "blocker_summary": (
                                         "Repair launch skipped because trusted repair context is incomplete. "
                                         "Inspect `.phase-loop/tui-handoff.md`, run `phase-loop handoff`, "
                                         "then verify `phase-loop status --json` before retrying repair."
+                                        + (
+                                            f" {_after_a_plan_bundle_stop(repo, roadmap, alias, *stale_pipeline_plan)}"
+                                            if plan is None and stale_pipeline_plan is not None
+                                            else f" {_reopen_without_a_plan(repo, roadmap, alias)}" if plan is None
+                                            else f" {_reopen_after_a_commit(repo, roadmap, alias)}"
+                                            if _pi_lanes_go_to_openshell() else ""
+                                        )
                                     ),
                                     "required_human_inputs": (),
                                     "access_attempts": (),
@@ -2725,6 +3247,8 @@ def run_loop(
                         )
                         return (_DispatchOutcome("break", None), None)
                     launch_action = "repair"
+                    repaired_this_run.add(alias)
+                    restarted_this_run.discard(alias)
             if launch_action is None:
                 repair_context = None
                 if explicit_product_action in {"roadmap", "plan", "execute", "review"}:
@@ -2733,13 +3257,6 @@ def run_loop(
                     latest_phase_status = _latest_phase_event_status(repo, alias)
                     if latest_phase_status != "planned":
                         launch_action = "execute"
-                        # model-routing-v2 P3: governed plan-stage gate, first
-                        # attempt only. Outer run_mode guard keeps the autonomous
-                        # default byte-identical (no panel probe, zero cost).
-                        # agent-harness#2051: it runs after the governed executor and lane
-                        # checks below, so a refused executor never reaches the review.
-                        if run_mode == "governed" and not _phase_already_dispatched(repo, alias):
-                            planning_gate_selection = selection
                     elif not force_replan and is_plan_doc_current(repo, alias, plan, roadmap):
                         append_event(
                             repo,
@@ -2804,22 +3321,34 @@ def run_loop(
                         launch_action = "plan"
             if pi_plan is not None and launch_action != "plan":
                 raise ValueError("offline Pi planning requires a resolved plan action")
+            # Governed execution and repair share the approved plan digest. The outer
+            # guard keeps the autonomous default byte-identical (no panel probe, zero cost)
+            # and keeps a dry run free of reviews. agent-harness#2051: the review itself runs
+            # after the governed executor and lane checks below, so a refused executor never
+            # reaches it.
+            if run_mode == "governed" and not dry_run and launch_action in _DISPATCH_ACTIONS:
+                _arm_planning_gate()
             planner_source_bundle_context = None
             execution_source_bundle_context = None
+            replan_note = None
             if launch_action == "plan":
-                bundle_diagnostic = phase_source_bundle_diagnostic(
+                planner_source_bundle_context, bundle_diagnostic = _read_phase_source_bundle(
                     repo,
                     effective_source_bundle_path,
                     phase=alias,
                     roadmap=roadmap,
-                    pipeline_mode=effective_pipeline_mode,
+                    pipeline_mode=(
+                        "pipeline_required" if requires_bundle and effective_source_bundle_path else effective_pipeline_mode
+                    ),
                 )
                 if bundle_diagnostic is not None:
                     classifications[alias] = "blocked"
                     bundle_blocker = {
                         "human_required": bundle_diagnostic.human_required,
                         "blocker_class": bundle_diagnostic.blocker_class,
-                        "blocker_summary": f"Pipeline source bundle validation failed: {bundle_diagnostic.kind}",
+                        "blocker_summary": (
+                            f"Pipeline source bundle validation failed: {bundle_diagnostic.kind}. {bundle_diagnostic.message}"
+                        ),
                         "required_human_inputs": (),
                     }
                     append_event(
@@ -2847,9 +3376,8 @@ def run_loop(
                                     terminal_status="blocked",
                                     terminal_blocker=bundle_blocker,
                                     verification_status="blocked",
-                                    next_action=(
-                                        "Repair the Pipeline source bundle or rerun planning without pipeline_required mode "
-                                        "before launching child planning."
+                                    next_action=_after_a_bundle_stop(
+                                        repo, roadmap, alias, bundle_diagnostic, reopen=True, needed=requires_bundle
                                     ),
                                 ),
                             },
@@ -2857,25 +3385,26 @@ def run_loop(
                         ),
                     )
                     return (_DispatchOutcome("break", None), None)
-                planner_source_bundle_context = load_phase_source_bundle(
+                replan_note = _replanned_for_a_bundle(
+                    repo, alias, plan, stale_pipeline_plan, planner_source_bundle_context
+                )
+                if replan_note is not None:
+                    print(f"phase-loop: {replan_note}", file=sys.stderr)
+            elif launch_action in {"execute", "review", "repair"}:
+                # Read once: the launch gets the bundle that was checked.
+                supplied_bundle, supplied_bundle_diagnostic = _read_phase_source_bundle(
                     repo,
                     effective_source_bundle_path,
                     phase=alias,
                     roadmap=roadmap,
                     pipeline_mode=effective_pipeline_mode,
                 )
-            elif launch_action in {"execute", "review"}:
-                supplied_bundle_diagnostic = (
-                    phase_source_bundle_diagnostic(
-                        repo,
-                        effective_source_bundle_path,
-                        phase=alias,
-                        roadmap=roadmap,
-                        pipeline_mode=effective_pipeline_mode,
-                    )
-                    if effective_source_bundle_path or effective_pipeline_mode
-                    else None
-                )
+                execution_diagnostic = pipeline_execution_plan_diagnostic(
+                    repo, plan, phase=alias, roadmap=roadmap, pipeline_mode=effective_pipeline_mode,
+                ) if plan is not None else None
+                if launch_action == "repair":
+                    supplied_bundle_diagnostic = _other_roadmap_only(supplied_bundle_diagnostic)
+                    execution_diagnostic = _other_roadmap_only(execution_diagnostic)
                 if supplied_bundle_diagnostic is not None:
                     classifications[alias] = "blocked"
                     execution_blocker = pipeline_execution_blocker(supplied_bundle_diagnostic)
@@ -2899,7 +3428,9 @@ def run_loop(
                                     "diagnostic": supplied_bundle_diagnostic.to_json(),
                                     "source_bundle_path": str(effective_source_bundle_path or ""),
                                     "pipeline_mode": effective_pipeline_mode or "standalone",
-                                    "next_action": "Repair the Pipeline source bundle before launching child execution.",
+                                    "next_action": _after_a_bundle_stop(
+                                        repo, roadmap, alias, supplied_bundle_diagnostic, reopen=plan is None
+                                    ),
                                 },
                                 "terminal_summary": _pipeline_blocked_terminal_summary(
                                     repo=repo,
@@ -2908,14 +3439,15 @@ def run_loop(
                                     phase=alias,
                                     blocker=execution_blocker,
                                     diagnostic=supplied_bundle_diagnostic,
-                                    next_action="Repair the Pipeline source bundle before launching child execution.",
+                                    next_action=_after_a_bundle_stop(
+                                        repo, roadmap, alias, supplied_bundle_diagnostic, reopen=plan is None
+                                    ),
                                 ),
                             },
                             **event_provenance(roadmap, alias),
                         ),
                     )
                     return (_DispatchOutcome("break", None), None)
-                execution_diagnostic = pipeline_execution_plan_diagnostic(repo, plan, phase=alias, roadmap=roadmap) if plan is not None else None
                 if execution_diagnostic is not None:
                     classifications[alias] = "blocked"
                     execution_blocker = pipeline_execution_blocker(execution_diagnostic)
@@ -2938,7 +3470,7 @@ def run_loop(
                                     "status": "blocked",
                                     "diagnostic": execution_diagnostic.to_json(),
                                     "plan": str(plan),
-                                    "next_action": "Repair or replan the Pipeline-aware phase before launching child execution.",
+                                    "next_action": _after_a_plan_bundle_stop(repo, roadmap, alias, plan, execution_diagnostic),
                                 },
                                 "terminal_summary": _pipeline_blocked_terminal_summary(
                                     repo=repo,
@@ -2947,28 +3479,15 @@ def run_loop(
                                     phase=alias,
                                     blocker=execution_blocker,
                                     diagnostic=execution_diagnostic,
-                                    next_action="Repair or replan the Pipeline-aware phase before launching child execution.",
+                                    next_action=_after_a_plan_bundle_stop(repo, roadmap, alias, plan, execution_diagnostic),
                                 ),
                             },
                             **event_provenance(roadmap, alias),
                         ),
                     )
                     return (_DispatchOutcome("break", None), None)
-                if effective_source_bundle_path or effective_pipeline_mode:
-                    execution_source_bundle_context = load_phase_source_bundle(
-                        repo,
-                        effective_source_bundle_path,
-                        phase=alias,
-                        roadmap=roadmap,
-                        pipeline_mode=effective_pipeline_mode,
-                    )
-                elif plan is not None:
-                    execution_source_bundle_context = load_execution_phase_source_bundle(
-                        repo,
-                        plan,
-                        phase=alias,
-                        roadmap=roadmap,
-                    )
+                if launch_action != "repair":  # its limits come from the record of the execution
+                    execution_source_bundle_context = supplied_bundle or _execution_source_bundle(alias, plan)
             plan_hints_doc = parse_dispatch_hints_doc(plan, kind="plan") if plan is not None else ({}, ())
             roadmap_hints_doc = parse_dispatch_hints_doc(roadmap, kind="roadmap")
             plan_dispatch_hints = (
@@ -3597,6 +4116,16 @@ def run_loop(
                     ),
                 )
                 return (_DispatchOutcome("break", None), None)
+            if (
+                launch_action == "repair"
+                and resolved_executor == "pi"
+                and explicit_product_action in {None, "execute"}
+                and _pi_lanes_go_to_openshell()
+                and _where_the_phase_ran(repo, roadmap, alias) == "nowhere"
+            ):
+                # Nothing has run that a repair could mend, and a repair would start Pi on this host.
+                repaired_this_run.discard(alias)
+                return _prepare_phase_launch(start_lanes=True)
             # agent-harness#2051: governed preflight finishes before any launch construction.
             # The serialized scheduler's ready wave and lane executors are resolved here, so a
             # refused lane leaves no phase request, spec or launch.json; the same decision is
@@ -3935,6 +4464,18 @@ def run_loop(
                 )
             except GovernedExecutorRefused as exc:
                 return _record_governed_refusal(exc.refusal)
+            if run_mode == "governed" and not dry_run and (
+                launch_action in _DISPATCH_ACTIONS or prepared_request.get("action") in _DISPATCH_ACTIONS
+            ):
+                substituted = _dispatch_substitution_hold(
+                    launch_action, _exec_repo, prepared_request.get("action"), prepared_request.get("repo"),
+                ) or _plan_substitution_hold(_exec_plan, prepared_request.get("plan"))
+                if substituted is not None:
+                    classifications[alias], _substituted_event = _planning_hold(
+                        repo, roadmap, alias, selection, action, substituted,
+                    )
+                    append_event(repo, _substituted_event)
+                    return (_DispatchOutcome("break", None), None)
             if planning_gate_selection is not None and jevdrill_adapter is not None and not host_reviewed:
                 if (gated := _deferred_planning_gate()) is not None:
                     return gated
@@ -3963,8 +4504,10 @@ def run_loop(
                         lookup_only=lease_authority is not None,
                     )
                 except AgyImageUnqualified as exc:
-                    detail = f"{exc}: {exc.reason}" if exc.reason else str(exc)
-                    spec = replace(spec, available=False, reason=detail)
+                    # A program that is not there is the preflight's to record, as for the others.
+                    if _launcher_module.missing_cli_summary(spec.executor, spec.command[0], exc) is None:
+                        detail = f"{exc}: {exc.reason}" if exc.reason else str(exc)
+                        spec = replace(spec, available=False, reason=detail)
             if not spec.available and (
                 not dry_run
                 or spec.executor == "command"
@@ -4096,6 +4639,10 @@ def run_loop(
                 if demoted_to:
                     event_blocker["demoted_to"] = demoted_to
                 _record_preflight_degradation(repo, spec.executor, alias, preflight)
+                start_limits = (
+                    _bundle_of_a_started_phase(alias, plan)[0] if launch_action == "repair" or start_lanes
+                    else execution_source_bundle_context if launch_action == "execute" else None
+                )
                 preflight_cleanup = cleanup_run_tmp(
                     run_scratch,
                     succeeded=False,
@@ -4107,7 +4654,8 @@ def run_loop(
                         terminal_status="blocked",
                         terminal_blocker=event_blocker,
                         verification_status="blocked",
-                        next_action=(
+                        next_action=f"{preflight.next_action} {_way_on_after_an_install(alias)}"
+                        if getattr(preflight, "next_action", None) else (
                             f"Restore {_executor_display_name(spec.executor)} CLI auth or subscription readiness before retrying live execution."
                         ),
                         artifact_paths={key: str(value) for key, value in artifacts.items()} if artifacts else {},
@@ -4145,13 +4693,31 @@ def run_loop(
                             "terminal_summary": terminal_summary,
                             "artifacts": {key: str(value) for key, value in artifacts.items()} if artifacts else {},
                             **({"run_tmp_cleanup": preflight_cleanup} if preflight_cleanup else {}),
+                            # The next run repairs the phase, so it must know the limits of this start.
+                            **({"pipeline_source_bundle": start_limits.to_json()} if start_limits is not None else {}),
                         },
                         selected_executor=dispatch_decision.selected_executor,
                         **event_provenance(roadmap, alias),
                     ),
                 )
                 return (_DispatchOutcome("break", None), None)
+            # The last check before the launch, on the copy the launch request names (a
+            # concurrent phase reads its own worktree's plan).
+            if (changed := _governed_plan_changed(
+                repo, roadmap, alias, request.plan, selection, action, governed_plan_sha256,
+            )) is not None:
+                classifications[alias], _changed_event = changed
+                cleanup_run_tmp(run_scratch, succeeded=False, keep_run_tmp=effective_keep_run_tmp)
+                append_event(repo, _changed_event)
+                return (_DispatchOutcome("break", None), None)
             pre_launch_dirty_paths = _dirty_paths(repo) if not dry_run else []
+            own_earlier_files = (
+                _own_earlier_files(repo, roadmap, alias) if launch_action == "repair" and not dry_run else frozenset()
+            )
+            if (launch_action == "repair" or start_lanes) and not dry_run:
+                # A repair, and lanes that go on after a pause, may write no more than the execution they finish.
+                # Unknown limits have stopped both above: ``start_lanes`` begins as a repair.
+                execution_source_bundle_context, _ = _bundle_of_a_started_phase(alias, plan)
             failed_launch_closeout_override: dict[str, object] | None = None
             if coordinator_wave is not None:
                 wave_index, phase_aliases = coordinator_wave
@@ -4169,6 +4735,24 @@ def run_loop(
                         "summary_path": str(worker_summary_path(repo, roadmap, alias)),
                     },
                 )
+            if (
+                launch_action in {"execute", "repair"}
+                and (lane_scheduler_mode != "concurrent" or max_parallel_lanes < 2)
+                # There "serialized" only records the next lanes and launches nothing.
+                and not (
+                    lane_scheduler_mode == "serialized" and launch_action == "execute" and plan is not None
+                    and concurrent_exec_repo is None
+                )
+            ):
+                from .thin_openshell_runner import CONFIG_ENV, enabled_for
+
+                if enabled_for(request.executor, dry_run=dry_run) and _lane_placement() != "enabled":
+                    print(
+                        f"phase-loop: {alias} runs as one Pi launch on this host, not in OpenShell, although {CONFIG_ENV} "
+                        "is set: its lanes run there only with `--lane-scheduler concurrent` and at least "
+                        "`--max-parallel-lanes 2`.",
+                        file=sys.stderr,
+                    )
             return (None, _DispatchPrep(
                 artifacts=artifacts,
                 dispatch_decision=dispatch_decision,
@@ -4178,6 +4762,7 @@ def run_loop(
                 launch_action=launch_action,
                 plan=plan,
                 pre_launch_dirty_paths=pre_launch_dirty_paths,
+                own_earlier_files=own_earlier_files,
                 repair_loop_pivot=repair_loop_pivot,
                 request=request,
                 rotation_policy_pin=rotation_policy_pin,
@@ -4191,6 +4776,12 @@ def run_loop(
                 ),
                 run_scratch=run_scratch,
                 serialized_lane_wave=serialized_lane_wave,
+                governed_plan_sha256=governed_plan_sha256,
+                replan_note=replan_note,
+                planning_source_bundle=(
+                    planner_source_bundle_context
+                    or _execution_source_bundle(alias, plan or (stale_pipeline_plan[0] if stale_pipeline_plan else None))
+                ) if launch_action == "plan" and not dry_run else None,
             ))
 
         def _report_acceptance(prep: "_DispatchPrep", result, verdict: str | None) -> None:
@@ -4224,6 +4815,7 @@ def run_loop(
             launch_action = prep.launch_action
             plan = prep.plan
             pre_launch_dirty_paths = prep.pre_launch_dirty_paths
+            own_earlier_files = prep.own_earlier_files
             repair_loop_pivot = prep.repair_loop_pivot
             request = prep.request
             rotation_policy_pin = prep.rotation_policy_pin
@@ -4233,6 +4825,17 @@ def run_loop(
             run_scratch: RunScratchHandle | None = (
                 prep.run_scratch if isinstance(prep.run_scratch, RunScratchHandle) else None
             )
+
+            def files_left() -> dict[str, object]:
+                """Also for a launch that failed, for example a killed one: a repair follows it."""
+                if dry_run or launch_action not in {"execute", "repair"}:
+                    return {}
+                left = _files_left_by_launch(repo, roadmap, plan, pre_launch_dirty_paths, own_earlier_files)
+                record = {"files_left": left} if left else {}
+                if execution_source_bundle_context is not None:
+                    record["pipeline_source_bundle"] = execution_source_bundle_context.to_json()
+                return record
+
             if reduction_blocker is not None:
                 # GAPS §3.1: a reduction blocker is not judged on the run, so no verdict.
                 classifications[alias] = "blocked"
@@ -4269,6 +4872,7 @@ def run_loop(
                         blocker=reduction_blocker,
                         metadata={
                             "launch": result.event_metadata(),
+                            **files_left(),
                             "terminal_summary": terminal_summary,
                             **({"run_tmp_cleanup": reduction_cleanup} if reduction_cleanup else {}),
                         },
@@ -4346,7 +4950,13 @@ def run_loop(
                 validated_closeout=validated_plan_closeout,
             )
             if result.failed:
-                launch_blocker = launch_contract_blocker or _executor_launch_failure_blocker(spec.executor, alias, result.output)
+                launch_blocker = _missing_cli_blocker(result) or launch_contract_blocker or _executor_launch_failure_blocker(
+                    spec.executor, alias, result.output, returncode=result.returncode,
+                    next_step=(
+                        "" if find_plan_artifact(repo, alias, roadmap=roadmap) is not None
+                        else _reopen_without_a_plan(repo, roadmap, alias)
+                    ),
+                )
                 if pi_plan is not None and launch_blocker is None:
                     launch_blocker = {
                         "human_required": False,
@@ -4360,7 +4970,9 @@ def run_loop(
                     succeeded=False,
                     keep_run_tmp=effective_keep_run_tmp,
                 )
-                failure_metadata = _launch_failure_metadata(result, artifacts, request=request, spec=spec)
+                failure_metadata = _launch_failure_metadata(result, artifacts, request=request, spec=spec) | files_left()
+                if prep.replan_note is not None:
+                    failure_metadata["replanned_for_source_bundle"] = prep.replan_note
                 if failure_cleanup:
                     failure_metadata["run_tmp_cleanup"] = failure_cleanup
                 if launch_blocker:
@@ -4370,7 +4982,10 @@ def run_loop(
                             terminal_status="blocked",
                             terminal_blocker=launch_blocker,
                             verification_status="blocked",
-                            next_action=launch_blocker["blocker_summary"],
+                            next_action=(
+                                f"{result.output} Install it or select another executor. {_way_on_after_an_install(alias)}"
+                                if result.unavailable_reason == EXECUTOR_CLI_MISSING else launch_blocker["blocker_summary"]
+                            ),
                             artifact_paths={key: str(value) for key, value in artifacts.items()} if artifacts else {},
                             run_tmp_cleanup=failure_cleanup,
                         ),
@@ -4439,7 +5054,9 @@ def run_loop(
                     succeeded=False,
                     keep_run_tmp=effective_keep_run_tmp,
                 )
-                failure_metadata = _launch_failure_metadata(result, artifacts, request=request, spec=spec)
+                failure_metadata = _launch_failure_metadata(result, artifacts, request=request, spec=spec) | files_left()
+                if prep.replan_note is not None:
+                    failure_metadata["replanned_for_source_bundle"] = prep.replan_note
                 if contract_cleanup:
                     failure_metadata["run_tmp_cleanup"] = contract_cleanup
                 failure_metadata["terminal_summary"] = _persist_terminal_summary(
@@ -4620,6 +5237,7 @@ def run_loop(
             # output and blocked the phase, so a blocked reduction reports ``quality``.
             acceptance_quality_failure = False
             runner_verification_blocked = False
+            refused_by_boundary = False
             if not dry_run:
                 verification_plan = post_launch_plan or plan
                 if launch_action in {"execute", "repair"} and verification_plan is not None:
@@ -4921,6 +5539,8 @@ def run_loop(
                                     delegated_child_blocker_kept = True
                                 if delegated_outcome is not None:
                                     child_automation["delegated_child"] = delegated_outcome
+                                    if delegated_outcome.get("governed_planning"):
+                                        delegated_child_blocker_kept = True
                                     closeout = (
                                         delegated_outcome.get("launch_metadata", {})
                                         .get("parent_child", {})
@@ -5021,7 +5641,17 @@ def run_loop(
                                 automation_status = status_after_launch
                             else:
                                 status_after_launch = automation_status_literal
-                        if pi_plan is None or status_after_launch != "planned":
+                        # The runner records the refusal below, with its blocker, and no event says
+                        # "complete" before that.
+                        refused_by_boundary = (
+                            status_after_launch == "complete"
+                            and launch_action in {"execute", "repair"}
+                            and _pipeline_boundary_blocker(
+                                repo, roadmap, post_launch_plan or plan, execution_source_bundle_context, _dirty_paths(repo),
+                                phase=alias,
+                            ) is not None
+                        )
+                        if not refused_by_boundary and (pi_plan is None or status_after_launch != "planned"):
                             set_phase_status(
                                 repo,
                                 roadmap,
@@ -5088,7 +5718,8 @@ def run_loop(
             if post_launch_plan is not None:
                 plan = post_launch_plan
 
-            executor_closeout_event = _executor_closeout_event(
+            # Written before the runner's own event, so not for work that the runner refuses.
+            executor_closeout_event = None if runner_verification_blocked or refused_by_boundary else _executor_closeout_event(
                 repo=repo,
                 roadmap=roadmap,
                 phase=alias,
@@ -5183,6 +5814,26 @@ def run_loop(
                     "access_attempts": (),
                 }
             dirty_summary: dict[str, object] = {}
+            # A repair that found work files, passed the runner's check and reports verified files left:
+            # it finishes the phase, or stops for a person if the files are not the phase's own. A
+            # repair that asks for a person gets one, whatever else holds.
+            repair_asks_for_a_person = (
+                launch_action == "repair"
+                and str(child_automation.get("automation_human_required", "")).lower() == "true"
+            )
+            verified_repair = (
+                launch_action == "repair"
+                and not repair_asks_for_a_person
+                and _optional_automation_literal(child_automation.get("automation_blocker_class")) == "dirty_worktree_conflict"
+                and child_automation.get("automation_verification_status") == "passed"
+                and runner_verification is not None
+                and runner_verification.get("ok") is True
+                and runner_verification.get("status") != "skipped_no_diff"
+                and bool(
+                    set(pre_launch_dirty_paths) & set(_dirty_paths(repo))
+                    - set(parse_plan_ownership(repo, roadmap, plan).control_paths)
+                )
+            )
             repair_completion_success = launch_action == "repair" and _repair_completion_success(child_automation)
             executor_terminal_summary = _executor_terminal_summary(child_automation)
             completion_dirty_paths = _dirty_paths(repo) if status_after_launch == "complete" else []
@@ -5195,8 +5846,10 @@ def run_loop(
                 _dirty_paths(repo)
                 if closeout_mode != "manual"
                 and launch_action in {"plan", "repair"}
+                and not runner_verification_blocked
                 and status_after_launch == "blocked"
                 and post_launch_plan is not None
+                and not verified_repair
                 and not bool((event_blocker or {}).get("human_required"))
                 and (
                     post_launch == "planned"
@@ -5232,15 +5885,18 @@ def run_loop(
                     plan,
                     execution_source_bundle_context,
                     completion_dirty_paths,
+                    phase=alias, changed_before=set(pre_launch_dirty_paths) - own_earlier_files,
                 )
                 if boundary_blocker is not None:
-                    status_after_launch, event_blocker = "blocked", boundary_blocker
                     dirty_summary["pipeline_write_boundary"] = boundary_blocker
+                if boundary_blocker is not None and not (repair_asks_for_a_person and event_blocker is not None):
+                    status_after_launch, event_blocker = "blocked", boundary_blocker
                 elif event_blocker is not None:
                     status_after_launch = "blocked"
                 else:
                     status_after_launch, event_blocker = _dirty_outcome(
                         dirty_summary,
+                        phase=alias,
                         blocked_summary="Phase reported complete but left dirty paths that are not closeout-safe.",
                     )
                 set_phase_status(
@@ -5265,10 +5921,24 @@ def run_loop(
                     terminal_summary=executor_terminal_summary,
                     emit_runtime_relaxation_event=True,
                 )
-                status_after_launch, event_blocker = _dirty_outcome(
-                    dirty_summary,
-                    blocked_summary="Phase planning turn produced dirty paths that are not closeout-safe.",
-                )
+                # A repair that reports ``planned`` has left files too, held to the same limits.
+                boundary_blocker = _pipeline_boundary_blocker(
+                    repo,
+                    roadmap,
+                    plan,
+                    execution_source_bundle_context,
+                    plan_dirty_paths,
+                    phase=alias, changed_before=set(pre_launch_dirty_paths) - own_earlier_files,
+                ) if launch_action == "repair" else None
+                if boundary_blocker is not None:
+                    status_after_launch, event_blocker = "blocked", boundary_blocker
+                    dirty_summary["pipeline_write_boundary"] = boundary_blocker
+                else:
+                    status_after_launch, event_blocker = _dirty_outcome(
+                        dirty_summary,
+                        phase=alias,
+                        blocked_summary="Phase planning turn produced dirty paths that are not closeout-safe.",
+                    )
                 set_phase_status(
                     repo,
                     roadmap,
@@ -5292,10 +5962,23 @@ def run_loop(
                     terminal_summary=executor_terminal_summary,
                     emit_runtime_relaxation_event=True,
                 )
-                status_after_launch, event_blocker = _dirty_outcome(
-                    dirty_summary,
-                    blocked_summary="Phase planning turn reported a stale or non-human blocker and produced dirty paths that are not closeout-safe.",
+                boundary_blocker = _pipeline_boundary_blocker(
+                    repo,
+                    roadmap,
+                    plan,
+                    execution_source_bundle_context,
+                    plan_dirty_paths,
+                    phase=alias, changed_before=set(pre_launch_dirty_paths) - own_earlier_files,
                 )
+                if boundary_blocker is not None:
+                    status_after_launch, event_blocker = "blocked", boundary_blocker
+                    dirty_summary["pipeline_write_boundary"] = boundary_blocker
+                else:
+                    status_after_launch, event_blocker = _dirty_outcome(
+                        dirty_summary,
+                        phase=alias,
+                        blocked_summary="Phase planning turn reported a stale or non-human blocker and produced dirty paths that are not closeout-safe.",
+                    )
                 set_phase_status(
                     repo,
                     roadmap,
@@ -5324,6 +6007,7 @@ def run_loop(
                     plan,
                     execution_source_bundle_context,
                     incomplete_execute_dirty_paths,
+                    phase=alias, changed_before=set(pre_launch_dirty_paths) - own_earlier_files,
                 )
                 if boundary_blocker is not None:
                     status_after_launch, event_blocker = "blocked", boundary_blocker
@@ -5331,6 +6015,7 @@ def run_loop(
                 else:
                     status_after_launch, event_blocker = _dirty_outcome(
                         dirty_summary,
+                        phase=alias,
                         blocked_summary="Phase execute turn ended without completion evidence and left dirty paths that are not closeout-safe.",
                     )
                 set_phase_status(
@@ -5345,7 +6030,7 @@ def run_loop(
                     action=action,
                 )
             elif (
-                launch_action == "execute"
+                (launch_action == "execute" or verified_repair)
                 and not runner_verification_blocked
                 and status_after_launch == "blocked"
                 and _optional_automation_literal(child_automation.get("automation_blocker_class")) == "dirty_worktree_conflict"
@@ -5359,6 +6044,7 @@ def run_loop(
                         plan,
                         pre_launch_dirty_paths,
                         verified_dirty_paths,
+                        own_earlier_files=own_earlier_files,
                         current_phase=alias,
                         terminal_summary=executor_terminal_summary,
                         emit_runtime_relaxation_event=True,
@@ -5369,6 +6055,7 @@ def run_loop(
                         plan,
                         execution_source_bundle_context,
                         verified_dirty_paths,
+                        phase=alias, changed_before=set(pre_launch_dirty_paths) - own_earlier_files,
                     )
                     if boundary_blocker is not None:
                         status_after_launch, event_blocker = "blocked", boundary_blocker
@@ -5376,6 +6063,7 @@ def run_loop(
                     else:
                         status_after_launch, event_blocker = _dirty_outcome(
                             dirty_summary,
+                            phase=alias,
                             blocked_summary="Phase reported verified dirty closeout but left dirty paths that are not closeout-safe.",
                         )
                     if status_after_launch == "awaiting_phase_closeout":
@@ -5453,6 +6141,10 @@ def run_loop(
                 launch_metadata["run_scratch"] = run_scratch.to_metadata()
             if runner_verification is not None:
                 launch_metadata["runner_verification"] = runner_verification
+            if status_after_launch in {"blocked", "awaiting_phase_closeout"}:
+                launch_metadata |= files_left()
+            if prep.planning_source_bundle is not None:
+                launch_metadata["planning_source_bundle"] = prep.planning_source_bundle.to_json()
             if artifacts:
                 # #145: surface the injected operator approval in the launch EVENT
                 # metadata (durable in the ledger + carried to state), not only the
@@ -5462,6 +6154,8 @@ def run_loop(
                     launch_metadata["operator_approval"] = _injected_approval
             if repair_loop_pivot:
                 launch_metadata["repair_loop_guard"] = repair_loop_pivot
+            if prep.replan_note is not None:
+                launch_metadata["replanned_for_source_bundle"] = prep.replan_note
             if rotation_state is not None:
                 launch_metadata["rotation"] = {
                     "mode": rotation_state.mode,
@@ -5504,7 +6198,7 @@ def run_loop(
             append_event(repo, event)
             status_after_closeout = status_after_launch
             if will_auto_closeout:
-                closeout_snapshot = reconcile(repo, roadmap)
+                closeout_snapshot = reconcile(repo, roadmap, blocker_for=alias)
                 closeout_ctx = (
                     run_tmp_context(run_scratch.tmp_dir)
                     if run_scratch is not None and run_scratch.tmp_dir.is_dir()
@@ -5521,6 +6215,8 @@ def run_loop(
                         closeout_mode=closeout_mode,
                         allow_unowned_reason=allow_unowned_reason,
                         run_mode=run_mode,
+                        source_bundle_path=effective_source_bundle_path,
+                        pipeline_mode=effective_pipeline_mode,
                     )
                 status_after_closeout = classifications[alias]
                 if run_scratch is not None:
@@ -5662,19 +6358,48 @@ def run_loop(
                     )
             return _DispatchOutcome("fall", status_after_closeout)
 
+        def _lane_placement() -> str:
+            from .lane_launch import lane_placement_mode
+            from .sandbox_policy import PlacementConfigError
+
+            try:
+                return lane_placement_mode()
+            except PlacementConfigError:
+                return "invalid"
+
+        def _pi_lanes_go_to_openshell() -> bool:
+            """Also with placement settings that cannot be read: then no Pi starts at all."""
+            from .thin_openshell_runner import enabled_for
+
+            return (
+                lane_scheduler_mode == "concurrent" and max_parallel_lanes > 1 and jevdrill_adapter is None
+                and enabled_for("pi", dry_run=dry_run) and _lane_placement() != "enabled"
+            )
+
         def _dispatch_phase() -> "_DispatchOutcome":
             outcome, prep = _prepare_phase_launch()
             if outcome is not None:
                 return outcome
             from .lane_wave_executor import execute_lane_waves, lane_recovery_blocker
             from .lane_capacity import LaneCapacity, memory_capacity
+            from . import thin_openshell_runner
 
             prep_scratch: RunScratchHandle | None = (
                 prep.run_scratch if isinstance(prep.run_scratch, RunScratchHandle) else None
             )
             scratch_finalized = False
+            openshell_stop = False
+            openshell_phase = prep.request.executor == "pi" and _pi_lanes_go_to_openshell()
+            host_stop = None  # why one launch for the phase may not start, which would put Pi on this host
+            no_plan = prep.launch_action == "execute" and prep.plan is None
+            if openshell_phase and (no_plan or prep.launch_action == "repair"):
+                host_stop = (
+                    thin_openshell_runner.PLACEMENT_INVALID if _lane_placement() == "invalid"
+                    else thin_openshell_runner.NO_PLAN if no_plan
+                    else thin_openshell_runner.REPAIR_STOPS.get(_where_the_phase_ran(repo, roadmap, alias))
+                )
             try:
-                if prep.launch_action == "execute" and prep.plan is not None:
+                if (prep.launch_action == "execute" and prep.plan is not None) or host_stop is not None:
                     def lane_event(lane_id, metadata):
                         append_event(repo, LoopEvent(
                             timestamp=utc_now(), repo=str(repo), roadmap=str(roadmap),
@@ -5686,7 +6411,10 @@ def run_loop(
                             **event_provenance(roadmap, alias),
                         ))
 
-                    if jevdrill_adapter is not None:
+                    if host_stop is not None:
+                        openshell_stop = True
+                        lane_status, lane_reason, lane_metadata = "blocked", host_stop, {"route": "openshell"}
+                    elif jevdrill_adapter is not None:
                         # JEVHOST S4: lane workers build their own launch requests and
                         # would bypass the adapter, so an adapter run always takes the
                         # whole-phase path through launch_jevdrill, and says so.
@@ -5705,8 +6433,6 @@ def run_loop(
                         append_event(repo, decision["event"])
                         return _DispatchOutcome("break", None)
                     elif lane_scheduler_mode == "concurrent" and max_parallel_lanes > 1:
-                        import threading
-
                         wave_prompts: dict[str, object] = {}
                         wave_state_lock = threading.Lock()
 
@@ -5735,17 +6461,16 @@ def run_loop(
                             if thin_openshell_wave:
                                 lane_spec = replace(lane_spec, lane_parent_repo=repo)
                             _launcher_module.refuse_unwired_executor_spec(lane_spec, dry_run=dry_run)
+                            if (prep.governed_plan_sha256 is not None
+                                    and plan_sha256(request.plan) != prep.governed_plan_sha256):
+                                raise ReviewHold(governed_hold(
+                                    "governed_plan_changed", "the plan changed before the lane wave",
+                                ))
                             return lane_spec
 
                         from . import lane_launch as _lane_launch
-                        from .sandbox_policy import PlacementConfigError as _PlacementConfigError
 
-                        try:
-                            _placement_mode = _lane_launch.lane_placement_mode()
-                        except _PlacementConfigError:
-                            _placement_mode = "invalid"
-                        from . import thin_openshell_runner
-
+                        _placement_mode = _lane_placement()
                         thin_openshell_wave = _placement_mode == "disabled" and thin_openshell_runner.enabled_for(
                             prep.request.executor, dry_run=dry_run,
                         )
@@ -5758,14 +6483,22 @@ def run_loop(
                         else:
                             capacity = memory_capacity(max_parallel_lanes, lane_memory_budget_bytes)
                         if _placement_mode == "invalid":
+                            openshell_stop = openshell_phase
                             lane_status, lane_reason, lane_metadata = (
                                 "blocked",
-                                "placement_config_invalid",
+                                thin_openshell_runner.PLACEMENT_INVALID,
                                 {"route": "refused"},
                             )
-                        elif thin_openshell_wave and capacity.effective < 1:
+                        elif thin_openshell_wave and thin_openshell_runner.inherited_placement():
+                            # Before any lane starts, so there is nothing to recover afterwards.
+                            openshell_stop = True
                             lane_status, lane_reason, lane_metadata = (
-                                "blocked", "OpenShell OAuth route unavailable", {"route": "openshell"},
+                                "blocked", thin_openshell_runner.PLACEMENT_CONFLICT, {"route": "openshell"},
+                            )
+                        elif thin_openshell_wave and capacity.effective < 1:
+                            openshell_stop = True
+                            lane_status, lane_reason, lane_metadata = (
+                                "blocked", thin_openshell_runner.NO_CAPACITY, {"route": "openshell"},
                             )
                         elif _placement_mode == "enabled" and capacity.effective < 1:
                             lane_status, lane_reason, lane_metadata = (
@@ -5856,6 +6589,7 @@ def run_loop(
                                             )
                                         unit_policy: dict[str, object] = {
                                             "executor": resolved_executor,
+                                            **launched_model_policy(lane_spec),
                                             "work_unit_kind": assignment.work_unit_kind,
                                             "harness_lane_assignment": assignment.to_json(),
                                             "source": "lane_scheduler",
@@ -6087,12 +6821,23 @@ def run_loop(
                                         ),
                                         dry_run=dry_run, caller_run_id=caller_run_id,
                                         keep_run_tmp=effective_keep_run_tmp,
+                                        keep_single_lanes=thin_openshell_wave,
+                                        reopened_attempts=(
+                                            _lane_attempts_before_a_reopen(repo, roadmap, alias)
+                                            if thin_openshell_wave else frozenset()
+                                        ),
                                     )
                                 except GovernedExecutorRefused as exc:
                                     # agent-harness#2051: as above, for the unplaced lane route.
                                     return _governed_refusal_outcome(exc.refusal)
                                 lane_status, lane_reason = lane_result.status, lane_result.reason
                                 lane_metadata = {**lane_result.metadata, "route": "interim_local"}
+                                if (
+                                    thin_openshell_wave and lane_status == "serial"
+                                    and lane_reason in thin_openshell_runner.STOPS
+                                ):
+                                    # No lane can start, and one launch for the phase would put Pi on this host.
+                                    lane_status, openshell_stop = "blocked", True
                         lane_metadata = {**lane_metadata, "capacity": capacity.to_json()}
                     else:
                         lane_status, lane_reason, lane_metadata = "serial", "off", {}
@@ -6117,12 +6862,46 @@ def run_loop(
                         blocker = ({"human_required": False, "blocker_class": "contract_bug",
                                     "blocker_summary": lane_reason, "required_human_inputs": ()}
                                    if status == "blocked" else None)
+                        if openshell_phase and blocker is not None:
+                            if recovery_details := lane_recovery_blocker(repo, alias):
+                                blocker["blocker_summary"] = _lane_recovery_text(
+                                    repo, roadmap, alias, lane_reason, recovery_details)
+                            elif lane_reason in thin_openshell_runner.PAUSES:
+                                blocker["blocker_summary"] = thin_openshell_runner.PAUSES[lane_reason]
+                        if lane_reason == "lane_transport_refused":
+                            for lane in lane_metadata.get("lanes", {}).values():
+                                if transport := lane.get("transport"):
+                                    after = "" if blocker["blocker_summary"].endswith(".") else ":"
+                                    blocker["blocker_summary"] += (
+                                        f"{after} {transport['reason']}. The work is kept in {lane['worktree']}")
+                        if openshell_stop:
+                            # Only a person can go on: a repair would start Pi on this host.
+                            before = (
+                                f" It was blocked by: {snapshot.blocker_summary}"
+                                if host_stop is not None and snapshot.blocker_summary else ""
+                            )
+                            way_on = _reopen_after_a_commit(repo, roadmap, alias, plan_first=no_plan)
+                            blocker = {**blocker, "human_required": True, "blocker_summary": (
+                                f"{thin_openshell_runner.stop_text(lane_reason, way_on)}{before}"
+                            ), "required_human_inputs": (
+                                "Unset one of the two variables, then reopen the phase."
+                                if lane_reason == thin_openshell_runner.PLACEMENT_CONFLICT
+                                else "Correct the cause that the blocker names, then reopen the phase.",
+                            )}
                         if lane_reason == "integrated_verification_failed":
                             blocker = {"human_required": False, "blocker_class": "repeated_verification_failure",
                                        "blocker_summary": verification.get("blocker_summary") or lane_reason,
                                        "required_human_inputs": ()}
                         dirty_metadata = {}
+                        dirty_summary: dict[str, object] = {}
                         gate_automation = {}
+                        if lane_status == "blocked" and (failed_dirty_paths := _dirty_paths(repo)):
+                            # agent-harness#2749: record what the failed lanes left, so the start
+                            # gate still protects it. This does not change the blocker.
+                            dirty_summary = _classify_dirty_paths(
+                                repo, roadmap, prep.plan, prep.pre_launch_dirty_paths,
+                                failed_dirty_paths, current_phase=alias,
+                            )
                         if lane_status == "complete":
                             # Nonempty automation invokes every ordinary closeout gate;
                             # lane trust alone is not aggregate gate evidence.
@@ -6140,7 +6919,7 @@ def run_loop(
                                 )
                                 boundary = _pipeline_boundary_blocker(
                                     repo, roadmap, prep.plan, prep.execution_source_bundle_context,
-                                    completion_dirty_paths,
+                                    completion_dirty_paths, phase=alias, changed_before=set(prep.pre_launch_dirty_paths),
                                 )
                                 if boundary is not None:
                                     blocker, status = boundary, "blocked"
@@ -6148,6 +6927,7 @@ def run_loop(
                                 elif blocker is None:
                                     status, blocker = _dirty_outcome(
                                         dirty_summary,
+                                        phase=alias,
                                         blocked_summary="Phase reported complete but left dirty paths that are not closeout-safe.",
                                     )
                                 dirty_metadata = {"completion_dirty_worktree": {
@@ -6163,11 +6943,26 @@ def run_loop(
                                 keep_run_tmp=effective_keep_run_tmp,
                             )
                             scratch_finalized = True
+                        # Every phase owns the roadmap and the plan manifest. Holding them for this
+                        # one would refuse all the others.
+                        shared_paths = parse_plan_ownership(repo, roadmap, None).control_paths
                         terminal = build_terminal_summary(
                             terminal_status="complete" if status == "awaiting_phase_closeout" else status,
                             terminal_blocker=blocker,
                             verification_status=("passed" if verification.get("ok") else "not_run") if verification else "not_run",
                             next_action="Inspect lane evidence; phase closeout remains subject to ordinary authority.",
+                            dirty_paths=dirty_summary.get("dirty_paths", ()),
+                            phase_owned_dirty=bool(dirty_summary.get("phase_owned_dirty", False)),
+                            phase_owned_dirty_paths=[
+                                path for path in dirty_summary.get("phase_owned_dirty_paths", ())
+                                if path not in shared_paths
+                            ],
+                            previous_phase_owned_paths=[
+                                path for path in dirty_summary.get("previous_phase_owned_paths", ())
+                                if path not in shared_paths
+                            ],
+                            unowned_dirty_paths=dirty_summary.get("unowned_dirty_paths", ()),
+                            pre_existing_dirty_paths=dirty_summary.get("pre_existing_dirty_paths", ()),
                             run_tmp_cleanup=lane_cleanup,
                         )
                         _persist_terminal_summary(prep.artifacts, terminal)
@@ -6180,6 +6975,8 @@ def run_loop(
                             metadata={"lane_scheduler": {"reason": lane_reason, **lane_metadata},
                                       "runner_verification": verification, "terminal_summary": terminal,
                                       "child_automation": gate_automation, **dirty_metadata,
+                                      **({"pipeline_source_bundle": prep.execution_source_bundle_context.to_json()}
+                                         if prep.execution_source_bundle_context is not None else {}),
                                       **({"run_scratch": prep_scratch.to_metadata()}
                                          if prep_scratch is not None and status == "awaiting_phase_closeout"
                                          else {}),
@@ -6193,9 +6990,11 @@ def run_loop(
                                 else contextlib.nullcontext()
                             ):
                                 status, closeout_event = _perform_phase_closeout(
-                                    repo, roadmap, alias, reconcile(repo, roadmap), prep.selection,
+                                    repo, roadmap, alias, reconcile(repo, roadmap, blocker_for=alias), prep.selection,
                                     action=action, closeout_mode=closeout_mode,
                                     allow_unowned_reason=allow_unowned_reason, run_mode=run_mode,
+                                    source_bundle_path=effective_source_bundle_path,
+                                    pipeline_mode=effective_pipeline_mode,
                                 )
                             classifications[alias] = status
                             if prep_scratch is not None:
@@ -6278,6 +7077,12 @@ def run_loop(
                         raise
                     scratch_finalized = True
                     return final_outcome
+            except ReviewHold as hold:
+                classifications[alias], event = _planning_hold(
+                    repo, roadmap, alias, prep.selection, action, hold.result,
+                )
+                append_event(repo, event)
+                return _DispatchOutcome("break", None)
             finally:
                 if prep_scratch is not None and not scratch_finalized:
                     cleanup_run_tmp(
@@ -6290,9 +7095,11 @@ def run_loop(
             """Dispatch a full ready wave of cross-phase-independent phases in
             isolated git worktrees, concurrently (IF-0-SCHED-1).
 
-            Returns one of: ``"empty"`` (no ready phases — stop the loop),
-            ``"serial"`` (0/1 ready or overlapping ownership — caller should fall
-            back to the single-phase serial path this iteration), or
+            Returns one of: ``"empty"`` (no ready phases and no blocked phase to give
+            a turn — stop the loop), ``"serial"`` (no or one ready phase, every ready
+            phase waits on a blocked one, or overlapping ownership, and the serial
+            path's own choice may run — caller should fall back to it this iteration),
+            ``"halt"`` (stop the loop), or
             ``"dispatched"`` (a wave was launched; caller should re-evaluate next
             iteration). Phases launch through ``run_phase_worker_pool`` and merge
             back conflict-free thanks to the ownership-disjointness gate; the
@@ -6306,10 +7113,65 @@ def run_loop(
             # Reality-reconcile (no-op until RECONCILE/#129 lands) before readiness.
             reconciled = reconcile_against_git_reality(repo, roadmap, dict(classifications))
             waves = tuple(iter_waves(roadmap))
-            wave = select_ready_phase_wave(waves, reconciled, "concurrent")
-            if not wave:
+            ready = select_ready_phase_wave(waves, reconciled, "concurrent")
+            # agent-harness#2737: the selector walks past a blocked phase, so what it
+            # returns may still depend on one. Start only phases whose dependencies are
+            # complete, from the first wave that has any.
+            startable = _dependency_complete_waves(roadmap, waves, reconciled)
+            wave = select_ready_phase_wave(startable, reconciled, "concurrent")
+            # The serial path takes the first blocked phase without checking its
+            # dependencies, and stops the run if it needs a person. Fall back to it only
+            # when that choice may run and has not had the same turn in this run. The snapshot
+            # holds that phase's own blocker.
+            choice = _select_ready_phase(repo, roadmap, classifications)
+            choice_blocked = classifications.get(choice) == "blocked"
+            serial_allowed = True
+            if choice_blocked:
+                needs_person = snapshot.human_required or snapshot.blocker_class in STICKY_BLOCKER_CLASSES
+                # Same condition as the break-glass closeout in _prepare_phase_launch.
+                break_glass = (
+                    snapshot.human_required
+                    and snapshot.blocker_class == "closeout_scope_violation"
+                    and bool((allow_unowned_reason or "").strip())
+                    and closeout_mode != "manual"
+                )
+                push_again = choice in unpushed_closeouts and snapshot.blocker_class == PUSH_FAILED_BLOCKER_CLASS
+                # What a turn would do: start the phase again, or repair it.
+                choice_plan = find_plan_artifact(repo, choice, roadmap=roadmap)
+                cleared = repair_precondition_for_snapshot(
+                    repo, roadmap, choice, choice_plan, snapshot
+                )["status"] == "cleared"
+                turn_used = choice in (restarted_this_run if cleared else repaired_this_run) and not (
+                    # A verified repair that left files to commit: the turn finishes its closeout
+                    # and launches nothing (_recover_verified_dirty_closeout).
+                    _finishable_report(repo, roadmap, choice, choice_plan, _bundle_of_a_started_phase(choice, choice_plan)[0])
+                )
+                # Every branch below asks serial_allowed before it returns "serial".
+                serial_allowed = any(choice in item for item in startable) and (
+                    break_glass or push_again or not (needs_person or turn_used)
+                )
+            if not ready:
+                # agent-harness#2783: every unfinished phase is blocked. Give the serial
+                # choice one turn if it may be repaired. A phase that became blocked during
+                # this run waits for the next one.
+                if (
+                    choice_blocked
+                    and serial_allowed
+                    and choice in (blocked_at_start or ())
+                    and choice not in serial_turn_taken
+                ):
+                    serial_turn_taken.add(choice)
+                    return "serial"
                 return "empty"
-            if len(wave) == 1:
+            if not wave:
+                # Every ready phase waits on a blocked one.
+                return "serial" if serial_allowed else "halt"
+            # With independent work ready, a blocked phase gets one serial turn first;
+            # if that does not clear it, the independent work runs.
+            serial_first = serial_allowed and choice not in serial_turn_taken
+            if len(wave) == 1 and wave == ready and serial_first:
+                if choice_blocked:
+                    serial_turn_taken.add(choice)
                 return "serial"
             diagnostics = validate_concurrent_phase_ownership(repo, roadmap, wave)
             if diagnostics:
@@ -6327,7 +7189,11 @@ def run_loop(
                         "diagnostics": [diagnostic.to_json() for diagnostic in diagnostics],
                     },
                 )
-                return "serial"
+                if serial_first:
+                    if choice_blocked:
+                        serial_turn_taken.add(choice)
+                    return "serial"
+                wave = wave[:1]
             base_sha = resolve_base_sha(repo)
             target_branch = current_branch(repo)
             _append_coordinator_event(
@@ -6528,6 +7394,10 @@ def run_loop(
                                     "required_human_inputs": (),
                                     "access_attempts": (),
                                 }
+                                if getattr(transfer, "ignored_paths", ()):
+                                    reduction_blocker = _ignored_transfer_blocker(
+                                        ready_phase, handles[ready_phase], transfer.ignored_paths
+                                    )
                         alias = ready_phase
                         ready_scratch = (
                             preps[ready_phase].run_scratch
@@ -6623,14 +7493,21 @@ def run_loop(
 
         while iterations_remaining > 0 and (not full_phase or phase_cycles_completed < max_phases):
             iterations_remaining -= 1
-            snapshot = reconcile(repo, roadmap)
+            snapshot = reconcile(repo, roadmap, read_only=dry_run)
             classifications = snapshot.phases
             if (
                 phase_scheduler_mode == "concurrent"
                 and phase is None
                 and not coordinator_waves
                 and not dry_run
+                # Phases that run side by side are whole launches on this host, without their lanes.
+                # An executor from the plan or a fallback can still be Pi, so this holds for all of them.
+                and not _pi_lanes_go_to_openshell()
             ):
+                if blocked_at_start is None:
+                    blocked_at_start = frozenset(
+                        item for item, status in classifications.items() if status == "blocked"
+                    )
                 wave_signal = _dispatch_concurrent_wave()
                 if wave_signal == "empty":
                     current = None
@@ -6690,7 +7567,7 @@ def run_loop(
             if phase:
                 break
 
-    snapshot = reconcile(repo, roadmap)
+    snapshot = reconcile(repo, roadmap, read_only=dry_run)
     classifications = snapshot.phases
     current = snapshot.current_phase
     snapshot = StateSnapshot(
@@ -6743,6 +7620,7 @@ def run_loop(
     return snapshot, results
 
 
+@_in_run_mode_scope(lambda args: checked_run_mode(args["run_mode"]))
 def launch_delegated_child(
     *,
     repo: Path,
@@ -6766,7 +7644,13 @@ def launch_delegated_child(
     quiet_blocker_seconds: int = 1800,
     jevdrill_adapter: object | None = None,
     keep_run_tmp: bool = False,
+    run_mode: str | None = None,
 ) -> dict[str, object]:
+    """``run_mode``: ``"autonomous"`` or ``"governed"``; any other value is a ``ValueError``.
+    ``None`` takes the enclosing run's mode, else ``PHASE_LOOP_RUN_MODE``, else autonomous.
+    A governed execute or repair child launches only the exact plan the phase's planning gate
+    approved. It runs no review of its own: without that approval it returns a blocked
+    outcome with ``governed_planning`` and launches nothing."""
     decision = validate_delegation_request(
         repo,
         roadmap,
@@ -6897,6 +7781,42 @@ def launch_delegated_child(
         selection = launch_request.model_selection
     spec = build_launch_spec(launch_request)
     _launcher_module.refuse_unwired_executor_spec(spec, dry_run=dry_run)
+
+    def _held_by_planning(artifacts: Mapping[str, Path]) -> dict[str, object] | None:
+        if active_run_mode() != "governed" or dry_run:
+            return None
+        held = _direct_request_hold(repo, roadmap, parent_phase, plan, request.product_action, launch_request)
+        if held is None:
+            return None
+        artifact_paths = {key: str(value) for key, value in artifacts.items()}
+        summary = _persist_terminal_summary(dict(artifacts), build_terminal_summary(
+            terminal_status="blocked",
+            terminal_blocker=_planning_hold_blocker(parent_phase.upper(), held),
+            verification_status="blocked",
+            next_action=_DIRECT_PLANNING_REMEDY,
+            artifact_paths=artifact_paths,
+        ))
+        lineage = {
+            "delegation_request": request.to_json(),
+            "delegation_decision": decision.to_json(),
+            "parent_child": replace(parent_child, child_closeout_result=_delegated_child_closeout_result(
+                decision=decision, terminal_summary=summary, dry_run=dry_run,
+            )).to_json(),
+            "terminal_summary": summary,
+            "governed_planning": _planning_hold_metadata(held),
+        }
+        return {
+            "decision": decision.to_json(),
+            "result": None,
+            "artifacts": artifact_paths,
+            "launch_metadata": merge_launch_metadata(artifacts.get("metadata"), lineage) or lineage,
+            "terminal_summary": summary,
+            "governed_planning": _planning_hold_metadata(held),
+        }
+
+    # Held before any launch record exists, and checked again after the auth preflight.
+    if (held_child := _held_by_planning({})) is not None:
+        return held_child
     artifacts = run_artifacts(repo, parent_phase.upper(), request.product_action, 1, spec)
     if request.product_action in {"execute", "repair"} and plan is not None and not dry_run:
         artifacts = _record_phase_test_launch(repo, roadmap, plan, artifacts, parent_phase.upper())
@@ -7081,6 +8001,8 @@ def launch_delegated_child(
                 "launch_metadata": launch_metadata,
                 "terminal_summary": terminal_summary,
             }
+        if (held_child := _held_by_planning(artifacts)) is not None:
+            return held_child
         with (
             run_tmp_context(delegation_scratch.tmp_dir)
             if delegation_scratch is not None
@@ -7097,7 +8019,8 @@ def launch_delegated_child(
                 quiet_blocker_seconds=quiet_blocker_seconds,
             )
         child_automation = _parsed_child_automation(result, spec)
-        terminal_status = "planned" if dry_run else ("unknown" if result.failed else "executed")
+        missing_cli = _missing_cli_blocker(result)
+        terminal_status = "blocked" if missing_cli else "planned" if dry_run else ("unknown" if result.failed else "executed")
         preliminary_summary = {
             "terminal_status": terminal_status,
             "verification_status": "failed" if result.failed else ("not_run" if not dry_run else "passed"),
@@ -7126,9 +8049,11 @@ def launch_delegated_child(
             artifacts,
             build_terminal_summary(
                 terminal_status=terminal_status,
-                terminal_blocker=None if not result.failed else {"human_required": False, "blocker_summary": "Delegated child launch failed."},
+                terminal_blocker=missing_cli or (
+                    None if not result.failed else {"human_required": False, "blocker_summary": "Delegated child launch failed."}
+                ),
                 verification_status="failed" if result.failed else ("not_run" if not dry_run else "passed"),
-                next_action=(
+                next_action=str(missing_cli["blocker_summary"]) if missing_cli else (
                     "Inspect the delegated child log and lineage metadata before retrying."
                     if result.failed
                     else "Inspect the delegated child artifacts through the runner metadata."
@@ -7416,7 +8341,7 @@ def _launch_ready_lane_wave(
             phase=phase,
             blocker=blocker,
             diagnostic=execution_diagnostic,
-            next_action="Repair or replan the Pipeline-aware phase before launching scheduler lane work.",
+            next_action=_after_a_plan_bundle_stop(repo, roadmap, phase, plan, execution_diagnostic),
         )
         return {
             "phase_status": "blocked",
@@ -7890,8 +8815,12 @@ def launch_harness_lane_work_unit(
     is a ``ValueError``. ``None`` takes the enclosing run's mode when called inside one, else
     ``PHASE_LOOP_RUN_MODE``, else autonomous. A governed run refuses a routed lane executor,
     including one host preparation proposes, before any request, spec, launch.json,
-    work-unit state, journal or launch exists, and returns a typed placement refusal."""
-    import threading
+    work-unit state, journal or launch exists, and returns a typed placement refusal.
+
+    A governed lane that executes the plan launches only the exact plan the phase's planning
+    gate approved. Lanes share that one approval and run no review of their own: without it
+    the lane is a typed placement refusal with ``governed_planning``. A dry run is not
+    checked."""
     from . import lane_launch as _lane_launch
     from .sandbox_policy import PlacementConfigError as _PlacementConfigError
 
@@ -7944,7 +8873,7 @@ def launch_harness_lane_work_unit(
             terminal_status="blocked",
             terminal_blocker=blocker,
             verification_status="blocked",
-            next_action="Repair or replan the Pipeline-aware phase before launching harness lane work.",
+            next_action=_after_a_plan_bundle_stop(repo, roadmap, assignment.phase, plan, diagnostic),
         )
         terminal_summary = _attach_phase_loop_closeout(
             repo=repo,
@@ -8107,6 +9036,40 @@ def launch_harness_lane_work_unit(
     is_non_pi_laneexec = placement_active and resolved_executor != "pi"
     if not is_non_pi_laneexec:
         _launcher_module.refuse_unwired_executor_spec(spec, dry_run=dry_run)
+
+    def _held_by_planning(artifacts: Mapping[str, Path]) -> dict[str, object] | None:
+        if effective_run_mode != "governed" or dry_run:
+            return None
+        held = _direct_request_hold(
+            repo, roadmap, assignment.phase, plan, action, request, unit_kind=assignment.work_unit_kind,
+        )
+        if held is None:
+            return None
+        hold_blocker = _planning_hold_blocker(assignment.phase, held)
+        artifact_paths = {key: str(value) for key, value in artifacts.items()}
+        return {
+            "request": {},
+            "spec": {},
+            "result": None,
+            "state": None,
+            "terminal_summary": _persist_terminal_summary(dict(artifacts), build_terminal_summary(
+                terminal_status="blocked",
+                terminal_blocker=hold_blocker,
+                verification_status="blocked",
+                next_action=_DIRECT_PLANNING_REMEDY,
+                artifact_paths=artifact_paths,
+            )),
+            "artifacts": artifact_paths,
+            "placement": _lane_launch.LaneLaunchOutcome(
+                status="refused", route="refused", code=held.reason,
+                reason=str(hold_blocker["blocker_summary"]), executor=resolved_executor,
+            ).to_json(),
+            "governed_planning": _planning_hold_metadata(held),
+        }
+
+    # Held before any launch record exists, and checked again before the attempt is recorded.
+    if (held_lane := _held_by_planning({})) is not None:
+        return held_lane
     artifacts = run_artifacts(repo, assignment.phase, action, 1, spec)
     if action in {"execute", "repair"} and plan is not None and not dry_run:
         artifacts = _record_phase_test_launch(repo, roadmap, plan, artifacts, assignment.phase)
@@ -8183,6 +9146,7 @@ def launch_harness_lane_work_unit(
         artifacts_str = {key: str(value) for key, value in artifacts.items()}
         unit_policy: dict[str, object] = {
             "executor": resolved_executor,
+            **launched_model_policy(spec),
             "work_unit_kind": assignment.work_unit_kind,
             "harness_lane_assignment": assignment.to_json(),
         }
@@ -8218,6 +9182,8 @@ def launch_harness_lane_work_unit(
             unit_policy["scheduler_context"] = scheduler_ctx
             unit_policy["scheduler_selected_neighbor_unit_ids"] = list(expected_neighbors)
 
+        if (held_lane := _held_by_planning(artifacts)) is not None:
+            return held_lane
         if placement_active:
             # The placed attempt keeps the identity its scheduler context was captured with.
             state = launch_work_unit_attempt(
@@ -8248,6 +9214,31 @@ def launch_harness_lane_work_unit(
                     provenance=precomputed_provenance,
                 )
 
+        def _settle_blocked(reason_text: str) -> WorkUnitState:
+            blocked_wu = replace(state, status="blocked", updated_at=utc_now())
+            write_work_unit_state(
+                repo, blocked_wu, roadmap=roadmap, plan=plan, stamp_provenance=False
+            )
+            append_work_unit_event(
+                repo,
+                WorkUnitEventMetadata(
+                    identity=identity,
+                    status="blocked",
+                    event_type="blocked",
+                    launch_metadata={"reason": reason_text},
+                    artifacts=artifacts_str,
+                    heartbeat_path=blocked_wu.heartbeat_path,
+                    terminal_summary_path=blocked_wu.terminal_summary_path,
+                ),
+                roadmap=roadmap,
+                plan=plan,
+                roadmap_sha256=blocked_wu.roadmap_sha256,
+                phase_sha256=blocked_wu.phase_sha256,
+                plan_sha256=blocked_wu.plan_sha256,
+                stamp_provenance=False,
+            )
+            return blocked_wu
+
         if placement_active:
             cancel_ev = (
                 placement_cancelled
@@ -8255,31 +9246,6 @@ def launch_harness_lane_work_unit(
                 else threading.Event()
             )
             launch_entered = [False]
-
-            def _settle_blocked(reason_text: str) -> WorkUnitState:
-                blocked_wu = replace(state, status="blocked", updated_at=utc_now())
-                write_work_unit_state(
-                    repo, blocked_wu, roadmap=roadmap, plan=plan, stamp_provenance=False
-                )
-                append_work_unit_event(
-                    repo,
-                    WorkUnitEventMetadata(
-                        identity=identity,
-                        status="blocked",
-                        event_type="blocked",
-                        launch_metadata={"reason": reason_text},
-                        artifacts=artifacts_str,
-                        heartbeat_path=blocked_wu.heartbeat_path,
-                        terminal_summary_path=blocked_wu.terminal_summary_path,
-                    ),
-                    roadmap=roadmap,
-                    plan=plan,
-                    roadmap_sha256=blocked_wu.roadmap_sha256,
-                    phase_sha256=blocked_wu.phase_sha256,
-                    plan_sha256=blocked_wu.plan_sha256,
-                    stamp_provenance=False,
-                )
-                return blocked_wu
 
             try:
                 with (
@@ -8386,7 +9352,14 @@ def launch_harness_lane_work_unit(
             # Keep persisted state `running` for reconciliation; post-handoff summary/metrics
             # errors must NEVER overwrite `running` to `blocked`.
             pi_result = outcome.launch_result
-            if outcome.status == "uncertain":
+            missing_cli = _missing_cli_blocker(pi_result) if pi_result is not None else None
+            if missing_cli:
+                # Nothing was started, so nothing can close this lane later.
+                state = _settle_blocked(EXECUTOR_CLI_MISSING)
+                wu_succeeded = False
+                next_action_text = str(missing_cli["blocker_summary"])
+                term_status = verif_status = "blocked"
+            elif outcome.status == "uncertain":
                 wu_succeeded = False
                 next_action_text = "Reconcile uncertain LaneExec lane launch before retrying."
                 term_status = "executing"
@@ -8425,7 +9398,7 @@ def launch_harness_lane_work_unit(
             work_unit_scratch_finalized = True
             terminal_summary = build_terminal_summary(
                 terminal_status=term_status,
-                terminal_blocker=None,
+                terminal_blocker=missing_cli,
                 verification_status=verif_status,
                 next_action=next_action_text,
                 artifact_paths=artifacts_str,
@@ -8506,11 +9479,15 @@ def launch_harness_lane_work_unit(
             work_unit_scratch, succeeded=wu_succeeded, keep_run_tmp=work_unit_keep_tmp
         )
         work_unit_scratch_finalized = True
+        missing_cli = _missing_cli_blocker(result)
+        if missing_cli:
+            state = _settle_blocked(EXECUTOR_CLI_MISSING)
         terminal_summary = build_terminal_summary(
-            terminal_status="complete" if dry_run else "executing",
-            terminal_blocker=None,
-            verification_status="passed" if dry_run else "not_run",
-            next_action="Dry-run fake harness lane launch recorded." if dry_run else "Await harness lane closeout.",
+            terminal_status="blocked" if missing_cli else "complete" if dry_run else "executing",
+            terminal_blocker=missing_cli,
+            verification_status="blocked" if missing_cli else "passed" if dry_run else "not_run",
+            next_action=str(missing_cli["blocker_summary"]) if missing_cli
+            else "Dry-run fake harness lane launch recorded." if dry_run else "Await harness lane closeout.",
             artifact_paths=artifacts_str,
             work_unit=state.to_json(),
             run_tmp_cleanup=wu_cleanup,
@@ -8744,7 +9721,8 @@ def resume_work_units(
     is a ``ValueError``. ``None`` takes the enclosing run's mode when called inside one, else
     ``PHASE_LOOP_RUN_MODE``, else autonomous. A governed run refuses to relaunch an attempt
     whose recorded executor is routed (``GovernedExecutorRefused``, a ``ValueError``)
-    before anything is superseded or written."""
+    before anything is superseded or written. A governed execution retry without a
+    matching plan approval raises ``ReviewHold`` at the same boundary."""
     existing = trusted_work_unit_state_for_phase(repo, phase, roadmap=roadmap, plan=plan)
     active = [
         state
@@ -8769,6 +9747,10 @@ def resume_work_units(
             )
             if refusal is not None:
                 raise GovernedExecutorRefused(refusal)
+            if active_run_mode() == "governed" and state.identity.kind in _PLAN_EXECUTING_UNITS:
+                held = _direct_launch_plan_hold(repo, roadmap, state.identity.phase, selected=plan, effective=plan)
+                if held is not None:
+                    raise ReviewHold(held)
             next_identity = WorkUnitIdentity(
                 phase=state.identity.phase,
                 kind=state.identity.kind,
@@ -8966,6 +9948,25 @@ def _select_ready_phase(repo: Path, roadmap: Path, classifications: dict[str, st
     if awaiting_closeout:
         return awaiting_closeout
     return next((p for p in phases if classifications.get(p) != "complete"), None)
+
+
+def _dependency_complete_waves(
+    roadmap: Path,
+    waves: tuple[tuple[str, ...], ...],
+    classifications: dict[str, str],
+) -> tuple[tuple[str, ...], ...]:
+    """Drop from each of ``iter_waves``'s waves the phases that have a direct or
+    indirect dependency which is not ``complete``. Any other status, or none, holds
+    the dependent back. With no blocked phase, the first unfinished wave is unchanged."""
+    aliases = tuple(alias for wave in waves for alias in wave)
+    dependencies = _roadmap_phase_dependencies(roadmap.read_text(encoding="utf-8"), aliases)
+    complete: set[str] = set()
+    filtered: list[tuple[str, ...]] = []
+    for wave in waves:
+        kept = tuple(alias for alias in wave if dependencies[alias] <= complete)
+        complete.update(alias for alias in kept if classifications.get(alias) == "complete")
+        filtered.append(kept)
+    return tuple(filtered)
 
 
 def _relocate_under(worktree: Path, repo: Path, path: Path) -> Path:
@@ -11354,6 +12355,8 @@ def _run_legible_panel(
         ),
         None,
     )
+    # A board with no eligible seat is blocked before the ladder runs, so no leg names it.
+    refusal = refusal or getattr(result, "president_block_reason", None)
     ruling = None
     if landing_policy is not None and landing_policy.requires_president:
         # The ladder walk is persisted BEFORE any landing decision so a refusal,
@@ -11400,6 +12403,7 @@ def _run_legible_panel(
         if ruling is None:
             raise legible_evidence.LegibleProcessBootstrapError(
                 "mandatory exact-head LEGIBLE implementation board returned no president ruling"
+                + (f" ({refusal})" if refusal else "")
             )
         if president_blocks_landing(ruling):
             raise legible_evidence.LegibleProcessBootstrapError(
@@ -12569,14 +13573,7 @@ def repair_precondition_for_snapshot(
     snapshot: StateSnapshot,
 ) -> dict[str, object]:
     blocker_class = snapshot.blocker_class
-    sticky_blockers = {
-        "missing_secret",
-        "account_or_billing_setup",
-        "admin_approval",
-        "product_decision_missing",
-        "destructive_operation",
-    }
-    if snapshot.human_required or blocker_class in sticky_blockers:
+    if snapshot.human_required or blocker_class in STICKY_BLOCKER_CLASSES:
         return {
             "status": "sticky",
             "reason": "sticky_blocker",
@@ -12639,17 +13636,17 @@ def _recover_verified_dirty_closeout(
     selection,
     *,
     action: str,
+    source_bundle=None,
 ) -> tuple[str, LoopEvent] | None:
-    automation = _latest_verified_dirty_child_automation(repo, phase)
+    automation = _finishable_report(repo, roadmap, phase, plan, source_bundle)
     if not automation:
         return None
     dirty_paths = _dirty_paths(repo)
-    if not dirty_paths:
-        return None
-    plan_for_ownership = plan or _latest_launch_plan_path(repo, phase)
+    plan_for_ownership = plan or _latest_launch_plan_path(repo, roadmap, phase)
     dirty_summary = _classify_dirty_paths(repo, roadmap, plan_for_ownership, [], dirty_paths, current_phase=phase)
     status, blocker = _dirty_outcome(
         dirty_summary,
+        phase=phase,
         blocked_summary="Phase reported verified dirty closeout but left dirty paths that are not closeout-safe.",
     )
     terminal_status = "complete" if status == "awaiting_phase_closeout" else "blocked"
@@ -12701,24 +13698,154 @@ def _recover_verified_dirty_closeout(
     )
 
 
-def _latest_verified_dirty_child_automation(repo: Path, phase: str) -> dict[str, object] | None:
+def _latest_verified_dirty_child_automation(repo: Path, roadmap: Path, phase: str) -> dict[str, object] | None:
+    """The phase's newest report, if it says "verified, files left to commit".
+
+    An older report says nothing about the files that are there now (agent-harness#2789). So the
+    search ends at the newest recorded launch, also when it left no report, at a completed closeout
+    and at a ``reopen``. Refused starts, hints and dry runs launch nothing and do not end it. A
+    repair that is killed together with the runner leaves no record, so it does not end it either.
+    A report that the runner itself refused does not count."""
     for event in reversed(read_events(repo)):
-        if str(event.get("phase", "")).upper() != phase.upper():
+        if (
+            str(event.get("phase", "")).upper() != phase.upper()
+            or not roadmap_paths_match(event.get("repo"), event.get("roadmap"), repo, roadmap)[0]
+        ):
             continue
         metadata = event.get("metadata")
-        if not isinstance(metadata, dict):
-            continue
+        metadata = metadata if isinstance(metadata, dict) else {}
         automation = metadata.get("child_automation")
-        if not isinstance(automation, dict):
-            continue
+        if isinstance(automation, dict):
+            verified = (
+                automation.get("automation_status") == "blocked"
+                and _optional_automation_literal(automation.get("automation_blocker_class")) == "dirty_worktree_conflict"
+                and automation.get("automation_verification_status") == "passed"
+                and str(automation.get("automation_human_required", "")).lower() != "true"
+            )
+            return dict(automation) if verified and not _runner_refused_report(event, metadata) else None
+        launch = metadata.get("launch")
+        action = str(event.get("action") or "")
         if (
-            automation.get("automation_status") == "blocked"
-            and _optional_automation_literal(automation.get("automation_blocker_class")) == "dirty_worktree_conflict"
-            and automation.get("automation_verification_status") == "passed"
-            and str(automation.get("automation_human_required", "")).lower() != "true"
+            (isinstance(launch, dict) and not launch.get("dry_run"))
+            or action == "phase_reopen"
+            or (event.get("status") in {"executing", "complete"} and not action.startswith("coordinator."))
         ):
-            return dict(automation)
+            return None
     return None
+
+
+def _recorded_check(metadata: object) -> dict | None:
+    """The result of the runner's own check on an event. Early releases kept it only in the report."""
+    metadata = metadata if isinstance(metadata, dict) else {}
+    automation = metadata.get("child_automation")
+    for place in (metadata, automation if isinstance(automation, dict) else {}):
+        if isinstance(place.get("runner_verification"), dict):
+            return place["runner_verification"]
+    return None
+
+
+def _runner_refused_report(event: dict, metadata: dict) -> bool:
+    """The runner's own result on the same event wins over what the executor reports: a failed
+    check, or a blocker of the runner's own. ``dirty_worktree_conflict`` is the report's own class,
+    and also the runner's for files that need sorting, which the closeout decides again.
+    ``repeated_verification_failure`` also stands for a report that the runner missed, so there the
+    recorded check decides."""
+    blocker = event.get("blocker")
+    blocker_class = blocker.get("blocker_class") if isinstance(blocker, dict) else None
+    return blocker_class not in {None, "dirty_worktree_conflict", "repeated_verification_failure"} or (
+        _runner_verification_fails_closed(_recorded_check(metadata))
+    )
+
+
+def _finishable_report(
+    repo: Path, roadmap: Path, phase: str, plan: Path | None, source_bundle
+) -> dict[str, object] | None:
+    """The report that a closeout may finish now, without another launch. The files may have
+    changed since the launch, so the write boundary is asked again. A changed protected file can put the
+    plan out of date, so without a current plan that of the last launch counts."""
+    automation = _latest_verified_dirty_child_automation(repo, roadmap, phase)
+    dirty_paths = _dirty_paths(repo) if automation else []
+    if not dirty_paths:
+        return None
+    launch_plan = plan or _latest_launch_plan_path(repo, roadmap, phase)
+    if _pipeline_boundary_blocker(repo, roadmap, launch_plan, source_bundle, dirty_paths, phase=phase) is not None:
+        return None
+    return automation
+
+
+def _control_files_only(repo: Path, roadmap: Path, phase: str, snapshot: StateSnapshot) -> bool:
+    control = parse_plan_ownership(repo, roadmap, find_plan_artifact(repo, phase, roadmap=roadmap)).control_paths
+    paths = (*snapshot.dirty_paths, *snapshot.phase_owned_dirty_paths, *snapshot.previous_phase_owned_paths)
+    return bool(paths) and all(path in control for path in paths)
+
+
+def _last_check_failed(repo: Path, roadmap: Path, phase: str, *, of_last_launch: bool = False) -> bool:
+    """Whether the runner's newest check of the phase failed. A skipped check decides nothing.
+    ``of_last_launch``: only a check that belongs to the newest launch."""
+    for event in reversed(read_events(repo)):
+        if (
+            str(event.get("phase", "")).upper() != phase.upper()
+            or not roadmap_paths_match(event.get("repo"), event.get("roadmap"), repo, roadmap)[0]
+        ):
+            continue
+        result = _recorded_check(event.get("metadata"))
+        if result is not None and result.get("status") != "skipped_no_diff":
+            return _runner_verification_fails_closed(result)
+        metadata = event.get("metadata")
+        launch = metadata.get("launch") if isinstance(metadata, dict) else None
+        if of_last_launch and isinstance(launch, dict) and not launch.get("dry_run"):
+            return False
+    return False
+
+
+def _content_id(repo: Path, path: str) -> str | None:
+    """What is at a dirty path now; ``None`` if that cannot be told."""
+    target = repo / path
+    try:
+        if target.is_symlink():
+            return "link:" + hashlib.sha256(os.fsencode(os.readlink(target))).hexdigest()
+        if target.is_file():
+            with target.open("rb") as file:
+                return "file:" + hashlib.file_digest(file, "sha256").hexdigest()
+    except OSError:
+        return None
+    # A quoted name is not the name on the disk, so nothing is known about that file.
+    return None if "\\" in path or os.path.lexists(target) else "deleted"
+
+
+def _files_left_by_launch(
+    repo: Path, roadmap: Path, plan: Path | None, before: list[str], own_earlier_files: frozenset[str]
+) -> dict[str, str]:
+    """The owned files that this launch left, with their content. A file that was there before the
+    launch is not one of them, unless an earlier launch of the phase left it."""
+    ownership = parse_plan_ownership(repo, roadmap, plan)
+    others = set(before) - own_earlier_files
+    left = {
+        path: _content_id(repo, path) for path in _dirty_paths(repo)
+        if path not in others and path not in ownership.control_paths and ownership.matches_dirty_output(path)
+    }
+    return {path: content for path, content in left.items() if content is not None}
+
+
+def _own_earlier_files(repo: Path, roadmap: Path, phase: str) -> frozenset[str]:
+    """The files that the phase's newest launch left and nobody has changed since."""
+    for event in reversed(read_events(repo)):
+        if (
+            str(event.get("phase", "")).upper() != phase.upper()
+            or not roadmap_paths_match(event.get("repo"), event.get("roadmap"), repo, roadmap)[0]
+        ):
+            continue
+        metadata = event.get("metadata")
+        metadata = metadata if isinstance(metadata, dict) else {}
+        launch = metadata.get("launch")
+        if isinstance(launch, dict) and not launch.get("dry_run"):
+            left = metadata.get("files_left")
+            if not isinstance(left, dict):
+                return frozenset()
+            return frozenset(path for path, content in left.items() if _content_id(repo, path) == content)
+        if event.get("action") == "phase_reopen" or event.get("status") == "complete":
+            return frozenset()
+    return frozenset()
 
 
 def _planned_repair_closeout(automation: dict[str, object]) -> bool:
@@ -12752,6 +13879,138 @@ def _planned_repair_closeout(automation: dict[str, object]) -> bool:
     if _optional_automation_literal(automation.get("automation_blocker_summary")):
         return False
     return True
+
+
+def _phase_events_newest_first(repo: Path, roadmap: Path, phase: str) -> Iterable[dict]:
+    for event in reversed(read_events(repo)):
+        if (
+            str(event.get("phase", "")).upper() == phase.upper()
+            and roadmap_paths_match(event.get("repo"), event.get("roadmap"), repo, roadmap)[0]
+        ):
+            yield event
+
+
+def _a_lane_started(lanes: Mapping[str, object], not_started: set) -> bool:
+    """Whether a lane event tells of a lane that really started. Asked newest first: the end of a wave
+    says which of its lanes, reported before it, never did."""
+    attempt, records = lanes.get("attempt"), lanes.get("lanes")
+    if isinstance(records, dict):  # the end of a wave
+        if all(record.get("status") in {"prepared", "cancelled_before_launch"} for record in records.values()):
+            not_started.add(attempt)
+            return False
+        return True
+    return bool(lanes.get("lane_id")) and attempt not in not_started
+
+
+def _where_the_phase_ran(repo: Path, roadmap: Path, phase: str) -> str:
+    """Where the newest execution of the phase ran, from real launches only: ``openshell`` (or
+    another sandbox) or ``host`` for Pi, ``other`` for another executor. ``nowhere`` if a repair
+    has nothing to mend: no execution since the phase was last opened, or lanes that only paused."""
+    from .thin_openshell_runner import PAUSES
+
+    not_started: set = set()
+    for event in _phase_events_newest_first(repo, roadmap, phase):
+        if event.get("action") in {"phase_reopen", "manual_recovery"}:
+            return "nowhere"
+        metadata = event.get("metadata")
+        if not isinstance(metadata, dict) or metadata.get("dry_run_only"):
+            continue
+        lanes, request = metadata.get("lane_scheduler"), metadata.get("launch_request")
+        if isinstance(lanes, dict):
+            if lanes.get("reason") in PAUSES:
+                return "nowhere"
+            if not _a_lane_started(lanes, not_started):
+                continue
+            if (lanes.get("executor") or event.get("selected_executor")) != "pi":
+                return "other"
+            capacity = lanes.get("capacity")
+            in_openshell = isinstance(capacity, dict) and capacity.get("reason") == "openshell"
+            return "openshell" if in_openshell or lanes.get("route") == "lane_placement" else "host"
+        if "launch" in metadata and isinstance(request, dict) and request.get("action") == "execute":
+            return "host" if request.get("executor") == "pi" else "other"
+    return "nowhere"
+
+
+def _openshell_lanes_changed_nothing(repo: Path, roadmap: Path, phase: str) -> bool:
+    """Whether all lanes of the phase finished in OpenShell without a change to the present commit,
+    and its check passed on that. A lane that failed, or that changed a file, says no."""
+    for event in _phase_events_newest_first(repo, roadmap, phase):
+        metadata = event.get("metadata")
+        metadata = metadata if isinstance(metadata, dict) else {}
+        lanes, check = metadata.get("lane_scheduler"), metadata.get("runner_verification")
+        records = lanes.get("lanes") if isinstance(lanes, dict) else None
+        if not isinstance(records, dict) or not records:
+            if event.get("status") == "awaiting_phase_closeout":
+                continue
+            return False
+        return (
+            event.get("status") == "awaiting_phase_closeout"
+            and lanes.get("reason") == "accepted"
+            and (lanes.get("capacity") or {}).get("reason") == "openshell"
+            and lanes.get("head") == _git_output(repo, "rev-parse", "HEAD")
+            and all(record.get("status") == "complete" and not record.get("paths") for record in records.values())
+            and isinstance(check, dict)
+            and check.get("ok") is True
+        )
+    return False
+
+
+def _reopened_after_its_lanes_ran(repo: Path, roadmap: Path, phase: str) -> bool:
+    """Whether a person opened the phase again after lanes of it had run, and it has not been completed
+    since. Only then can its work already be in a commit."""
+    reopened, not_started = False, set()
+    for event in _phase_events_newest_first(repo, roadmap, phase):
+        if event.get("action") in {"phase_reopen", "manual_recovery"}:
+            reopened = True
+        elif not reopened:
+            if event.get("status") == "complete":
+                return False
+        else:
+            metadata = event.get("metadata")
+            lanes = metadata.get("lane_scheduler") if isinstance(metadata, dict) else None
+            if isinstance(lanes, dict) and _a_lane_started(lanes, not_started):
+                return True
+    return False
+
+
+def _lane_attempts_before_a_reopen(repo: Path, roadmap: Path, phase: str) -> frozenset[str]:
+    """The lane attempts from before a person last opened the phase again."""
+    events = iter(_phase_events_newest_first(repo, roadmap, phase))
+    for event in events:
+        if event.get("action") in {"phase_reopen", "manual_recovery"}:
+            break
+    found = [(event.get("metadata") or {}).get("lane_scheduler") for event in events]
+    return frozenset(lanes["attempt"] for lanes in found if isinstance(lanes, dict) and lanes.get("attempt"))
+
+
+def _reopen_command(repo: Path, roadmap: Path, phase: str) -> str:
+    roadmap_arg = shlex.quote(roadmap_repo_relative_path(repo, roadmap))
+    return f"`phase-loop reopen --roadmap {roadmap_arg} --phase {phase} --reason \"<why>\"`"
+
+
+def _run_command(repo: Path, roadmap: Path, phase: str) -> str:
+    roadmap_arg = shlex.quote(roadmap_repo_relative_path(repo, roadmap))
+    return f"`phase-loop run --roadmap {roadmap_arg} --phase {phase}`"
+
+
+def _reopen_after_a_commit(repo: Path, roadmap: Path, phase: str, *, plan_first: bool = False) -> str:
+    """``reopen`` refuses uncommitted work, and lanes start from the last commit."""
+    plans = f", then {_run_command(repo, roadmap, phase)}, which plans it," if plan_first else ""
+    return (
+        f"Commit everything that is not committed yet. Then run {_reopen_command(repo, roadmap, phase)}{plans} "
+        "and the phase again."
+    )
+
+
+def _lane_recovery_text(repo: Path, roadmap: Path, phase: str, reason: str, details: Mapping[str, object]) -> str:
+    records = [_repo_relative(repo, Path(str(path))) for path in details.get("journal_paths") or ()]
+    records += [str(unit) for unit in details.get("work_unit_ids") or ()]
+    return (
+        f"A lane of this phase failed or was interrupted ({reason}), and nothing starts again before a person has "
+        f"settled it. The record is {', '.join(records)}. Settle it as \"Deliberate recovery\" in "
+        "docs/phase-loop/lane-scheduler.md of agent-harness says: look at the lane's log and worktree, keep or discard "
+        f"its output, and move the record out of `lane-attempts`. {_reopen_after_a_commit(repo, roadmap, phase)}"
+    )
 
 
 def _latest_planned_repair_child_automation(repo: Path, phase: str) -> dict[str, object] | None:
@@ -12915,9 +14174,12 @@ def _repair_fallback_candidate(
     return None
 
 
-def _latest_launch_plan_path(repo: Path, phase: str) -> Path | None:
+def _latest_launch_plan_path(repo: Path, roadmap: Path, phase: str) -> Path | None:
     for event in reversed(read_events(repo)):
-        if str(event.get("phase", "")).upper() != phase.upper():
+        if (
+            str(event.get("phase", "")).upper() != phase.upper()
+            or not roadmap_paths_match(event.get("repo"), event.get("roadmap"), repo, roadmap)[0]
+        ):
             continue
         metadata = event.get("metadata")
         if not isinstance(metadata, dict):
@@ -13931,25 +15193,186 @@ def _deliver_acceptance(integration: object | None, result: LaunchResult, verdic
     return None
 
 
-def _executor_launch_failure_blocker(executor: str, phase: str, output: str) -> dict[str, object] | None:
+# Provider failure phrases only (agent-harness#795). The scanned output also holds usage events,
+# CLI help and the child's own text, so bare words such as "usage", "auth" or "account" prove
+# nothing. A phrase may also start right after an escaped newline inside a JSON string.
+_ACCOUNT_OR_BILLING_FAILURE_RE = re.compile(
+    r"(?:\b|(?<=\\[nrt]))(?:"
+    # login
+    r"not (?:logged|signed) in(?:to)?|(?:please|must|need to|have to) (?:log ?in|sign in|re-?authenticate)|"
+    r"(?:log|sign) in (?:again|to continue)|(?:login|sign-in) (?:is )?(?:required|expired|failed)|"
+    r"run [`'\"]*(?:/login|(?:codex|claude|gemini|grok|opencode)(?: auth)? login)|"
+    # authentication
+    r"(?:provider)?auth(?:entication)?[ _]?(?:error|failed|failure|required|expired)|"
+    r"not authenticated|failed to authenticate|401 unauthorized|please set an auth method|"
+    r"(?:code(?: =|:)(?: 401)?|status\": ?\"|401) ?unauthenticated|invalid_grant|"
+    r"authentication (?:has )?timed out|verify your account (?:in your browser )?to continue|"
+    r"oauth authentication is currently not allowed|oauth token does not meet scope|"
+    r"(?:invalid|incorrect) api key|api key not valid|token (?:has )?(?:been )?(?:expired|revoked)|"
+    # quota, rate and usage limits
+    r"insufficient_quota|(?:429,? |status\": ?\")resource_exhausted|"
+    r"(?:(?:stop_reason|model|gemini_enterprise_user)_)?quota[ _](?:has been |was )?(?:exceeded|exhausted|reached)|"
+    r"(?:exceeded|exhausted) your (?:current )?quota|429 too many requests|"
+    r"(?:rate|usage)[ _]?limit[ _]?(?:has been |was )?(?:exceeded|reached|hit|error)|"
+    r"(?:hit|reached|exceeded) (?:your (?:\S{1,30} ){1,4}?|the (?:rate|usage) )(?:limit|cap|budget)|"
+    r"out of (?:extra usage|usage credits|credits|quota)|extra usage is required|"
+    # billing and subscription
+    r"billing[ _](?:error|issue|required|hard[ _]limit)|check your plan and billing|"
+    r"credit balance is too low|insufficient credits|"
+    r"subscription (?:is |has )?(?:required|expired|inactive)|no active subscription|"
+    r"(?:account|organization) (?:is |has been )?(?:disabled|suspended|deactivated)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _signal_name(signum: int) -> str:
+    try:
+        return signal.Signals(signum).name
+    except ValueError:
+        return f"signal {signum}"
+
+
+def _plan_requires_a_bundle(plan: Path | None, stale_plan) -> bool:
+    """``stale_plan``: a refused plan and its diagnostic. A plan with an unknown mode counts as requiring."""
+    try:
+        path = plan or (stale_plan[0] if stale_plan is not None else None)
+        return path is not None and parse_pipeline_plan_metadata(path).required
+    except ValueError:
+        return True
+
+
+def _replanned_for_a_bundle(repo: Path, phase: str, plan: Path | None, stale_plan, new_bundle) -> str | None:
+    """What a person is told when a phase with a source bundle in its old plan is planned again."""
+    if stale_plan is not None:
+        plan, diagnostic = stale_plan
+        reason = f"names a source bundle that cannot be used: {diagnostic.kind}. {diagnostic.message}."
+    elif plan is not None and parse_pipeline_plan_metadata(plan).source_bundle:
+        reason = "names a source bundle."
+    else:
+        return None
+    return (
+        f"{phase} is planned again. Its old plan {_repo_relative(repo, plan)} {reason} "
+        + ("The new plan has no source bundle and requires none, because this run was given none."
+           if new_bundle is None else "The new plan gets the source bundle of this run.")
+    )
+
+
+_IF_DIRTY = "If the working tree is dirty, commit or stash those files first, or add `--allow-dirty`."
+
+
+def _after_a_bundle_stop(
+    repo: Path, roadmap: Path, phase: str, diagnostic, *, reopen: bool = False, needed: bool = False
+) -> str:
+    """The ways on after a run refused the bundle that it was given.
+
+    ``reopen``: the phase has no plan to repair, or was to be planned, so it must be reopened first.
+    ``needed``: a run without a bundle would stop too."""
+    again = f"run `{_reopen_command_text(repo, roadmap, phase)}` and then the phase again" if reopen else "run the phase again"
+    if_dirty = f" {_IF_DIRTY}" if reopen else ""
+    if diagnostic.kind == "mismatched_roadmap_sha256":
+        return (
+            f"Make the Pipeline source bundle again for {roadmap_repo_relative_path(repo, roadmap)}, then {again}. "
+            f"Or, if the bundle is the right one, select its roadmap with `--roadmap`.{if_dirty}"
+        )
+    without = "" if needed else ", or leave it out if the run does not require one"
+    return f"Repair the Pipeline source bundle{without}. Then {again}.{if_dirty}"
+
+
+def _after_a_plan_bundle_stop(repo: Path, roadmap: Path, phase: str, plan: Path, diagnostic) -> str:
+    """The ways on after a run refused the bundle that the phase plan names."""
+    roadmap_ref = roadmap_repo_relative_path(repo, roadmap)
+    run = f"phase-loop run --roadmap {shlex.quote(roadmap_ref)} --phase {phase}"
+    text = (
+        f"To plan {phase} again, run `{_reopen_command_text(repo, roadmap, phase)}`, then one of these with the other "
+        f"options of this run. With a bundle made for {roadmap_ref}: `{run} --source-bundle \"<file>\" --force-replan`. Without a "
+        f"bundle: `{run} --force-replan`; the new plan then has no source bundle and requires none, so leave out "
+        "`--pipeline-mode pipeline_required`. "
+        f"To keep {_repo_relative(repo, plan)}, make its Pipeline source bundle again for {roadmap_ref}, record the "
+        "bundle's SHA-256 in the plan as `source_bundle_sha256` and the roadmap's as `roadmap_sha256`, and run the "
+        "phase again."
+    )
+    if recorded := _overwritten_bundle_sha256(repo, plan):
+        text += (
+            " The bundle file is not the one that the plan was made with. If the roadmap and the protected sources are "
+            f"unchanged, it is enough to put back the file with SHA-256 {recorded} and to run the phase again."
+        )
+    if diagnostic.kind == "mismatched_roadmap_sha256" and diagnostic.actual_sha256:
+        text += " Or, if the bundle is the right one, select its roadmap with `--roadmap`."
+    return f"{text} {_IF_DIRTY}"
+
+
+def _overwritten_bundle_sha256(repo: Path, plan: Path) -> str | None:
+    """The hash that the plan records for its bundle, if the file is gone or is another one now."""
+    try:
+        metadata = parse_pipeline_plan_metadata(plan)
+        if not metadata.source_bundle or not metadata.source_bundle_sha256:
+            return None
+        bundle = _resolve_bundle_path(repo, metadata.source_bundle)
+        same = bundle.is_file() and hashlib.sha256(bundle.read_bytes()).hexdigest() == metadata.source_bundle_sha256
+    except (OSError, ValueError):
+        return None
+    return None if same else metadata.source_bundle_sha256
+
+
+def _reopen_command_text(repo: Path, roadmap: Path, phase: str) -> str:
+    roadmap_arg = shlex.quote(roadmap_repo_relative_path(repo, roadmap))
+    return f"phase-loop reopen --roadmap {roadmap_arg} --phase {phase} --reason \"<why>\""
+
+
+def _reopen_without_a_plan(repo: Path, roadmap: Path, phase: str) -> str:
+    """How to clear a blocked phase that has no plan: a repair needs one, so no run can.
+
+    The command names the roadmap: without it, `reopen` acts on the roadmap of the last run,
+    which may have a phase of the same name.
+    """
+    return (
+        f"{phase} has no plan, so another run cannot repair it. To plan it again, run "
+        f"{_reopen_command(repo, roadmap, phase)}, then {_run_command(repo, roadmap, phase)}. {_IF_DIRTY}"
+    )
+
+
+def _way_on_after_an_install(phase: str) -> str:
+    """The blocker stays until a person clears it, and dispatch skips the executor for a while."""
+    return (
+        f"Then run `phase-loop reopen --phase {phase} --reason \"<why>\"` and "
+        "`phase-loop run --reset-capability` with the same options as before (or with the other executor)."
+    )
+
+
+def _missing_cli_blocker(result: LaunchResult) -> dict[str, object] | None:
+    """The blocker of a launch whose program was gone, the same as the preflight records."""
+    if result.unavailable_reason != EXECUTOR_CLI_MISSING:
+        return None
+    return {
+        "human_required": False,
+        "blocker_class": "account_or_billing_setup",
+        "blocker_summary": result.output,
+        "required_human_inputs": (),
+        "access_attempts": (),
+    }
+
+
+def _executor_launch_failure_blocker(
+    executor: str, phase: str, output: str, *, returncode: int | None = None, next_step: str = ""
+) -> dict[str, object] | None:
     if executor not in {"codex", "claude", "gemini", "grok", "opencode"}:
         return None
-    lowered = output.lower()
-    auth_markers = (
-        "not logged in",
-        "log in",
-        "login",
-        "subscription",
-        "billing",
-        "quota",
-        "rate limit",
-        "extra usage",
-        "usage",
-        "overage",
-        "account",
-        "auth",
-    )
-    if not any(marker in lowered for marker in auth_markers):
+    if returncode is not None and returncode < 0:
+        # A killed child is not an account problem, whatever it printed first. This is the
+        # class _launch_contract_blocker uses for an interrupted launch.
+        return {
+            "human_required": False,
+            "blocker_class": "repeated_verification_failure",
+            "blocker_summary": (
+                f"{_executor_display_name(executor)} live launch for {phase} was terminated by "
+                f"{_signal_name(-returncode)} (return code {returncode}) before it finished."
+                + (f" {next_step}" if next_step else "")
+            ),
+            "required_human_inputs": (),
+            "access_attempts": (),
+        }
+    if not _ACCOUNT_OR_BILLING_FAILURE_RE.search(output):
         return None
     # Reuse the shared display-name helper (grok -> "Grok" via its capitalize
     # fallback) rather than a second executor-literal map that would KeyError on any
@@ -14102,8 +15525,8 @@ def _gitignored_paths(repo: Path, paths: list[str]) -> set[str]:
         # as ignored — but the #5 case is exactly a tracked-then-ignored generated path
         # that the build regenerates, so it must be matched by pattern.
         proc = subprocess.run(
-            ["git", "-C", str(repo), "check-ignore", "--no-index", "--stdin"],
-            input="\n".join(paths),
+            ["git", "-C", str(repo), "check-ignore", "--no-index", "-z", "--stdin"],
+            input="\0".join(paths),
             capture_output=True,
             text=True,
         )
@@ -14113,14 +15536,14 @@ def _gitignored_paths(repo: Path, paths: list[str]) -> set[str]:
     # >=128 = a real error (e.g. not a git repo) — only trust stdout on 0/1.
     if proc.returncode >= 128:
         return set()
-    return {line.strip().strip('"') for line in proc.stdout.splitlines() if line.strip()}
+    return {path for path in proc.stdout.split("\0") if path}
 
 
 def _tracked_paths(repo: Path, paths: list[str] | tuple[str, ...] | set[str]) -> set[str] | None:
     """Return the subset of *paths* that are tracked in git's index/HEAD.
 
-    Uses ``git ls-files`` (which lists only tracked files matching the given
-    pathspecs). A path is "tracked" iff it appears in the output.
+    Uses ``git ls-files`` (which lists only tracked files). A path is "tracked"
+    iff it appears in the output.
 
     Returns ``None`` when the ``git ls-files`` probe itself FAILS (non-zero exit
     or an exception) — deliberately distinct from an empty set (probe succeeded,
@@ -14134,13 +15557,11 @@ def _tracked_paths(repo: Path, paths: list[str] | tuple[str, ...] | set[str]) ->
         return set()
     try:
         out = subprocess.check_output(
-            ["git", "-C", str(repo), "ls-files", "-z", "--", *path_list],
-            text=True,
-            stderr=subprocess.DEVNULL,
+            ["git", "-C", str(repo), "ls-files", "-z"], stderr=subprocess.DEVNULL,
         )
     except Exception:
         return None
-    tracked = {entry.strip().strip('"') for entry in out.split("\0") if entry.strip()}
+    tracked = {os.fsdecode(name) for name in out.split(b"\0")}
     return {p for p in path_list if p in tracked}
 
 
@@ -14180,21 +15601,9 @@ def _untracked_gitignored_paths(repo: Path, paths: list[str] | tuple[str, ...]) 
 
 def _dirty_paths(repo: Path) -> list[str]:
     try:
-        status = subprocess.check_output(
-            ["git", "-C", str(repo), "status", "--porcelain", "--untracked-files=all"],
-            text=True,
-        )
+        return sorted(both_sides(read_git_status(repo)))
     except Exception:
         return []
-    paths: list[str] = []
-    for line in status.splitlines():
-        path = line[3:] if len(line) > 3 else ""
-        if " -> " in path:
-            path = path.split(" -> ", 1)[1]
-        path = path.strip().strip('"')
-        if path:
-            paths.append(path)
-    return sorted(dict.fromkeys(paths))
 
 
 def _worktree_clean_probe(repo: Path) -> bool | None:
@@ -14222,80 +15631,59 @@ def _worktree_clean_probe(repo: Path) -> bool | None:
 
 
 def _detect_dirty_renames(repo: Path) -> dict[str, str]:
-    """Detect rename pairs in the dirty tree.
+    """`{source: destination}` for every exact move in the dirty tree.
 
-    Returns `{source: destination}` for both git-reported renames
-    (`R src -> dst` in `git status --porcelain`) and filesystem-only moves
-    that git did not pair, identified by blob-hash equality between the
-    deleted HEAD blob and an untracked working-tree file.
-
-    Pairing is exact (blob-equal), not similarity-based — a move that
-    rewrites content will not be detected, by design. Callers should add
-    an explicit ownership declaration for that case.
+    A move is exact if the file at its new name has the blob that HEAD has at the
+    old name. That covers a staged rename (`R src -> dst`), and a filesystem-only
+    move that git did not pair (a deletion plus an untracked file). It is not
+    similarity-based: a move that rewrites content is not returned, by design.
+    Callers should add an explicit ownership declaration for that case.
     """
     try:
-        status = subprocess.check_output(
-            ["git", "-C", str(repo), "status", "--porcelain", "--untracked-files=all"],
-            text=True,
-        )
-    except Exception:
+        return _exact_moves(repo, read_git_status(repo))
+    except (OSError, subprocess.SubprocessError):
         return {}
 
-    renames: dict[str, str] = {}
-    deletions: list[str] = []
-    untracked: list[str] = []
-    for line in status.splitlines():
-        if len(line) < 4:
-            continue
-        xy = line[:2]
-        path = line[3:]
-        if " -> " in path:
-            src, dst = path.split(" -> ", 1)
-            renames[src.strip().strip('"')] = dst.strip().strip('"')
-            continue
-        path = path.strip().strip('"')
-        if not path:
-            continue
-        if xy == "??":
-            untracked.append(path)
-        elif "D" in xy:
-            deletions.append(path)
 
-    if not deletions or not untracked:
-        return renames
+def _exact_moves(repo: Path, entries: Sequence[GitStatusEntry]) -> dict[str, str]:
+    """:func:`_detect_dirty_renames` for a status that was read. Raises if Git fails."""
+    staged = [(entry.origin, entry.path) for entry in entries if entry.origin and "R" in entry.xy and "D" not in entry.xy]
+    # A file that was staged under a new name and moved again was deleted at its first name.
+    deleted = [entry.origin if entry.origin and "R" in entry.xy else entry.path for entry in entries if "D" in entry.xy]
+    untracked = [entry.path for entry in entries if entry.xy == "??"]
+    if not staged and not (deleted and untracked):
+        return {}
 
-    untracked_pool = list(untracked)
-    for deletion in deletions:
-        try:
-            head_blob = subprocess.check_output(
-                ["git", "-C", str(repo), "rev-parse", f"HEAD:{deletion}"],
-                text=True,
-                stderr=subprocess.DEVNULL,
-            ).strip()
-        except Exception:
-            continue
-        if not head_blob:
-            continue
-        matched: str | None = None
-        for candidate in untracked_pool:
-            try:
-                if not (repo / candidate).is_file():
-                    continue
-                candidate_blob = subprocess.check_output(
-                    ["git", "-C", str(repo), "hash-object", candidate],
-                    text=True,
-                    stderr=subprocess.DEVNULL,
-                ).strip()
-            except Exception:
-                continue
-            if candidate_blob == head_blob:
-                matched = candidate
-                break
-        if matched is not None:
-            renames[deletion] = matched
-            untracked_pool.remove(matched)
+    def git(*args: str, names: str | None = None) -> bytes:
+        return subprocess.run(
+            ["git", "-C", str(repo), *args], check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            input=(names or "").encode("ascii"),
+        ).stdout
 
-    return renames
+    records = git("diff-index", "-z", "--no-renames", "--diff-filter=D", "HEAD").split(b"\0")
+    head_blob = {os.fsdecode(name): record.split()[2].decode("ascii") for record, name in zip(records[::2], records[1::2])}
+    new_names = [
+        name for name in dict.fromkeys((*(new for _old, new in staged), *untracked))
+        if (repo / name).is_file() and os.access(repo / name, os.R_OK)
+    ]
+    # One line per name: every name is quoted and escaped, as one can hold a line break.
+    quoted = "".join(f'"{escaped_path_name(name)}"\n' for name in new_names)
+    new_blob = dict(zip(new_names, git("hash-object", "--stdin-paths", names=quoted).decode("ascii").split()))
+
+    moves = {old: new for old, new in staged if old in head_blob and head_blob[old] == new_blob.get(new)}
+    candidates: dict[str, list[str]] = {}
+    for name in untracked:
+        if name in new_blob:
+            candidates.setdefault(new_blob[name], []).append(name)
+    for old in deleted:
+        if matches := candidates.get(head_blob.get(old, "")):
+            moves[old] = matches.pop(0)
+    return moves
+
+
+def _sources_of_owned_moves(repo: Path, ownership) -> set[str]:
+    """The old names of the exact moves whose new name the plan owns. They count as owned."""
+    return {src for src, dst in _detect_dirty_renames(repo).items() if ownership.matches_dirty_output(dst)}
 
 
 def _classify_dirty_paths(
@@ -14306,6 +15694,7 @@ def _classify_dirty_paths(
     post_launch_dirty_paths: list[str],
     *,
     allow_pre_existing_phase_owned: bool = False,
+    own_earlier_files: frozenset[str] = frozenset(),
     current_phase: str | None = None,
     terminal_summary: dict[str, object] | None = None,
     emit_runtime_relaxation_event: bool = False,
@@ -14316,7 +15705,8 @@ def _classify_dirty_paths(
         path for path in post_launch_dirty_paths if current_phase and is_sibling_phase_plan_doc(path, roadmap, current_phase)
     ]
     expected_sibling_set = set(expected_sibling_dirty)
-    previous_evidence = set(previous_phase_owned_dirty_paths(repo, current_phase)) if current_phase else set()
+    names = live_path_names(post_launch_dirty_paths)
+    previous_evidence = {names.get(path) for path in previous_phase_owned_dirty_paths(repo, current_phase)}
     previous_phase_owned = [
         path for path in post_launch_dirty_paths if path in previous_evidence and (not pre_launch or path in pre_launch)
     ]
@@ -14368,6 +15758,7 @@ def _classify_dirty_paths(
         and path not in expected_sibling_set
         and path not in previous_phase_owned_set
         and not (allow_pre_existing_phase_owned and path in phase_owned_set)
+        and path not in own_earlier_files
     ]
     # Issue #5: gitignored paths (computed above) must not count as un-owned spillover ->
     # dirty_worktree_conflict, which the next repair turn would re-trigger by re-running the
@@ -14472,15 +15863,17 @@ def _append_runtime_relaxation_event(
     )
 
 
-def _dirty_outcome(dirty_summary: dict[str, object], *, blocked_summary: str) -> tuple[str, dict | None]:
+def _dirty_outcome(
+    dirty_summary: dict[str, object], *, phase: str, blocked_summary: str
+) -> tuple[str, dict | None]:
     if dirty_summary.get("phase_owned_dirty"):
         return "awaiting_phase_closeout", None
 
     details: list[str] = []
     if dirty_summary.get("pre_existing_dirty_paths"):
-        details.append("pre-existing dirty paths: " + ", ".join(dirty_summary["pre_existing_dirty_paths"]))
+        details.append("pre-existing dirty paths: " + shown_paths(dirty_summary["pre_existing_dirty_paths"]))
     if dirty_summary.get("unowned_dirty_paths"):
-        details.append("unowned dirty paths: " + ", ".join(dirty_summary["unowned_dirty_paths"]))
+        details.append("unowned dirty paths: " + shown_paths(dirty_summary["unowned_dirty_paths"]))
     if dirty_summary.get("ownership_errors"):
         details.append("ownership evidence failed closed: " + ", ".join(dirty_summary["ownership_errors"]))
     summary = blocked_summary if not details else f"{blocked_summary} ({'; '.join(details)})"
@@ -14488,12 +15881,12 @@ def _dirty_outcome(dirty_summary: dict[str, object], *, blocked_summary: str) ->
     if dirty_summary.get("pre_existing_dirty_paths"):
         required_inputs.append(
             "Review or isolate pre-existing dirty paths before rerunning the loop: "
-            + ", ".join(dirty_summary["pre_existing_dirty_paths"])
+            + shown_paths(dirty_summary["pre_existing_dirty_paths"])
         )
     if dirty_summary.get("unowned_dirty_paths"):
         required_inputs.append(
             "Review or isolate unowned dirty paths before rerunning the loop: "
-            + ", ".join(dirty_summary["unowned_dirty_paths"])
+            + shown_paths(dirty_summary["unowned_dirty_paths"])
         )
     if dirty_summary.get("ownership_errors"):
         required_inputs.append(
@@ -14503,6 +15896,10 @@ def _dirty_outcome(dirty_summary: dict[str, object], *, blocked_summary: str) ->
     human_required = bool(dirty_summary.get("pre_existing_dirty_paths")) or (
         bool(dirty_summary.get("unowned_dirty_paths")) and not bool(dirty_summary.get("ownership_errors"))
     )
+    if human_required and not dirty_summary.get("ownership_errors"):
+        required_inputs[0] += (
+            f". Commit them yourself, both sides of a rename together, or undo the change. {_reopen_step(phase)}"
+        )
     return (
         "blocked",
         {
@@ -14560,6 +15957,113 @@ def _closeout_lane_ir_blocker(repo: Path, roadmap: Path, phase: str) -> dict[str
     }
 
 
+def _similar_renames(repo: Path, entries: Sequence[GitStatusEntry], reported: Iterable[str]) -> list[tuple[str, str]]:
+    """The renames with an edit that nobody staged, among the files that the phase reported. Git
+    pairs a new file only if the index knows it, so a copy of the index does. Raises if Git fails."""
+    reported = set(reported)
+    new = [entry.path for entry in entries if entry.xy == "??" and entry.path in reported]
+    if not new or not any("D" in entry.xy and entry.path in reported for entry in entries):
+        return []
+    with tempfile.TemporaryDirectory() as folder:
+        index = Path(folder) / "index"
+        shutil.copyfile(repo / _git_output(repo, "rev-parse", "--git-path", "index"), index)
+
+        def git(*args: str, names: str = "") -> bytes:
+            return subprocess.run(
+                ["git", "-C", str(repo), "--literal-pathspecs", *args], check=True, input=names.encode("utf-8"),
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={**os.environ, "GIT_INDEX_FILE": str(index)},
+            ).stdout
+
+        git("add", "--intent-to-add", "--pathspec-from-file=-", "--pathspec-file-nul", names="\0".join(new))
+        names = [os.fsdecode(name) for name in git("diff", "--name-status", "-z", "-M", "--diff-filter=R", "HEAD").split(b"\0")]
+    return [pair for pair in zip(names[1::3], names[2::3]) if reported.issuperset(pair)]
+
+
+def _complete_renames(
+    repo: Path, roadmap: Path, plan: Path | None, paths: tuple[str, ...], reported: Iterable[str]
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """``paths`` as the closeout can stage them, and the sides of their renames that the plan does
+    not own. Reads the index as it is, before the closeout resets it. Raises if Git fails.
+
+    ``paths`` can name one side of a rename only. The other side is added if the plan owns it, or
+    if it is the old name of an exact move to a name that the plan owns. A deletion and a new file
+    that are only similar are a rename here if the phase ``reported`` both. Else a person can have
+    made one of them later."""
+    entries = read_git_status(repo)
+    # New names that are in the index only leave nothing to stage once it is reset.
+    gone = {entry.path for entry in entries if entry.xy[0] in "ARC" and entry.xy[1] == "D"}
+    moves = _exact_moves(repo, entries)
+    pairs = [(entry.origin, entry.path) for entry in entries if entry.origin and "R" in entry.xy and "D" not in entry.xy]
+    # Any two empty files are equal, so that alone does not say that one became the other.
+    pairs += [(old, new) for old, new in moves.items() if (repo / new).stat().st_size]
+    pairs += _similar_renames(repo, entries, {*paths, *reported})
+    other_side = {side: other for old, new in pairs for side, other in ((old, new), (new, old))}
+    kept = tuple(path for path in paths if path not in gone)
+    missing = tuple(dict.fromkeys(other_side[path] for path in kept if other_side.get(path, path) not in paths))
+    if not missing:
+        return kept, ()
+    ownership = parse_plan_ownership(repo, roadmap, plan)
+    moved_away = {old for old, new in moves.items() if ownership.matches_dirty_output(new)}
+    owned = tuple(path for path in missing if ownership.matches_dirty_output(path) or path in moved_away)
+    return kept + owned, tuple(path for path in missing if path not in owned)
+
+
+def _deletions_already_committed(repo: Path, paths: tuple[str, ...]) -> set[str]:
+    """Names that are neither on disk nor in HEAD but were in an earlier commit: the deletion is
+    committed. A name that was never committed is not one of them. The index must be that of HEAD."""
+    tracked = _tracked_paths(repo, paths)
+    if tracked is None:
+        return set()
+    return {
+        path for path in paths
+        if path not in tracked and not os.path.lexists(repo / path)
+        and _run_git_closeout(repo, "log", "-1", "--format=%H", "HEAD", "--", path).stdout.strip()
+    }
+
+
+def _reopen_step(phase: str) -> str:
+    return (
+        f"Then run `phase-loop reopen --phase {phase} --reason \"<why>\"` (add `--allow-dirty` if files of the "
+        "phase are still uncommitted) and `phase-loop run` with the same options as before."
+    )
+
+
+def _unowned_rename_inputs(repo: Path, phase: str, sides: tuple[str, ...]) -> tuple[str, ...]:
+    by_hand = (
+        "If the rename is wanted, commit both sides yourself: `git add -f -- <new-name>`, then "
+        f"`git commit -m \"<message>\" -- <old-name> <new-name>`. {_reopen_step(phase)}"
+    )
+    # A reason never commits a secret, nor a file that Git ignores.
+    if _gitignored_paths(repo, list(sides)) or any(
+        classify_unowned_path(path).sensitivity_class == "secrets" for path in sides
+    ):
+        return (by_hand,)
+    return (
+        f"To commit both sides, run `phase-loop run --phase {phase} --closeout-allow-unowned \"<why>\"` with the "
+        "same options as before.",
+        by_hand,
+    )
+
+
+def _ignored_transfer_blocker(phase: str, handle, ignored_paths: tuple[str, ...]) -> dict[str, object]:
+    """The parent cannot see these files, so only a person can say what becomes of them."""
+    tree = shlex.quote(str(handle.worktree_path))
+    return {
+        "human_required": True,
+        "blocker_class": "dirty_worktree_conflict",
+        "blocker_summary": (
+            f"Nothing of {phase} was handed over or committed, because Git ignores new file(s) of its work: "
+            f"{shown_paths(ignored_paths)}. The work is kept in {tree} (branch {handle.temp_branch})."
+        ),
+        "required_human_inputs": (
+            f"If the files belong in the repository, take the work over: `git -C {tree} add -A`, "
+            f"`git -C {tree} commit -m \"<message>\"`, `git merge {handle.temp_branch}`. If not, correct the plan or "
+            f"the ignore rules and commit that; the phase then runs again. {_reopen_step(phase)}",
+        ),
+        "access_attempts": (),
+    }
+
+
 def _recorded_closeout_unowned_remainder(repo: Path, phase: str) -> frozenset[str]:
     # #71 CR: an operator `--closeout-allow-unowned` reason attests to the unowned
     # remainder the PRIOR closeout recorded — not to arbitrary live worktree dirt. On
@@ -14591,17 +16095,57 @@ def _perform_phase_closeout(
     closeout_mode: str,
     allow_unowned_reason: str | None = None,
     run_mode: str = "autonomous",
+    failed_push: dict[str, object] | None = None,
+    source_bundle_path: str | Path | None = None,
+    pipeline_mode: str | None = None,
 ) -> tuple[str, LoopEvent]:
     """agent-harness#211: wrap the canonical closeout with the goal-coverage gate as the
     FINAL word. The gate must run AFTER the inner closeout decides the terminal status —
     injecting it early is overwritten by the downstream commit/no-op paths (CR codex round
     6). Every completion path (standard execute, delegated child, resume) funnels through
     here, so this covers the delegated/resume completions the post-launch site misses.
-    Warn-default = behavioral no-op unless PHASE_LOOP_ACCEPTANCE_ENFORCE=block."""
+    Warn-default = behavioral no-op unless PHASE_LOOP_ACCEPTANCE_ENFORCE=block.
+
+    The runner's own check comes first: work whose newest check failed is not committed, whatever
+    the event says that recorded it as ready. A plan step finishes nothing, so it is exempt, but not
+    if it holds work of a launch whose own check failed."""
+    plan_step = snapshot.closeout_terminal_status == "planned"
+    if (not plan_step or not _control_files_only(repo, roadmap, phase, snapshot)) and _last_check_failed(
+        repo, roadmap, phase, of_last_launch=plan_step
+    ):
+        blocker = {
+            "human_required": False,
+            "blocker_class": "repeated_verification_failure",
+            "blocker_summary": "Runner-owned verification failed, so the phase's files are not committed.",
+            "required_human_inputs": (),
+            "access_attempts": (),
+        }
+        return "blocked", LoopEvent(
+            timestamp=utc_now(), repo=str(repo), roadmap=str(roadmap), phase=phase, action=action, status="blocked",
+            model=selection.model, reasoning_effort=selection.effort, source=selection.source,
+            override_reason=selection.override_reason, blocker=blocker,
+            metadata={
+                "closeout": {
+                    "closeout_mode": closeout_mode, "verification_status": "blocked",
+                    "closeout_action": "refused", "closeout_refusal_reason": "runner_verification_failed",
+                },
+                "terminal_summary": build_terminal_summary(
+                    terminal_status="blocked", terminal_blocker=blocker, verification_status="blocked",
+                    next_action=_terminal_next_action("blocked", blocker, {}),
+                    dirty_paths=snapshot.dirty_paths, phase_owned_dirty=snapshot.phase_owned_dirty,
+                    phase_owned_dirty_paths=snapshot.phase_owned_dirty_paths,
+                    previous_phase_owned_paths=snapshot.previous_phase_owned_paths,
+                    unowned_dirty_paths=snapshot.unowned_dirty_paths,
+                    pre_existing_dirty_paths=snapshot.pre_existing_dirty_paths,
+                ),
+            },
+            **event_provenance(roadmap, phase),
+        )
     status, event = _perform_phase_closeout_impl(
         repo, roadmap, phase, snapshot, selection,
         action=action, closeout_mode=closeout_mode,
-        allow_unowned_reason=allow_unowned_reason, run_mode=run_mode,
+        allow_unowned_reason=allow_unowned_reason, run_mode=run_mode, failed_push=failed_push,
+        source_bundle_path=source_bundle_path, pipeline_mode=pipeline_mode,
     )
     if status != "complete":
         return status, event
@@ -14672,7 +16216,15 @@ def _perform_phase_closeout_impl(
     closeout_mode: str,
     allow_unowned_reason: str | None = None,
     run_mode: str = "autonomous",
+    failed_push: dict[str, object] | None = None,
+    source_bundle_path: str | Path | None = None,
+    pipeline_mode: str | None = None,
 ) -> tuple[str, LoopEvent]:
+    """``failed_push``: the closeout of an earlier run (``_failed_closeout_push``). Its commit
+    exists, so only the push is done again.
+
+    ``source_bundle_path`` and ``pipeline_mode`` are those of the run. All commits of a phase are made
+    here, after ``_refuse_a_commit_outside_the_limits``."""
     terminal_status = snapshot.closeout_terminal_status or "executed"
     verification_status = "passed" if terminal_status == "complete" else "not_run"
     metadata = {
@@ -14722,6 +16274,19 @@ def _perform_phase_closeout_impl(
             **event_provenance(roadmap, phase),
         )
 
+    if failed_push is not None:
+        status, blocker, metadata["closeout"] = _push_closeout_again(repo, phase, failed_push)
+        return status, _closeout_event()
+    push_failure: dict[str, object] | None = None
+
+    # An event of an earlier version, or a child that copied Git's output, can hold the escaped
+    # spelling of a name (agent-harness#2834).
+    names = live_path_names(_dirty_paths(repo))
+    snapshot = replace(snapshot, **{
+        field: tuple(names.get(path, path) for path in getattr(snapshot, field))
+        for field in ("dirty_paths", "phase_owned_dirty_paths", "previous_phase_owned_paths")
+    })
+
     # CR gemini#5/#1: expand collapsed owned directories on the TRUSTED path too
     # (not only the fallback), so a collapsed owned dir's TRACKED members are
     # force-added (`-f`) rather than plain-added and spuriously failing on a
@@ -14759,7 +16324,7 @@ def _perform_phase_closeout_impl(
     # `snapshot.dirty_paths`).
     fallback_dirty_paths = snapshot.dirty_paths
     if break_glass_reason and not fallback_dirty_paths:
-        attested_remainder = _recorded_closeout_unowned_remainder(repo, phase)
+        attested_remainder = {names.get(p) for p in _recorded_closeout_unowned_remainder(repo, phase)}
         fallback_dirty_paths = tuple(p for p in _dirty_paths(repo) if p in attested_remainder)
     # agent-harness#218: an executor may self-report a COLLAPSED bare directory
     # (e.g. ``pkg/newmod/``) instead of its member files. A file-level owned glob
@@ -14789,8 +16354,11 @@ def _perform_phase_closeout_impl(
                 # under-enumerated, as reproduced from the real <fleet-stack> INVENTORY
                 # run) defeated `all(...)` and blocked every verified-owned path.
                 # Auto-classify the matching subset so verified owned work commits.
+                # The old name of an exact move to an owned name counts as owned, as in _classify_dirty_paths.
+                moved_away = _sources_of_owned_moves(repo, ownership_for_fallback)
                 matched = tuple(
-                    p for p in fallback_dirty_paths if ownership_for_fallback.matches_dirty_output(p)
+                    p for p in fallback_dirty_paths
+                    if ownership_for_fallback.matches_dirty_output(p) or p in moved_away
                 )
                 matched_set = set(matched)
                 remainder = tuple(p for p in fallback_dirty_paths if p not in matched_set)
@@ -14883,6 +16451,28 @@ def _perform_phase_closeout_impl(
                 }
             )
             return status, _closeout_event()
+        lanes_changed_nothing = (
+            _worktree_clean_probe(repo) is True and _openshell_lanes_changed_nothing(repo, roadmap, phase)
+        )
+        if lanes_changed_nothing and _reopened_after_its_lanes_ran(repo, roadmap, phase):
+            # The work was already in the commit that the lanes started from, for example after a
+            # person corrected what a red check found.
+            status = "complete"
+            metadata["closeout"].update(
+                {
+                    "verification_status": "passed",
+                    "closeout_action": "noop_lanes_unchanged",
+                    "closeout_commit": _git_output(repo, "rev-parse", "HEAD"),
+                }
+            )
+            if closeout_mode == "push" and (failure := _push_closeout_head(repo, metadata["closeout"])) is not None:
+                metadata["closeout"].update({
+                    "closeout_action": "push_refused", "closeout_push_ref": failure["push_ref"],
+                    "closeout_refusal_reason": PUSH_FAILED_REASON,
+                    "push_failure": {**failure, "status_after_push": status},
+                })
+                status, blocker = "blocked", _push_failed_blocker(phase, metadata["closeout"])
+            return status, _closeout_event()
         status = "blocked"
         # OWNFIX #17: an invalid Lane IR is the real reason classification failed and
         # the fallback could not fire — surface that contract_bug (naming the lane /
@@ -14917,7 +16507,7 @@ def _perform_phase_closeout_impl(
                     "blocker_class": "operator_override_missing_reason",
                     "blocker_summary": (
                         f"Break-glass override requested for {len(unowned_remainder)} unowned "
-                        f"path(s) but no operator reason was supplied: {', '.join(unowned_remainder)}"
+                        f"path(s) but no operator reason was supplied: {shown_paths(unowned_remainder)}"
                     ),
                     "required_human_inputs": (
                         "Rerun closeout with a non-empty --closeout-allow-unowned reason.",
@@ -14939,11 +16529,9 @@ def _perform_phase_closeout_impl(
                         f"Verified control/backfill phase owns no files; "
                         f"{len(unowned_remainder)} verified dirty path(s) are outside the plan's "
                         f"owned files and need an ownership declaration or break-glass: "
-                        f"{', '.join(unowned_remainder)}"
+                        f"{shown_paths(unowned_remainder)}"
                     ),
-                    "required_human_inputs": (
-                        "Declare the path(s) in the phase plan's owned files, or rerun closeout with break-glass.",
-                    ),
+                    "required_human_inputs": _unowned_remainder_inputs(phase, unowned_remainder),
                     "access_attempts": (),
                 }
                 metadata["closeout"].update(
@@ -14957,7 +16545,13 @@ def _perform_phase_closeout_impl(
             blocker = {
                 "human_required": False,
                 "blocker_class": "dirty_worktree_conflict",
-                "blocker_summary": "Trusted phase-owned dirty paths are missing for closeout.",
+                "blocker_summary": "Trusted phase-owned dirty paths are missing for closeout." + (
+                    " The lanes finished in OpenShell, but no changed file came back. If the work was not done, find out "
+                    "why first; a file that Git ignores never comes back. Then, or if the work is already in a commit, "
+                    f"run {_reopen_command(repo, roadmap, phase)} and the phase again. All lanes then run once more, "
+                    "and if they change nothing, the phase closes without a commit of its own."
+                    if lanes_changed_nothing else ""
+                ),
                 "required_human_inputs": ("Inspect dirty path classification before rerunning closeout.",),
                 "access_attempts": (),
             }
@@ -14986,6 +16580,51 @@ def _perform_phase_closeout_impl(
         # is untouched. The governed panel then reviews, and the pathspec-less commit
         # below then commits, the EXACT isolated staged index: "reviewed == committed"
         # by construction, and nothing outside `closeout_dirty_paths` can ever land.
+        # Renames are read BEFORE that: an ignored new name is in the status only while it is staged.
+        try:
+            closeout_dirty_paths, unowned_sides = _complete_renames(
+                repo, roadmap, plan, closeout_dirty_paths, (*snapshot.dirty_paths, *fallback_dirty_paths)
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            # Without the renames, one half of one could be committed.
+            status, blocker = _commit_failure_closeout(
+                metadata, stage="rename_check", returncode=getattr(error, "returncode", 1), stderr=str(error)
+            )
+            return status, _closeout_event()
+        if break_glass_reason:
+            # The reason is for what the report or the earlier closeout named, and never for a secret.
+            named = {*snapshot.dirty_paths, *map(names.get, _recorded_closeout_unowned_remainder(repo, phase))}
+            ignored = _gitignored_paths(repo, list(unowned_sides))  # a closeout never adds an ignored file
+            approved = tuple(
+                p for p in unowned_sides
+                if p in named and p not in ignored and classify_unowned_path(p).sensitivity_class != "secrets"
+            )
+            closeout_dirty_paths += approved
+            break_glass_commit_paths += approved
+            unowned_sides = tuple(p for p in unowned_sides if p not in approved)
+        if unowned_sides:
+            # Half of a rename is not a change that anyone made: commit nothing.
+            unowned_remainder = tuple(dict.fromkeys((*unowned_remainder, *unowned_sides)))
+            metadata["closeout"].update(
+                {
+                    "closeout_action": "refused",
+                    "closeout_refusal_reason": "unowned_dirty_remainder",
+                    "closeout_unowned_remainder": list(unowned_remainder),
+                    "unowned_dirty_paths": list(unowned_remainder),
+                }
+            )
+            blocker = {
+                "human_required": True,
+                "blocker_class": "closeout_scope_violation",
+                "blocker_summary": (
+                    f"Nothing was committed: {len(unowned_sides)} side(s) of a rename are outside the plan's owned "
+                    f"files and need a person: {shown_paths(unowned_sides)}"
+                ),
+                "required_human_inputs": _unowned_rename_inputs(repo, phase, unowned_sides),
+                "access_attempts": (),
+            }
+            status = "blocked"
+            return status, _closeout_event()
         reset_result = _run_git_closeout(repo, "reset", "--quiet", "HEAD")
         if reset_result.returncode != 0:
             # Fail-CLOSED (CR): if index isolation itself fails, do NOT proceed to a
@@ -14998,6 +16637,8 @@ def _perform_phase_closeout_impl(
                 stderr=reset_result.stderr or reset_result.stdout,
             )
             return status, _closeout_event()
+        committed_deletions = _deletions_already_committed(repo, closeout_dirty_paths)
+        closeout_dirty_paths = tuple(path for path in closeout_dirty_paths if path not in committed_deletions)
         # agent-harness#186b: force-add ONLY the TRACKED members of the vetted set.
         # `git add` of an explicitly-named path matching a .gitignore pattern exits
         # non-zero (ignore advice) EVEN when the file is tracked — yet it stages it;
@@ -15035,7 +16676,7 @@ def _perform_phase_closeout_impl(
                 returncode=add_failure.returncode,
                 stderr=add_failure.stderr or add_failure.stdout,
             )
-        elif terminal_status == "complete" and _closeout_nothing_staged(repo, closeout_dirty_paths):
+        elif terminal_status in {"complete", "planned"} and _closeout_nothing_staged(repo, closeout_dirty_paths):
             # Issue #6: the phase's verified work is already on the base branch (committed
             # out-of-band, e.g. via a merged PR), so nothing is staged. `git commit` would
             # exit non-zero and be mistaken for a commit failure, leaving the phase
@@ -15045,7 +16686,7 @@ def _perform_phase_closeout_impl(
             # (which only refuses real commits to the pipeline default branch) does not apply.
             # Gated strictly on terminal_status == "complete" (== verification_status "passed"
             # per the derivation at the top of this function) so a blocked / failed / not-yet-
-            # verified phase is never silently finalized as complete.
+            # verified phase is never silently finalized as complete. A plan step stays ``planned``.
             commit = _git_output(repo, "rev-parse", "HEAD")
             # FAB (Consiliency/agent-harness#191) piece 2: no resume re-gate is
             # needed here. Object-gating (below) advances the branch ref IFF the
@@ -15053,8 +16694,8 @@ def _perform_phase_closeout_impl(
             # gated; a blocked/crashed attempt never advanced the ref (the
             # candidate stayed an unreferenced object) and thus never reaches this
             # noop path. This branch is unchanged from the non-FAB behavior.
-            status = "complete"
-            metadata["closeout"]["verification_status"] = "passed"
+            status = terminal_status
+            metadata["closeout"]["verification_status"] = verification_status
             metadata["closeout"].update(
                 {
                     "closeout_action": "noop_already_committed",
@@ -15115,6 +16756,38 @@ def _perform_phase_closeout_impl(
                 # Capture the exact staged tree the panel is about to review so the
                 # commit can prove it is byte-identical (below).
                 reviewed_tree = _git_output(repo, "write-tree")
+                try:
+                    outside = _refuse_a_commit_outside_the_limits(
+                        repo, roadmap, phase, reviewed_tree, plan_step=terminal_status == "planned",
+                        source_bundle_path=source_bundle_path, pipeline_mode=pipeline_mode,
+                    )
+                except (OSError, subprocess.SubprocessError) as error:
+                    status, blocker = _commit_failure_closeout(
+                        metadata, stage="write_limits", returncode=getattr(error, "returncode", 1), stderr=str(error))
+                    return status, _closeout_event()
+                if outside is not None:
+                    status = "blocked"
+                    blocker, ways_on = outside
+                    metadata["closeout"].update({
+                        "closeout_action": "commit_refused", "verification_status": "blocked",
+                        "closeout_refusal_reason": "pipeline_write_boundary",
+                    })
+                    metadata["terminal_summary"] = build_terminal_summary(
+                        terminal_status="blocked", terminal_blocker=blocker, verification_status="blocked",
+                        next_action=ways_on or str(blocker["blocker_summary"]),
+                        dirty_paths=snapshot.dirty_paths, phase_owned_dirty=snapshot.phase_owned_dirty,
+                        phase_owned_dirty_paths=snapshot.phase_owned_dirty_paths,
+                        previous_phase_owned_paths=snapshot.previous_phase_owned_paths,
+                        unowned_dirty_paths=snapshot.unowned_dirty_paths,
+                        pre_existing_dirty_paths=snapshot.pre_existing_dirty_paths,
+                    )
+                    _run_git_closeout(repo, "reset", "--quiet", "HEAD", "--", *closeout_dirty_paths)
+                    return status, _closeout_event()
+                # The commit the reviewed tree is judged against. Read only for a governed
+                # review, so the autonomous path is unchanged.
+                reviewed_base = (
+                    _git_output(repo, "rev-parse", "HEAD") if run_mode == "governed" else None
+                )
                 # FAB (Consiliency/agent-harness#191) piece 2: scope this closeout
                 # to FAB only when the flag is on. Byte-neutral otherwise — no
                 # run_id, no capture, no producer, no import reached.
@@ -15126,7 +16799,7 @@ def _perform_phase_closeout_impl(
                 _governed = _governed_premerge_review(
                     repo, roadmap, phase, plan, terminal_status,
                     closeout_dirty_paths, snapshot.terminal_summary, run_mode,
-                    fab_run_id=fab_run_id,
+                    fab_run_id=fab_run_id, reviewed_base=reviewed_base, reviewed_tree=reviewed_tree,
                 )
                 if _governed is not None:
                     status = "blocked"
@@ -15151,6 +16824,15 @@ def _perform_phase_closeout_impl(
                         stage="index_drift_after_review",
                         returncode=1,
                         stderr="staged index changed between governed review and commit",
+                    )
+                    return status, _closeout_event()
+                if reviewed_base is not None and _git_output(repo, "rev-parse", "HEAD") != reviewed_base:
+                    # The same tree on another base is a different change.
+                    status, blocker = _commit_failure_closeout(
+                        metadata,
+                        stage="base_drift_after_review",
+                        returncode=1,
+                        stderr="HEAD moved between governed review and commit",
                     )
                     return status, _closeout_event()
                 # Re-verify Git identity immediately before commit-tree/commit so
@@ -15357,10 +17039,14 @@ def _perform_phase_closeout_impl(
                         repo, remote=str(remote), push_ref=str(push_ref), candidate_sha=fab_gated_sha
                     )
                     if eligibility.get("allowed"):
-                        _git(repo, "push", str(remote), f"{fab_gated_sha}:{push_ref}")
-                        metadata["closeout"].update(
-                            {"closeout_action": "push", "closeout_push_ref": f"{remote} {push_ref}"}
-                        )
+                        returncode = _push_closeout(repo, remote, fab_gated_sha, push_ref)
+                        if returncode:
+                            push_failure = {"remote": remote, "push_ref": push_ref, "source": "gated_commit",
+                                            "returncode": returncode}
+                        else:
+                            metadata["closeout"].update(
+                                {"closeout_action": "push", "closeout_push_ref": f"{remote} {push_ref}"}
+                            )
                     else:
                         metadata["closeout"].update(
                             {
@@ -15371,23 +17057,15 @@ def _perform_phase_closeout_impl(
                         )
             else:
                 # Non-FAB path — byte-for-byte unchanged: resolve fresh, push HEAD.
-                decision = resolve_closeout_push_target(repo, collect_git_topology(repo))
-                if decision.get("allowed"):
-                    _git(repo, "push", str(decision["remote"]), f"HEAD:{decision['push_ref']}")
-                    metadata["closeout"].update(
-                        {
-                            "closeout_action": "push",
-                            "closeout_push_ref": f"{decision['remote']} {decision['push_ref']}",
-                        }
-                    )
-                else:
-                    metadata["closeout"].update(
-                        {
-                            "closeout_action": "push_refused",
-                            "closeout_push_ref": decision.get("push_ref"),
-                            "closeout_refusal_reason": decision.get("refusal_reason"),
-                        }
-                    )
+                push_failure = _push_closeout_head(repo, metadata["closeout"])
+    if push_failure is not None:
+        metadata["closeout"]["push_failure"] = push_failure
+        if metadata["closeout"].get("closeout_commit"):
+            metadata["closeout"].update({
+                "closeout_action": "push_refused",
+                "closeout_push_ref": push_failure["push_ref"],
+                "closeout_refusal_reason": PUSH_FAILED_REASON,
+            })
     # OWNFIX #36-item1: if the owned subset committed cleanly but a genuinely-unowned
     # remainder exists, surface it loudly AFTER preserving the owned work. Only fires on
     # commit success (status complete/planned) so it never overrides an earlier block
@@ -15406,7 +17084,7 @@ def _perform_phase_closeout_impl(
                 "blocker_class": "operator_override_missing_reason",
                 "blocker_summary": (
                     f"Break-glass override requested for {len(unowned_remainder)} unowned "
-                    f"path(s) but no operator reason was supplied: {', '.join(unowned_remainder)}"
+                    f"path(s) but no operator reason was supplied: {shown_paths(unowned_remainder)}"
                 ),
                 "required_human_inputs": (
                     "Rerun closeout with a non-empty --closeout-allow-unowned reason.",
@@ -15427,11 +17105,9 @@ def _perform_phase_closeout_impl(
                     f"Committed {len(closeout_dirty_paths)} phase-owned path(s); "
                     f"{len(unowned_remainder)} verified dirty path(s) are outside the plan's "
                     f"owned files and need an ownership declaration or break-glass: "
-                    f"{', '.join(unowned_remainder)}"
+                    f"{shown_paths(unowned_remainder)}"
                 ),
-                "required_human_inputs": (
-                    "Declare the path(s) in the phase plan's owned files, or rerun closeout with break-glass.",
-                ),
+                "required_human_inputs": _unowned_remainder_inputs(phase, unowned_remainder),
                 "access_attempts": (),
             }
             metadata["closeout"].update(
@@ -15440,7 +17116,26 @@ def _perform_phase_closeout_impl(
                     "unowned_dirty_paths": list(unowned_remainder),
                 }
             )
+    if push_failure is not None and status in ("complete", "planned"):
+        push_failure["status_after_push"] = status
+        status, blocker = "blocked", _push_failed_blocker(phase, metadata["closeout"])
     return status, _closeout_event()
+
+
+def _unowned_remainder_inputs(phase: str, paths: tuple[str, ...]) -> tuple[str, ...]:
+    """What a person can do about files that the closeout held back. Break-glass never commits the
+    `secrets` class, so for those files it is not offered."""
+    secrets = [path for path in paths if classify_unowned_path(path).sensitivity_class == "secrets"]
+    inputs = []
+    if len(secrets) < len(paths):
+        inputs.append("Declare the path(s) in the phase plan's owned files, or rerun closeout with break-glass.")
+    if secrets:
+        inputs.append(
+            f"Break-glass does not commit files with the name of a credential file: {', '.join(secrets)}. If such a "
+            "file holds a secret, remove it or add it to .gitignore. If it holds none, commit it by hand. When the "
+            f"working tree is clean, record the phase: phase-loop reconcile --phase {phase} --verification-status passed"
+        )
+    return tuple(inputs)
 
 
 def _closeout_commit_action(action: str, terminal_status: str) -> str:
@@ -15524,10 +17219,19 @@ def _append_valid_coauthor_values(value: object, trailers: list[str]) -> None:
 
 
 def _run_git_closeout(repo: Path, *args: str, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+    # What follows ``--`` is a file name, never a pattern. Only then: Git hands the option to hooks.
+    literal = ("--literal-pathspecs",) if "--" in args else ()
+    encoding = None
+    if literal and args[0] in {"add", "reset"} and args[-1] != "--":
+        # A command line has a length limit, so the names go through stdin.
+        end = args.index("--")
+        input_text, encoding = "\0".join(args[end + 1:]), "utf-8"
+        args = (*args[:end], "--pathspec-from-file=-", "--pathspec-file-nul")
     return subprocess.run(
-        ["git", "-C", str(repo), *args],
+        ["git", "-C", str(repo), *literal, *args],
         input=input_text,
         text=True,
+        encoding=encoding,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         check=False,
@@ -15545,23 +17249,49 @@ def _check_closeout_git_identity(repo: Path):
     return check_git_commit_identity(_run)
 
 
+def _push_closeout_head(repo: Path, closeout: dict[str, object]) -> dict[str, object] | None:
+    """Push HEAD to the resolved target. Returns the record of a push that Git refused."""
+    decision = resolve_closeout_push_target(repo, collect_git_topology(repo))
+    if not decision.get("allowed"):
+        closeout.update(
+            {
+                "closeout_action": "push_refused",
+                "closeout_push_ref": decision.get("push_ref"),
+                "closeout_refusal_reason": decision.get("refusal_reason"),
+            }
+        )
+    elif returncode := _push_closeout(repo, decision["remote"], "HEAD", decision["push_ref"]):
+        return {"remote": decision["remote"], "push_ref": decision["push_ref"],
+                "source": "head", "returncode": returncode}
+    else:
+        closeout.update(
+            {
+                "closeout_action": "push",
+                "closeout_push_ref": f"{decision['remote']} {decision['push_ref']}",
+            }
+        )
+    return None
+
+
 def _closeout_nothing_staged(repo: Path, paths: tuple[str, ...] = ()) -> bool:
     """True when there is nothing staged to commit for the closeout ``paths`` (they
     match HEAD).
 
     Used by closeout to distinguish "the phase's verified work is already on the base
-    branch" (a successful no-op finalize, issue #6) from a real commit failure. `git
-    diff --cached --quiet` exits 0 when there are no staged changes, 1 when there are.
+    branch" (a successful no-op finalize, issue #6) from a real commit failure. A `git`
+    error counts as something staged.
 
     Scoped to the closeout ``paths`` (CR): the closeout stages only these paths onto
     an isolated index, so this no-op check asks "are the CLOSEOUT paths already
     committed" specifically. (With index isolation the whole-index check would agree,
     but scoping keeps the no-op decision correct and independent of that isolation.)
     """
-    args = ["diff", "--cached", "--quiet"]
-    if paths:
-        args += ["--", *paths]
-    return _run_git_closeout(repo, *args).returncode == 0
+    staged = subprocess.run(
+        ["git", "-C", str(repo), "diff", "--cached", "--name-only", "--no-renames", "-z"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
+    )
+    names = {os.fsdecode(name) for name in staged.stdout.split(b"\0") if name}
+    return staged.returncode == 0 and not (names.intersection(paths) if paths else names)
 
 
 def _commit_failure_closeout(
@@ -15630,19 +17360,100 @@ class _null_context:
 # injected `apply_fix` and is exercised by the e2e/live tests with one.
 
 
-def _phase_already_dispatched(repo, alias) -> bool:
-    """True if this phase has a prior execute/repair dispatch event — i.e. this is
-    a repair re-plan, not a first-attempt plan. The governed planning gate (P3)
-    reviews first-attempt plans only, to avoid re-reviewing on repair cycles."""
-    target = str(alias).upper()
-    for event in reversed(read_events(repo)):
-        if not isinstance(event, dict):
-            continue
-        if str(event.get("phase", "")).upper() != target:
-            continue
-        if str(event.get("action", "")) in ("execute", "repair"):
-            return True
-    return False
+_DISPATCH_ACTIONS = frozenset({"execute", "repair"})
+# Work units that carry out the plan, whatever action their caller names.
+_PLAN_EXECUTING_UNITS = frozenset({"lane_execute", "phase_reducer", "repair"})
+
+
+def _planning_review_needed(repo, roadmap, alias, plan) -> tuple[bool, str | None]:
+    """Whether this execution needs the planning gate, and the plan digest it is about.
+
+    Only a recorded approval of the exact plan skips the review. Earlier dispatches do not
+    matter: they cannot establish which plan was approved.
+    """
+    digest = plan_sha256(plan)
+    try:
+        approved = _read_approved_plan(repo, roadmap, alias)
+    except ReviewHold:
+        return True, digest
+    return digest is None or digest != approved, digest
+
+
+_APPROVAL_READ_LOCK = threading.Lock()
+_APPROVAL_READ_RETRIES = 4
+_APPROVAL_READ_WAIT_S = 0.05
+
+
+def _read_approved_plan(repo, roadmap, phase) -> str | None:
+    """``approved_plan_sha256`` for callers that may overlap. A read takes the review record's
+    exclusive lock without waiting, so two lanes of one phase reading at once would hold each
+    other. Reads in this process take turns; another process gets a short, bounded wait. A
+    review in progress outlasts it, and its hold stands."""
+    with _APPROVAL_READ_LOCK:
+        for _retry in range(_APPROVAL_READ_RETRIES):
+            try:
+                return approved_plan_sha256(repo, roadmap, phase)
+            except ReviewHold:
+                time.sleep(_APPROVAL_READ_WAIT_S)
+        return approved_plan_sha256(repo, roadmap, phase)
+
+
+_DIRECT_PLANNING_REMEDY = (
+    "Run this phase with the governed run loop so its planning gate approves this exact plan, "
+    "then launch it again."
+)
+
+
+def _dispatch_substitution_hold(action, repo, prepared_action, prepared_repo):
+    if action == prepared_action and prepared_repo is not None and Path(repo) == Path(prepared_repo):
+        return None
+    return governed_hold(
+        "governed_plan_changed", "host preparation replaced the selected action or execution repository",
+    )
+
+
+def _direct_request_hold(repo, roadmap, phase, plan, action, request, *, unit_kind=None):
+    if not (action in _DISPATCH_ACTIONS or request.action in _DISPATCH_ACTIONS or unit_kind in _PLAN_EXECUTING_UNITS):
+        return None
+    return _dispatch_substitution_hold(action, repo, request.action, request.repo) or _direct_launch_plan_hold(
+        repo, roadmap, phase, selected=plan, effective=request.plan,
+    )
+
+
+def _plan_substitution_hold(selected, effective):
+    """Hold when host preparation names a plan other than the one the runner selected. The
+    path itself must match: a copy with equal bytes is not the file the later checks read."""
+    if (Path(selected) if selected else None) == (Path(effective) if effective else None):
+        return None
+    return governed_hold(
+        "governed_plan_changed", "host preparation replaced the plan the runner selected",
+    )
+
+
+def _direct_launch_plan_hold(repo, roadmap, phase, *, selected, effective):
+    """The planning check for a route that cannot run the planning gate: a direct lane or a
+    delegated child. ``None`` means the plan the launch request names is byte for byte the
+    phase's last approved plan. Otherwise a typed hold: a recorded dispatch or work unit is
+    no approval, and no review is started here."""
+    if (held := _plan_substitution_hold(selected, effective)) is not None:
+        return held
+    # The child runs in ``repo``, so a relative plan is read from there.
+    digest = plan_sha256(Path(repo) / effective) if effective else None
+    if digest is None:
+        return governed_hold("governed_plan_unusable", "the phase has no readable plan to launch")
+    try:
+        approved = _read_approved_plan(repo, roadmap, phase)
+    except ReviewHold as unreadable:
+        return unreadable.result
+    if approved is None:
+        return governed_hold(
+            "governed_review_record_unavailable", "no planning approval is recorded for this phase",
+        )
+    if approved != digest:
+        return governed_hold(
+            "governed_plan_changed", "the plan to launch is not the exact plan that was approved",
+        )
+    return None
 
 
 def _phase_author_vendors(repo, alias) -> AuthorVendors:
@@ -15653,7 +17464,7 @@ def _phase_author_vendors(repo, alias) -> AuthorVendors:
     post-rotation/fallback/pinning resolved executor), NOT a reverse-engineered
     guess off the configured model. The prior single-vendor version filtered on
     ``action in (execute/repair/plan)`` — but dispatch events log ``action='run'``
-    (the verb lives in ``metadata.dispatch_decision.launch_action``), so the
+    (the verb lives in ``metadata.dispatch_decision.action``), so the
     filter never matched and it fell through to the configured model, defeating
     reviewer≠author. We drop the filter and take the UNION across all the phase's
     dispatch events: under rotation/repair more than one vendor can author a phase
@@ -15666,7 +17477,9 @@ def _phase_author_vendors(repo, alias) -> AuthorVendors:
     (``governed_review.governed_executor_refusal``), so a Pi record here comes from an
     autonomous run or older history: with no provider record it is an author overlap;
     a marked or invalid record holds ``author_provider_unknown`` (see
-    ``governed_review.author_vendors_for_dispatch_events``).
+    ``governed_review.author_vendors_for_dispatch_events``). OpenCode runs models of any
+    vendor: its author vendor is that of the recorded model, and a missing or unknown model
+    holds the same way.
     """
     target = str(alias).upper()
     return author_vendors_for_dispatch_events(
@@ -15675,32 +17488,59 @@ def _phase_author_vendors(repo, alias) -> AuthorVendors:
     )
 
 
-def _governed_planning_gate(repo, roadmap, alias, plan, snapshot, selection, action):
-    """Governed plan-stage gate (model-routing-v2 P3). Reviews the plan doc before
-    the first execute dispatch in governed mode. Returns ``None`` to proceed to
-    execute, or ``(status, LoopEvent)`` with a non-human ``review_gate_block``
-    when the plan is held (unresolved block). A `degraded` (advisory) result
-    promotes — autonomy-first, never a self-review pass that blocks."""
+def _governed_planning_gate(
+    repo, roadmap, alias, plan, snapshot, selection, action, expected_plan_sha256: str | None = None,
+):
+    """Governed plan-stage gate (model-routing-v2 P3). Reviews the plan doc before an
+    execute or repair dispatch that needs it, through the authorized board. Returns
+    ``None`` to proceed to execute, or ``(status, LoopEvent)`` with a non-human
+    ``review_gate_block`` when the plan is held. A plan that is missing, unreadable, empty or
+    different from ``expected_plan_sha256`` is held, never waved through."""
     try:
-        artifact = Path(plan).read_text(encoding="utf-8")
-    except OSError:
-        return None
-    result = governed_planning_gate(
+        artifact = Path(plan).read_bytes().decode("utf-8")
+    except (OSError, UnicodeError, TypeError):
+        artifact = ""  # the bound request names the exact defect
+    result = run_review_round(
+        PlanReview(
+            repo=Path(repo), roadmap=roadmap, phase=alias, plan=plan,
+            expected_sha256=expected_plan_sha256,
+        ),
         artifact=artifact,
         author_vendors=_phase_author_vendors(repo, alias),
         run_mode="governed",
-        available_legs=available_panel_legs(),
-        repo_dir=repo,
     )
     if result.promoted:
         return None
-    blocker = {
+    return _planning_hold(repo, roadmap, alias, selection, action, result)
+
+
+def _governed_plan_changed(repo, roadmap, alias, plan, selection, action, expected: str | None):
+    """Hold when the plan about to be executed is not the exact plan that was approved."""
+    if expected is None or plan_sha256(plan) == expected:
+        return None
+    return _planning_hold(repo, roadmap, alias, selection, action, governed_hold(
+        "governed_plan_changed",
+        "the plan the executor would read is not the exact plan that was approved",
+    ))
+
+
+def _planning_hold_blocker(alias, result) -> dict[str, object]:
+    return {
         "human_required": False,
         "blocker_class": "review_gate_block",
         "blocker_summary": f"Governed planning gate held {alias}: {result.reason or 'unresolved block'}",
         "required_human_inputs": (),
         "access_attempts": (),
     }
+
+
+def _planning_hold_metadata(result) -> dict[str, object]:
+    return {"reason": result.reason, "degraded": result.degraded,
+            "findings": [f.to_json() for f in result.findings]}
+
+
+def _planning_hold(repo, roadmap, alias, selection, action, result):
+    blocker = _planning_hold_blocker(alias, result)
     event = LoopEvent(
         timestamp=utc_now(),
         repo=str(repo),
@@ -15713,8 +17553,7 @@ def _governed_planning_gate(repo, roadmap, alias, plan, snapshot, selection, act
         source=selection.source,
         override_reason=selection.override_reason,
         blocker=blocker,
-        metadata={"governed_planning": {"reason": result.reason, "degraded": result.degraded,
-                                        "findings": [f.to_json() for f in result.findings]}},
+        metadata={"governed_planning": _planning_hold_metadata(result)},
         **event_provenance(roadmap, alias),
     )
     return ("blocked", event)
@@ -15817,6 +17656,143 @@ def _fab_pinned_push_eligibility(repo, *, remote: str, push_ref: str, candidate_
     except ValueError:
         return {"allowed": False, "refusal_reason": "behind_upstream_uncertain"}
     return {"allowed": True}
+
+
+def _push_closeout(repo: Path, remote: object, source: str, push_ref: object) -> int:
+    """Push and return Git's exit code. What Git or the remote prints is not kept: it can name
+    a URL with a login."""
+    try:
+        _git(repo, "push", str(remote), f"{source}:{push_ref}")
+    except subprocess.CalledProcessError as exc:
+        return exc.returncode or 1
+    return 0
+
+
+def _push_failed_blocker(phase: str, closeout: dict[str, object]) -> dict[str, object]:
+    failure = closeout["push_failure"]
+    assert isinstance(failure, dict)
+    commit = str(closeout["closeout_commit"])[:12]
+    gated = failure["source"] == "gated_commit"
+    why = (
+        f"`git push` to `{failure['remote']} {failure['push_ref']}` failed with exit code {failure['returncode']}"
+        if failure.get("returncode") else f"the push was refused ({failure.get('refusal_reason')})"
+    )
+    if failure.get("refusal_reason") == "closeout_commit_not_in_branch":
+        inputs = (
+            f"The branch contains neither {commit} nor a rebased copy with the same patch. Restore the commit "
+            "and run `phase-loop run` again.",
+            f"If a new commit replaces it, verify and push that one, then run `phase-loop reconcile --phase {phase} "
+            "--closeout-commit <sha> --verification-status passed`.",
+        )
+    elif gated:
+        inputs = (
+            "Run the push by hand to see the cause. If the remote branch has moved, fetch and merge it and push the merge.",
+            f"Then run `phase-loop run` again: it pushes {commit}, or finds it on the remote branch, and finishes {phase}.",
+            f"If another commit replaces {commit} (a rebase, an amended message or a squash), verify and push that one, "
+            f"then run `phase-loop reconcile --phase {phase} --closeout-commit <sha> --verification-status passed`.",
+        )
+    else:
+        inputs = (
+            "Run the push by hand to see the cause. If the remote branch has moved, fetch it and merge or rebase onto it.",
+            f"Then run `phase-loop run` again: it pushes the branch and finishes {phase}.",
+        )
+    first = {
+        "post_commit_dirty_worktree": "Commit, move or ignore the uncommitted files, then run `phase-loop run` again.",
+        "missing_push_target": (
+            "Check out the phase's branch if HEAD is detached. If the branch has no upstream, push it with "
+            "`git push -u <remote> <branch>`. Then run `phase-loop run` again."
+        ),
+    }.get(str(failure.get("refusal_reason")))
+    if first:
+        inputs = (first, *inputs)
+    return {
+        "human_required": True,
+        "blocker_class": PUSH_FAILED_BLOCKER_CLASS,
+        "blocker_summary": (
+            f"{phase} is verified and committed as {commit}, but {why}. The phase is not complete until "
+            "the commit is pushed."
+        ),
+        "required_human_inputs": inputs,
+        "access_attempts": (),
+    }
+
+
+def _failed_closeout_push(repo: Path, roadmap: Path, phase: str) -> dict[str, object] | None:
+    """The phase's newest closeout, if its commit still waits for a push that failed."""
+    for event in reversed(read_events(repo)):
+        if (
+            str(event.get("phase", "")).upper() != phase.upper()
+            or not roadmap_paths_match(event.get("repo"), event.get("roadmap"), repo, roadmap)[0]
+        ):
+            continue
+        if event.get("action") == "phase_reopen" or event.get("status") == "complete":
+            return None
+        metadata = event.get("metadata")
+        closeout = metadata.get("closeout") if isinstance(metadata, dict) else None
+        if not isinstance(closeout, dict):
+            continue
+        waits = (
+            closeout.get("closeout_refusal_reason") == PUSH_FAILED_REASON
+            and closeout.get("closeout_commit") and isinstance(closeout.get("push_failure"), dict)
+        )
+        return closeout if waits else None
+    return None
+
+
+def _commit_in_head(repo: Path, commit: str) -> str | None:
+    """``commit`` if HEAD contains it, else the commit of HEAD that a rebase made of it. A
+    rebase that changed the patch itself gives ``None``."""
+    if _run_git_closeout(repo, "merge-base", "--is-ancestor", commit, "HEAD").returncode == 0:
+        return commit
+    same = _git_output_or_empty(
+        repo, "rev-list", "--cherry-mark", "--right-only", "--no-merges", f"{commit}...HEAD", f"^{commit}^",
+    ).splitlines()
+    return next((line[1:] for line in same if line.startswith("=")), None)
+
+
+def _push_closeout_again(
+    repo: Path, phase: str, earlier: dict[str, object]
+) -> tuple[str, dict[str, object] | None, dict[str, object]]:
+    """Push the commit of an ``earlier`` closeout. Returns (status, blocker, closeout)."""
+    commit = str(earlier["closeout_commit"])
+    before = earlier["push_failure"]
+    assert isinstance(before, dict)
+    remote, push_ref = before.get("remote"), before.get("push_ref")
+    failure = {key: value for key, value in before.items() if key not in {"returncode", "refusal_reason"}}
+    refusal: object = None
+    returncode = 0
+    if before.get("source") == "gated_commit":
+        # Only the gated commit is pushed. A merge that a person made of it is theirs to push.
+        tracking = f"{remote}/{str(push_ref).removeprefix('refs/heads/')}"
+        if _run_git_closeout(repo, "merge-base", "--is-ancestor", commit, tracking).returncode != 0:
+            decision = _fab_pinned_push_eligibility(
+                repo, remote=str(remote), push_ref=str(push_ref), candidate_sha=commit)
+            refusal = None if decision.get("allowed") else decision.get("refusal_reason")
+            if refusal is None:
+                returncode = _push_closeout(repo, remote, commit, push_ref)
+    elif (present := _commit_in_head(repo, commit)) is None:
+        refusal = "closeout_commit_not_in_branch"
+    else:
+        commit = present
+        decision = resolve_closeout_push_target(repo, collect_git_topology(repo))
+        remote, push_ref = decision.get("remote") or remote, decision.get("push_ref") or push_ref
+        refusal = None if decision.get("allowed") else decision.get("refusal_reason")
+        if refusal is None:
+            returncode = _push_closeout(repo, remote, "HEAD", push_ref)
+    closeout = {key: value for key, value in earlier.items() if key not in {"closeout_refusal_reason", "push_failure"}}
+    closeout["closeout_commit"] = commit
+    if refusal is None and returncode == 0:
+        closeout.update({
+            "closeout_action": "push", "closeout_push_ref": f"{remote} {push_ref}", "pushed_after_failure": True,
+        })
+        return str(before.get("status_after_push") or "complete"), None, closeout
+    failure.update({"remote": remote, "push_ref": push_ref})
+    failure.update({"returncode": returncode} if returncode else {"refusal_reason": refusal})
+    closeout.update({
+        "closeout_action": "push_refused", "closeout_push_ref": push_ref,
+        "closeout_refusal_reason": PUSH_FAILED_REASON, "push_failure": failure,
+    })
+    return "blocked", _push_failed_blocker(phase, closeout), closeout
 
 
 def _fab_advance_ref(repo, new_sha: str, *, ref: str, expected_old: str) -> bool:
@@ -15979,6 +17955,7 @@ def _fab_object_gate_commit(
 def _governed_premerge_review(
     repo, roadmap, alias, plan, terminal_status, closeout_dirty_paths, terminal_summary, run_mode,
     *, fab_run_id: str | None = None, fab_epoch: int = 1,
+    reviewed_base: str | None = None, reviewed_tree: str | None = None,
 ):
     """Governed pre-merge review, run INSIDE ``_perform_phase_closeout`` — AFTER
     ``git add`` stages the owned paths and BEFORE the commit is finalized.
@@ -15991,6 +17968,9 @@ def _governed_premerge_review(
 
     Autonomous is a literal no-op (outer ``run_mode`` guard). Implementation
     closeouts only — a plan-doc closeout is the planning gate's job (P3).
+
+    ``reviewed_base``/``reviewed_tree`` pin the commit and staged tree under review; the
+    round holds unless the diff, the bundle and the seat tree are all exactly that pair.
 
     ``fab_run_id`` (FAB Consiliency/agent-harness#191 piece 2; default ``None`` —
     byte-neutral): when the caller has scoped this closeout to FAB (flag on), the
@@ -16035,6 +18015,11 @@ def _governed_premerge_review(
         apply_fix=None,  # review+block; the executor-driven re-dispatch is a documented thread
         available_legs=available_panel_legs(),
         repo_dir=repo,
+        review_round=CloseoutReview(
+            repo=Path(repo), roadmap=roadmap, phase=alias, plan=plan,
+            base=reviewed_base or "", tree=reviewed_tree or "",
+            paths=tuple(closeout_dirty_paths), diff_text=diff_text,
+        ),
         # fab_promotion_check intentionally omitted (stays None): this gates a
         # LOCAL commit, not a live PR — see governed_premerge_for_run's
         # docstring. The real per-PR FAB re-assertion lives at
@@ -16085,6 +18070,7 @@ def governed_premerge_for_run(
     max_concurrency: int | None = None,
     fab_promotion_check: FabPromotionCheck | None = None,
     fab_equivalent_fn=fab_equivalent,
+    review_round=None,
 ):
     """Runner-level entry to the governed pre-merge loop (model-routing-v1 P3).
 
@@ -16110,7 +18096,13 @@ def governed_premerge_for_run(
     that issues a real ``gh pr merge``). This parameter exists so the
     capability is wired end-to-end and testable in isolation, not because
     the production caller uses it today.
+
+    ``review_round`` is the bound request (``review_rounds``) a production caller reviews.
+    An explicit ``invoke`` replaces it. With neither, the authorized board gate holds before
+    any launch, because nothing names the candidate's repository.
     """
+    if invoke is None and review_round is not None:
+        invoke = functools.partial(run_review_round, review_round)
     kwargs = dict(
         artifact=artifact,
         author_executor=author_executor,
@@ -16255,7 +18247,7 @@ def _write_deterministic_closeout(
             terminal_status="blocked",
             terminal_blocker=blocker,
             verification_status="blocked",
-            next_action="Repair or replan the Pipeline-aware phase before accepting deterministic closeout.",
+            next_action=_after_a_plan_bundle_stop(repo, roadmap, phase, plan, diagnostic),
         )
 
     changed_paths = (

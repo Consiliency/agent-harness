@@ -1,11 +1,16 @@
 # SUBSTRATESOAK ReGenesis v46 Support Surface
 
+> Status: historical record of the SUBSTRATESOAK phase, written when these surfaces were
+> part of dotfiles. The runtime, skill packs, contract documents and bridge fixtures now
+> live in `Consiliency/agent-harness`.
+
 ReGenesis v46 may cite these dotfiles-owned surfaces:
 
 - phase-loop runtime
 - codex-phase-loop alias
 - harness workflow skill packs
-- collaborator bootstrap docs
+- collaborator bootstrap docs (kept in the original dotfiles repository; the published
+  install steps are in `README.md` and `docs/TEAM-ONBOARDING.md`)
 - runtime boundary docs
 - substrate manifest docs
 - bridge fixtures

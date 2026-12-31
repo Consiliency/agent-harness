@@ -41,24 +41,29 @@ def _fixed_umask():
 
 @pytest.fixture
 def managed_fs(tmp_path, monkeypatch):
-    root = tmp_path / "root"
-    releases = root / "opt/consiliency/tooling/releases"
-    pin = root / "etc/consiliency/tooling/seat-authority.json"
-    releases.mkdir(parents=True)
-    pin.parent.mkdir(parents=True)
-    for path in (root, *root.rglob("*")):
-        if path.is_dir():
-            path.chmod(0o755)
-    owners = frozenset({0, os.geteuid()})
-    monkeypatch.setattr(seat_subject, "MANAGED_RELEASES_ROOT", releases)
-    monkeypatch.setattr(seat_subject, "MANAGED_AUTHORITY_PIN", pin)
-    monkeypatch.setattr(seat_subject, "_PIN_WALK_ROOT", root)
-    monkeypatch.setattr(seat_subject, "_PIN_OWNERS", owners)
-    monkeypatch.setattr(seat_subject, "_MANAGED_OWNERS", owners)
-    monkeypatch.setattr(panel_invoker, "_FRONTDOOR_RELEASES", releases)
-    monkeypatch.setattr(panel_invoker, "_FRONTDOOR_OWNERS", owners)
-    monkeypatch.setattr(seat_subject, "_current_dependency", lambda _leg: None)
-    return root, releases, pin
+    # Modules that import this fixture do not get this module's autouse ``_fixed_umask``.
+    previous = os.umask(0o022)
+    try:
+        root = tmp_path / "root"
+        releases = root / "opt/consiliency/tooling/releases"
+        pin = root / "etc/consiliency/tooling/seat-authority.json"
+        releases.mkdir(parents=True)
+        pin.parent.mkdir(parents=True)
+        for path in (root, *root.rglob("*")):
+            if path.is_dir():
+                path.chmod(0o755)
+        owners = frozenset({0, os.geteuid()})
+        monkeypatch.setattr(seat_subject, "MANAGED_RELEASES_ROOT", releases)
+        monkeypatch.setattr(seat_subject, "MANAGED_AUTHORITY_PIN", pin)
+        monkeypatch.setattr(seat_subject, "_PIN_WALK_ROOT", root)
+        monkeypatch.setattr(seat_subject, "_PIN_OWNERS", owners)
+        monkeypatch.setattr(seat_subject, "_MANAGED_OWNERS", owners)
+        monkeypatch.setattr(panel_invoker, "_FRONTDOOR_RELEASES", releases)
+        monkeypatch.setattr(panel_invoker, "_FRONTDOOR_OWNERS", owners)
+        monkeypatch.setattr(seat_subject, "_current_dependency", lambda _leg: None)
+        yield root, releases, pin
+    finally:
+        os.umask(previous)
 
 
 def _release(releases: Path, release_id: str = "2026.11.06-teamhost.1") -> tuple[Path, Path]:
