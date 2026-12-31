@@ -2593,9 +2593,9 @@ def _board_scratch_parent(repository: Path | None) -> str | None:
     resort is ``None``, the default temporary folder.
 
     A ``heartbeat_only`` run without a stream directory writes its records below ``repo_dir``, in a
-    normal run the scratch directory. So a git directory is used only if its files can't count as
-    part of a work tree (it lies outside every one, or in a ``.git`` directory) and the tier check
-    can read the repository from there. Otherwise the run stops.
+    normal run the scratch directory. So a git directory is used only if it lies outside every work
+    tree, or in a ``.git`` directory that git accepts to work from. Its files are then no part of a
+    work tree. Otherwise the run stops.
     """
     import tempfile
 
