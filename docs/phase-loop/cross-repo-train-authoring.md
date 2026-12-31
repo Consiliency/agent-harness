@@ -401,7 +401,7 @@ Each row then gains these fields.
 | Field | Meaning |
 |-------|---------|
 | `kind` | `"node"` for a declared node, `"train_review"` for the `_train_review_` ledger record, `"ledger_only"` for any other ledger entry. |
-| `repo`, `plan_path`, `mode` | The node's declared repo, plan path and mode. `null` on other rows. |
+| `repo`, `plan_path`, `mode` | The node's declared repo, roadmap path and mode. `null` on other rows. |
 | `depends_on` | Direct upstream node IDs in first-seen order without duplicates. `[]` for a root and `null` on other rows. |
 | `ledger_status` | Status of the latest ledger record. `null` when the node has no record. |
 | `admitted_head_sha` | Head on the node's latest ledger record, if that record is `pr_open` or `merged` and the head is not blank. `null` otherwise. |

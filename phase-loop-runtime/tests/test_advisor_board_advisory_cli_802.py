@@ -320,10 +320,10 @@ def _real_tier_check(monkeypatch, *argv: str) -> tuple[int, str]:
     return rc, out + err
 
 
-@pytest.fixture(params=["temporary folder outside git", "temporary folder in the other repository"])
+@pytest.fixture(params=["temporary folder outside git", "temporary folder in a repository"])
 def two_repositories(request, tmp_path, monkeypatch, no_git_env) -> tuple[Path, Path, bool]:
     """A repository that demands a tier and one that does not. The run's temporary folder is
-    outside both, or inside the one that the test does not run from (``TMPDIR``)."""
+    outside both, or the test puts it (``TMPDIR``) inside one of them."""
     governed = _governed_repo(tmp_path / "governed", switched=True)
     ordinary = _governed_repo(tmp_path / "ordinary", switched=False)
     monkeypatch.setenv("TMPDIR", str(tmp_path))
@@ -358,7 +358,7 @@ def test_a_default_run_follows_the_repository_it_runs_from(monkeypatch, bundle, 
 def test_the_scratch_directory_stays_out_of_every_repository(monkeypatch, tmp_path, bundle, no_git_env):
     """A ``heartbeat_only`` run without a stream directory writes its records below ``repo_dir``. In the
     reviewed repository they would change the tree after its approval, and every seat's copy is
-    then refused."""
+    then refused, unless the repository ignores ``.phase-loop/``."""
     ordinary = _governed_repo(tmp_path / "ordinary", switched=False)
     monkeypatch.chdir(ordinary)
     for temporary in (ordinary, ordinary / "docs"):
