@@ -2,17 +2,23 @@
 //
 // It runs on the host, for one capture twin, on the verified srt install the seat egress
 // layer uses; seat_egress/ is not edited. srt terminates TLS with a per-window private CA
-// (trusted only through the twin's CA variable) and calls filterRequest for every request,
-// which this recorder allows and records as METHOD, HOST and a TEMPLATED PATH: never a
-// header, a query, a body or an untemplated identifier. A front in front of srt splices only
-// a positively parsed TLS ClientHello whose SNI names the CONNECT target, so every recorded
-// connection is one srt terminated; any other first flight is closed and recorded as not
-// terminated. Every accepted connection is recorded exactly once, when it closes or when the
-// recorder stops. srt's filterRequest names no connection, so a request is attributed only
-// when exactly one terminated connection to its host is open; otherwise every candidate is
-// marked ambiguous (never parsed) and an unattributed line is written. A set is complete only
-// when every connection was terminated and had a request attributed to it alone. Only
-// traffic sent through this proxy is recorded.
+// (trusted only through the twin's CA variable) and calls a filter for every request that it
+// accepts, which this recorder allows and records as METHOD, HOST and a TEMPLATED PATH: never
+// a header, a query, a body or an untemplated identifier. The front hands srt only a positively parsed
+// TLS ClientHello whose SNI names the CONNECT target, so every recorded connection is one
+// srt terminated; any other first flight is closed and recorded as not terminated. Every
+// accepted connection is recorded exactly once, when it closes or when the recorder stops.
+// The front calls srt's own terminator (tls-terminate-proxy.js, part of the hash-pinned
+// install) once per connection, with a filter made for that connection. So each request is
+// tied to the CONNECT and TLS session it came on, however many connections to one host are
+// open. A request that comes without such a connection to its host is written as
+// unattributed. A set is complete only when every connection was terminated and carried a
+// request of its own. Only traffic sent through this proxy is recorded.
+//
+// Not seen: what srt refuses before it calls the filter, which is an upgrade, a malformed
+// request, TRACE, an unknown Expect and a request cut off in its header. None of these reaches
+// a provider. On a connection of its own such a request leaves the set incomplete. On a
+// connection that also carried a normal request it leaves no trace, and the set can be complete.
 //
 // argv: <srt dist/index.js> <config.json>. config: {ca_cert, ca_key, out}. One JSON line on
 // stdout when ready: {"port": N, "token": "..."} (the token goes only into the twin's proxy
@@ -22,9 +28,13 @@
 //   {"kind":"connection","terminated":bool,"parsed":bool}
 //   {"kind":"summary","accepted":N,"recorded":N}   (last, at shutdown)
 import { appendFileSync, readFileSync } from 'node:fs';
-import { createServer, connect } from 'node:net';
+import { createServer } from 'node:net';
+import { pathToFileURL } from 'node:url';
 
-const { SandboxManager } = await import(process.argv[2]);
+const srt = pathToFileURL(process.argv[2]);
+const { SandboxManager } = await import(srt);
+const { terminateAndForward } = await import(new URL('sandbox/tls-terminate-proxy.js', srt));
+const { createResolvedAddressGuard } = await import(new URL('sandbox/resolved-address-guard.js', srt));
 const config = JSON.parse(readFileSync(process.argv[3], 'utf8'));
 
 const IDENTIFIER = /^(?:[0-9a-f]{8}-[0-9a-f-]{27,}|[0-9]{4,}|[0-9a-f]{12,}|[A-Za-z0-9_-]{24,}|.*[0-9].*[0-9].*[0-9].*|.*\..*)$/i;
@@ -58,38 +68,38 @@ const open = new Set();
 let accepted = 0;
 let recorded = 0;
 
-async function filterRequest(request) {
-  let url;
-  try { url = new URL(request.url); } catch { record({ kind: 'unattributed' }); return { action: 'allow' }; }
-  const host = url.hostname.toLowerCase();
-  const candidates = [...open].filter(state => state.terminated && state.target === host);
-  if (candidates.length === 1) {
-    candidates[0].requests += 1;
-  } else {
-    for (const state of candidates) state.ambiguous = true;
-    record({ kind: 'unattributed' });
-  }
-  record({ kind: 'request', method: String(request.method).toUpperCase(), host,
-           path_template: template(url.pathname) });
-  return { action: 'allow' };
+// The filter of one connection. `state` is that connection's, or null for srt's own proxy,
+// which nothing here uses.
+function recordFor(state) {
+  return async request => {
+    let url;
+    try { url = new URL(request.url); } catch { record({ kind: 'unattributed' }); return { action: 'allow' }; }
+    const host = url.hostname.toLowerCase();
+    if (state && state.target === host) state.requests += 1;
+    else record({ kind: 'unattributed' });
+    record({ kind: 'request', method: String(request.method).toUpperCase(), host,
+             path_template: template(url.pathname) });
+    return { action: 'allow' };
+  };
 }
 
+const domains = { allowedDomains: ['*'], deniedDomains: [] };
 await SandboxManager.initialize({
   network: {
-    allowedDomains: ['*'],
-    deniedDomains: [],
+    ...domains,
     tlsTerminate: { caCertPath: config.ca_cert, caKeyPath: config.ca_key },
-    filterRequest,
+    filterRequest: recordFor(null),
   },
   filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
 });
 const ca = SandboxManager.getMitmCA();
-const srtSocket = SandboxManager.getLinuxHttpSocketPath();
 const token = SandboxManager.getProxyAuthToken();
-if (!ca || !srtSocket || !token) {
+if (!ca || !token) {
   process.stderr.write('tls termination is not active\n');
   process.exit(3);
 }
+// The same address check that srt's own proxy makes before it dials a host.
+const guard = createResolvedAddressGuard(domains);
 const expectedAuth = 'Basic ' + Buffer.from(`srt:${token}`, 'utf8').toString('base64');
 const MAX_HEADER = 16 * 1024;
 const MAX_FIRST_RECORD = 18 * 1024;
@@ -139,20 +149,19 @@ function connection(state) {
   state.recorded = true;
   open.delete(state);
   recorded += 1;
-  const parsed = state.terminated && state.requests > 0 && !state.ambiguous;
+  const parsed = state.terminated && state.requests > 0;
   record({ kind: 'connection', terminated: state.terminated, parsed });
 }
 
 const front = createServer(client => {
   accepted += 1;
-  const state = { target: null, terminated: false, requests: 0, ambiguous: false, recorded: false };
+  const state = { target: null, terminated: false, requests: 0, recorded: false };
   open.add(state);
   client.on('error', () => client.destroy());
   client.once('close', () => connection(state));
   let buf = Buffer.alloc(0);
   let phase = 'connect';
-  client.on('data', chunk => {
-    if (phase === 'spliced') return;
+  const onData = chunk => {
     buf = Buffer.concat([buf, chunk]);
     if (phase === 'connect') {
       const idx = buf.indexOf('\r\n\r\n');
@@ -163,7 +172,8 @@ const front = createServer(client => {
       const m = /^CONNECT[ \t]+([^\s:]+):(\d+)[ \t]/i.exec(header.split('\r\n')[0]);
       if (!auth || auth[1].trim() !== expectedAuth || !m) { client.destroy(); return; }
       state.target = m[1].toLowerCase();
-      state.port = m[2];
+      state.port = Number(m[2]);
+      if (state.port < 1 || state.port > 65535) { client.destroy(); return; }
       phase = 'firstflight';
       client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
       if (buf.length === 0) return;
@@ -171,32 +181,14 @@ const front = createServer(client => {
     const sni = clientHelloSNI(buf);
     if (sni === 'need-more') { if (buf.length > MAX_FIRST_RECORD) client.destroy(); return; }
     if (sni !== state.target) { client.destroy(); return; }
-    phase = 'spliced';
+    // Paused, so that no byte is lost until srt reads the socket itself.
+    client.removeListener('data', onData);
+    client.pause();
     state.terminated = true;
-    const up = connect({ path: srtSocket });
-    up.on('error', () => client.destroy());
-    up.once('connect', () => up.write(
-      `CONNECT ${state.target}:${state.port} HTTP/1.1\r\nHost: ${state.target}:${state.port}\r\n` +
-      `Proxy-Authorization: ${expectedAuth}\r\n\r\n`));
-    let head = Buffer.alloc(0);
-    const first = buf;
-    const onHead = data => {
-      head = Buffer.concat([head, data]);
-      const at = head.indexOf('\r\n\r\n');
-      if (at === -1) { if (head.length > MAX_HEADER) up.destroy(); return; }
-      if (!/^HTTP\/1\.[01] 200/.test(head.slice(0, head.indexOf('\r\n')).toString('latin1'))) {
-        state.terminated = false; client.destroy(); up.destroy(); return;
-      }
-      up.removeListener('data', onHead);
-      up.write(first);
-      if (head.length > at + 4) client.write(head.slice(at + 4));
-      up.pipe(client);
-      client.pipe(up);
-    };
-    up.on('data', onHead);
-    client.once('close', () => up.destroy());
-    up.once('close', () => client.destroy());
-  });
+    terminateAndForward(ca, recordFor(state), undefined, undefined, client, buf,
+                        { hostname: state.target, port: state.port, lookup: guard.lookupFor(state.port) });
+  };
+  client.on('data', onData);
 });
 front.on('error', err => { process.stderr.write(`front: ${err.message}\n`); process.exit(3); });
 front.listen(0, '127.0.0.1', () => {
@@ -209,7 +201,7 @@ process.stdin.on('end', async () => {
   // after that was never seen to finish: never parsed.
   const deadline = Date.now() + 5000;
   while (open.size && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
-  for (const state of [...open]) { state.ambiguous = true; connection(state); }
+  for (const state of [...open]) { state.requests = 0; connection(state); }
   record({ kind: 'summary', accepted, recorded });
   await SandboxManager.reset();
   process.exit(0);

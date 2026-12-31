@@ -954,6 +954,29 @@ def test_complete_fails_closed(name, raw, returncode):
     assert result["completeness"] == "partial", name
 
 
+@pytest.mark.parametrize("lines, returncode, why", [
+    ((REQUEST, DONE), 1, ["the CLI did not end normally"]),
+    ((REQUEST, DONE), None, ["the CLI did not end normally"]),
+    ((REQUEST, DONE, {"kind": "connection", "terminated": False, "parsed": False}), 0,
+     ["a connection was not TLS to its named host"]),
+    ((REQUEST, DONE, *[{"kind": "connection", "terminated": True, "parsed": False}] * 2), 0,
+     ["a connection carried no request or was still open at the end"]),
+    ((REQUEST, {"kind": "unattributed"}, DONE), 0, ["a request fits no connection"]),
+    ((REQUEST, {**REQUEST, "host": "api.internal"}, DONE), 0, ["a request cannot be published"]),
+    ((REQUEST, {**REQUEST, "path_template": "/" + "a" * 513}, DONE), 0,
+     ["a request cannot be published"]),
+    ((REQUEST,), 0, ["the recorder did not account for every connection"]),
+    ((REQUEST, DONE), 0, []),
+])
+def test_a_partial_set_says_why_without_a_host_or_path(lines, returncode, why):
+    gaps = ["left from an earlier capture"]
+    result = bk.ingest_recorder_output(_rec(*lines), token=TOKEN, twin_returncode=returncode,
+                                       gaps=gaps)
+    assert gaps == why
+    assert result["completeness"] == ("partial" if why else "complete")
+    assert set(result) == {"completeness", "capture_digest", "entries"}  # nothing new is recorded
+
+
 @pytest.mark.parametrize("line", [
     {**REQUEST, "host": "api.internal"},
     {**REQUEST, "host": "10.0.0.5"},
@@ -1174,13 +1197,13 @@ class _Recorder:
         ready = json.loads(self.process.stdout.readline())
         self.port, self.token = int(ready["port"]), ready["token"]
 
-    def tunnel(self, host: str):
+    def tunnel(self, host: str, port: int = 443):
         import base64
         import socket
 
         sock = socket.create_connection(("127.0.0.1", self.port), timeout=30)
         auth = base64.b64encode(f"srt:{self.token}".encode()).decode()
-        sock.sendall(f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n"
+        sock.sendall(f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n"
                      f"Proxy-Authorization: Basic {auth}\r\n\r\n".encode())
         reply = b""
         while b"\r\n\r\n" not in reply:
@@ -1191,14 +1214,30 @@ class _Recorder:
         return sock
 
     def request(self, host: str) -> None:
-        import ssl
-
-        context = ssl.create_default_context(cafile=str(self.ca / "ca.crt"))
-        with context.wrap_socket(self.tunnel(host), server_hostname=host) as tls:
+        with self.connect(host) as tls:
             tls.sendall(f"GET /v1/models HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
                         .encode())
             while tls.recv(4096):
                 pass
+
+    def connect(self, host: str):
+        """A connection with its TLS handshake done and no request yet."""
+        import ssl
+
+        context = ssl.create_default_context(cafile=str(self.ca / "ca.crt"))
+        return context.wrap_socket(self.tunnel(host), server_hostname=host)
+
+    @staticmethod
+    def ask(tls, host: str, path: str) -> int:
+        """One request on an open connection, which stays open. The answer's status; the
+        host has no server, so srt itself answers."""
+        import http.client
+
+        tls.sendall(f"GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n".encode())
+        reply = http.client.HTTPResponse(tls)
+        reply.begin()
+        reply.read()
+        return reply.status
 
     def hello_then_close(self, host: str):
         """A matching ClientHello, then nothing: the handshake never finishes."""
@@ -1265,6 +1304,146 @@ def test_live_recorder_one_parsed_connection_alone_is_complete(tmp_path):
     assert result["completeness"] == "complete"
     assert result["entries"] == [{"method": "GET", "host": "w0-recorder-test.example",
                                   "path_template": "/v1/models"}]
+
+
+def _capture(tmp_path, drive) -> tuple[list[dict], dict]:
+    """The recorder's lines and the ingested set, after ``drive(recorder)``."""
+    recorder = _Recorder(tmp_path)
+    try:
+        drive(recorder)
+        raw = recorder.finish()
+    finally:
+        recorder.process.kill()
+    return [json.loads(line) for line in raw.splitlines()], bk.ingest_recorder_output(raw, token=TOKEN)
+
+
+W0_HOST = "w0-recorder-test.invalid"
+
+
+def test_live_recorder_overlapping_connections_that_each_carry_a_request_are_complete(tmp_path):
+    """Six connections to one host, all open at once; one is used twice."""
+    paths = ["/v1/a", "/v1/b", "/v1/c", "/v1/d", "/v1/e", "/v1/f"]
+
+    def drive(recorder):
+        links = [recorder.connect(W0_HOST) for _ in paths]
+        for tls, path in zip(reversed(links), paths):
+            recorder.ask(tls, W0_HOST, path)
+        recorder.ask(links[2], W0_HOST, "/v1/again")
+        for tls in links:
+            tls.close()
+
+    lines, result = _capture(tmp_path, drive)
+    kinds = [line["kind"] for line in lines]
+    assert (kinds.count("connection"), kinds.count("request"), kinds.count("unattributed")) == (6, 7, 0)
+    assert result["completeness"] == "complete"
+    assert [entry["path_template"] for entry in result["entries"]] == [*paths[:1], "/v1/again", *paths[1:]]
+
+
+def test_live_recorder_a_busy_connection_never_vouches_for_a_silent_one(tmp_path):
+    """As many requests as connections, all to one host, but both came on one connection. The
+    other finished its handshake and stayed silent."""
+    def drive(recorder):
+        busy, silent = recorder.connect(W0_HOST), recorder.connect(W0_HOST)
+        recorder.ask(busy, W0_HOST, "/v1/a")
+        recorder.ask(busy, W0_HOST, "/v1/b")
+        busy.close()
+        silent.close()
+
+    lines, result = _capture(tmp_path, drive)
+    assert sorted(line["parsed"] for line in lines if line["kind"] == "connection") == [False, True]
+    assert result["completeness"] == "partial"
+
+
+def test_live_recorder_an_open_connection_is_not_complete_whatever_it_carried(tmp_path):
+    held = []
+
+    def drive(recorder):
+        held.append(recorder.connect(W0_HOST))
+        recorder.ask(held[0], W0_HOST, "/v1/a")
+
+    lines, result = _capture(tmp_path, drive)
+    held[0].close()
+    assert {"kind": "connection", "terminated": True, "parsed": False} in lines
+    assert result["completeness"] == "partial"
+
+
+def test_live_recorder_refuses_a_name_that_is_a_loopback_address(tmp_path):
+    """The recorder keeps srt's address check. srt names the host by its address then, so the
+    request does not fit its CONNECT target and is not attributed."""
+    status = []
+
+    def drive(recorder):
+        with recorder.connect("0x7f.1") as tls:
+            status.append(recorder.ask(tls, "0x7f.1", "/v1/a"))
+
+    lines, result = _capture(tmp_path, drive)
+    assert status == [403]
+    assert {"kind": "unattributed"} in lines
+    assert result["completeness"] == "partial"
+
+
+def test_live_recorder_loses_no_byte_while_it_hands_a_connection_to_srt(tmp_path):
+    """srt reads the socket a moment after the ClientHello. What the client sends in between
+    still reaches it: a record that cannot be right makes srt end the connection."""
+    import time
+
+    ended = []
+
+    def drive(recorder):
+        with recorder.hello_then_close(W0_HOST) as sock:
+            time.sleep(0.002)
+            sock.sendall(b"\x17\x03\x03\x00\x20" + b"x" * 32)
+            sock.settimeout(10)
+            try:
+                while sock.recv(4096):
+                    pass
+                ended.append("closed")
+            except ConnectionResetError:
+                ended.append("closed")
+            except TimeoutError:
+                ended.append("still open")
+
+    _lines, result = _capture(tmp_path, drive)
+    assert ended == ["closed"]
+    assert result["completeness"] == "partial"
+
+
+@pytest.mark.parametrize("port", [0, 65536])
+def test_live_recorder_refuses_a_port_that_does_not_exist(tmp_path, port):
+    def drive(recorder):
+        with pytest.raises(AssertionError, match="closed the tunnel"):
+            recorder.tunnel(W0_HOST, port)
+
+    lines, result = _capture(tmp_path, drive)
+    assert {"kind": "connection", "terminated": False, "parsed": False} in lines
+    assert result["completeness"] == "partial"
+
+
+def _listening_ports(pid: int) -> set[int]:
+    inodes = {os.readlink(link) for link in Path(f"/proc/{pid}/fd").iterdir()}
+    rows = [line.split() for line in Path(f"/proc/{pid}/net/tcp").read_text().splitlines()[1:]]
+    return {int(row[1].split(":")[1], 16) for row in rows
+            if row[3] == "0A" and f"socket:[{row[9]}]" in inodes}
+
+
+def test_live_recorder_a_request_through_srts_own_proxy_is_never_attributed(tmp_path):
+    """srt opens a proxy of its own. A request that went there passed no connection of the
+    recorder, so it makes the set partial, and no open connection is credited with it."""
+    def drive(recorder):
+        idle = recorder.connect(W0_HOST)
+        ports = _listening_ports(recorder.process.pid) - {recorder.port}
+        assert ports, "srt opened no proxy"
+        front, recorder.port = recorder.port, min(ports)
+        with recorder.connect(W0_HOST) as tls:
+            recorder.ask(tls, W0_HOST, "/v1/a")
+        recorder.port = front
+        recorder.ask(idle, W0_HOST, "/v1/b")
+        idle.close()
+
+    lines, result = _capture(tmp_path, drive)
+    assert [line["kind"] for line in lines].count("unattributed") == 1
+    assert [line["parsed"] for line in lines if line["kind"] == "connection"] == [True]
+    assert result["completeness"] == "partial"
 
 
 # --------------------------------------------------------------------------------------
@@ -1510,6 +1689,54 @@ def test_the_kit_refuses_before_any_run(repo, tmp_path, monkeypatch):
     monkeypatch.setattr(bk, "head_on_main", lambda _r, _h: False)
     with pytest.raises(ValueError, match="not on main"):
         window.run()
+
+
+def test_a_partial_capture_stops_the_session_before_its_boards(repo, tmp_path, monkeypatch):
+    said: list[str] = []
+    window, calls = _window(repo, tmp_path, monkeypatch=monkeypatch, native_outcomes=[])
+    window.report = said.append
+    window.capture_gaps += ["the first reason", "the second reason"]
+    window.twin = lambda _block, _arm: _set(completeness="partial")
+    with pytest.raises(ValueError) as stopped:
+        window.run()
+    assert calls == [] and not list((tmp_path / "w0").glob("w0-b*.json"))
+    why = "the capture is PARTIAL (the first reason; the second reason)"
+    assert said == [f"block 1: {why}"]
+    for part in (why, "one Claude call", "No board of this block was started",
+                 "This attempt ends here", "before a repeat"):
+        assert part in str(stopped.value), part
+
+
+def test_boards_run_on_a_partial_capture_only_when_asked(repo, tmp_path, monkeypatch):
+    said: list[str] = []
+    window, calls = _window(repo, tmp_path, monkeypatch=monkeypatch, native_outcomes=[_ok()] * 3)
+    window.report = said.append
+    window.twin = lambda _block, _arm: _set(completeness="partial")
+    window.boards_on_partial = True
+    written = window.run()
+    assert len(calls) == 3 and len(written) == 6
+    assert json.loads(written[0].read_text())["request_set"]["completeness"] == "partial"
+    assert said[0] == "block 1: the capture is PARTIAL (no reason was given)"
+
+
+def test_a_complete_capture_is_said_and_the_boards_follow(repo, tmp_path, monkeypatch):
+    said: list[str] = []
+    window, calls = _window(repo, tmp_path, monkeypatch=monkeypatch, native_outcomes=[_ok()] * 3)
+    window.report = said.append
+    window.run()
+    assert said[0] == "block 1: the capture is COMPLETE" and len(calls) == 3
+
+
+@pytest.mark.parametrize("asked", [False, True])
+def test_the_run_command_hands_the_choice_about_a_partial_capture_on(
+        repo, tmp_path, monkeypatch, asked):
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps(_plan(repo)))
+    seen = []
+    monkeypatch.setattr(bk, "_run_claimed", lambda *_a, **kwargs: seen.append(kwargs) or 0)
+    flag = ["--boards-on-partial-capture"] if asked else []
+    assert bk.main(["run", "--plan", str(plan), "--repo", str(repo), "--session", "1", *flag]) == 0
+    assert seen == [{"boards_on_partial": asked}]
 
 
 @pytest.mark.parametrize("miss", ["sdk-not-admitted", "no-4b", "lineup", "cli-version",
