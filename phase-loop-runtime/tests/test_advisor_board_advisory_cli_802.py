@@ -356,7 +356,7 @@ def test_a_default_run_follows_the_repository_it_runs_from(monkeypatch, bundle, 
 
 
 def test_the_scratch_directory_stays_out_of_every_repository(monkeypatch, tmp_path, bundle, no_git_env):
-    """A run without a stream directory writes its heartbeat records below ``repo_dir``. In the
+    """A ``heartbeat_only`` run without a stream directory writes its records below ``repo_dir``. In the
     reviewed repository they would change the tree after its approval, and every seat's copy is
     then refused."""
     ordinary = _governed_repo(tmp_path / "ordinary", switched=False)

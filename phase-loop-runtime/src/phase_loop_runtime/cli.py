@@ -2589,10 +2589,12 @@ _SYSTEM_TEMP_DIRS = ("/tmp", "/var/tmp")
 
 def _board_scratch_parent() -> str | None:
     """Where a board run's scratch directory goes: the temporary folder, or a system one if that
-    lies inside a git work tree. ``None`` (the temporary folder) when every one of them does.
+    lies inside a git work tree. ``None`` (the temporary folder) when none that can be used is
+    outside every work tree.
 
-    A run without a stream directory writes its heartbeat records below ``repo_dir``. Outside any
-    repository that is the scratch directory, so they never change the tree under review.
+    A ``heartbeat_only`` run without a stream directory writes its records below ``repo_dir``. In
+    a normal run that is the scratch directory when it lies outside every work tree, so the records
+    do not change the tree under review.
     """
     import tempfile
 
