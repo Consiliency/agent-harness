@@ -8,6 +8,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- A phase no longer stays at `awaiting_phase_closeout` after its plan or repair was committed. This
+  happened if the commit came in the same second as the start of the run, or if the roadmap was
+  amended. After an amended roadmap, the phase is now planned again. A phase that already hangs
+  goes on with the next run or the one after it.
 - The Claude W0 measurement kit takes a result code's class from the route contract. A run that
   ended on something other than a typed code the kit knows is recorded as `unclassified` instead
   of `none`, and what the board observed before its time limit is read. A board that refuses to
