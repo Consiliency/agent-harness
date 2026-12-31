@@ -23,6 +23,7 @@ import os
 import platform
 import subprocess
 import sys
+import tempfile
 from contextlib import redirect_stderr, redirect_stdout
 from hashlib import sha256
 from pathlib import Path
@@ -290,13 +291,13 @@ def test_advisory_run_inside_a_repository_never_uses_it(monkeypatch, bundle, no_
     assert invoked["_authority_tracked"] == ["ADVISORY-AUTHORITY"]
 
 
-def _governed_repo(root: Path) -> Path:
-    """A repository whose main branch records the v10-GOVLEAN authority switch."""
+def _governed_repo(root: Path, *, switched: bool) -> Path:
+    """A repository whose main branch does, or does not, record the v10-GOVLEAN authority switch."""
     manifest = root / "plans" / "manifest.json"
     manifest.parent.mkdir(parents=True)
     (root / "docs").mkdir()
     manifest.write_text(json.dumps({"plans": [
-        {"slug": "v10-GOVLEAN", "lifecycle": [{"transition": "authority_switch"}]},
+        {"slug": "v10-GOVLEAN", "lifecycle": [{"transition": "authority_switch"}] if switched else []},
     ]}), encoding="utf-8")
     for argv in (
         ["init", "-q", "--initial-branch=main"],
@@ -308,56 +309,50 @@ def _governed_repo(root: Path) -> Path:
     return root
 
 
+def _real_tier_check(monkeypatch, *argv: str) -> tuple[int, str]:
+    """Run the CLI with the real ``invoke_board`` and tier check; the authorization stays a stand-in,
+    so a run that gets past the tier check is refused right after it, before any seat."""
+    monkeypatch.setattr(tempfile, "tempdir", None)  # read TMPDIR again
+    monkeypatch.setattr(pi, "_govlean_authority_switched", _REAL_AUTHORITY_SWITCHED)
+    run = _Run(monkeypatch)
+    monkeypatch.setattr(pi, "invoke_board", _REAL_INVOKE_BOARD)
+    rc, out, err = run(["advisor-board", *argv, "--json"])
+    return rc, out + err
+
+
+@pytest.fixture(params=["temporary folder outside git", "temporary folder in the other repository"])
+def two_repositories(request, tmp_path, monkeypatch, no_git_env) -> tuple[Path, Path, bool]:
+    """A repository that demands a tier and one that does not. The run's temporary folder is
+    outside both, or inside the one that the test does not run from (``TMPDIR``)."""
+    governed = _governed_repo(tmp_path / "governed", switched=True)
+    ordinary = _governed_repo(tmp_path / "ordinary", switched=False)
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    return governed, ordinary, request.param.endswith("repository")
+
+
 @pytest.mark.parametrize("folder", [".", "docs"])
-def test_advisory_run_inside_a_governed_repository_needs_no_tier(tmp_path, monkeypatch, bundle, no_git_env, folder):
+def test_advisory_run_inside_a_governed_repository_needs_no_tier(monkeypatch, bundle, two_repositories, folder):
     """agent-harness#2798: the caller's repository records the authority switch, but an advisory
     run never uses that repository, so the real ``invoke_board`` must not ask it for a tier."""
-    monkeypatch.chdir(_governed_repo(tmp_path / "governed") / folder)
-    monkeypatch.setattr(pi, "_govlean_authority_switched", _REAL_AUTHORITY_SWITCHED)
-    _Run(monkeypatch)
-    repo_dirs: list[Path] = []
-    authorities: list[Path] = []
-
-    def invoke(board, artifact, **kwargs):
-        repo_dirs.append(Path(kwargs["repo_dir"]))
-        authorities.append(Path(kwargs["canonical_repo_authority"]))
-        # The patched authorization is a stand-in, so the real call goes without it.
-        for name in ("review_authorization", "canonical_repo_authority"):
-            kwargs.pop(name)
-        reached.effects.clear()
-        return _REAL_INVOKE_BOARD(board, artifact, spawn=reached.spawn, base_env={}, **kwargs)
-
-    reached = _NoEffects(monkeypatch)
-    monkeypatch.setattr(backing_mod, "prepare_review_isolation_authorization", lambda *a, **k: object())
-    monkeypatch.setattr(pi, "invoke_board", invoke)
-    out, err = io.StringIO(), io.StringIO()
-    with redirect_stdout(out), redirect_stderr(err):
-        cli.main(["advisor-board", str(bundle), "--advisory", "--json"])
-
-    assert "review_landing_tier_required" not in out.getvalue() + err.getvalue()
-    assert "resolve_artifact" in reached.effects  # past the tier check
-    assert json.loads(out.getvalue())["mode"] == "advisory"
-    # Controls: this repository does demand a tier, from a scratch directory as well.
-    [repo_dir] = repo_dirs
-    assert authorities == [repo_dir]  # the private authority of this run
-    governed = tmp_path / "governed"
-    assert repo_dir != governed and governed not in repo_dir.parents
-    outside = tmp_path / "scratch"
-    outside.mkdir()
-    assert _REAL_AUTHORITY_SWITCHED(outside) is True
+    governed, _ordinary, inside = two_repositories
+    monkeypatch.chdir(governed / folder)
+    if inside:
+        monkeypatch.setenv("TMPDIR", str(governed))
+    _rc, output = _real_tier_check(monkeypatch, str(bundle), "--advisory")
+    assert "review_landing_tier_required" not in output
+    assert "HARDEN review authorization" in output  # the check that follows the tier check
 
 
 @pytest.mark.parametrize("folder", [".", "docs"])
-def test_a_default_run_inside_a_governed_repository_needs_a_tier(tmp_path, monkeypatch, bundle, no_git_env, folder):
-    monkeypatch.chdir(_governed_repo(tmp_path / "governed") / folder)
-    monkeypatch.setattr(pi, "_govlean_authority_switched", _REAL_AUTHORITY_SWITCHED)
-    _Run(monkeypatch)
-    monkeypatch.setattr(pi, "invoke_board", _REAL_INVOKE_BOARD)
-    out, err = io.StringIO(), io.StringIO()
-    with redirect_stdout(out), redirect_stderr(err):
-        rc = cli.main(["advisor-board", str(bundle), "--json"])
-    assert rc == 2
-    assert "review_landing_tier_required" in out.getvalue() + err.getvalue()
+def test_a_default_run_follows_the_repository_it_runs_from(monkeypatch, bundle, two_repositories, folder):
+    governed, ordinary, inside = two_repositories
+    for here, elsewhere, needs_tier in ((governed, ordinary, True), (ordinary, governed, False)):
+        monkeypatch.chdir(here / folder)
+        if inside:
+            monkeypatch.setenv("TMPDIR", str(elsewhere))
+        rc, output = _real_tier_check(monkeypatch, str(bundle))
+        assert ("review_landing_tier_required" in output) is needs_tier, output
+        assert (rc == 2) is needs_tier
 
 
 def test_advisory_text_output_is_labelled_non_gating(monkeypatch, bundle, outside_git):

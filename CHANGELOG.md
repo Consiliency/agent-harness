@@ -52,9 +52,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   switch. It was refused there with `review_landing_tier_required`, although an advisory run accepts
   no tier and never uses that repository. This also broke `--review-external` in the planning skills
   (agent-harness#2798).
-- A review run from a folder below the top of a repository now follows the review rules on that
-  repository's main branch. In a repository that records the authority switch, a normal
-  `phase-loop advisor-board` run there now needs `--landing-tier`, as it did from the top folder.
+- Whether a normal `phase-loop advisor-board` run needs `--landing-tier` now depends on the
+  repository it runs from. A run from a folder below the top of a repository that records the
+  authority switch, or with `TMPDIR` inside another repository, could start without a tier.
 - The error messages for a train roadmap, and its authoring guide, call the second half of a node
   name `<roadmap-path>`. They said `<plan-path>`, but it is the path of that repository's roadmap.
 

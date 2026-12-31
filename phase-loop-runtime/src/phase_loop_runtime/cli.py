@@ -2787,8 +2787,8 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
         write_private_board,
     )
     from .panel_invoker import (
-        _mode_instructions, _preflight_gemini_heartbeat, _validate_review_board_policy,
-        invoke_board, review_policy_for_tier, ReviewLandingTier,
+        _mode_instructions, _outside_any_git_work_tree, _preflight_gemini_heartbeat,
+        _validate_review_board_policy, invoke_board, review_policy_for_tier, ReviewLandingTier,
     )
     from .panel_invoker import (
         BrokerTransportControlCharacterError,
@@ -3387,12 +3387,16 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
     log_legs: tuple = ()
     try:
         with tempfile.TemporaryDirectory(prefix="advisor-board-") as scratch:
+            # ``invoke_board`` asks the repository around ``repo_dir`` whether a tier is needed, and
+            # the caller's if there is none. An advisory run never uses the caller's
+            # (agent-harness#2798), and a temporary folder inside another repository would answer
+            # for that one. Both name the repository of this run instead.
+            repo_dir: Path | str = scratch
+            if canonical_repo_authority is not None and (advisory or not _outside_any_git_work_tree(scratch)):
+                repo_dir = canonical_repo_authority
             invoke_kwargs: dict[str, object] = {
                 "artifact_ref": str(artifact_path.resolve()),
-                # An advisory run reads its governance from its private authority. A bare
-                # scratch directory would fall back to the caller's repository, which an
-                # advisory run never uses (agent-harness#2798).
-                "repo_dir": canonical_repo_authority if advisory else scratch,
+                "repo_dir": repo_dir,
                 **({"native_leg_fills": native_leg_fills} if native_leg_fills else {}),
                 **({"brief_ref": advisory_brief_ref} if advisory else {}),
                 "agy_canary_capture": capture,
