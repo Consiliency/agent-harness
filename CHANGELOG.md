@@ -13,6 +13,15 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   of `none`, and what the board observed before its time limit is read. A board that refuses to
   run is recorded the same way, its code is shown and kept in the private notes, and the session
   goes on. Before, the kit could stop with "the board ran another lineup" (agent-harness#1820).
+- The Claude W0 measurement kit ties each recorded request to the connection it came on. Several
+  open connections to one host no longer make a capture incomplete. A connection without a
+  request, one that was not terminated or a request that fits no connection still does. A
+  complete capture covers every request that the proxy accepted. It does not show one that the
+  proxy refused, such as an upgrade or a malformed request, if the same connection also carried a
+  normal request (agent-harness#1820).
+- The W0 kit says right after its capture run whether the capture is complete. If it is not, the
+  session stops with the reason before it starts a board, so no further calls are spent. `run
+  --boards-on-partial-capture` goes on as before (agent-harness#1820).
 
 ## [0.7.66] - 2026-12-31
 
