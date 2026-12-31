@@ -507,7 +507,12 @@ plan and `plans/manifest.json`. For anything else it has the limits that held wh
 started, and those of the bundle that the new plan names. If the plan is out of date, that of the last
 launch counts, and for a plan step the one in `plans/`; if there are several for the roadmap, all of
 them must allow the file. Without any plan, no protected file is allowed. A commit whose push failed is
-only pushed again. A Git commit hook can still add files after the comparison.
+only pushed again. After the commit it compares again, because a Git commit hook can add files. If the
+commit then has a file that is not allowed, or if the limits are unknown, it stays where it is, and the
+phase stops for a person. Until `phase-loop reopen`, the runner pushes no branch, for any phase, that has
+this commit, a rebased copy of it, or another content of that file than before the commit, so also after
+an amended message or a squash. The content on the remote branch is allowed too. It does not find a copy
+under another file name. A hook can still push by itself.
 
 For new limits, change the bundle, commit it, run `phase-loop reopen` and run the phase again. If the
 plan names the bundle, also record the new SHA-256 in the plan as `source_bundle_sha256`.
@@ -1002,7 +1007,18 @@ reducer recognizes `action: phase_reopen` and flips the phase back to
 `reopen` also clears the blocker of a `blocked` phase once its cause is resolved,
 for example after a new sign-in. The phase goes back to `planned`.
 
-Refuses if the phase is neither `complete` nor `blocked`. Refuses if the working tree is dirty (override with `--allow-dirty`)
+`reopen` also ends the wait for a commit with files that the write limits do not
+allow. The stop of a push names the phase, the roadmap, the commit and the command.
+If the phase cannot be reopened, because its status is another one, the roadmap no
+longer lists it, or the roadmap file is gone or no longer active, only this wait
+ends and no phase changes. `--roadmap` is then the path that the stop names. The
+same is true while the phase is stopped for the push of a newer, verified commit:
+the next run with `--closeout-mode push` tries that push again. If the phase has
+stopped for another reason since then, it goes back to `planned`. The roadmap that
+was recorded with the commit counts, so another one with the same file name ends
+nothing.
+
+Otherwise refuses if the phase is neither `complete` nor `blocked`. Refuses if the working tree is dirty (override with `--allow-dirty`)
 so `reopen_commit` references a clean state. The `--reason` field is
 required and recorded on the event for audit.
 

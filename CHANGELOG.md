@@ -8,6 +8,15 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- **Files that a Git commit hook adds.** The runner now compares a commit of a phase with the
+  write limits of its source bundle again after it was made. If a hook has added a file that they
+  do not allow, the phase stops for a person and names the commit and the file. The commit stays,
+  and the runner does not push the branch until the phase is reopened, also after a rebase, a
+  squash or a new commit message. The stop of a push names the phase, the roadmap, the commit and
+  the `phase-loop reopen` command, which also works after the roadmap has changed or its file is
+  gone. The push also waits if the commit is gone, but one of its files is neither as before the
+  commit nor as on the remote branch. The runner does not find a copy of the change under another
+  file name, and it does not stop a hook that pushes by itself.
 - **A phase after a failed push.** If the push of a phase had failed, and the phase later stopped
   for a person because the remote branch had moved, the next run could push the earlier commit and
   record the phase as `complete`, although its newer work was not done. The newer stop now counts.

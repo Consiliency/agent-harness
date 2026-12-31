@@ -9340,6 +9340,13 @@
   },
   {
     "count": 1,
+    "function": "_file_in",
+    "module": "runner",
+    "primitive": "subprocess.run",
+    "role": "operator-out-of-scope"
+  },
+  {
+    "count": 1,
     "function": "_git",
     "module": "runner",
     "primitive": "subprocess.run",
