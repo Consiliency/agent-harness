@@ -167,7 +167,8 @@ def test_canonical_manifest_step_fails_on_non_null_detailed_only_field_in_phase_
 ) -> None:
     """Negative and positive control for agent-harness#1730 and agent-harness#1728: a non-null
     detailed-only value on a phase row fails the exact CI step, and repairing it
-    back to null passes."""
+    back to null passes. Both rows repair to the same committed bytes, so only the first
+    reruns the step on them."""
     step = _manifest_step()
     env, runner_temp = _step_env(tmp_path)
     copied_repo = tmp_path / "canonical-copy"
@@ -203,6 +204,14 @@ def test_canonical_manifest_step_fails_on_non_null_detailed_only_field_in_phase_
 
     # Positive control: restoring the corrected manifest passes the exact same step.
     manifest_path.write_bytes(original_bytes)
+    if field != "task_summary":
+        changed = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=no"],
+            cwd=copied_repo, env=env, check=True, capture_output=True, text=True,
+            timeout=_CLONE_TIMEOUT_S,
+        )
+        assert changed.stdout == "", "the repaired checkout is not the one the other row passes on"
+        return
     junit = runner_temp / "junit-canonical-manifest.xml"
     if junit.exists():
         junit.unlink()

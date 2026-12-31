@@ -1761,9 +1761,9 @@ def _proof_tree(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def test_the_proof_binding_moves_only_with_its_inputs(tmp_path):
+def test_the_proof_binding_moves_only_with_its_inputs(tmp_path, proof_binding):
     tree = _proof_tree(tmp_path)
-    before = sdk.proof_inputs_sha256(tree, extras=OFFLINE_EXTRAS)
+    before = proof_binding  # the session's own checkout, which ``tree`` copies
     (tree / "unrelated.md").write_text("outside the proof inputs\n")
     assert sdk.proof_inputs_sha256(tree, extras=OFFLINE_EXTRAS) == before
     lock = tree / "phase-loop-runtime" / "uv.lock"
@@ -1771,9 +1771,9 @@ def test_the_proof_binding_moves_only_with_its_inputs(tmp_path):
     assert sdk.proof_inputs_sha256(tree, extras=OFFLINE_EXTRAS) != before
 
 
-def test_a_changed_shared_region_stales_the_proof(tmp_path):
+def test_a_changed_shared_region_stales_the_proof(tmp_path, proof_binding):
     tree = _proof_tree(tmp_path)
-    before = sdk.proof_inputs_sha256(tree, extras=OFFLINE_EXTRAS)
+    before = proof_binding
     jail = tree / "phase-loop-runtime/src/phase_loop_runtime/seat_jail.py"
     source = jail.read_text()
     jail.write_text(source.replace('"DISABLE_AUTOUPDATER": "1",',

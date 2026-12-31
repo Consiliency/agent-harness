@@ -3495,6 +3495,7 @@ def test_fabreadmit_train_runner_commit_broker_readmitted_head_routing(request, 
     from phase_loop_runtime.convergence.broker.admission import LinearizableAdmissionStore
     from phase_loop_runtime.convergence.contracts import DeltaReadmitReceipt
     from phase_loop_runtime.governed_premerge import FAB_PROMOTION_ENV, LoopResult
+    from epoch_scan_once import package_epoch_scan_once
     from test_fab_activation_promotion import TRAIN_2NODE_MD, _make_publish_stub, _reverify_pass
     from test_fab_delta_consumer import DeltaReadmitTransactionTest, _delta_panel
 
@@ -3554,7 +3555,7 @@ def test_fabreadmit_train_runner_commit_broker_readmitted_head_routing(request, 
             return LoopResult(mergeable=True, ran=True, rounds=1, panel=_delta_panel())
 
         captured = {}
-        with _mock.patch.dict(os.environ, {FAB_PROMOTION_ENV: "1"}):
+        with _mock.patch.dict(os.environ, {FAB_PROMOTION_ENV: "1"}), package_epoch_scan_once():
             with _mock.patch.object(tr, "_commit_broker_readmitted_head", side_effect=_spy_commit_helper):
                 result = tr.run_train(
                     parse_train_roadmap(TRAIN_2NODE_MD),
