@@ -917,6 +917,8 @@ def reconcile(
         if event.get("action") == "manual_recovery" and _manual_recovery_metadata(event) is None:
             ledger_warnings.append(_ledger_warning("event", phase, str(status), "malformed_manual_recovery", raw_event=event))
             continue
+        if phases[phase] == "awaiting_phase_closeout" and _committed_a_plan_step(event):
+            phases[phase] = "unplanned"
         if phase in phases and status in RECONCILE_EVENT_STATUSES:
             if not _event_status_provenance_matches(event, str(status), current_roadmap_sha, current_phase_sha.get(phase)):
                 event_reason = provenance_mismatch_reason(
@@ -2027,6 +2029,12 @@ def _event_content_signature(event: dict) -> tuple[object, ...]:
     )
 
 
+def _committed_a_plan_step(event: dict) -> bool:
+    """Nothing waits for a commit after this, also if the plan does not count any more, for example
+    because the roadmap was amended. The phase is then planned again."""
+    return event.get("status") == "planned" and bool(_event_closeout_summary(event).get("closeout_commit"))
+
+
 def _event_dedup_identity(event: dict, dedup_key: tuple[object, ...]) -> tuple[object, ...]:
     return (
         *dedup_key,
@@ -2034,6 +2042,8 @@ def _event_dedup_identity(event: dict, dedup_key: tuple[object, ...]) -> tuple[o
         _optional_text(event.get("phase_sha256")),
         event.get("schema_version"),
         _event_content_signature(event),
+        # The commit of a plan step can come in the same second as another ``planned`` event.
+        _event_closeout_summary(event).get("closeout_commit") if event.get("status") == "planned" else None,
     )
 
 

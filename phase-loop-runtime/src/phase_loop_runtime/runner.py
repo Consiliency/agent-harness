@@ -16676,7 +16676,7 @@ def _perform_phase_closeout_impl(
                 returncode=add_failure.returncode,
                 stderr=add_failure.stderr or add_failure.stdout,
             )
-        elif terminal_status == "complete" and _closeout_nothing_staged(repo, closeout_dirty_paths):
+        elif terminal_status in {"complete", "planned"} and _closeout_nothing_staged(repo, closeout_dirty_paths):
             # Issue #6: the phase's verified work is already on the base branch (committed
             # out-of-band, e.g. via a merged PR), so nothing is staged. `git commit` would
             # exit non-zero and be mistaken for a commit failure, leaving the phase
@@ -16686,7 +16686,7 @@ def _perform_phase_closeout_impl(
             # (which only refuses real commits to the pipeline default branch) does not apply.
             # Gated strictly on terminal_status == "complete" (== verification_status "passed"
             # per the derivation at the top of this function) so a blocked / failed / not-yet-
-            # verified phase is never silently finalized as complete.
+            # verified phase is never silently finalized as complete. A plan step stays ``planned``.
             commit = _git_output(repo, "rev-parse", "HEAD")
             # FAB (Consiliency/agent-harness#191) piece 2: no resume re-gate is
             # needed here. Object-gating (below) advances the branch ref IFF the
@@ -16694,8 +16694,8 @@ def _perform_phase_closeout_impl(
             # gated; a blocked/crashed attempt never advanced the ref (the
             # candidate stayed an unreferenced object) and thus never reaches this
             # noop path. This branch is unchanged from the non-FAB behavior.
-            status = "complete"
-            metadata["closeout"]["verification_status"] = "passed"
+            status = terminal_status
+            metadata["closeout"]["verification_status"] = verification_status
             metadata["closeout"].update(
                 {
                     "closeout_action": "noop_already_committed",
