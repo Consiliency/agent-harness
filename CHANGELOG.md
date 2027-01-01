@@ -30,6 +30,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   diagnostics invalid. The reason is one label of a fixed list, now with separate labels for the
   limits; the W0 kit keeps it in its private notes. These forms come from session files and the
   vendor's documentation, not from a recorded print stream. What admits a review has not changed.
+- The ratification audit of the jailed Claude default (`audit-order`) no longer fails every later
+  change once a newer default is recorded but not yet shipped. A change that leaves the default
+  and its authority alone may keep the earlier decision section, and the audit then prints a
+  note. A switch to `print` or `sdk` must still cite the newest one (agent-harness#1820).
 - **Files that a Git commit hook adds.** The runner now compares a commit of a phase with the
   write limits of its source bundle again after it was made. If a hook has added a file that they
   do not allow, the phase stops for a person and names the commit and the file. The commit stays,

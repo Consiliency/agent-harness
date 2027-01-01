@@ -899,9 +899,11 @@ def _od3b_value(raw: bytes, section: str) -> str | None:
 
 
 def default_rule_failures(default: object, authority: object, record: bytes | None,
-                          admitted: Sequence[str]) -> list[str]:
+                          admitted: Sequence[str], *, switched: bool = True) -> list[str]:
     """The default is ``tui`` (which may cite an OD-3b section), or the latest OD-3b value
-    with an authority citing that section. A recorded but unshipped OD-3b value is legal."""
+    with an authority citing that section. A recorded but unshipped OD-3b value is legal: a
+    landing that leaves the default and its authority as they are (``switched`` false) may
+    still cite the earlier OD-3b section that shipped them."""
     if default not in TRANSPORTS:
         return [f"the shipped default {default!r} is not a transport"]
     sections = record_sections(record) if record is not None else {}
@@ -915,14 +917,30 @@ def default_rule_failures(default: object, authority: object, record: bytes | No
         return []
     if not isinstance(authority, RecordCitation):
         return [f"the shipped default `{default}` has no authority"]
-    if not od3b or authority.section != od3b[-1]:
-        return [f"the shipped default `{default}` does not cite the latest OD-3b section"]
+    if authority.section not in (od3b[-1:] if switched else od3b):
+        which = "the latest" if switched else "an"
+        return [f"the shipped default `{default}` does not cite {which} OD-3b section"]
     value = _od3b_value(record or b"", authority.section)
     if value != default:
-        return [f"the shipped default `{default}` is not the latest OD-3b value ({value})"]
+        return [f"the shipped default `{default}` is not the cited OD-3b value ({value})"]
     if default not in admitted:
         return [f"the shipped default `{default}` is not an admitted transport"]
     return []
+
+
+def unshipped_default_notice(repo: Path | str, head: str | None) -> str | None:
+    """What to say, never a failure, while the latest OD-3b section is not the shipped one."""
+    commit = _commit(Path(repo), head)
+    if commit is None:
+        return None
+    record = _blob(Path(repo), commit, DECISION_RECORD)
+    od3b = sorted(sid for sid, (heading, _d) in record_sections(record or b"").items()
+                  if _SECTION_HEADING_RULE["default"].match(heading))
+    facts = _tree_facts(Path(repo), commit)
+    if not od3b or getattr(facts.authority, "section", None) == od3b[-1]:
+        return None
+    return (f"the latest OD-3b section, {od3b[-1]}, is recorded but not shipped; "
+            f"the default is still `{facts.default}`")
 
 
 def card_failures(default: object, card: bytes | None) -> list[str]:
@@ -1055,8 +1073,9 @@ def audit_order(
         problems.extend(_citation_failures(transport, citation, record, pr, pr_merged))
     if after.authority is not None:
         problems.extend(_citation_failures("default", after.authority, record, pr, pr_merged))
+    switched = (before.default, before.authority) != (after.default, after.authority)
     problems.extend(default_rule_failures(after.default, after.authority, record,
-                                          sorted(after.admissions)))
+                                          sorted(after.admissions), switched=switched))
     problems.extend(card_failures(after.default, _blob(repo, head_commit, CARD)))
     if "sdk" in after.admissions:
         # Continuously while `sdk` is admitted (EC-CLAUDE-3); a de-admission needs none.
@@ -1871,6 +1890,9 @@ def main(argv: Sequence[str] | None = None, *,
             print(f"audit-order: FAIL: {problem}", file=sys.stderr)
         return 1
     print("audit-order: OK")
+    notice = unshipped_default_notice(args.repo, args.head)
+    if notice:
+        print(f"audit-order: NOTE: {notice}")
     return 0
 
 

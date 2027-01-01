@@ -154,6 +154,68 @@ def test_a_recorded_but_unshipped_od3b_value_passes(tree, seam):
     assert audit(tree, base, head) == 0
 
 
+@pytest.mark.parametrize("later", ["print", "sdk", "none"])
+def test_a_later_od3b_value_may_wait_for_its_switch(tree, seam, later, capsys):
+    """A shipped ``print`` default, then a newer OD-3b section: the record's landing and the
+    landings after it pass, and the next switch must cite the newer section."""
+    record = RECORD_HEAD + od3b("c", "print")
+    printed = module_source(True, citation(RECORD_HEAD, "4a", 1775))
+    shipped = citation(record, "4c", 1901)
+    base = tree.commit(record=record, print=printed, card=CARD_OK,
+                       transport=transport_source("print", shipped))
+    newer = record + od3b("d", later)
+    recorded = tree.commit(record=newer)
+    assert audit(tree, base, recorded) == 0
+    unrelated = tree.commit(raw={"README.md": "x\n"})
+    assert audit(tree, recorded, unrelated) == 0
+    assert "NOTE: the latest OD-3b section, 4d, is recorded but not shipped; the default is " \
+           "still `print`" in capsys.readouterr().out
+    restated = tree.commit(transport=transport_source("print", citation(record, "4c", 1902)))
+    assert audit(tree, unrelated, restated) == 1  # a changed authority is a switch
+    final = tree.commit(transport=transport_source(
+        "tui" if later == "none" else "print", citation(newer, "4d", 1902)))
+    assert audit(tree, unrelated, final) == (1 if later == "sdk" else 0)
+
+
+def test_a_switch_may_not_reuse_an_older_authority(tree, seam):
+    """The default changes and its authority does not: that is a switch too."""
+    record = RECORD_HEAD + od3b("c", "print") + od3b("d", "print")
+    printed = module_source(True, citation(RECORD_HEAD, "4a", 1775))
+    older = citation(record, "4c", 1901)
+    base = tree.commit(record=record, print=printed, card=CARD_OK,
+                       transport=transport_source("tui", older))
+    assert audit(tree, base, tree.commit(raw={"README.md": "x\n"})) == 0
+    assert audit(tree, base, tree.commit(transport=transport_source("print", older))) == 1
+
+
+def test_an_unchanged_default_still_needs_its_admission(tree, seam, capsys):
+    record = RECORD_HEAD + od3b("c", "print")
+    base = tree.commit(record=record, card=CARD_OK, print=module_source(False, None),
+                       transport=transport_source("print", citation(record, "4c", 1901)))
+    assert audit(tree, base, tree.commit(raw={"README.md": "x\n"})) == 1
+    assert "is not an admitted transport" in capsys.readouterr().err
+
+
+def test_a_shipped_latest_section_gives_no_notice(tree, seam, capsys):
+    record = RECORD_HEAD + od3b("c", "print")
+    base = tree.commit(record=record, print=module_source(True, citation(RECORD_HEAD, "4a", 1775)))
+    head = tree.commit(transport=transport_source("print", citation(record, "4c", 1902)),
+                       card=CARD_OK)
+    assert audit(tree, base, head) == 0
+    assert capsys.readouterr().out.strip() == "audit-order: OK"
+
+
+def test_an_unchanged_default_still_needs_its_own_od3b_section(tree, seam, capsys):
+    """Leaving a default alone excuses only the newer section, nothing else."""
+    record = RECORD_HEAD + od3b("c", "tui") + od3b("d", "print")
+    printed = module_source(True, citation(RECORD_HEAD, "4a", 1775))
+    for section, pr in (("4c", 1901), ("4a", 1775)):
+        base = tree.commit(record=record, print=printed, card=CARD_OK,
+                           transport=transport_source("print", citation(record, section, pr)))
+        assert audit(tree, base, tree.commit(raw={"README.md": section})) == 1
+        assert "OD-3b" in "".join(capsys.readouterr())
+
+
 def test_a_switch_citing_the_latest_od3b_section_passes(tree, seam):
     record = RECORD_HEAD + od3b("c", "print")
     base = tree.commit(record=record, print=module_source(True, citation(RECORD_HEAD, "4a", 1775)))
@@ -1534,8 +1596,10 @@ def test_the_ci_step_runs_protected_mains_auditor_when_the_base_has_none(tree, t
 def test_the_shipped_tree_satisfies_the_default_rule():
     record = (REPO / ct.DECISION_RECORD).read_bytes()
     admitted = [t for t in ("print", "sdk") if ct.transport_module(t) is not None]
-    assert ct.default_rule_failures(ct.JAILED_CLAUDE_DEFAULT, ct.JAILED_DEFAULT_AUTHORITY,
-                                    record, admitted) == []
+    # A newer recorded value may wait for its switch; `audit-order` checks each switch.
+    for recorded in (record, record + od3b("z", "sdk").encode()):
+        assert ct.default_rule_failures(ct.JAILED_CLAUDE_DEFAULT, ct.JAILED_DEFAULT_AUTHORITY,
+                                        recorded, admitted, switched=False) == []
     card = (REPO / ct.CARD).read_bytes()
     assert ct.card_failures(ct.JAILED_CLAUDE_DEFAULT, card) == []
 

@@ -154,7 +154,7 @@ def test_the_shipped_default_is_what_a_blank_route_selects(monkeypatch):
         assert ct.resolve_jailed_claude_transport(env) == ("print", None)
     record = (Path(__file__).resolve().parents[2] / ct.DECISION_RECORD).read_bytes()
     assert ct.default_rule_failures(ct.JAILED_CLAUDE_DEFAULT, ct.JAILED_DEFAULT_AUTHORITY,
-                                    record, ("print",)) == []
+                                    record, ("print",), switched=False) == []
 
 
 def test_no_transport_module_imports_the_agent_sdk_in_the_parent():

@@ -456,7 +456,7 @@ activation and live SDK twins wait for GL-2.
   and the chosen transport or "none admitted".
 - **GL-6.** After GL-5 merges, SL-1's owner lands the switch PR. It edits only
   `JAILED_CLAUDE_DEFAULT` and `JAILED_DEFAULT_AUTHORITY` and carries SL-6's card statement.
-  With "none admitted" there is no switch.
+  With "none admitted" the switch, if any, is back to `tui`.
 - **Interim OD-3b (OQ-4).** A provisional OD-3b section may cite session 1 alone; a later
   one may switch after session 2 (README "Sessions").
 
