@@ -447,7 +447,8 @@ activation and live SDK twins wait for GL-2.
 - **GL-2.** SL-3 sets `ADMITTED = True`, citing the current OD-3a section, in a record-free
   PR. EC-CLAUDE-3's base workflow policy and proof/fact enforcement must already hold. VB/VL run on
   the final executable tree including activation, then commit receipt/package metadata. Require
-  the SDK-inclusive suite and SL-4 twin proof. Missing/stale proof keeps SDK refused.
+  the SDK-inclusive suite and SL-4 twin proof. Missing/stale proof keeps SDK refused. After CLAUDENET SL-1,
+  GL-2 also waits for that plan's amendment §9.3.
 - **GL-3 (G2).** The owner runs W0 (LA-3). SL-4's owner lands the records in a reviewed PR,
   validated by `V7`.
 - **GL-4 (G3).** The owner answers OD-3b.
