@@ -155,7 +155,7 @@ def test_a_recorded_but_unshipped_od3b_value_passes(tree, seam):
 
 
 @pytest.mark.parametrize("later", ["print", "sdk", "none"])
-def test_a_later_od3b_value_may_wait_for_its_switch(tree, seam, later):
+def test_a_later_od3b_value_may_wait_for_its_switch(tree, seam, later, capsys):
     """A shipped ``print`` default, then a newer OD-3b section: the record's landing and the
     landings after it pass, and the next switch must cite the newer section."""
     record = RECORD_HEAD + od3b("c", "print")
@@ -168,11 +168,41 @@ def test_a_later_od3b_value_may_wait_for_its_switch(tree, seam, later):
     assert audit(tree, base, recorded) == 0
     unrelated = tree.commit(raw={"README.md": "x\n"})
     assert audit(tree, recorded, unrelated) == 0
+    assert "NOTE: the latest OD-3b section, 4d, is recorded but not shipped; the default is " \
+           "still `print`" in capsys.readouterr().out
     restated = tree.commit(transport=transport_source("print", citation(record, "4c", 1902)))
     assert audit(tree, unrelated, restated) == 1  # a changed authority is a switch
     final = tree.commit(transport=transport_source(
         "tui" if later == "none" else "print", citation(newer, "4d", 1902)))
     assert audit(tree, unrelated, final) == (1 if later == "sdk" else 0)
+
+
+def test_a_switch_may_not_reuse_an_older_authority(tree, seam):
+    """The default changes and its authority does not: that is a switch too."""
+    record = RECORD_HEAD + od3b("c", "print") + od3b("d", "print")
+    printed = module_source(True, citation(RECORD_HEAD, "4a", 1775))
+    older = citation(record, "4c", 1901)
+    base = tree.commit(record=record, print=printed, card=CARD_OK,
+                       transport=transport_source("tui", older))
+    assert audit(tree, base, tree.commit(raw={"README.md": "x\n"})) == 0
+    assert audit(tree, base, tree.commit(transport=transport_source("print", older))) == 1
+
+
+def test_an_unchanged_default_still_needs_its_admission(tree, seam, capsys):
+    record = RECORD_HEAD + od3b("c", "print")
+    base = tree.commit(record=record, card=CARD_OK, print=module_source(False, None),
+                       transport=transport_source("print", citation(record, "4c", 1901)))
+    assert audit(tree, base, tree.commit(raw={"README.md": "x\n"})) == 1
+    assert "is not an admitted transport" in capsys.readouterr().err
+
+
+def test_a_shipped_latest_section_gives_no_notice(tree, seam, capsys):
+    record = RECORD_HEAD + od3b("c", "print")
+    base = tree.commit(record=record, print=module_source(True, citation(RECORD_HEAD, "4a", 1775)))
+    head = tree.commit(transport=transport_source("print", citation(record, "4c", 1902)),
+                       card=CARD_OK)
+    assert audit(tree, base, head) == 0
+    assert capsys.readouterr().out.strip() == "audit-order: OK"
 
 
 def test_an_unchanged_default_still_needs_its_own_od3b_section(tree, seam, capsys):

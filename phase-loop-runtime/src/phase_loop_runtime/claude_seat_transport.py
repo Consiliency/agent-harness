@@ -928,6 +928,21 @@ def default_rule_failures(default: object, authority: object, record: bytes | No
     return []
 
 
+def unshipped_default_notice(repo: Path | str, head: str | None) -> str | None:
+    """What to say, never a failure, while the latest OD-3b section is not the shipped one."""
+    commit = _commit(Path(repo), head)
+    if commit is None:
+        return None
+    record = _blob(Path(repo), commit, DECISION_RECORD)
+    od3b = sorted(sid for sid, (heading, _d) in record_sections(record or b"").items()
+                  if _SECTION_HEADING_RULE["default"].match(heading))
+    facts = _tree_facts(Path(repo), commit)
+    if not od3b or getattr(facts.authority, "section", None) == od3b[-1]:
+        return None
+    return (f"the latest OD-3b section, {od3b[-1]}, is recorded but not shipped; "
+            f"the default is still `{facts.default}`")
+
+
 def card_failures(default: object, card: bytes | None) -> list[str]:
     """EC-CLAUDE-6: a chosen (non-``tui``) default is stated on the capabilities card with
     the default, open egress and its row window."""
@@ -1875,6 +1890,9 @@ def main(argv: Sequence[str] | None = None, *,
             print(f"audit-order: FAIL: {problem}", file=sys.stderr)
         return 1
     print("audit-order: OK")
+    notice = unshipped_default_notice(args.repo, args.head)
+    if notice:
+        print(f"audit-order: NOTE: {notice}")
     return 0
 
 
