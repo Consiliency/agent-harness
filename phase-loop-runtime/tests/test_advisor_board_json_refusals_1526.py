@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -49,7 +50,7 @@ def _stub_ready_board(monkeypatch, tmp_path: Path, *, repo: Path | None = None):
     monkeypatch.delenv("PHASE_LOOP_AGY_CANARY_EVIDENCE_DIR", raising=False)
     monkeypatch.setattr(
         "phase_loop_runtime.review_stage.host_git",
-        lambda *_a, **_k: SimpleNamespace(stdout=f"{repo_root}\n"),
+        lambda *_a, **_k: SimpleNamespace(stdout=os.fsencode(f"{repo_root}\n")),
     )
     monkeypatch.setattr(backing_mod, "prepare_review_composition_authorization", lambda: None)
     monkeypatch.setattr(backing_mod, "clear_review_composition_authorization", lambda: None)
