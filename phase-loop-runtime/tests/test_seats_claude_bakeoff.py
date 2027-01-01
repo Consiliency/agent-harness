@@ -14,6 +14,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import textwrap
 import tomllib
 from pathlib import Path
@@ -24,6 +25,14 @@ from phase_loop_runtime import claude_bakeoff as bk
 from phase_loop_runtime import claude_seat_transport as ct
 from phase_loop_runtime import seat_jail, seat_uid
 from phase_loop_runtime.seat_route_contract import OD10_CLASSES
+
+
+@pytest.fixture(autouse=True)
+def _outside_claude_code(monkeypatch):
+    """The kit refuses to run inside a Claude Code session, which may be running these tests."""
+    monkeypatch.delenv("CLAUDECODE", raising=False)
+    monkeypatch.delenv("CLAUDE_CODE_ENTRYPOINT", raising=False)
+
 
 TOKEN = b"fake-w0-credential-" + b"q" * 32
 TUI = "a" * 64
@@ -1740,7 +1749,8 @@ def test_the_run_command_hands_the_choice_about_a_partial_capture_on(
 
 
 @pytest.mark.parametrize("miss", ["sdk-not-admitted", "no-4b", "lineup", "cli-version",
-                                  "checkout", "artifact"])
+                                  "checkout", "artifact", "CLAUDECODE",
+                                  "CLAUDE_CODE_ENTRYPOINT"])
 def test_every_arm_and_the_lineup_are_checked_before_the_first_meter_reading(
         repo, tmp_path, monkeypatch, miss):
     session = 2 if miss in {"sdk-not-admitted", "no-4b"} else 1
@@ -1765,6 +1775,8 @@ def test_every_arm_and_the_lineup_are_checked_before_the_first_meter_reading(
         monkeypatch.setattr(bk, "checkout_problems", lambda _r, _h: ["checkout: changed"])
     elif miss == "artifact":
         window.plan = _plan(repo, artifact="docs/missing.md")
+    elif miss.startswith("CLAUDE"):
+        monkeypatch.setenv(miss, "1")
     assert len(window.preflight()) == 1, miss  # the one miss under test, nothing else
     with pytest.raises(ValueError, match="refused before any run"):
         window.run()
@@ -3217,8 +3229,7 @@ def test_the_runner_launches_this_trees_board_from_the_w0_checkout(repo, tmp_pat
                             expected=_expected(), timeout_s=1800, runner=board)
     assert seen["command"] == seat_uid.trusted_module_argv(
         "phase_loop_runtime.cli", "advisor-board", str(private / "bundle.md"),
-        "--json", "--monitoring-policy", "bounded", "--pointer-brief")
-    assert "--landing-tier" not in seen["command"]
+        "--json", "--monitoring-policy", "bounded", "--pointer-brief", "--measurement")
     assert seen["cwd"] == repo and seen["timeout_s"] == 1800
     assert seen["env"][ct.ROUTE_ENV] == "print"
     assert seen["pass_fds"] == (int(seen["env"][ct.W0_OBSERVATION_ENV]),)
@@ -3227,9 +3238,18 @@ def test_the_runner_launches_this_trees_board_from_the_w0_checkout(repo, tmp_pat
     assert set(outcome.admission.values()) == {"pass"}
 
 
-def _board_cli(monkeypatch, tmp_path, repo, *, pin_from_composed):
-    """``advisor-board`` through the real CLI and the real ``invoke_board``, with the composer
-    over a fixed availability and every seat launch counted, never run."""
+def _open_channel(monkeypatch, tmp_path):
+    """The kit's observation channel, open in this process."""
+    channel = tempfile.TemporaryFile(dir=tmp_path)
+    os.fchmod(channel.fileno(), 0o600)
+    monkeypatch.setenv(ct.W0_OBSERVATION_ENV, str(channel.fileno()))
+    return channel
+
+
+def _board_cli(monkeypatch, tmp_path, repo, *, pin_from_composed, change=lambda command: command):
+    """The kit's own ``advisor-board`` command through the real CLI and the real
+    ``invoke_board``, with the composer over a fixed availability and every seat launch counted,
+    never run. The repository's review rules are switched, as they are where W0 runs."""
     from phase_loop_runtime import cli
     from phase_loop_runtime import panel_invoker as pi
     from phase_loop_runtime.advisor_board import composition
@@ -3249,8 +3269,10 @@ def _board_cli(monkeypatch, tmp_path, repo, *, pin_from_composed):
     artifact = tmp_path / "bundle.md"
     artifact.write_text("# bundle\n")
     monkeypatch.chdir(repo)  # the kit runs the board from the W0 checkout
-    rc = cli.main(["advisor-board", str(artifact), "--json", "--monitoring-policy", "bounded",
-                   "--pointer-brief"])
+    monkeypatch.setattr(pi, "_govlean_authority_switched", lambda _repo: True)
+    command = bk.board_command(artifact)
+    with _open_channel(monkeypatch, tmp_path):
+        rc = cli.main(change(command[command.index("advisor-board"):]))
     return rc, launches, board
 
 
@@ -3353,6 +3375,116 @@ def test_the_pinned_lineup_lets_its_own_board_past_the_pin(monkeypatch, tmp_path
     legs = json.loads(out[out.index("{"):])["legs"]
     assert legs and ct.W0_LINEUP_MISMATCH not in {leg["detail"] for leg in legs}
     assert launches == []
+
+
+def test_a_w0_board_is_a_measurement_and_no_evidence_for_a_landing(
+        monkeypatch, tmp_path, capsys, repo):
+    from phase_loop_runtime import panel_invoker as pi
+
+    seen = {}
+    real = pi.invoke_board
+    monkeypatch.setattr(pi, "invoke_board",
+                        lambda *args, **kwargs: seen.update(kwargs) or real(*args, **kwargs))
+    _rc, launches, _board = _board_cli(monkeypatch, tmp_path, repo,
+                                       pin_from_composed=lambda keys: keys)
+    out = capsys.readouterr().out
+    payload = json.loads(out[out.index("{"):])
+    assert (payload["mode"], payload["gating"], payload["board"], payload["composed_board"]) == (
+        "measurement", False, "measurement", "code-review")
+    policy = seen["review_policy"]
+    assert sorted(policy.required_seats) == ["fable", "gemini", "grok", "sol"]
+    assert policy.requires_president is False
+    assert not {"landing_tier", "president_invoke"} & set(seen) and launches == []
+
+    _board_cli(monkeypatch, tmp_path, repo, pin_from_composed=lambda keys: keys,
+               change=lambda command: [part for part in command if part != "--json"])
+    assert "advisor-board: measurement (non-gating; composed from code-review)" in (
+        capsys.readouterr().out)
+
+
+def test_the_w0_environment_alone_does_not_replace_the_landing_tier(
+        monkeypatch, tmp_path, capsys, repo):
+    """The kit's channel and pin are set, but the caller did not ask for a measurement."""
+    rc, launches, _board = _board_cli(
+        monkeypatch, tmp_path, repo, pin_from_composed=lambda keys: keys,
+        change=lambda command: [part for part in command if part != "--measurement"])
+    out = capsys.readouterr().out
+    assert (rc, launches) == (2, [])
+    assert json.loads(out[out.index("{"):])["refusal"]["code"] == "review_landing_tier_required"
+
+
+@pytest.mark.parametrize("miss", ["channel", "closed channel", "file others can read",
+                                  "no regular file", "lineup"])
+def test_a_measurement_is_refused_outside_the_kit(monkeypatch, tmp_path, capsys, miss):
+    """Before a seat is composed or a vendor is asked anything."""
+    from phase_loop_runtime import cli
+    from phase_loop_runtime.advisor_board import composition
+
+    monkeypatch.setattr(composition, "compose_review_board",
+                        lambda *a, **k: pytest.fail("composed a board"))
+    artifact = tmp_path / "bundle.md"
+    artifact.write_text("# bundle\n")
+    command = bk.board_command(artifact)
+    command = command[command.index("advisor-board"):]
+    monkeypatch.setenv(ct.W0_LINEUP_ENV, '["a"]')
+    with _open_channel(monkeypatch, tmp_path) as channel:
+        reader, writer = os.pipe()
+        if miss == "channel":
+            monkeypatch.delenv(ct.W0_OBSERVATION_ENV)
+        elif miss == "closed channel":
+            monkeypatch.setenv(ct.W0_OBSERVATION_ENV, "987654")
+        elif miss == "file others can read":
+            os.fchmod(channel.fileno(), 0o644)
+        elif miss == "no regular file":
+            monkeypatch.setenv(ct.W0_OBSERVATION_ENV, str(writer))
+        else:
+            monkeypatch.delenv(ct.W0_LINEUP_ENV)
+        rc = cli.main(command)
+        os.close(reader)
+        os.close(writer)
+    out, err = capsys.readouterr()
+    assert rc == 2 and f"refused [{ct.W0_MEASUREMENT_REFUSED}]" in err
+    refusal = json.loads(out)
+    assert refusal["usable"] is False
+    assert (refusal["refusal"]["stage"], refusal["refusal"]["code"]) == (
+        "cli", ct.W0_MEASUREMENT_REFUSED)
+
+
+@pytest.mark.parametrize("extra", [
+    ["--landing-tier", "docs_only"], ["--native-president", "fill.json"],
+    ["--native-leg", "claude=fill"], ["--emit-native-request"], ["--advisory"], ["capture"]])
+def test_a_measurement_goes_with_no_landing_and_no_other_review(
+        monkeypatch, tmp_path, capsys, extra):
+    from phase_loop_runtime import cli
+    from phase_loop_runtime.advisor_board import composition
+
+    monkeypatch.setattr(composition, "compose_review_board",
+                        lambda *a, **k: pytest.fail("composed a board"))
+    if extra == ["capture"]:
+        monkeypatch.setenv("PHASE_LOOP_AGY_CANARY_EVIDENCE_DIR", str(tmp_path))
+        extra = []
+    artifact = tmp_path / "bundle.md"
+    artifact.write_text("# bundle\n")
+    command = bk.board_command(artifact)
+    monkeypatch.setenv(ct.W0_LINEUP_ENV, '["a"]')
+    with _open_channel(monkeypatch, tmp_path):
+        rc = cli.main([*command[command.index("advisor-board"):], *extra])
+    assert rc == 2 and "refused [measurement_flag_conflict]" in capsys.readouterr().err
+
+
+def test_the_whole_session_runs_offline_through_the_real_board_command(tmp_path):
+    """``run --session 1`` from a checkout of this repository, with stub vendor programs; see
+    ``w0_board_rehearsal`` for what stands in and what this cannot show."""
+    from phase_loop_runtime import sandbox_egress
+
+    import w0_board_rehearsal as rehearsal
+
+    root = Path(__file__).resolve().parents[2]
+    if (not (root / ".git").exists() or not (root / rehearsal.SOURCE).is_dir()
+            or not sandbox_egress.egress_isolation_available()):
+        pytest.skip("needs the repository and the host's sandbox programs")
+    seen = rehearsal.rehearse(root, tmp_path / "w0", small=True)
+    assert rehearsal.faults(seen) == [], seen["session"].stderr
 
 
 @pytest.mark.parametrize("raw", ["", "not json", "[]", "{}", '["a", 1]'])

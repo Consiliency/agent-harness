@@ -2161,10 +2161,11 @@ class NativeExpectation:
 
 
 def board_command(artifact_copy: Path) -> list[str]:
-    """The board of this W0 tree's own runtime (the checkout is checked to be the W0 head)."""
+    """The board of this W0 tree's own runtime (the checkout is checked to be the W0 head). It
+    is a measurement: no landing tier, no president, and a result that authorizes no landing."""
     return _seat_uid.trusted_module_argv(
         "phase_loop_runtime.cli", "advisor-board", str(artifact_copy),
-        "--json", "--monitoring-policy", "bounded", "--pointer-brief")
+        "--json", "--monitoring-policy", "bounded", "--pointer-brief", "--measurement")
 
 
 _OBSERVATION_CAP = 1 << 20
@@ -2463,8 +2464,9 @@ class Window:
     def preflight(self) -> list[str]:
         """Everything that can refuse the window, before the first meter reading: the run
         plan, the lineup (declared and as this host composes it), the W0 checkout, head and
-        artifact, the observed CLI version, the session's evidence, and the activation and
-        admission of this session's arms only (session 1 never needs ``sdk``)."""
+        artifact, the observed CLI version, a Claude Code session around the kit, the session's
+        evidence, and the activation and admission of this session's arms only (session 1 never
+        needs ``sdk``)."""
         problems = check_run_plan(self.plan)
         problems += session_problems(self.session, self.out_dir, repo=self.repo)
         private = private_input_problems(self.ledger.root)
@@ -2499,6 +2501,11 @@ class Window:
                     problems.append(str(exc))
         if self.cli_version == "unknown" or not _CLI_VERSION.fullmatch(self.cli_version):
             problems.append("the Claude CLI version cannot be observed")
+        from .panel_invoker import _under_claude_code
+
+        if _under_claude_code():  # the board would leave its Claude seat to that session
+            problems.append("this is a Claude Code session, where a board starts no Claude seat; "
+                            "use a terminal without CLAUDECODE and CLAUDE_CODE_ENTRYPOINT")
         if not problems:
             board = self.plan.get("board")
             if list(self.compose()) != list(board["seats"]):  # type: ignore[index]

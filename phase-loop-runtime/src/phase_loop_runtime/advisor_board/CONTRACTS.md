@@ -2154,6 +2154,13 @@ are recorded on agent-harness#1132.
   continues. `PHASE_LOOP_CLAUDE_W0_LINEUP`, set by the kit to the run plan's exact seat keys
   (model and effort included), makes `invoke_board` refuse every seat with
   `claude_w0_lineup_mismatch` before any launch when the board's final composition differs.
+  A W0 board is `advisor-board --measurement`: that lineup, no landing tier and no president.
+  Its result is labelled `mode: measurement`, `gating: false` and is no evidence for a landing.
+  The option is refused (`claude_w0_measurement_refused`) unless the descriptor is open and the
+  lineup is set. It is also refused with `--advisory`, with an agy canary capture and with every
+  option that asks for a landing, a president or a review made elsewhere
+  (`measurement_flag_conflict`). The two variables without the option change nothing
+  about the landing tier that a repository requires.
 - **Notices.** `{code, seat_key, what, why, fix}`, rendered only from literals, on the
   `advisor-board` payload (`notices`, `legs[].notices`) and text summary, and on the
   governed path as one non-gating `seat_notice` finding per notice (L4b).

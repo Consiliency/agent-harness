@@ -1549,6 +1549,15 @@ def build_parser() -> argparse.ArgumentParser:
               "Refused with --landing-tier, --native-president or agy canary capture. Inherited GIT_* "
               "variables are ignored for the run (a note names them)."),
     )
+    # agent-harness#1820: the board step of the Claude W0 measurement kit.
+    advisor_board_sub.add_argument(
+        "--measurement", action="store_true", default=False,
+        help=("Only for the board process that the Claude W0 kit starts (claude_bakeoff run); refused "
+              "anywhere else. Runs exactly the kit's pinned lineup without a landing tier and without "
+              "a president, and labels the result non-gating: it is never evidence for a landing. "
+              "Refused with --landing-tier, --native-president, --native-leg, --emit-native-request, "
+              "--advisory or agy canary capture."),
+    )
     for name in ("task-message-probe", "task-message-resolve"):
         task_message_sub = subparsers.add_parser(
             name,
@@ -2605,6 +2614,29 @@ def _board_scratch_parent() -> str:
     raise OSError("no writable temporary folder outside a git work tree; set TMPDIR to one")
 
 
+def _measurement_problem(args: argparse.Namespace, *, capture: bool) -> tuple[str, str] | None:
+    """Why ``--measurement`` is refused, as ``(code, detail)``, or ``None``. A measurement
+    launches the kit's lineup itself and lands nothing, so no option that asks for a landing, a
+    president, another brief or a review made elsewhere goes with it."""
+    from .claude_seat_transport import w0_measurement_problem
+
+    for flag, given in (
+        ("--landing-tier", getattr(args, "landing_tier", None) is not None),
+        ("--native-president", getattr(args, "native_president", None) is not None),
+        ("--native-leg", bool(getattr(args, "native_legs", None))),
+        ("--emit-native-request", bool(getattr(args, "emit_native_request", False))),
+        ("--advisory", bool(getattr(args, "advisory", False))),
+        ("agy canary capture", capture),
+    ):
+        if given:
+            return ("measurement_flag_conflict",
+                    f"--measurement lands nothing and cannot be combined with {flag}")
+    problem = w0_measurement_problem()
+    if problem is not None:
+        return problem, "--measurement is only for a board that the Claude W0 kit starts"
+    return None
+
+
 def _advisory_review_authority(root: Path) -> Path:
     """A private, empty HARDEN review authority for ``--advisory`` (agent-harness#802).
 
@@ -2756,6 +2788,17 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
 
     advisory = bool(getattr(args, "advisory", False))
     capture_requested = "PHASE_LOOP_AGY_CANARY_EVIDENCE_DIR" in os.environ
+    measurement = bool(getattr(args, "measurement", False))
+    if measurement:
+        # Refused before any probe, like the usage errors below.
+        problem = _measurement_problem(args, capture=capture_requested)
+        if problem is not None:
+            code, detail = problem
+            print(f"advisor-board: refused [{code}]: {detail}", file=sys.stderr)
+            _emit_advisor_board_refusal(
+                args, stage="cli", code=code, detail=detail, capture_active=capture_requested,
+            )
+            return 2
     if advisory:
         # Non-gating by construction: refused before any probe, like the usage errors below.
         for flag, attr in (("--landing-tier", "landing_tier"), ("--native-president", "native_president")):
@@ -2809,7 +2852,8 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
     )
     from .panel_invoker import (
         _mode_instructions, _preflight_gemini_heartbeat, _validate_review_board_policy,
-        invoke_board, review_policy_for_tier, ReviewLandingTier,
+        DEFAULT_REVIEW_SEAT_ALIASES, invoke_board, review_policy_for_tier, ReviewLandingPolicy,
+        ReviewLandingTier,
     )
     from .panel_invoker import (
         BrokerTransportControlCharacterError,
@@ -3392,6 +3436,14 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
                 board_name=board.name, composition_json=composition_json,
             )
         return 2
+    if measurement:
+        # agent-harness#1820: an explicit policy instead of a landing tier. It names the composed
+        # lineup, which ``invoke_board`` compares with the kit's pin, and no president.
+        president_kwargs["review_policy"] = ReviewLandingPolicy(
+            required_seats=tuple(DEFAULT_REVIEW_SEAT_ALIASES.get(seat.model, seat.model)
+                                 for seat in board.seats),
+            requires_president=False,
+        )
     # agent-harness#1132 (plan amendment A1): every seat's launch mode, printed before any
     # seat launches and carried into the JSON payload.
     seat_modes: list = []
@@ -3659,6 +3711,9 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
             payload["president_block_reason"] = president_block_reason
         if advisory:
             payload.update(_advisory_labels(review_brief, composed_board=board.name))
+        if measurement:
+            payload.update({"mode": "measurement", "gating": False, "board": "measurement",
+                            "composed_board": board.name})
         if capture is not None:
             bound_capture = getattr(result, "_agy_canary_capture", None)
             # A governed invocation may refuse before it has allocated and sealed
@@ -3700,7 +3755,8 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
             return exit_code
         print(json.dumps(payload, indent=2, sort_keys=True))
         return exit_code
-    board_label = f"advisory (non-gating; composed from {board.name})" if advisory else board.name
+    label = "advisory" if advisory else "measurement" if measurement else None
+    board_label = f"{label} (non-gating; composed from {board.name})" if label else board.name
     print(
         f"advisor-board: {board_label} — independence={independence.level} "
         f"({independence.distinct_vendors} distinct vendors / {independence.seats} seats)"

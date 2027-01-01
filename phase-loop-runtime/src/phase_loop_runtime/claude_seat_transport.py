@@ -491,19 +491,44 @@ def _append_w0_line(build: Callable[[], Mapping[str, object]]) -> None:
     A failure to build or write the line never replaces the launch's own result (the kit then
     sees no observation, which fails closed).
     """
-    raw = os.environ.get(W0_OBSERVATION_ENV, "")
-    if not re.fullmatch(r"[1-9][0-9]*", raw):
-        return
     try:
-        descriptor = int(raw)
-        info = os.fstat(descriptor)
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                or stat.S_IMODE(info.st_mode) & 0o077):
+        descriptor = _w0_channel(os.environ)
+        if descriptor is None:
             return
         line = json.dumps(build(), sort_keys=True, separators=(",", ":")) + "\n"
         os.write(descriptor, line.encode("ascii"))
     except Exception:
         return
+
+
+def _w0_channel(env: Mapping[str, str]) -> int | None:
+    """The W0 parent's open descriptor that ``env`` names, if it is a private regular file of
+    this user, else ``None``."""
+    raw = env.get(W0_OBSERVATION_ENV, "")
+    if not re.fullmatch(r"[1-9][0-9]*", raw):
+        return None
+    try:
+        info = os.fstat(int(raw))
+    except (OSError, OverflowError):
+        return None
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) & 0o077):
+        return None
+    return int(raw)
+
+
+#: ``advisor-board --measurement`` outside a board process that the W0 kit started.
+W0_MEASUREMENT_REFUSED = "claude_w0_measurement_refused"
+
+
+def w0_measurement_problem(env: Mapping[str, str] | None = None) -> str | None:
+    """``None`` in a board process of the W0 kit -- its open observation channel and its pinned
+    lineup are both there -- else :data:`W0_MEASUREMENT_REFUSED`. ``invoke_board`` then refuses
+    every lineup but the pinned one (:func:`w0_lineup_problem`)."""
+    env = os.environ if env is None else env
+    if _w0_channel(env) is None or W0_LINEUP_ENV not in env:
+        return W0_MEASUREMENT_REFUSED
+    return None
 
 
 #: Set only by the W0 kit: the exact lineup the run plan approved, as a JSON array of seat
