@@ -133,8 +133,8 @@ def test_missing_transcript_is_not_terminal(tmp_path):
 
 # For a test whose session must end by itself: the guard, and the silence after which a bounded
 # session counts as stalled. Both only stop a session that hangs, so they leave a slow machine time
-# to start the provider and journal the records (agent-harness#2871). The falsifiers called
-# "verbatim" below had shorter values here.
+# to start the provider and journal the records (agent-harness#2871). Falsifiers called "verbatim"
+# that use these constants had shorter values.
 _HANG_GUARD_S = 15
 _HANG_STALL_S = 8
 
