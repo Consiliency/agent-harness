@@ -18,6 +18,7 @@ import pytest
 from phase_loop_runtime import panel_invoker as pi
 from phase_loop_runtime import seat_credentials as sc
 from phase_loop_runtime import seat_session_label as label
+from claude_seat_fakes import without_login
 
 NOW = datetime.datetime(2026, 10, 9, 10, 42, tzinfo=datetime.timezone.utc)
 STAMP = "10-09 10:42Z"
@@ -170,7 +171,7 @@ def _drive_jailed_leg(monkeypatch, tmp_path, *, session_name):
     monkeypatch.setattr(pi, "_run_claude_tui_session", run)
     monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda _j: None)
     monkeypatch.setattr(pi._seat_uid, "teardown_in_h", lambda *_a: [])
-    monkeypatch.setattr(pi._seat_uid, "read_in_h", lambda *_a: b"")
+    monkeypatch.setattr(pi._seat_uid, "read_in_h", without_login(lambda *_a: b""))
     evidence: dict[str, object] = {}
     pi._exec_jailed_claude_leg(
         seat, timeout_s=60, backstop_s=60, model=None, effort=None, prompt="P",

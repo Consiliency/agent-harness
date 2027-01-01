@@ -21,6 +21,7 @@ EXPECTED_SECURITY_CODES = frozenset({
     "claude_sdk_worker_contract_violation",
     "claude_seat_api_key_source",
     "claude_seat_token_in_output",
+    "claude_seat_token_refreshed_in_jail",
     "codex_seat_token_in_output",
     "codex_seat_token_refreshed_in_jail",
     "codex_seat_token_scope_excess",

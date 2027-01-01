@@ -17,9 +17,9 @@ artifact containing the wheel, sdist, path-keyed `release/SHA256SUMS` and the fi
 receipt. A version-tag push also emits `phase-loop-runtime-release.v1.json`. It records the normalized package
 identity, peeled tag commit, distribution filenames and hashes, and Actions build
 coordinates. Repository and run IDs and the run attempt are decimal strings.
-Version-tag pushes also emit `seat-profile-manifest.v2.json` outside the wheel.
+Version-tag pushes also emit `seat-profile-manifest.v3.json` outside the wheel.
 Its `release` field must equal the entire descriptor. Load the descriptor and
-v3 receipt schemas alongside the manifest schema to resolve references offline.
+v4 receipt schemas alongside the manifest schema to resolve references offline.
 The manifest's portable fields match the rehearsal receipt. [Release descriptor
 schema][descriptor-schema] [Manifest schema][manifest-schema] [Receipt schema][receipt-schema]
 
@@ -31,7 +31,7 @@ lists cover the same payload. The checksum files and the external locator are
 excluded from both lists.
 
 [descriptor-schema]: ../../phase-loop-runtime/scripts/phase-loop-runtime-release.v1.schema.json
-[manifest-schema]: ../../phase-loop-runtime/scripts/seat-profile-manifest.v2.schema.json
+[manifest-schema]: ../../phase-loop-runtime/scripts/seat-profile-manifest.v3.schema.json
 
 ## Verifying release bytes
 
@@ -117,18 +117,19 @@ An unavailable byte anchor leaves evidence pending. A verified mismatch is a con
 
 ## Reproducing the fixed-mount seat profile receipt
 
-`seat-profile-receipt.v3.json` binds the fixed recipe and wheel evidence to
+`seat-profile-receipt.v4.json` binds the fixed recipe and wheel evidence to
 the candidate wheel's SHA-256. The Claude, Gemini, Codex and Grok rows each have
 a fixed digest for `x86_64` and `aarch64`, and `seccomp_sha256` records the
 production filter byte hash for each target. One evaluator computes both targets
-from static wheel tables. Receipt v3, tool v3 and manifest v2 are the first versions
-any release carries. The v1 receipt, whose `permissions_evidence: "not_included"`
+from static wheel tables. Receipt v4, tool v4 and manifest v3 record Claude's packaged
+allowlist. Earlier releases carry receipt v3, tool v3 and manifest v2, the first versions any
+release carries; their schemas stay in the repository. The v1 receipt, whose `permissions_evidence: "not_included"`
 marks a fixed-digest-only report, was never published; its schema stays in the
-repository for reference. [Receipt v3 schema][receipt-schema] [Receipt v1 schema][receipt-v1-schema]
+repository for reference. [Receipt v4 schema][receipt-schema] [Receipt v1 schema][receipt-v1-schema]
 
 Use a separately reviewed copy of `seat_profile_receipt.py` pinned by hash and
 obtained through a trusted channel before evaluating any candidate wheel. The release
-asset `seat-profile-receipt.seat_fixed_system_mounts.v1.tool-v3.py` provides bytes
+asset `seat-profile-receipt.seat_fixed_system_mounts.v1.tool-v4.py` provides bytes
 for review and vendoring. Candidate-tag downloads stay outside the verifier's trust
 inputs. Any edit to the receipt tool, including a change to its audited member
 list, requires a new tool version. Changes to either schema require its own new
@@ -180,7 +181,7 @@ distinguished from `artifact_mismatch`, `invalid_fixed_mounts`, `invalid_wheel`,
 `invalid_evaluator_output` and `evaluator_compute_failed`. The release runner
 reports `evaluator_sandbox_launch_failed` if it cannot start the evaluator.
 
-[receipt-schema]: ../../phase-loop-runtime/scripts/seat-profile-receipt.v3.schema.json
+[receipt-schema]: ../../phase-loop-runtime/scripts/seat-profile-receipt.v4.schema.json
 [receipt-v1-schema]: ../../phase-loop-runtime/scripts/seat-profile-receipt.v1.schema.json
 [receipt-requirements]: ../../phase-loop-runtime/scripts/seat-profile-receipt.requirements.txt
 
@@ -206,8 +207,7 @@ reports `evaluator_sandbox_launch_failed` if it cannot start the evaluator.
   changes may appear only in the raw member hash, and host-side source
   changes can leave both hashes equal.
 - `permissions.allowlists` records the declared packaged ID and
-  `allowlist_ref(id).content_digest` for each applicable leg. Claude declares
-  `{"state":"no_packaged_allowlist"}`. This is a declaration about the package.
+  `allowlist_ref(id).content_digest` for each leg. This is a declaration about the package.
   `permissions.proxy_policy_sha256` hashes the raw wheel members `proxy.mjs`,
   `ca.mjs`, `package.json` and `package-lock.json` under
   `phase_loop_runtime/seat_egress/`.
@@ -239,8 +239,8 @@ reports `evaluator_sandbox_launch_failed` if it cannot start the evaluator.
 | Codex | Disabled features, config and rules suppression, ephemeral execution, cwd, sandbox and approval policy, and credential-store selection. [Callback][codex-callback] | Jailed dispatch uses the callback directly. Runtime configuration, credential and projection enforcement are outside the argv digest. [Dispatch][codex-dispatch] |
 | Grok | The staged callback supplies permission mode, allowed and disallowed tools, and disables web search, memory and subagents. [Callback][grok-callback] [Staged form][grok-staged] | Jailed dispatch uses the callback directly. Tool configuration, credentials and launch admission are outside the argv digest. [Dispatch][grok-dispatch] |
 
-[claude-callback]: ../../phase-loop-runtime/src/phase_loop_runtime/seat_profiles.py#L282
-[gemini-callback]: ../../phase-loop-runtime/src/phase_loop_runtime/seat_profiles.py#L293
+[claude-callback]: ../../phase-loop-runtime/src/phase_loop_runtime/seat_profiles.py#L294
+[gemini-callback]: ../../phase-loop-runtime/src/phase_loop_runtime/seat_profiles.py#L305
 [claude-builder]: ../../phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py#L13872
 [gemini-builder]: ../../phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py#L11913
 [codex-callback]: ../../phase-loop-runtime/src/phase_loop_runtime/seat_profile_codex.py#L31

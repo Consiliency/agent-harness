@@ -1724,7 +1724,7 @@ are recorded on agent-harness#1132.
   tools gate would report `codex_seat_tools_unavailable`, the run detail and private record
   reason use the classified provider error when available. The tools gate still determines
   admission, and an unclassified error keeps its existing detail. These fields contain no
-  item IDs, commands, paths, or output. Proxy-isolated jailed legs (Codex, Gemini, Grok)
+  item IDs, commands, paths, or output. Proxy-isolated jailed legs (Claude, Codex, Gemini, Grok)
   also retain a post-teardown `egress_observation` summary (`seat_egress_proxy.egress_observation_summary`)
   in `leg_exec.v1`, returned evidence/metadata, and streamed verdicts: allow/deny counts,
   closed `denied_causes`, `final` (`eof` and `exited`) separately from `protocol_error`,
@@ -2013,8 +2013,8 @@ are recorded on agent-harness#1132.
   rung. `MODE_REMOTE` is published as `remote`, but JAILCORE ships it inactive:
   `REMOTE_DESCEND_CODES` and the packaged capacity grants are empty. Capacity exhaustion
   therefore stays degraded unless an operator-private, receipt-bound grant is installed by
-  a later remote implementation. The one live named exception is
-  Claude `open egress`; expiry is terminal and typed. The registered Codex and Grok review
+  a later remote implementation. No named exception is live: the registered Claude profile names
+  its allowlist, which ends `open egress`, and the registered Codex and Grok review
   profiles ignore their legacy `unconfined` rows. Route,
   egress and skip codes are the closed `seat_route_contract.CODES` table, and unclassified
   codes fail closed.
@@ -2134,8 +2134,12 @@ are recorded on agent-harness#1132.
   environment and the token pipe as its only provider-visible descriptor past stdio, and
   `--tools default` under `bypassPermissions`. `claude_transport` is recorded in the broker
   evidence. `print` (`claude_seat_print`, admitted citing §4a, agent-harness#1775) is the
-  jailed TUI command plus `CLI_DELTA`; it is experimental and unqualified, and runs on open
-  egress until CLAUDENET. Its parent-side reader admits one successful `result` after an
+  jailed TUI command plus `CLI_DELTA`; it is experimental and unqualified. Every transport runs
+  behind the seat's own proxy and the `claude` allowlist, with `DISABLE_UPDATES=1`; the list is
+  measured with `print`, not with `tui`. After the run, and before the teardown, each transport
+  looks for a login file in the seat's home: one that is there, or a check that cannot run, ends
+  the leg as `claude_seat_token_refreshed_in_jail`, after a token in the output and before every
+  other code. `print`'s parent-side reader admits one successful `result` after an
   `apiKeySource: "none"` init for its session; anything after that result does not admit. It
   refuses a stream past its byte or line cap, stderr past its cap, invalid UTF-8, a frame it
   cannot read, a duplicate key or nesting past its bound (`claude_seat_stream_unsafe`).

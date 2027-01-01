@@ -149,6 +149,7 @@ from . import sandbox_placement as _sandbox_placement
 from . import sandbox_policy as _sandbox_policy
 from . import sandbox_retention as _sandbox_retention
 from . import seat_credentials as _seat_credentials
+from . import seat_claude_containment as _seat_claude_containment
 from . import seat_egress_proxy as _seat_egress_proxy
 from . import seat_jail as _seat_jail
 from . import seat_jail_autoqualify as _seat_jail_autoqualify
@@ -19898,11 +19899,29 @@ def _require_window_qualification_key(seat, expected_key):
     return expected_key
 
 
+def _claude_seat_egress(egress):
+    """The proxy a Claude seat must launch behind. There is no way around it: a profile
+    without an allowlist, a missing proxy and another leg's proxy are all refused."""
+    profile = _seat_profiles.profile_for("claude")
+    if profile is None or profile.allowlist_id is None or egress is None:
+        raise _seat_jail.SeatSandboxRefused(_seat_jail.refused("jail_build"))
+    if getattr(egress, "allowlist_id", None) != profile.allowlist_id:
+        raise _seat_jail.SeatSandboxRefused(_seat_jail.refused("identity"))
+    return egress
+
+
+def _claude_jail_egress_inputs(directory: Path, egress) -> dict[str, object]:
+    """One Claude jail's CA copy, proxy address and boundary binding."""
+    return {"egress_ca": _write_egress_ca(directory, egress.ca_cert),
+            "egress_proxy": egress.proxy_url, "isolation_proxy": egress}
+
+
 def _prepare_jailed_claude(
     review_dir: Path, seat_dir: Path, review_authorization: "ReviewIsolationAuthorization",
     seat_id: int, holder_pid: int, prompt_parts: tuple[str, str],
     *, timeout_s: int | None = None, transport: str | None = None,
     sdk_prepared: object | None = None, credential_mode: str = "live", copy_transform=None,
+    egress: "_seat_egress_proxy.SeatEgressProxy | None" = None,
 ) -> _JailedSeat:
     """J7 step 5, in order: the jailed transport (IF-0-CLAUDE-1), the pre-exec tree
     re-hash, the token read, the jail build (the seccomp filter included), the pre-seed and
@@ -19921,7 +19940,10 @@ def _prepare_jailed_claude(
 
     K-1 §5.1 credential seam: ``live`` (the default) is production delivery, byte for byte;
     ``none`` delivers no token (the read-only login read still runs); ``expired`` delivers
-    ``copy_transform`` of the live token."""
+    ``copy_transform`` of the live token.
+
+    ``egress`` is the seat's running proxy (IF-0-CLAUDENET-1). Without it the launch is
+    refused before the token reaches a jail; see :func:`_claude_seat_egress`."""
     if credential_mode not in {"live", "none", "expired"} or (
             credential_mode == "expired" and not callable(copy_transform)):
         raise ValueError("contract_bug")
@@ -19992,6 +20014,8 @@ def _prepare_jailed_claude(
             if executable is None:
                 raise _seat_jail.SeatSandboxRefused(
                     subject_refusal or _seat_jail.refused("identity"))
+            egress = _claude_seat_egress(egress)
+            proxy_token = _require_private_proxy_token(egress, subcode="jail_build")
             # ``none`` hands the builder no token at all: no token pipe is created and no
             # descriptor reaches the jail.
             token = (credential.token if credential_mode == "live"
@@ -20001,6 +20025,7 @@ def _prepare_jailed_claude(
                 "claude", seat_dir, executable, tree=tree,
                 artifact=artifact.encode("utf-8"), instructions=instructions.encode("utf-8"),
                 token=token, seat_ids=(seat_id, seat_id), dependency=dependency,
+                **_claude_jail_egress_inputs(seat_dir, egress),
             )
             if isinstance(jail, _seat_jail.SeatJail):
                 jail = replace(jail, claude_code_version=claude_code_version, isolation_variant=transport)
@@ -20026,6 +20051,7 @@ def _prepare_jailed_claude(
                     "claude", probe_dir, executable, artifact=b"", instructions=b"",
                     token=b"probe", seat_ids=(seat_id, seat_id),
                     dependency=dependency,
+                    **_claude_jail_egress_inputs(probe_dir, egress),
                 )
                 if isinstance(probe, _seat_jail.SeatJail):
                     probe = replace(probe, claude_code_version=claude_code_version, isolation_variant=transport)
@@ -20045,7 +20071,8 @@ def _prepare_jailed_claude(
                                review_dir=review_dir, seat_dir=seat_dir, source=credential.source,
                                expires_at=credential.expires_at, notices=list(credential.notices),
                                sdk_prepared=sdk_prepared if transport == "sdk" else None,
-                               login_snapshot=login_snapshot if credential_mode == "live" else None)
+                               login_snapshot=login_snapshot if credential_mode == "live" else None,
+                               private_proxy_token=proxy_token)
         except _seat_jail.SeatSandboxRefused as exc:
             if not credential.notices:
                 raise
@@ -20076,9 +20103,13 @@ def _build_claude_auth_jail(seat: _JailedSeat, directory: Path, token: bytes) ->
     jail = _build_jail_with_owned_inputs(
         "claude", directory, Path(seat.jail.provider_path), artifact=b"", instructions=b"",
         token=token, seat_ids=seat.jail.seat_ids, dependency=seat.jail.dependency,
+        egress_ca=_write_egress_ca(directory, Path(seat.jail.egress_ca)),
+        egress_proxy=seat.jail.egress_proxy,
     )
     key = getattr(seat.jail, "qualification_key", None)
     return replace(jail, qualification_key=key, isolation_variant=seat.jail.isolation_variant,
+                   isolation_allowlist_digest=seat.jail.isolation_allowlist_digest,
+                   isolation_egress_mode=seat.jail.isolation_egress_mode,
                    isolation_deadline_at=getattr(seat.jail, "isolation_deadline_at", None))
 
 
@@ -20378,6 +20409,7 @@ def _jailed_claude_login_proof(
 
 
 _CLAUDE_CONTAINMENT_CODES: frozenset[str] = frozenset({
+    _seat_claude_containment.REFRESHED_CODE,
     "claude_seat_token_in_output",
     "seat_sandbox_refused:output_unsafe",
     "claude_seat_api_key_source",
@@ -20630,6 +20662,7 @@ def _exec_jailed_claude_leg(
     kept = b""
     final_output = ""
     containment_code: str | None = None
+    refreshed = False
     try:
         _record_executable_dependency_evidence(broker_evidence, jail)
         bundle_fd = getattr(jail, "bundle_fd", -1)
@@ -20678,28 +20711,35 @@ def _exec_jailed_claude_leg(
             containment_code = "claude_seat_token_in_output"
     finally:
         active_exc = sys.exception()
-        cleanup_primary = (
-            latch_cancelled_exc
-            if latch_cancelled_exc is not None
-            else (
-                active_exc
-                if active_exc is not None
+        try:
+            # Before the teardown removes the seat's home, whatever ended the session.
+            refreshed = _seat_claude_containment.check_after_launch(seat)
+            if refreshed:
+                containment_code = _seat_claude_containment.REFRESHED_CODE
+        finally:
+            cleanup_primary = (
+                latch_cancelled_exc
+                if latch_cancelled_exc is not None
                 else (
-                    _seat_jail.SeatSandboxRefused(containment_code)
-                    if containment_code is not None
+                    active_exc
+                    if active_exc is not None
                     else (
-                        _ReviewOperationCancelled("review_operation_cancelled")
-                        if str(log_text) == "review_operation_cancelled"
-                        else None
+                        _seat_jail.SeatSandboxRefused(containment_code)
+                        if containment_code is not None
+                        else (
+                            _ReviewOperationCancelled("review_operation_cancelled")
+                            if str(log_text) == "review_operation_cancelled"
+                            else None
+                        )
                     )
                 )
             )
-        )
-        _cleanup_jailed_seat(
-            seat,
-            snapshots=snapshots,
-            primary=cleanup_primary,
-        )
+            _cleanup_jailed_seat(
+                seat,
+                snapshots=snapshots,
+                primary=cleanup_primary,
+            )
+            _seat_claude_containment.record_cleanup(broker_evidence, cleanup_primary)
     broker_signals = _CLAUDE_BROKER_SIGNALS.get()
     if broker_signals is not None:
         broker_signals["interrupted_live"] = bool(interrupted_by_latch_sink)
@@ -20713,7 +20753,7 @@ def _exec_jailed_claude_leg(
             and terminal_verdict(final_output) is not None
         )
         _note_exec_signals(model_turn=model_turn, verdict=verdict_present)
-        if unsafe:
+        if unsafe and not refreshed:
             return _jailed_failure("seat_sandbox_refused:output_unsafe", failure_detail_sink)
         pending_review = str(pending_result_sink[-1][1] if pending_result_sink else "")
         pending_tail = str(pending_result_sink[-1][3] if pending_result_sink else "")
@@ -20724,6 +20764,8 @@ def _exec_jailed_claude_leg(
                 or _seat_jail.contains_secret(pending_tail.encode("utf-8", errors="replace"), seat.token)
                 or _seat_jail.contains_secret(" ".join(stall_diagnostic).encode(), seat.token)):
             return _jailed_failure("claude_seat_token_in_output", failure_detail_sink)
+        if refreshed:
+            return _jailed_failure(_seat_claude_containment.REFRESHED_CODE, failure_detail_sink)
         if broker_evidence is not None:
             broker_evidence.update({
                 "claude_session_id_sha256": sha256(session_id.encode()).hexdigest(),
@@ -20766,7 +20808,7 @@ def _exec_jailed_claude_leg(
     else:
         verdict_present = terminal_verdict(review_text) is not None
     _note_exec_signals(model_turn=model_turn, verdict=verdict_present)
-    if unsafe:
+    if unsafe and not refreshed:
         return _jailed_failure("seat_sandbox_refused:output_unsafe", failure_detail_sink)
     pty_tail = str(pty_tail or "")
     # Scan raw captured PTY bytes (pty_secret_found) and sanitized tail before classification/retention.
@@ -20777,6 +20819,8 @@ def _exec_jailed_claude_leg(
             or _seat_jail.contains_secret(pty_tail.encode("utf-8", errors="replace"), seat.token)
             or _seat_jail.contains_secret(" ".join(stall_diagnostic).encode(), seat.token)):
         return _jailed_failure("claude_seat_token_in_output", failure_detail_sink)
+    if refreshed:
+        return _jailed_failure(_seat_claude_containment.REFRESHED_CODE, failure_detail_sink)
     if broker_evidence is not None:
         broker_evidence.update({
             "claude_session_id_sha256": sha256(session_id.encode()).hexdigest(),
@@ -22442,7 +22486,7 @@ def _window_prepare_leg(
         if leg == "claude":
             return _prepare_jailed_claude(
                 review_dir, seat_dir, authorization, seat_id, holder_pid, prompt_parts,
-                credential_mode=credential_mode, copy_transform=copy_transform,
+                credential_mode=credential_mode, copy_transform=copy_transform, egress=egress,
             )
     raise ValueError("contract_bug")
 
@@ -28114,8 +28158,10 @@ def _default_spawn(
                                 _seat_uid.holder_pid_from_prefix(_EGRESS_LAUNCH_PREFIX.get()),
                                 (staged_bundle, staged_instructions),
                                 timeout_s=timeout_s, transport=claude_transport,
-                                sdk_prepared=sdk_prepared,
+                                sdk_prepared=sdk_prepared, egress=gemini_egress,
                             )
+                            broker.evidence["egress"] = _seat_egress_proxy.egress_evidence(
+                                gemini_egress)
                             seat = _bind_route_qualification(seat, seat_route)
                             if claude_transport in _CLAUDE_CLI_TRANSPORTS:
                                 claude_version = _seat_subject.normalize_claude_code_version(

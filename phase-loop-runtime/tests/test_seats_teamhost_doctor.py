@@ -387,6 +387,9 @@ def _real_seat_preparation(row, tmp_path):
                 1,
                 ("artifact", "instructions"),
                 transport="tui",
+                egress=SimpleNamespace(ca_cert=tmp_path / "ca.crt", allowlist_id="claude",
+                                       proxy_url="http://127.0.0.1:3128",
+                                       private_proxy_token=b"fixture"),
             )
         else:
             panel_invoker._prepare_jailed_gemini(

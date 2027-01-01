@@ -64,6 +64,10 @@ BOUNDARY_QUALIFICATION_CODES = frozenset({
 BASE_NOTICES = (116, "65e7f04281df373afc0ac16645e688882024a351543a114e8ba1048a5eb8c7c8")
 BASE_OD10_CLASSES = (140, "480be40e425717ff8c5a0698093290da67908c93c782e7737cdac0b91b1f084e")
 
+# CLAUDENET's one entry, held by `test_seat_claude_containment.py`. Without it both tables
+# are still the base tables.
+CLAUDENET_CODES = frozenset({"claude_seat_token_refreshed_in_jail"})
+
 BASE_DESCEND_CODES = frozenset({
     "seat_sandbox_unavailable_host",
     "seat_sandbox_unavailable_tiocsti",
@@ -167,15 +171,17 @@ def test_descend_and_capacity_sets_keep_their_literal_values():
 def test_existing_notice_rows_are_byte_identical():
     base = {code: list(row) for code, row in seat_jail.NOTICES.items()
             if not code.startswith(PREFIX) and code in seat_jail.NOTICE_CODES
-            and code not in BOUNDARY_QUALIFICATION_CODES}
+            and code not in BOUNDARY_QUALIFICATION_CODES | CLAUDENET_CODES}
     assert (len(base), _digest(base)) == BASE_NOTICES
 
 
 def test_existing_od10_classes_are_unchanged_and_the_grok_entries_are_the_only_additions():
     base = {code: cls for code, cls in contract.OD10_CLASSES.items()
-            if not code.startswith(PREFIX) and code not in BOUNDARY_QUALIFICATION_CODES}
+            if not code.startswith(PREFIX)
+            and code not in BOUNDARY_QUALIFICATION_CODES | CLAUDENET_CODES}
     assert (len(base), _digest(base)) == BASE_OD10_CLASSES
-    assert set(contract.OD10_CLASSES) - set(base) == set(GROK_CODES) | BOUNDARY_QUALIFICATION_CODES
+    assert set(contract.OD10_CLASSES) - set(base) == (
+        set(GROK_CODES) | BOUNDARY_QUALIFICATION_CODES | CLAUDENET_CODES)
     assert not contract._SECURITY_CODES & contract._ORDINARY_CODES
     contract._validate_contract()
 

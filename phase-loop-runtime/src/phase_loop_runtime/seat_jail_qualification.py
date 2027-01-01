@@ -444,13 +444,13 @@ def _run_probe_in_jail(leg, base: Path, config: dict, provider: Path | None, mut
         # build; the mount points after it and before the handoff (president note B3).
         from . import seat_profile_grok as grok
         shape = grok.qualification_shape(seat_dir)
-    if leg == "codex":
+    if leg in {"codex", "claude"}:
         from .seat_egress_proxy import SEAT_PROXY_URL
         certificate = seat_dir / "egress-ca.pem"
         certificate.write_text("qualification placeholder certificate\n", encoding="ascii")
         certificate.chmod(0o444)
         shape = {"egress_ca": certificate, "egress_proxy": SEAT_PROXY_URL}
-        if seat_jail._QUALIFICATION_PROBE_SUBJECT.get() is None:
+        if leg == "codex" and seat_jail._QUALIFICATION_PROBE_SUBJECT.get() is None:
             from . import seat_codex_runtime as codex_runtime
             from .seat_profile_codex import validate_codex_projection
             subject, dependency = pi._resolved_jail_subject(leg, os.environ)

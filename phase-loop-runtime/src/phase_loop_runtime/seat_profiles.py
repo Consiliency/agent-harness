@@ -203,8 +203,12 @@ def default_window_data() -> WindowVendorData | None:
     return matches[0] if len(matches) == 1 else None
 
 
-def _claude_binds(_paths: OwnerPaths) -> tuple[str, ...]:
-    return ()
+def _claude_binds(paths: OwnerPaths) -> tuple[str, ...]:
+    from . import seat_jail
+
+    if paths.egress_ca is None:
+        raise seat_jail.SeatSandboxRefused(seat_jail.refused("jail_build"))
+    return ("--ro-bind", paths.egress_ca, seat_jail.SEAT_EGRESS_CA)
 
 
 def _gemini_binds(paths: OwnerPaths) -> tuple[str, ...]:
@@ -221,9 +225,15 @@ def _claude_env(inputs: EnvInputs) -> Mapping[str, str]:
     values = {
         "CLAUDE_CONFIG_DIR": seat_jail.SEAT_CLAUDE_CONFIG,
         "CLAUDE_CODE_TMPDIR": seat_jail.SEAT_TMP,
+        "DISABLE_UPDATES": "1",
     }
     if inputs.token_fd is not None:
         values[seat_jail.CLAUDE_TOKEN_FD_ENV] = str(inputs.token_fd)
+    if inputs.egress_proxy is not None:
+        if inputs.egress_proxy not in (seat_jail.SEAT_EGRESS_PROXY_URL, "<egress-proxy>"):
+            raise seat_jail.SeatSandboxRefused(seat_jail.refused("identity"))
+        values["HTTPS_PROXY"] = seat_jail.SEAT_EGRESS_PROXY_URL
+        values["NODE_EXTRA_CA_CERTS"] = seat_jail.SEAT_EGRESS_CA
     return MappingProxyType(values)
 
 
@@ -242,8 +252,8 @@ def _gemini_env(inputs: EnvInputs) -> Mapping[str, str]:
     })
 
 
-def _claude_placeholders(_paths: OwnerPaths) -> Mapping[str, str]:
-    return MappingProxyType({})
+def _claude_placeholders(paths: OwnerPaths) -> Mapping[str, str]:
+    return MappingProxyType({} if paths.egress_ca is None else {paths.egress_ca: "<egress-ca>"})
 
 
 def _gemini_placeholders(paths: OwnerPaths) -> Mapping[str, str]:
@@ -263,7 +273,9 @@ def _gemini_placeholders(paths: OwnerPaths) -> Mapping[str, str]:
 
 
 def _claude_mount_points(_paths: OwnerPaths) -> tuple[str, ...]:
-    return ()
+    from . import seat_jail
+
+    return (seat_jail.SEAT_EGRESS_CA,)
 
 
 def _gemini_mount_points(_paths: OwnerPaths) -> tuple[str, ...]:
@@ -414,6 +426,23 @@ GEMINI_WINDOW_DATA = register_window_data(WindowVendorData(
 ))
 
 
+CLAUDE_WINDOW_ROWS = WindowRows(
+    canonical_record_field="canonical_claude",
+    route_record_field="claude_route",
+    route_literal="jailed",
+    plant_locations=(
+        ("tree", "/seat/tree", "reviewed-tree"),
+        ("home", "/seat/home", "seat-home"),
+        ("provider_config", "/seat/home/.claude", "seat-home/.claude"),
+    ),
+    tree_rows=(
+        (".claude/settings.json", "hooks"),
+        (".claude/settings.local.json", "project_settings"),
+        (".mcp.json", "mcp_servers"),
+    ),
+)
+
+
 CLAUDE = register(JailProfile(
     leg="claude",
     vendor="claude",
@@ -426,7 +455,7 @@ CLAUDE = register(JailProfile(
     token_fd=True,
     argv=_claude_argv,
     projection="optional",
-    credential=CredentialDelivery(channel="token_fd", scope_evidence=None),
+    credential=CredentialDelivery(channel="token_fd", scope_evidence="claude-credential-scope"),
     credential_present=_claude_credential_present,
     credential_missing_code="claude_seat_token_missing",
     preconditions=(),
@@ -437,14 +466,17 @@ CLAUDE = register(JailProfile(
     ),
     auth_probe=_auth_unavailable,
     output_secret_code="claude_seat_token_in_output",
-    containment=ContainmentEvidence(None, None, None, "EC-CLAUDENET-3"),
-    allowlist_id=None,
+    containment=ContainmentEvidence(
+        "claude-credential-scope", "claude-refresh-detection", "claude-unlisted-endpoint", None,
+    ),
+    allowlist_id="claude",
     variant=_claude_variant,
     notice_codes=frozenset({
         "claude_seat_token_missing", "claude_seat_token_in_output",
+        "claude_seat_token_refreshed_in_jail",
         "panel_claude_route_invalid", "panel_claude_transport_not_admitted",
     }),
-    window=None,
+    window=CLAUDE_WINDOW_ROWS,
 ))
 
 

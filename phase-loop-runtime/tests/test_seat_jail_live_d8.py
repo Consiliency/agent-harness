@@ -25,9 +25,10 @@ from pathlib import Path
 import pytest
 
 from phase_loop_runtime import panel_invoker as pi
-from phase_loop_runtime import sandbox_egress, seat_jail, seat_uid
+from phase_loop_runtime import claude_seat_transport, sandbox_egress, seat_egress_proxy, seat_jail, seat_uid
 
 from ._seat_prereq import SEAT_UID_PREREQUISITE, require_seat_uid_switch, seat_uid_ready
+from .claude_seat_fakes import jail_egress
 
 pytestmark = [
     pytest.mark.skipif(not seat_uid_ready(), reason=SEAT_UID_PREREQUISITE),
@@ -70,7 +71,9 @@ def live_seat(tmp_path: Path, name: str = "a", *, extra_owner: list[str] | None 
             "claude", seat_dir, provider, tree=tree,
             bundle_memfd=seat_jail.memfd_with("b", b"BUNDLE"),
             instructions_memfd=seat_jail.memfd_with("i", b"INSTRUCTIONS"),
-            token_fd=seat_jail.token_pipe(b"SEAT-JAIL-SENTINEL-live"), seat_ids=(n, n))
+            token_fd=seat_jail.token_pipe(b"SEAT-JAIL-SENTINEL-live"), seat_ids=(n, n),
+            # No case here runs the CLI, so the certificate and the address stand for the proxy.
+            **jail_egress(base))
         if extra_owner:
             owner = list(jail.process_owner)
             at = owner.index("--remount-ro")
@@ -334,7 +337,8 @@ def test_live_pre_drop_set_is_exactly_the_three_capabilities(tmp_path):
 # --------------------------------------------------------------------------------------
 
 @pytest.mark.host_seat_credentials
-def test_live_jailed_claude_runs_a_tool_and_quotes_it(tmp_path):
+def test_live_jailed_claude_runs_a_tool_and_quotes_it(tmp_path, monkeypatch):
+    """The TUI leg, whatever the default is, behind the seat's own proxy and address list."""
     import hashlib
     import types
     from dataclasses import replace
@@ -344,6 +348,7 @@ def test_live_jailed_claude_runs_a_tool_and_quotes_it(tmp_path):
     from ._seat_prereq import require_seat_token
 
     require_seat_token()
+    monkeypatch.setenv(claude_seat_transport.ROUTE_ENV, "tui")
     subject = "seat-jail-tool-use-" + hashlib.sha256(os.urandom(8)).hexdigest()[:12]
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -365,12 +370,16 @@ def test_live_jailed_claude_runs_a_tool_and_quotes_it(tmp_path):
     uids = seat_uid.subordinate_range(seat_uid.SUBUID_FILE)
     gids = seat_uid.subordinate_range(seat_uid.SUBGID_FILE)
     with seat_uid.lease_seat_id(seat_uid.seat_id_count(uids, gids)) as n, \
-            sandbox_egress.isolated_network(timeout_s=1200, required=True, seat_uid_map=True) as egress:
+            seat_egress_proxy.start_private_proxy(allowlist_id="claude") as proxy, \
+            sandbox_egress.isolated_network(
+                timeout_s=1200, required=True, seat_uid_map=True,
+                proxy_port=seat_egress_proxy.SEAT_PROXY_PORT, private_proxy=proxy) as egress:
         token = pi._EGRESS_LAUNCH_PREFIX.set(tuple(egress))
         try:
             seat = pi._prepare_jailed_claude(review, base / "seat", auth, n,
                                              seat_uid.holder_pid_from_prefix(egress),
-                                             ("BUNDLE: see the tree.", instructions))
+                                             ("BUNDLE: see the tree.", instructions),
+                                             transport="tui", egress=proxy)
             # This test bypasses the board resolver, which normally binds the route key.
             key = seat_qualification_entry._explicit_route_key(seat_profiles.profile_for("claude"), os.environ)
             seat.jail = replace(seat.jail, qualification_key=key)
@@ -498,7 +507,7 @@ def test_r4_live_a_record_owned_by_a_seat_uid_is_no_pass(tmp_path):
 
 @pytest.fixture
 def claude_qualification_key(tmp_path, monkeypatch):
-    from phase_loop_runtime import claude_seat_transport, seat_qualification_entry as entry, seat_profiles
+    from phase_loop_runtime import seat_qualification_entry as entry, seat_profiles
 
     # Keep the D8 run provider-free while exercising actual standalone subject resolution.
     bin_dir = tmp_path / "bin"

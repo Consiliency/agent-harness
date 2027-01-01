@@ -701,12 +701,12 @@ def test_consecutive_crashes_get_a_longer_backoff(monkeypatch):
 
 @pytest.mark.parametrize("warm_with_cli", [False, True])
 def test_warm_jail_launches_after_qualification_deadline(monkeypatch, capsys, warm_with_cli):
-    import datetime as dt
     import time
 
-    from phase_loop_runtime import panel_invoker, seat_profiles
-    from test_seat_route import Capacity, NamedException, Native, Remote, policy, request
+    from phase_loop_runtime import panel_invoker, seat_egress_proxy, seat_profiles
+    from test_seat_route import Capacity, Native, Remote, policy, request
 
+    monkeypatch.setattr(seat_egress_proxy, "unavailable_code", lambda: None)
     profile = replace(
         profile_for("claude"), credential_present=lambda: True,
         variant=lambda env: ("tui", None),
@@ -736,10 +736,9 @@ def test_warm_jail_launches_after_qualification_deadline(monkeypatch, capsys, wa
         ensure_boundary_pass(lambda: live, qualify=lambda binding: (binding, {"result": "pass"}))
     monkeypatch.setattr(seat_isolation_probe, "qualify_boundary",
                         lambda *_a, **_k: pytest.fail("warm launch started a probe"))
-    expiry = dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=1)
     decision = seat_route.resolve(
         request("claude", qualification_deadline_at=time.monotonic() - 1),
-        policy=policy(exceptions={"claude": NamedException("claude", "open egress", expiry, "fixture")}),
+        policy=policy(),
         capacity=Capacity(), native=Native(), remote=Remote(),
     )
     assert decision.mode == "jailed" and decision.boundary_digest == live.boundary.digest
@@ -754,6 +753,8 @@ def test_warm_jail_launches_after_qualification_deadline(monkeypatch, capsys, wa
         leg="claude", process_owner=(), path_map={}, env={}, pass_fds=(),
         seccomp_fd=-1, profile_id="fixture", profile_digest="fixture", filter_digest="",
         isolation_variant="tui", isolation_deadline_at=time.monotonic() - 1,
+        isolation_allowlist_digest=live.boundary.allowlist_digest,
+        isolation_egress_mode="private-proxy",
     )
     assert panel_invoker.launch_provider(
         ["/seat/bin/claude"], process_owner=jail, probe_owner=replace(jail),

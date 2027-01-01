@@ -65,6 +65,7 @@
    "CLAUDE_CODE_TMPDIR": "/seat/home/.tmp",
    "CLAUDE_CONFIG_DIR": "/seat/home/.claude",
    "DISABLE_AUTOUPDATER": "1",
+   "DISABLE_UPDATES": "1",
    "HOME": "/seat/home",
    "LANG": "C.UTF-8",
    "PATH": "/seat/bin:/usr/bin:/bin",

@@ -445,16 +445,17 @@ def test_codex_window_scanner_and_header_free_bracket():
 
 
 def test_claude_gemini_digests_legacy_w1_pins_and_od10_notice_closure(monkeypatch):
-    # Claude and Gemini jail profile digests remain byte-identical to pre-#2166 pins.
+    # Gemini's jail profile digests remain byte-identical to pre-#2166 pins. Claude's moved
+    # once, when its profile took the allowlist (agent-harness#1820).
     monkeypatch.setattr(seat_jail, "_system_mounts", lambda: [
         "--ro-bind", "/fixed/usr", "/usr", "--perms", "0755", "--dir", "/etc",
         "--ro-bind", "/fixed/etc/hosts", "/etc/hosts",
     ])
     assert seat_jail.jail_profile_digest("claude", "aarch64") == (
-        "7b6b8613ffb5d9475d72b69adc98338da9d164f14e2d1d5d8ccb061cd6dbf5e6"
+        "04c932ea4e91f8ac1ffdea2063872881d59bdfae420ae75d3278a5a2432b5ec7"
     )
     assert seat_jail.jail_profile_digest("claude", "x86_64") == (
-        "91ce53149412560377a29c01d9ef74af09d00769982cee7240f36e50caa3d543"
+        "b855dcdbb5bf7add8e02976b49637591c2e9b7e97ec3d36d2a974f473ea743f1"
     )
     assert seat_jail.jail_profile_digest("gemini", "aarch64") == (
         "262aacde561264ceb8690673e14722163a624cb736bd5261f2cf4d8d5454e63f"

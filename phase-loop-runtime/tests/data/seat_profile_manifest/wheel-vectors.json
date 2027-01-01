@@ -21,8 +21,8 @@
       "with": "\"--ro-bind\", tree, SEAT_TREE",
       "outcome": "policy_sensitive_outcome",
       "golden_changes": {
-        "profiles/claude/aarch64": "d56ec87e482c2300047d78670063ed935c28e4925dc49fca08f9e7bde414aef6",
-        "profiles/claude/x86_64": "566c1b8d35e47a5bec41c269926c8cf43b35b85815dc993c243a7e335a05c0e6",
+        "profiles/claude/aarch64": "c28180b9ae0f8a4ce7f34c15319515fd341c20e5df7ca469f846c5e6be92a63c",
+        "profiles/claude/x86_64": "d1b05fca6a6fa04a0617dcb2b3089de313ad90b0f362c691bc429363197e483c",
         "profiles/codex/aarch64": "1bb1d46fce7c5b6126ccec133ad7ae8d8407fa415916d57672f7eae7d250aa04",
         "profiles/codex/x86_64": "a5a851a0db9b918b4367b9a0b9f6ef691da9503c5f364fb996300111ef63eef4",
         "profiles/gemini/aarch64": "5d40e8643d4e697eb35a04e265beb0713d27db9b184e4300a69e2c38c2d307a5",

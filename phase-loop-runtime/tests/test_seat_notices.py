@@ -24,6 +24,13 @@ import pytest
 
 from phase_loop_runtime import panel_invoker as pi
 from phase_loop_runtime import seat_jail, seat_uid
+from claude_seat_fakes import seat_proxy, stand_in_egress_layer, without_login
+
+
+@pytest.fixture(autouse=True)
+def _egress_layer(monkeypatch):
+    """No test here starts a real proxy; each one runs on a host without the layer too."""
+    stand_in_egress_layer(monkeypatch)
 
 
 
@@ -718,7 +725,7 @@ class _FakeSeat:
 
 def test_jailed_claude_silence_allowance_includes_mounted_bundle(monkeypatch, tmp_path):
     seat = _FakeSeat(tmp_path)
-    monkeypatch.setattr(pi._seat_uid, "read_in_h", lambda *a, **k: b"")
+    monkeypatch.setattr(pi._seat_uid, "read_in_h", without_login(lambda *a, **k: b""))
     monkeypatch.setattr(pi._seat_uid, "teardown_in_h", lambda *a, **k: [])
     monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda *a, **k: None)
     monkeypatch.setattr(pi, "_broker_claude_tui_command", lambda **k: ["/seat/bin/claude"])
@@ -746,7 +753,7 @@ def test_jailed_claude_silence_allowance_includes_mounted_bundle(monkeypatch, tm
 def test_codex_r1_no_parent_snapshot_ever_holds_the_token(monkeypatch, tmp_path):
     seat = _FakeSeat(tmp_path)
     leaked = b'{"type":"assistant","message":{"role":"assistant","content":"' + seat.token + b'"}}\n'
-    monkeypatch.setattr(pi._seat_uid, "read_in_h", lambda *a, **k: leaked)
+    monkeypatch.setattr(pi._seat_uid, "read_in_h", without_login(lambda *a, **k: leaked))
     monkeypatch.setattr(pi._seat_uid, "teardown_in_h", lambda *a, **k: [])
     monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda jail: None)
     monkeypatch.setattr(pi, "_broker_claude_tui_command", lambda **k: ["/seat/bin/claude"])
@@ -800,7 +807,7 @@ def _jailed_leg_ending_with(monkeypatch, tmp_path, *, rc, review_text, log_text,
     monkeypatch.setattr(pi, "_parent_auth_state", lambda *a: parent_auth)
     seat = _FakeSeat(tmp_path)
     seat.source, seat.expires_at = source, expires_at
-    monkeypatch.setattr(pi._seat_uid, "read_in_h", lambda *a, **k: b"")
+    monkeypatch.setattr(pi._seat_uid, "read_in_h", without_login(lambda *a, **k: b""))
     monkeypatch.setattr(pi._seat_uid, "teardown_in_h", lambda *a, **k: [])
     monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda jail: None)
     monkeypatch.setattr(pi, "_broker_claude_tui_command", lambda **k: ["/seat/bin/claude"])
@@ -924,9 +931,9 @@ time.sleep(30)
         command, **{key: kwargs[key] for key in
                     ("stdin", "stdout", "stderr", "close_fds", "start_new_session")},
     ))
-    monkeypatch.setattr(pi._seat_uid, "read_in_h", lambda pid, root, relpath, cap: (
+    monkeypatch.setattr(pi._seat_uid, "read_in_h", without_login(lambda pid, root, relpath, cap: (
         transcript.read_bytes() if relpath.endswith(".jsonl") and transcript.exists() else b""
-    ))
+    )))
     monkeypatch.setattr(pi._seat_uid, "teardown_in_h", lambda *a, **k: [])
     monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda jail: None)
     monkeypatch.setattr(pi, "_broker_claude_stall_threshold", lambda *a, **k: 1.0)
@@ -1057,7 +1064,7 @@ def test_jailed_claude_version_flows_to_diagnostics_verdict_and_board_record(
             claude_code_version=k["claude_code_version"],
         )) or (1, "", pi._HarnessCode("claude_tui_stalled"), "Processing...")
     ))
-    monkeypatch.setattr(pi._seat_uid, "read_in_h", lambda *a, **k: b"")
+    monkeypatch.setattr(pi._seat_uid, "read_in_h", without_login(lambda *a, **k: b""))
     monkeypatch.setattr(pi._seat_uid, "teardown_in_h", lambda *a, **k: [])
     monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda j: None)
     monkeypatch.setattr(pi, "_parent_auth_state", lambda *a: "healthy")
@@ -1702,7 +1709,8 @@ def _launch_outcome(monkeypatch, tmp_path, timeout_s):
     try:
         pi._prepare_jailed_claude(review, tmp_path / "launch" / "seat",
                                   types.SimpleNamespace(staged_tree_sha256="a" * 64), 1, 1,
-                                  ("bundle", "instructions"), timeout_s=timeout_s)
+                                  ("bundle", "instructions"), timeout_s=timeout_s,
+                                  egress=seat_proxy(tmp_path))
     except seat_jail.SeatSandboxRefused as exc:
         return exc.code
     except AssertionError:
@@ -2126,7 +2134,7 @@ def test_seats_firstseat_jailed_tail_needs_turnless_journal(monkeypatch, tmp_pat
     seat.source, seat.expires_at = "seat_token", None
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     monkeypatch.setattr(pi, "_parent_auth_state", lambda *a, **k: parent)
-    monkeypatch.setattr(pi._seat_uid, "read_in_h", lambda *a, **k: journal)
+    monkeypatch.setattr(pi._seat_uid, "read_in_h", without_login(lambda *a, **k: journal))
     monkeypatch.setattr(pi._seat_uid, "teardown_in_h", lambda *a, **k: [])
     monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda jail: None)
     monkeypatch.setattr(pi, "_broker_claude_tui_command", lambda **k: ["/seat/bin/claude"])

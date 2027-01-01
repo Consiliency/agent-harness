@@ -505,11 +505,9 @@ def test_a_gemini_record_observed_before_the_boundary_verifies_across_it(tmp_pat
     assert record["observed_at"] < "2026-12-04"
     assert w.verify_records([record], now=kit.W1_RUN + dt.timedelta(days=1))["passed"] is True
     assert w.verify_records([record], now=kit.AFTER_CUTOFF)["passed"] is True
-    # Grok's row carries no expiry any more: only the rows still under an exception can
-    # expire a record judged by the base rule.
-    expiring = {row["id"] for row in w.readiness_rows() if row["expiry"]}
-    assert not {row_id for row_id in expiring if "grok" in row_id}
-    assert "vendor:claude" in expiring
+    # No row carries an expiry any more: Grok's went with its profile, Claude's with its
+    # allowlist. So no row can expire a record judged by the base rule.
+    assert not [row["id"] for row in w.readiness_rows() if row["expiry"]]
 
 
 # --- (f) the staged argv ------------------------------------------------------------------

@@ -165,8 +165,12 @@ def board(argv: list[str]) -> int:
             exception=None, variant=None, qualification_key=None, also=(),
             lease=types.SimpleNamespace(seat_id=7, release=lambda: None))
 
+    certificate = Path(os.environ["HOME"]) / "rehearsal-proxy-ca.pem"
+    certificate.write_text("made-up certificate\n", encoding="ascii")
     proxy = types.SimpleNamespace(socket="x", proxy_url="http://127.0.0.1:3128",
-                                  private_proxy_token=b"")
+                                  private_proxy_token=b"made-up", ca_cert=certificate,
+                                  allowlist_id="claude", allowlist_digest=(
+                                      pi._seat_egress_proxy.allowlist_ref("claude").content_digest))
     pi._seat_route.resolve = jailed
     pi._seat_egress_proxy.start_private_proxy = lambda **_k: contextlib.nullcontext(proxy)
     pi._seat_egress_proxy.start_private_gemini_proxy = pi._seat_egress_proxy.start_private_proxy
@@ -174,6 +178,14 @@ def board(argv: list[str]) -> int:
     pi._sandbox_egress.isolated_network = lambda **_k: contextlib.nullcontext(
         ("nsenter", "-t", str(os.getpid())))
     pi._seat_uid.teardown_in_h = lambda _pid, folder: pi._seat_uid.teardown(folder)
+
+    def read(_pid, root, relpath, cap, **_kwargs):  # the real reader needs the seat's namespace
+        try:
+            return (Path(root) / relpath).read_bytes()[:cap]
+        except FileNotFoundError:
+            raise pi._seat_uid.SeatObjectMissing(relpath) from None
+
+    pi._seat_uid.read_in_h = read
     pi.board_preflight_requalify = lambda *_a, **_k: None  # it may read a public list
 
     prepare_claude = pi._prepare_jailed_claude

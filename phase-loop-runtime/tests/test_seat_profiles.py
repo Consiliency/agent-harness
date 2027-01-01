@@ -11,6 +11,7 @@ import pytest
 
 from phase_loop_runtime import seat_jail
 from phase_loop_runtime import panel_invoker, gemini_heartbeat
+from claude_seat_fakes import jail_egress
 
 
 pytestmark = [
@@ -338,7 +339,7 @@ def test_jailcore_registered_profiles_declare_closed_containment(monkeypatch):
         assert profile.auth_probe() in {"healthy", "signed_out", "unavailable"}
         assert OD10_CLASSES[profile.output_secret_code] == "security"
         assert profile.containment is not None
-    assert seat_profiles.profile_for("claude").containment.deferred_to == "EC-CLAUDENET-3"
+        assert profile.containment.deferred_to is None
 
 
 def test_jailcore_core_builders_have_no_leg_literal_branch():
@@ -399,7 +400,7 @@ def test_jailcore_synthetic_third_profile_builds_digests_and_resolves(
     jail = seat_jail.build_seat_jail(
         "fixture", review, Path("/usr/bin/true"), tree=tree,
         bundle_memfd=bundle, instructions_memfd=instructions, token_fd=token,
-        seat_ids=(1, 1),
+        seat_ids=(1, 1), **jail_egress(tmp_path),
     )
     try:
         canonical = seat_jail.jail_profile_digest("fixture")

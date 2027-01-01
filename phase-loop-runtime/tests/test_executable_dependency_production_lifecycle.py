@@ -18,6 +18,7 @@ from phase_loop_runtime.executable_dependency_startup import (
     current_dependency_for_provider,
     open_dependency_startup,
 )
+from claude_seat_fakes import seat_proxy
 
 
 def _runtime_package() -> QualifiedRuntimePackage:
@@ -419,6 +420,7 @@ def test_managed_launcher_and_production_jails_share_one_dependency_lifetime(
                 1,
                 os.getpid(),
                 ("synthetic artifact", "synthetic instructions"),
+                egress=seat_proxy(tmp_path),
             )
             production, probe = prepared.jail, prepared.probe_jail
             assert production.dependency is probe.dependency is dependency

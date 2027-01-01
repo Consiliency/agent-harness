@@ -33,6 +33,7 @@ from phase_loop_runtime import panel_invoker as pi
 from phase_loop_runtime import seat_jail
 from phase_loop_runtime.advisor_board import backing
 from phase_loop_runtime.advisor_board.fixtures import DEFAULT_BOARD
+from claude_seat_fakes import without_login
 
 CODE = "seat_broker_socket_path_too_long"
 #: The fixed part of the bound pathname: "/" + prefix + 8 hex + "/" + socket name.
@@ -366,7 +367,8 @@ def jailed_claude_tui(tmp_path, monkeypatch):
 
     def with_tail(tail, *, code="claude_tui_stalled", model_turn=False):
         journal = b'{"message":{"role":"assistant","model":"fixture"}}\n' if model_turn else b""
-        monkeypatch.setattr(pi._seat_uid, "read_in_h", lambda *args: journal)
+        monkeypatch.setattr(pi._seat_uid, "read_in_h",
+                            without_login(lambda *args: journal))
         monkeypatch.setattr(pi, "_run_claude_tui_session", lambda **kw:
                             (1, "", pi._HarnessCode(code), tail))
 

@@ -50,6 +50,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Callable, Mapping
 
+from . import seat_claude_containment as _seat_claude_containment
 from . import seat_jail as _seat_jail
 from .claude_print_observations import ClaudePrintObservations
 from .claude_seat_transport import RecordCitation
@@ -576,6 +577,8 @@ def run_jailed(
     cause = _Cause(session_id)
     run = None
     timed_out = False
+    launched = refreshed = False
+    cancelled: BaseException | None = None
     try:
         if review_monitor is not None and review_monitor.cancel.is_set():  # type: ignore[attr-defined]
             return "UNAVAILABLE", "review_operation_cancelled"
@@ -632,6 +635,7 @@ def run_jailed(
             cause.stderr(chunk)
             return stream.feed_stderr(chunk)
 
+        launched = True
         try:
             run = pi._run_leg_with_liveness(
                 command, cwd=Path(_seat_jail.SEAT_TREE), env=dict(jail.env),
@@ -646,20 +650,36 @@ def run_jailed(
             raise
         except subprocess.TimeoutExpired:
             timed_out = True
-        except pi._ReviewOperationCancelled:
+        except pi._ReviewOperationCancelled as exc:
             # The broker's clock or a cancel ended the run. What the stream had proven before
             # is still its outcome; otherwise the caller names which of the two it was.
             if stream.violation is None:
-                raise
+                cancelled = exc  # raised again below, unless the seat holds a login
         if run is not None:  # otherwise the kill may have cut the last line
             stream.finish()
     finally:
         if stream is not None and stream.violation is not None:
             # Kept with the evidence here, because an exception skips `_outcome`.
             _admission(broker_evidence, "refused", stream.violation)
-        pi._cleanup_jailed_seat(seat, primary=sys.exception())
+        primary = cancelled if cancelled is not None else sys.exception()
+        try:
+            if launched:
+                # Before the teardown removes the seat's home, whatever ended the CLI.
+                refreshed = _seat_claude_containment.check_after_launch(seat)
+                if refreshed and primary is None:
+                    # The leg already has its result: a failed teardown must not replace it.
+                    primary = _seat_jail.SeatSandboxRefused(
+                        _seat_claude_containment.REFRESHED_CODE)
+        finally:
+            pi._cleanup_jailed_seat(seat, primary=primary)
+            _seat_claude_containment.record_cleanup(broker_evidence, primary)
+    if refreshed and run is None:
+        # The cut last line cannot change this outcome, unless it holds the token.
+        stream.finish()
+    if cancelled is not None and not refreshed:
+        raise cancelled
     return _outcome(pi, stream, run, timed_out, broker_evidence, failure_detail_sink,
-                    seat=seat, review_monitor=review_monitor, cause=cause)
+                    seat=seat, review_monitor=review_monitor, cause=cause, refreshed=refreshed)
 
 
 def _classify_error(pi: ModuleType, text: str) -> str:
@@ -670,7 +690,7 @@ def _classify_error(pi: ModuleType, text: str) -> str:
 
 
 def _outcome(pi, stream, run, timed_out, broker_evidence, sink, *, seat,
-             review_monitor=None, cause=None) -> tuple[str, str]:
+             review_monitor=None, cause=None, refreshed=False) -> tuple[str, str]:
     """The run's ``(status, text)``. The admission evidence keeps its own code; only the
     leg's reason (``sink``) names a cause."""
     def fail(code: object, status: str = "DEGRADED") -> tuple[str, str]:
@@ -690,6 +710,10 @@ def _outcome(pi, stream, run, timed_out, broker_evidence, sink, *, seat,
     if stream.violation == TOKEN_IN_OUTPUT:
         _admission(broker_evidence, "refused", TOKEN_IN_OUTPUT)
         return fail(TOKEN_IN_OUTPUT)
+    if refreshed:
+        # The result text was scanned when it was read, so no token find is lost here.
+        _admission(broker_evidence, "refused", _seat_claude_containment.REFRESHED_CODE)
+        return fail(_seat_claude_containment.REFRESHED_CODE)
     if stream.violation is not None:
         _admission(broker_evidence, "refused", stream.violation)
         if stream.violation == AUTH_DRIFT and stream.drift_error == "authentication_failed":

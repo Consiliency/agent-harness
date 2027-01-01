@@ -421,8 +421,9 @@ def test_unregistered_vendor_without_named_window_is_terminal(leg):
 
 
 def test_claude_open_egress_window_and_expiry(monkeypatch):
+    """The expiry rule on a profile without an allowlist. The shipped one has its own."""
     profile = dataclasses.replace(
-        seat_profiles.profile_for("claude"),
+        seat_profiles.profile_for("claude"), allowlist_id=None,
         credential_present=lambda: True,
         variant=lambda _env: ("print", None),
     )
@@ -963,8 +964,9 @@ def test_unconfined_exception_expiry_is_path_entered_with_an_injected_clock(
 def test_claude_open_egress_renewal_at_board_admission(
     monkeypatch, tmp_path, offset, expected_refusal,
 ):
+    """The dated row, on a profile without an allowlist."""
     profile = dataclasses.replace(
-        seat_profiles.profile_for("claude"), credential_present=lambda: True,
+        seat_profiles.profile_for("claude"), allowlist_id=None, credential_present=lambda: True,
         preconditions=(), variant=lambda _env: ("print", None),
     )
     monkeypatch.setitem(seat_profiles._REGISTRY, "claude", profile)
@@ -987,6 +989,9 @@ def test_claude_open_egress_renewal_at_board_admission(
 def test_claude_open_egress_renewal_scope(monkeypatch):
     monkeypatch.delitem(seat_profiles._REGISTRY, "codex", raising=False)
     monkeypatch.delitem(seat_profiles._REGISTRY, "grok", raising=False)
+    shipped = seat_profiles.profile_for("claude")
+    monkeypatch.setitem(seat_profiles._REGISTRY, "claude",
+                        dataclasses.replace(shipped, allowlist_id=None))
     rows = {row["id"]: row for row in seat_window.readiness_rows()}
     names = ("exception", "expiry", "renewal_record")
     assert tuple(rows["vendor:claude"][name] for name in names) == (
@@ -1000,8 +1005,7 @@ def test_claude_open_egress_renewal_scope(monkeypatch):
             "unconfined", "2026-12-04T00:00:00+00:00", None,
         )
 
-    profile = dataclasses.replace(seat_profiles.profile_for("claude"), allowlist_id="fixture")
-    monkeypatch.setitem(seat_profiles._REGISTRY, "claude", profile)
+    monkeypatch.setitem(seat_profiles._REGISTRY, "claude", shipped)
     row = next(row for row in seat_window.readiness_rows() if row["id"] == "vendor:claude")
     assert tuple(row[name] for name in names) == (None, None, None)
     assert "claude" not in seat_route._matrix_policy().exceptions

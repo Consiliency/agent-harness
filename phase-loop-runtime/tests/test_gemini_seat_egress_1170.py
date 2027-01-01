@@ -193,16 +193,19 @@ def test_a_gemini_jail_without_its_egress_is_not_built(tmp_path):
             instructions_memfd=seat_jail.memfd_with("i", b"I"), seat_ids=(3, 3))
 
 
-def test_the_claude_jail_carries_none_of_the_gemini_egress(tmp_path):
-    review = tmp_path / "review"
+def test_the_claude_jail_takes_its_own_proxy_and_no_gemini_config(tmp_path):
+    review, ca = tmp_path / "review", tmp_path / "claude-ca.crt"
     (review / seat_jail.HOST_TREE_DIRNAME).mkdir(parents=True)
+    ca.write_text("made up")
     jail = seat_jail.build_seat_jail(
         "claude", review, Path("/usr/bin/true"), bundle_memfd=seat_jail.memfd_with("b", b"B"),
         instructions_memfd=seat_jail.memfd_with("i", b"I"),
-        token_fd=seat_jail.token_pipe(b"tok"), seat_ids=(3, 3))
+        token_fd=seat_jail.token_pipe(b"tok"), seat_ids=(3, 3), egress_ca=ca,
+        egress_proxy=seat_jail.SEAT_EGRESS_PROXY_URL)
     try:
         owner = " ".join(jail.process_owner)
-        assert "HTTPS_PROXY" not in owner and seat_jail.SEAT_EGRESS_CA not in owner
+        assert f"--ro-bind {ca} {seat_jail.SEAT_EGRESS_CA}" in owner
+        assert f"--setenv HTTPS_PROXY {seat_jail.SEAT_EGRESS_PROXY_URL}" in owner
         assert seat_jail.SEAT_GEMINI_CONFIG not in owner
     finally:
         seat_jail.close_jail_fds(jail)

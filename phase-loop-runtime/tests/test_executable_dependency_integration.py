@@ -10,6 +10,7 @@ import pytest
 from executable_dependency_test_support import build_fixture
 from phase_loop_runtime.executable_dependency import ExecutableDependencyError, admit_executable_dependency
 from phase_loop_runtime import panel_invoker, seat_jail
+from claude_seat_fakes import jail_egress
 
 
 def _review_dir(root: Path) -> Path:
@@ -32,6 +33,7 @@ def _build(review: Path, subject: Path, dependency):
             token_fd=token,
             seat_ids=(1, 1),
             dependency=dependency,
+            **jail_egress(review),
         )
     except BaseException:
         for fd in (bundle, instructions, token):

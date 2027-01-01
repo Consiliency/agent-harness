@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+from pathlib import Path
 import subprocess
 import types
 
@@ -21,6 +22,7 @@ from phase_loop_runtime import claude_seat_print as cp
 from phase_loop_runtime import claude_seat_transport as ct
 from phase_loop_runtime import panel_invoker as pi
 from phase_loop_runtime import seat_jail
+from claude_seat_fakes import without_login
 
 TOKEN = b"fake-seat-token-" + b"k" * 32
 REVIEW = "The change is sound.\n\nAGREE"
@@ -37,7 +39,13 @@ def _jail():
 def _seat():
     jail = _jail()
     return types.SimpleNamespace(jail=jail, probe_jail=jail, token=TOKEN, notices=[],
-                                 source="login", expires_at=None)
+                                 source="login", expires_at=None, holder_pid=1,
+                                 seat_dir=Path("/fixture-seat"))
+
+
+@pytest.fixture(autouse=True)
+def _a_seat_home_without_a_login(monkeypatch):
+    monkeypatch.setattr(pi._seat_uid, "read_in_h", without_login(pi._seat_uid.read_in_h))
 
 
 def _init(session, **extra):
