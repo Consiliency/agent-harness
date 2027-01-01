@@ -1975,7 +1975,8 @@ are recorded on agent-harness#1132.
     expires on its own.
   - **Gemini:** the D7 access-token-only copy, which the parent builds for the jailed tooled
     route.
-- **Credential outcomes by source.** For the override: `claude_seat_token_rate_limited` and
+- **Credential outcomes by source (`tui`).** `print` ends as `claude_seat_result_unproven` for
+  each of these outcomes during a run. For the override: `claude_seat_token_rate_limited` and
   `claude_seat_token_rejected`. For the login: `claude_seat_login_rate_limited` and
   `claude_seat_login_rejected`. A login token at or past its launch-time expiry fails as
   `claude_seat_login_token_expired`, in both the detail and the notice, and is safe to
@@ -2103,7 +2104,8 @@ are recorded on agent-harness#1132.
   - **By hand:** a token file replaced by hand is ignored.
   The token is per-launch input only: neither the jail profile digest nor an EC-EXECFIND-2
   pass binds it, so replacing it trips no qualification check.
-- **A rate-limited seat token is not a jail fault.** When the provider refuses the seat
+- **A rate-limited seat token is not a jail fault (`tui`; `print` reports only
+  `claude_seat_result_unproven`).** When the provider refuses the seat
   token's subscription for a rate or usage limit (the shared leg-failure classifier's
   `usage_limit` class, with the provider's reset time when it gives one), the leg ends with
   that detail and the notice `claude_seat_token_rate_limited`: rotate or replace the seat
@@ -2124,10 +2126,10 @@ are recorded on agent-harness#1132.
 - **Jailed Claude transports (SEATS CLAUDE, IF-0-CLAUDE-1, agent-harness#1820).**
   `claude_seat_transport.resolve_jailed_claude_transport` reads `PHASE_LOOP_PANEL_CLAUDE_ROUTE`
   for the jailed seat before any wait or staging: unset or blank is `JAILED_CLAUDE_DEFAULT`
-  (`tui`); an unknown value refuses `panel_claude_route_invalid`; `print` or `sdk` whose module
-  does not export `ADMITTED = True`, a `RecordCitation` `ACTIVATION` and `run_jailed` refuses
-  `panel_claude_transport_not_admitted`. A refusal launches nothing and republishes the seat's
-  row in `seat-modes.json`. `launch_jailed` runs the jailed login proof
+  (`print`, interim, §4c); an unknown value refuses `panel_claude_route_invalid`; `print` or
+  `sdk` whose module does not export `ADMITTED = True`, a `RecordCitation` `ACTIVATION` and
+  `run_jailed` refuses `panel_claude_transport_not_admitted`. A refusal launches nothing and
+  republishes the seat's row in `seat-modes.json`. `launch_jailed` runs the jailed login proof
   (`seat_credentials.jailed_login_proof`, IF-0-CLAUDE-4) and then exactly the selected
   transport; no refusal or terminal code launches another, and "TUI last" is operator
   selection only. Every transport keeps the same `_JailedSeat`, teardown, profile digest, jail

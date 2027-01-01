@@ -6,11 +6,12 @@
 > CLI selection/defaults are in `cli.py`. Run current shared-host tests serially
 > under `timeout` using the locked environment.
 
-> **Item 3 below is partly superseded (2026-10-08).** On non-native hosts a non-jailed Claude seat
-> now runs by default as `claude -p` on proven subscription OAuth;
-> `PHASE_LOOP_PANEL_CLAUDE_ROUTE=tui` selects the TUI adapter. Jailed seats still default to the
-> TUI, and capture and research seats always use it. The SDK, API-key and alternate-endpoint
-> exclusions still apply, and native fill under Claude Code is unchanged. See
+> **Item 3 below is partly superseded (2026-10-08).** On non-native hosts a non-jailed Claude
+> seat now runs by default as `claude -p` on proven subscription OAuth;
+> `PHASE_LOOP_PANEL_CLAUDE_ROUTE=tui` selects the TUI adapter. Jailed seats default to the
+> jailed print transport (§4c of the record below), and capture and research seats always use
+> the TUI. The SDK, API-key and alternate-endpoint exclusions still apply, and native fill
+> under Claude Code is unchanged. See
 > `plans/decision-claude-print-subscription-route-20261008.md`.
 
 - record kind: disposition (EC-REVIEWTRUTH-15 form: a committed document whose commit must be an ancestor of the landing commit's first parent, cited by full SHA in the landing commit message; the landing is a two-parent merge)

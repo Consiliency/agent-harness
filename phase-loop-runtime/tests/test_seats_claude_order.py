@@ -824,6 +824,9 @@ def _mutated_runtime(tmp_path: Path, mutation: str) -> tuple[Path, str]:
     the adversarial catalogue.  Each operand changes one effect the source-order audit cannot
     safely infer, and the runtime must still reduce admission to its audited literals.
     """
+    # A default other than the shipped one that this rig admits: only the comparison with the
+    # literal can then refuse it.
+    other_default = "tui" if ct.JAILED_CLAUDE_DEFAULT != "tui" else "print"
     source = tmp_path / mutation / "src"
     package = source / "phase_loop_runtime"
     package.mkdir(parents=True)
@@ -903,8 +906,9 @@ def _mutated_runtime(tmp_path: Path, mutation: str) -> tuple[Path, str]:
               "__builtins__['glo' 'bals']()['ADM' 'ITTED'] = True\n")
     elif mutation in ("m14", "m15"):
         kind = "default"
-        operation = ("vars(ct).update(JAILED_CLAUDE_DEFAULT='print')" if mutation == "m14"
-                     else "ct.__dict__.update(JAILED_CLAUDE_DEFAULT='print')")
+        operation = (f"vars(ct).update(JAILED_CLAUDE_DEFAULT={other_default!r})"
+                     if mutation == "m14"
+                     else f"ct.__dict__.update(JAILED_CLAUDE_DEFAULT={other_default!r})")
         prelude = operation + "\n"
     elif mutation == "m16":
         other = package / "claude_seat_other.py"
@@ -915,7 +919,7 @@ def _mutated_runtime(tmp_path: Path, mutation: str) -> tuple[Path, str]:
         kind = "default"
         transport = package / "claude_seat_transport.py"
         old = "value = JAILED_CLAUDE_DEFAULT if raw is None or not raw.strip() else raw.strip().lower()"
-        new = "value = 'print' if raw is None or not raw.strip() else raw.strip().lower()"
+        new = f"value = {other_default!r} if raw is None or not raw.strip() else raw.strip().lower()"
         changed = transport.read_text().replace(old, new)
         assert changed != transport.read_text()
         transport.write_text(changed)
@@ -1457,12 +1461,24 @@ def _run_step(tree: "Tree", tmp_path: Path, base: str, head: str, event: str) ->
                           cwd=tree.root, env=env, capture_output=True, text=True, timeout=300)
 
 
+def auditor_source() -> str:
+    """The shipped auditor with the `tui` default and no authority, so a tree built here does
+    not depend on which default ships or on the record section that default cites."""
+    source, count = re.subn(
+        r"^JAILED_CLAUDE_DEFAULT: .*?(?=^\n)",
+        'JAILED_CLAUDE_DEFAULT: ClaudeTransport = "tui"\n'
+        "JAILED_DEFAULT_AUTHORITY: RecordCitation | None = None\n",
+        Path(ct.__file__).read_text(), flags=re.DOTALL | re.MULTILINE)
+    assert count == 1
+    return source
+
+
 @workflow_source
 @pytest.mark.parametrize("event", ["pull_request", "push"])
 def test_the_ci_step_runs_the_base_trees_auditor(tree, tmp_path, event):
     """A landing that rewrites its own auditor to pass is still checked by the base's copy,
     on a pull request and on a push to main alike, and the change is flagged."""
-    auditor = Path(ct.__file__).read_text()
+    auditor = auditor_source()
     base = tree.commit(record=RECORD_HEAD, transport=auditor,
                        print=module_source(False, None), sdk=module_source(False, None))
     tampered = auditor.replace('JAILED_CLAUDE_DEFAULT: ClaudeTransport = "tui"',
@@ -1480,7 +1496,7 @@ def test_the_ci_step_runs_the_base_trees_auditor(tree, tmp_path, event):
 @workflow_source
 def test_the_ci_step_runs_the_heads_auditor_only_for_the_seam_landing(tree, tmp_path):
     base = tree.commit(record=RECORD_HEAD)
-    head = tree.commit(transport=Path(ct.__file__).read_text(),
+    head = tree.commit(transport=auditor_source(),
                        print=module_source(False, None), sdk=module_source(False, None))
     done = _run_step(tree, tmp_path, base, head, "pull_request")
     assert done.returncode == 0, done.stdout + done.stderr
@@ -1498,7 +1514,7 @@ def test_a_landing_that_removes_the_auditor_fails(tree, seam):
 def test_the_ci_step_runs_protected_mains_auditor_when_the_base_has_none(tree, tmp_path):
     """A base without the auditor does not fall back to the head's copy while protected
     main has one: main's copy audits the landing."""
-    auditor = Path(ct.__file__).read_text()
+    auditor = auditor_source()
     main = tree.commit(record=RECORD_HEAD, transport=auditor,
                        print=module_source(False, None), sdk=module_source(False, None))
     subprocess.run(["git", "-C", str(tree.root), "update-ref", "refs/remotes/origin/main", main],

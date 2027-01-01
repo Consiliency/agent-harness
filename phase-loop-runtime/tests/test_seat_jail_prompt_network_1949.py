@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from phase_loop_runtime import claude_seat_print
 from phase_loop_runtime import panel_invoker as pi
 from phase_loop_runtime import seat_profile_grok
 from test_seat_profile_codex import codex_profile as _codex_profile
@@ -122,6 +123,7 @@ def _run_jailed_default_spawn(monkeypatch, tmp_path: Path, leg: str) -> str:
         monkeypatch.setattr(pi, "_prepare_jailed_claude", lambda *a, **k: fake_seat)
         monkeypatch.setattr(pi, "_jailed_claude_login_proof", lambda *a, **k: SimpleNamespace())
         monkeypatch.setattr(pi, "_exec_jailed_claude_leg", record_prompt)
+        monkeypatch.setattr(claude_seat_print, "run_jailed", record_prompt)
     elif leg == "grok":
         fake_grok_seat = SimpleNamespace(seat=fake_seat, notices=())
         monkeypatch.setattr(pi, "_prepare_jailed_grok", lambda *a, **k: fake_grok_seat)
@@ -188,7 +190,14 @@ def test_default_spawn_jailed_grok_receives_model_only_network_prompt(
     assert "PUBLIC internet" not in prompt
 
 
-def test_default_spawn_jailed_claude_keeps_open_egress_network_prompt(tmp_path, monkeypatch):
+@pytest.mark.parametrize("route", [None, "print", "tui"])
+def test_default_spawn_jailed_claude_keeps_open_egress_network_prompt(
+    tmp_path, monkeypatch, route
+):
+    if route is None:
+        monkeypatch.delenv("PHASE_LOOP_PANEL_CLAUDE_ROUTE", raising=False)
+    else:
+        monkeypatch.setenv("PHASE_LOOP_PANEL_CLAUDE_ROUTE", route)
     prompt = _run_jailed_default_spawn(monkeypatch, tmp_path, "claude")
     assert "you MAY use the PUBLIC internet" in prompt
     assert "no network beyond your own model" not in prompt

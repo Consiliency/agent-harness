@@ -6,6 +6,20 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+### Changed
+
+- **Jailed Claude reviewers use print mode by default.** With `PHASE_LOOP_PANEL_CLAUDE_ROUTE`
+  unset or blank, a jailed Claude review seat now runs `claude -p` instead of the TUI. This is
+  an interim choice of the owner after the first measurement session (decision record §4c).
+  Print mode is still experimental and unqualified, and it has open internet access until the
+  Claude address list is in place. The first jailed Claude review on a host after the update
+  qualifies the jail once more, because a pass counts for one transport.
+  `PHASE_LOOP_PANEL_CLAUDE_ROUTE=tui` keeps the TUI. If a print review fails, it says less than
+  the TUI: a used-up usage limit, a login that is rejected or expires during the run, and a hang
+  all end as `claude_seat_result_unproven`, and a review that runs out of time as an unknown
+  failure. Check your plan's usage and your login before you run it again, or select `tui` to see
+  the exact reason. The record of a print review also has no Claude Code version.
+
 ### Fixed
 
 - **Files that a Git commit hook adds.** The runner now compares a commit of a phase with the

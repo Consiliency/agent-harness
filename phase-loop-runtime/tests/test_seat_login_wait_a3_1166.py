@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
 import subprocess
 import threading
 import time
@@ -287,6 +288,9 @@ def _spawn(monkeypatch, tmp_path, outcome, *, review_monitor=None, waited=30.0, 
                             ["nsenter", "-t", "4242", "-U", "--net", "setpriv"]))
     monkeypatch.setattr(pi, "_prepare_jailed_claude", _prepare)
     if jailed_leg is not None:
+        # The stub stands for the TUI leg, so the seat selects the TUI unless the test chose.
+        if "PHASE_LOOP_PANEL_CLAUDE_ROUTE" not in os.environ:
+            monkeypatch.setenv("PHASE_LOOP_PANEL_CLAUDE_ROUTE", "tui")
         monkeypatch.setattr(pi, "_exec_jailed_claude_leg", jailed_leg)
         # IF-0-CLAUDE-4 (SEATS CLAUDE): the jailed call site proves the login before any
         # transport launches. These tests are about the wait, so the proof holds; its own

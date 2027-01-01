@@ -1320,14 +1320,15 @@ def _stub_boundary_preflight(monkeypatch, projection_digest=None):
     return calls
 
 
-@pytest.mark.parametrize(("leg", "variant", "managed"), [
-    ("claude", "tui", False),
-    ("claude", "print", True),
-    ("gemini", None, True),
-    ("codex", None, True),
+@pytest.mark.parametrize(("leg", "route", "variant", "managed"), [
+    ("claude", "tui", "tui", False),
+    ("claude", "print", "print", True),
+    ("claude", None, "print", True),  # the shipped default
+    ("gemini", None, None, True),
+    ("codex", None, None, True),
 ])
 def test_explicit_qualification_passes_the_production_route(
-    tmp_path, monkeypatch, capsys, codex_profile, leg, variant, managed,
+    tmp_path, monkeypatch, capsys, codex_profile, leg, route, variant, managed,
 ):
     import datetime as dt
     import json
@@ -1343,11 +1344,11 @@ def test_explicit_qualification_passes_the_production_route(
     profile = replace(seat_profiles.profile_for(leg), credential_present=lambda: True,
                       preconditions=(), require_projected_runtime=False)
     monkeypatch.setitem(seat_profiles._REGISTRY, leg, profile)
-    if variant == "tui":
+    if route is None:
         monkeypatch.delenv(claude_seat_transport.ROUTE_ENV, raising=False)
-    elif variant is not None:
-        monkeypatch.setenv(claude_seat_transport.ROUTE_ENV, variant)
-        monkeypatch.setattr(claude_seat_transport, "is_admitted", lambda _: True)
+    else:
+        monkeypatch.setenv(claude_seat_transport.ROUTE_ENV, route)
+    monkeypatch.setattr(claude_seat_transport, "is_admitted", lambda _: True)
     monkeypatch.setattr(seat_jail, "seat_sandbox_capable", lambda: None)
     monkeypatch.setattr(qualification.sandbox_egress, "egress_required", lambda: True)
     monkeypatch.setattr(seat_egress_proxy, "unavailable_code", lambda: None)
