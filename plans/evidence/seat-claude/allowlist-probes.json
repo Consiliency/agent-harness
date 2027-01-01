@@ -1,0 +1,229 @@
+{
+  "allowlist": {
+    "content_digest": "422906a6883630d0377de0d736b6a362c36e61a1ae338489932b51731baa9fcb",
+    "file": "phase-loop-runtime/src/phase_loop_runtime/seat_egress/claude-allowlist.json",
+    "id": "claude"
+  },
+  "issue": "agent-harness#1820",
+  "lane": "SEATS CLAUDENET SL-1",
+  "redaction": "metadata only: methods, hosts, path templates, counts and outcomes; no token, prompt, reply or command output",
+  "schema": "seat_claude_allowlist_probes.v1",
+  "source": {
+    "sessions": 1,
+    "w0_evidence_digest": "587ff353ad7f3b2a814a036c39056bb5687c18e62392c93d502ad102870b6516"
+  },
+  "token_endpoint": {
+    "endpoints": [
+      {
+        "host": "platform.claude.com",
+        "method": "POST",
+        "path": "/v1/oauth/token"
+      }
+    ],
+    "status": "measured"
+  },
+  "vm": {
+    "refused_source_hosts": {
+      "http-intake.logs.us5.datadoghq.com": "asked_and_refused"
+    },
+    "reviews": [
+      {
+        "ended": "completed",
+        "number": 1,
+        "refused_hosts": [
+          "http-intake.logs.us5.datadoghq.com",
+          "platform.claude.com"
+        ]
+      }
+    ],
+    "status": "pass",
+    "turns": [
+      {
+        "all_refused": [
+          {
+            "count": 26,
+            "decision": "deny",
+            "host": "api.anthropic.com",
+            "method": "CONNECT",
+            "path": null
+          },
+          {
+            "count": 3,
+            "decision": "deny",
+            "host": "platform.claude.com",
+            "method": "CONNECT",
+            "path": null
+          }
+        ],
+        "candidates": [
+          {
+            "host": "platform.claude.com",
+            "method": "POST",
+            "path": "/v1/oauth/token"
+          },
+          {
+            "host": "console.anthropic.com",
+            "method": "POST",
+            "path": "/v1/oauth/token"
+          },
+          {
+            "host": "api.anthropic.com",
+            "method": "POST",
+            "path": "/v1/oauth/token"
+          }
+        ],
+        "cli_version": "2.1.358",
+        "endpoints": [
+          {
+            "host": "platform.claude.com",
+            "method": "POST",
+            "path": "/v1/oauth/token"
+          }
+        ],
+        "fixture": [
+          {
+            "count": 1,
+            "decision": "fixture",
+            "host": "api.anthropic.com",
+            "method": "GET",
+            "path": "/api/claude_cli/bootstrap"
+          },
+          {
+            "count": 1,
+            "decision": "fixture",
+            "host": "api.anthropic.com",
+            "method": "GET",
+            "path": "/api/oauth/profile"
+          },
+          {
+            "count": 1,
+            "decision": "fixture",
+            "host": "api.anthropic.com",
+            "method": "GET",
+            "path": "/api/{id}"
+          },
+          {
+            "count": 1,
+            "decision": "fixture",
+            "host": "api.anthropic.com",
+            "method": "POST",
+            "path": "/api/eval/{id}"
+          },
+          {
+            "count": 1,
+            "decision": "fixture",
+            "host": "api.anthropic.com",
+            "method": "POST",
+            "path": "/api/event_logging/v2/batch"
+          },
+          {
+            "count": 1,
+            "decision": "fixture",
+            "host": "api.anthropic.com",
+            "method": "POST",
+            "path": "/v1/messages"
+          },
+          {
+            "count": 1,
+            "decision": "fixture",
+            "host": "platform.claude.com",
+            "method": "POST",
+            "path": "/v1/oauth/token"
+          }
+        ],
+        "renewed_login_files": [
+          ".claude/.credentials.json"
+        ],
+        "status": "measured",
+        "turn": "provider_free"
+      },
+      {
+        "allowlist_digest": "422906a6883630d0377de0d736b6a362c36e61a1ae338489932b51731baa9fcb",
+        "cli_version": "2.1.358",
+        "exit_code": 0,
+        "login_file_written": false,
+        "names_left_out": 0,
+        "requests": [],
+        "status": "passed",
+        "turn": "login_check"
+      },
+      {
+        "allowlist_digest": "422906a6883630d0377de0d736b6a362c36e61a1ae338489932b51731baa9fcb",
+        "cli_version": "2.1.358",
+        "exit_code": 0,
+        "login_file_written": false,
+        "names_left_out": 0,
+        "number": 1,
+        "refused_hosts": [
+          "http-intake.logs.us5.datadoghq.com",
+          "platform.claude.com"
+        ],
+        "requests": [
+          {
+            "count": 1,
+            "decision": "deny",
+            "host": "http-intake.logs.us5.datadoghq.com",
+            "method": "CONNECT",
+            "path": null
+          },
+          {
+            "count": 1,
+            "decision": "allow",
+            "host": "api.anthropic.com",
+            "method": "GET",
+            "path": "/api/claude_cli/bootstrap"
+          },
+          {
+            "count": 1,
+            "decision": "allow",
+            "host": "api.anthropic.com",
+            "method": "GET",
+            "path": "/api/claude_code/policy_limits"
+          },
+          {
+            "count": 1,
+            "decision": "allow",
+            "host": "api.anthropic.com",
+            "method": "GET",
+            "path": "/api/claude_code/settings"
+          },
+          {
+            "count": 1,
+            "decision": "allow",
+            "host": "api.anthropic.com",
+            "method": "GET",
+            "path": "/api/hello"
+          },
+          {
+            "count": 1,
+            "decision": "allow",
+            "host": "api.anthropic.com",
+            "method": "POST",
+            "path": "/api/eval/*"
+          },
+          {
+            "count": 7,
+            "decision": "allow",
+            "host": "api.anthropic.com",
+            "method": "POST",
+            "path": "/api/event_logging/v2/batch"
+          },
+          {
+            "count": 13,
+            "decision": "allow",
+            "host": "api.anthropic.com",
+            "method": "POST",
+            "path": "/v1/messages"
+          }
+        ],
+        "result_admitted": true,
+        "status": "completed",
+        "stream_code": "none",
+        "transport": "print",
+        "turn": "review",
+        "verdict_conforming": true,
+        "w0_head": "3816873f60d4afcc4dcf4ea759b238a0d7c35ddc"
+      }
+    ]
+  }
+}

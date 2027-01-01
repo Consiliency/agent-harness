@@ -1564,6 +1564,19 @@ def kill_group(process: "subprocess.Popen") -> None:
         pass
 
 
+def remove_interrupted(root: Path, prefix: str) -> None:
+    """Remove the working directories ``prefix*`` in ``root`` that a killed run left there.
+    Only for a caller that is the one run in ``root``."""
+    import shutil
+
+    for path in sorted(root.glob(prefix + "*")):
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+
+
+#: Started by :func:`launch_capture_twin`, which may be interrupted or killed. The kernel then
+#: sends SIGTERM here, and the twin's tree ends as at a timeout. Should this process itself be
+#: killed, the kernel kills the twin.
 _TWIN_SUPERVISOR = r"""
 import base64
 import ctypes
@@ -1580,11 +1593,41 @@ if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
     print(json.dumps({"error": "subreaper unavailable", "survivors": []}))
     raise SystemExit(0)
 
+
+class Ended(BaseException):
+    pass
+
+
+asked = waiting = False
+
+
+def end(_signum, _frame):
+    global asked, waiting
+    asked = True
+    if waiting:  # at most once, and only where it is caught
+        waiting = False
+        raise Ended
+
+
+signal.signal(signal.SIGTERM, end)
+if libc.prctl(1, signal.SIGTERM, 0, 0, 0) != 0:  # PR_SET_PDEATHSIG
+    print(json.dumps({"error": "parent-death signal unavailable", "survivors": []}))
+    raise SystemExit(0)
+if os.getppid() != cfg["parent"]:  # it ended before the signal was set
+    raise SystemExit(0)
+me = os.getpid()
+
+
+def bound():
+    if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0 or os.getppid() != me:
+        os._exit(126)
+
+
 try:
     child = subprocess.Popen(
         cfg["command"], cwd=cfg["cwd"], env=cfg["env"], pass_fds=(cfg["token_fd"],),
         stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        start_new_session=True,
+        start_new_session=True, preexec_fn=bound,
     )
 except Exception:
     print(json.dumps({"error": "twin launch failed", "survivors": []}))
@@ -1593,9 +1636,16 @@ except Exception:
 timed_out = False
 try:
     try:
+        waiting = True
+        if asked:
+            raise Ended
         child.communicate(base64.b64decode(cfg["prompt"]), timeout=cfg["timeout_s"])
+        waiting = False
     except subprocess.TimeoutExpired:
         timed_out = True
+        waiting = False
+except Ended:
+    timed_out = True
 finally:
     try:
         os.killpg(child.pid, signal.SIGKILL)
@@ -1644,11 +1694,12 @@ def launch_capture_twin(command: Sequence[str], *, cwd: Path, env: Mapping[str, 
     """The capture twin's one provider launch: an owner-run measurement outside
     ``launch_owned`` (principle 5), under a dedicated subreaper. The supervisor kills and
     reaps the whole descendant tree, including a descendant that starts another session,
-    before returning. Its output is discarded. Returns the exit status, ``None`` past the
-    timeout; a survivor stops the window."""
+    before returning, and also when this process is interrupted or killed. Its output is
+    discarded. Returns the exit status, ``None`` past the timeout; a survivor stops the window."""
     config = json.dumps({"command": list(command), "cwd": str(cwd), "env": dict(env),
                          "token_fd": token_fd, "prompt": base64.b64encode(prompt).decode(),
-                         "timeout_s": timeout_s}, sort_keys=True, allow_nan=False).encode()
+                         "timeout_s": timeout_s, "parent": os.getpid()},
+                        sort_keys=True, allow_nan=False).encode()
     process = subprocess.Popen([sys.executable, "-I", "-B", "-c", _TWIN_SUPERVISOR],
                                pass_fds=(token_fd,), stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -1659,7 +1710,14 @@ def launch_capture_twin(command: Sequence[str], *, cwd: Path, env: Mapping[str, 
         except subprocess.TimeoutExpired:
             raise ValueError("twin: descendant supervisor did not finish") from None
     finally:
-        kill_group(process)
+        try:
+            if process.poll() is None:  # interrupted: it ends the twin's tree, then itself
+                process.terminate()
+                process.wait(timeout=45)
+        except subprocess.TimeoutExpired:
+            pass
+        finally:
+            kill_group(process)
     try:
         result = _loads_strict_json(stdout)
     except (TypeError, UnicodeDecodeError, ValueError):
@@ -1707,6 +1765,7 @@ def run_capture_twin(arm: str, plan: Mapping[str, object], *, root: Path, repo: 
     head = str(plan["w0_head"])
     if not head_on_main(repo, head):
         raise ValueError("twin: the W0 bundle head is not on main")
+    remove_interrupted(root, "pl-w0-twin-")
     work = Path(tempfile.mkdtemp(prefix="pl-w0-twin-", dir=root))
     recorder = None
     try:

@@ -1148,6 +1148,79 @@ def test_the_twin_launch_reaps_a_descendant_that_starts_another_session(tmp_path
     assert _pid_gone(int(pidfile.read_text()))
 
 
+#: A run of the real launcher in a process of its own, so that a test can interrupt it.
+_TWIN_RUN = """
+import os, signal, sys
+from pathlib import Path
+from phase_loop_runtime import claude_bakeoff as bk
+signal.signal(signal.SIGINT, signal.default_int_handler)
+bk.launch_capture_twin([sys.executable, "-c", sys.argv[1]], cwd=Path(sys.argv[2]),
+                       env=dict(os.environ), token_fd=os.open(os.devnull, os.O_RDONLY),
+                       prompt=b"", timeout_s=60)
+"""
+#: The harmless twin: it waits, beside a descendant in a session of its own.
+_SLEEPER = """
+import os, subprocess, time
+far = subprocess.Popen(["sleep", "100"], start_new_session=True)
+open("pids.new", "w").write(f"{os.getppid()} {os.getpid()} {far.pid}")
+os.rename("pids.new", "pids")
+time.sleep(100)
+"""
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the kernel's parent-death signal")
+@pytest.mark.parametrize("who, how", [
+    ("run", "SIGINT"), ("run", "SIGTERM"), ("run", "SIGKILL"), ("supervisor", "SIGKILL")])
+def test_an_interrupted_twin_launch_leaves_no_twin(tmp_path, who, how):
+    import signal
+    import time
+
+    src = str(Path(bk.__file__).resolve().parents[1])
+    run = subprocess.Popen([sys.executable, "-c", _TWIN_RUN, _SLEEPER, str(tmp_path)],
+                           env={**os.environ, "PYTHONPATH": src}, stderr=subprocess.DEVNULL)
+    pids = []
+    try:
+        deadline = time.monotonic() + 30
+        while not (tmp_path / "pids").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        supervisor, twin, far = pids = [
+            int(value) for value in (tmp_path / "pids").read_text().split()]
+        os.kill(run.pid if who == "run" else supervisor, getattr(signal, how))
+        assert run.wait(timeout=30) != 0
+        assert _pid_gone(supervisor) and _pid_gone(twin)
+        # Without its supervisor only the twin itself is bound to end.
+        assert who == "supervisor" or _pid_gone(far)
+    finally:
+        for pid in (run.pid, *pids):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        run.wait(timeout=30)
+
+
+def test_a_twin_removes_what_a_killed_one_left(tmp_path, monkeypatch):
+    root = tmp_path / "window"
+    left = root / "pl-w0-twin-old/home"
+    left.mkdir(parents=True)
+    (left / "session").write_text("x")
+    (root / "pl-w0-twin-link").symlink_to(root / "ledger")
+    (root / "ledger").mkdir()
+    monkeypatch.setattr(bk, "head_on_main", lambda repo, head: True)
+
+    def stop(repo, head, dest):
+        assert {path.name for path in root.iterdir()} == {
+            "ledger", dest.parent.name, "pl-w0-twin-link"}
+        raise ValueError("far enough")
+
+    monkeypatch.setattr(bk, "disposable_bundle", stop)
+    with pytest.raises(ValueError, match="far enough"):
+        bk.run_capture_twin("print", {"w0_head": "0" * 40}, root=root, repo=root,
+                            token=b"x", prompt=b"", timeout_s=1, block=1, ca_dir=root,
+                            srt_index=root, node="node")
+    assert sorted(path.name for path in root.iterdir()) == ["ledger", "pl-w0-twin-link"]
+
+
 def test_a_ca_left_by_an_earlier_window_refuses(tmp_path):
     ca_dir = tmp_path / "twin-ca"
     ca_dir.mkdir()
