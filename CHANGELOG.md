@@ -14,11 +14,7 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   Print mode is still experimental and unqualified, and it has open internet access until the
   Claude address list is in place. The first jailed Claude review on a host after the update
   qualifies the jail once more, because a pass counts for one transport.
-  `PHASE_LOOP_PANEL_CLAUDE_ROUTE=tui` keeps the TUI. If a print review fails, it says less than
-  the TUI: a used-up usage limit, a login that is rejected or expires during the run, and a hang
-  all end as `claude_seat_result_unproven`, and a review that runs out of time as an unknown
-  failure. Check your plan's usage and your login before you run it again, or select `tui` to see
-  the exact reason. The record of a print review also has no Claude Code version.
+  `PHASE_LOOP_PANEL_CLAUDE_ROUTE=tui` keeps the TUI.
 
 ### Added
 
@@ -38,6 +34,16 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 - **The W0 kit after an interruption.** When a capture run of `claude_bakeoff` is interrupted or
   killed, its Claude process and everything that it started now end too. The working directory of a
   killed run is removed when the next capture starts.
+- **A jailed Claude `print` review names why it failed.** A used-up usage or rate limit, and a
+  login or seat token that is rejected, now end with the same reason and notice as on the TUI,
+  with the reset time when Claude Code gives one. A login token that expired during the run ends
+  as `claude_seat_login_token_expired`, a hang as `claude_print_stalled`, and a review that runs
+  out of time as `TIMEOUT`. Before, most of these ended as `claude_seat_result_unproven`. That
+  code remains for a cause that Claude Code does not state; its advice now names your plan's
+  usage and your login first. The leg record and the board's JSON also carry the Claude Code
+  version of a print review, and a cancelled board now ends a running print review with or without
+  the heartbeat policy. The forms of the limit and login messages come from the vendor's
+  documentation, not from a recorded print stream. What admits a review has not changed.
 - **Diagnostics of the jailed Claude `print` seat.** Local session files of Claude Code
   2.1.358 carry a `caller` field on every tool call. The reader did not know that field, so a
   stream with it was invalid. It now knows `caller` in its direct form, and image parts and tool-search names in a tool's result. It

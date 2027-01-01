@@ -19957,7 +19957,7 @@ def _prepare_jailed_claude(
         else _seat_subject.claude_code_version_for_subject(executable, managed=True)
     )
     observation = _EXEC_OBSERVATION.get()
-    if observation is not None and transport == "tui":
+    if observation is not None and transport in ("tui", "print"):
         observation["claude_code_version"] = claude_code_version
     tree = review_dir / _seat_jail.HOST_TREE_DIRNAME
     try:
@@ -20395,6 +20395,10 @@ _CLAUDE_BROKER_INTERRUPT_TEMPLATES: frozenset[str] = frozenset({
     "claude_tui_missing_canonical_output",
     "leg_execution_failed",
 })
+
+#: The jailed Claude transports that run the CLI directly. The broker's deadline and a board
+#: cancel end them alike, and each records the Claude Code version.
+_CLAUDE_CLI_TRANSPORTS: tuple[str, ...] = (_PANEL_CLAUDE_ROUTE_TUI, _PANEL_CLAUDE_ROUTE_PRINT)
 
 _CLAUDE_BROKER_SIGNALS: ContextVar[dict[str, object] | None] = ContextVar(
     "_CLAUDE_BROKER_SIGNALS", default=None,
@@ -27623,7 +27627,7 @@ def _default_spawn(
                 _republish_jailed_claude_mode(transport_refusal)
                 return _BrokeredSpawnResult("DEGRADED", "", _HarnessCode(transport_refusal),
                                             seat_notices=_ignored_override(leg))
-            if claude_transport == "tui":
+            if claude_transport in _CLAUDE_CLI_TRANSPORTS:
                 observation = _EXEC_OBSERVATION.get()
                 if observation is not None:
                     observation["claude_code_version"] = "unknown"
@@ -28113,7 +28117,7 @@ def _default_spawn(
                                 sdk_prepared=sdk_prepared,
                             )
                             seat = _bind_route_qualification(seat, seat_route)
-                            if claude_transport == "tui":
+                            if claude_transport in _CLAUDE_CLI_TRANSPORTS:
                                 claude_version = _seat_subject.normalize_claude_code_version(
                                     getattr(seat.jail, "claude_code_version", "") or "unknown"
                                 )
@@ -28170,7 +28174,7 @@ def _default_spawn(
                                     session_name=claude_session_name,
                                 )
                         except _ReviewOperationCancelled:
-                            if claude_transport != "tui":
+                            if claude_transport not in _CLAUDE_CLI_TRANSPORTS:
                                 raise
                             board_cancel = _BOARD_CANCEL.get()
                             if (
@@ -28476,13 +28480,14 @@ def _default_spawn(
                     broker_latch.is_quiescent,
                 )
                 _note_exec_stage("broker")
-                claude_tui_disposition = leg == "claude" and jailed and claude_transport == "tui"
+                claude_disposition = (
+                    leg == "claude" and jailed and claude_transport in _CLAUDE_CLI_TRANSPORTS)
                 broker_cancel_event = (
                     review_monitor.cancel
                     if review_monitor is not None
                     else (
                         _BOARD_CANCEL.get()
-                        if (leg == "codex" and jailed) or claude_tui_disposition
+                        if (leg == "codex" and jailed) or claude_disposition
                         else None
                     )
                 )
@@ -28503,13 +28508,14 @@ def _default_spawn(
                     if leg != "gemini" or disposition != "deadline_exceeded":
                         late_check = None
                     # A jailed Claude leg that ended on a code of its own keeps it on every
-                    # transport; without one, only the TUI has endings to tell apart here.
+                    # transport; without one, only the TUI and print have endings to tell
+                    # apart here.
                     claude_contained = (
                         leg == "claude" and jailed and isinstance(leg_detail, _LegFailure)
                         and leg_detail.template in _CLAUDE_CONTAINMENT_CODES
                     )
                     if type(exc) is not ValueError or not (
-                            late_check or (leg == "codex" and jailed) or claude_tui_disposition
+                            late_check or (leg == "codex" and jailed) or claude_disposition
                             or claude_contained):
                         raise
                     containment_codes = (

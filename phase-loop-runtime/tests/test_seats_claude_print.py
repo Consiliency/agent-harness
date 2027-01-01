@@ -113,7 +113,7 @@ def test_jailed_print_keeps_ordinary_review_timeout(monkeypatch):
         raise subprocess.TimeoutExpired("claude", 60)
 
     status, text, codes, _, _ = drive(monkeypatch, timeout)
-    assert (status, text, codes) == ("TIMEOUT", "", [cp.RESULT_UNPROVEN])
+    assert (status, text, codes) == ("TIMEOUT", "", ["timeout"])
 
 
 @pytest.mark.parametrize("violated", [True, False])
