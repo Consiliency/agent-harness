@@ -20,8 +20,24 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   failure. Check your plan's usage and your login before you run it again, or select `tui` to see
   the exact reason. The record of a print review also has no Claude Code version.
 
+### Added
+
+- **The Claude seat's address list (agent-harness#1820).** The package now holds
+  `seat_egress/claude-allowlist.json`. It allows seven requests, all to `api.anthropic.com`.
+  Claude Code 2.1.358 made them in the W0 measurement of the `print` transport. It also asked for
+  a log host, which the list refuses: one real review behind the list asked for that host, was
+  refused and still completed. `start_private_proxy` accepts the id `claude`. This alone changes
+  nothing for a seat: the Claude profile does not name the list yet, so a jailed Claude seat keeps
+  its open network access until the profile change that follows.
+- The shared isolation-probe contract includes `seat_egress_proxy.py`, which changes here. So every
+  vendor's saved isolation pass is renewed once per host and account, without a provider call. The
+  profile change for Claude does the same and ships in the same release, so it happens only once.
+
 ### Fixed
 
+- **The W0 kit after an interruption.** When a capture run of `claude_bakeoff` is interrupted or
+  killed, its Claude process and everything that it started now end too. The working directory of a
+  killed run is removed when the next capture starts.
 - **Diagnostics of the jailed Claude `print` seat.** Local session files of Claude Code
   2.1.358 carry a `caller` field on every tool call. The reader did not know that field, so a
   stream with it was invalid. It now knows `caller` in its direct form, and image parts and tool-search names in a tool's result. It

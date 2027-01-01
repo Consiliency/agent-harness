@@ -1,0 +1,18 @@
+{
+  "schema": "phase_loop_seat_egress_allowlist.v1",
+  "leg": "claude",
+  "measured": "Claude Code 2.1.358 on Linux, 2026-12-31 (SEATS CLAUDENET SL-1, agent-harness#1820): every request of the W0 capture of the print transport, from its admitted session 1 records; w0_evidence_digest=587ff353ad7f3b2a814a036c39056bb5687c18e62392c93d502ad102870b6516; sessions=1",
+  "allow": [
+    {"host": "api.anthropic.com", "port": 443, "method": "GET", "path": "/api/claude_cli/bootstrap"},
+    {"host": "api.anthropic.com", "port": 443, "method": "GET", "path": "/api/claude_code/policy_limits"},
+    {"host": "api.anthropic.com", "port": 443, "method": "GET", "path": "/api/claude_code/settings"},
+    {"host": "api.anthropic.com", "port": 443, "method": "GET", "path": "/api/hello"},
+    {"host": "api.anthropic.com", "port": 443, "method": "POST", "path": "/api/event_logging/v2/batch"},
+    {"host": "api.anthropic.com", "port": 443, "method": "POST", "path": "/v1/messages"},
+    {"host": "api.anthropic.com", "port": 443, "method": "POST", "path_prefix": "/api/eval/"}
+  ],
+  "measured_and_refused": [
+    "http-intake.logs.us5.datadoghq.com",
+    "platform.claude.com"
+  ]
+}

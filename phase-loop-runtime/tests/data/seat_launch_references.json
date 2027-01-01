@@ -1807,6 +1807,13 @@
   },
   {
     "count": 1,
+    "function": "remove_interrupted",
+    "module": "claude_bakeoff",
+    "primitive": "io.glob",
+    "role": "operator-out-of-scope"
+  },
+  {
+    "count": 1,
     "function": "run_board",
     "module": "claude_bakeoff",
     "primitive": "subprocess.Popen",

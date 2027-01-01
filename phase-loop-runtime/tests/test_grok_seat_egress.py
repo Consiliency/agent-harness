@@ -69,7 +69,7 @@ def test_no_allowlist_file_is_added_for_the_grok_leg():
     names = sorted(path.name for path in
                    seat_egress_proxy._data_path("codex-allowlist.json").parent
                    .glob("*-allowlist.json"))
-    assert names == ["codex-allowlist.json", "gemini-allowlist.json",
+    assert names == ["claude-allowlist.json", "codex-allowlist.json", "gemini-allowlist.json",
                      "grok-review-allowlist.json"]
     with pytest.raises(seat_egress_proxy.EgressLayerUnavailable):
         seat_egress_proxy.allowlist("grok")

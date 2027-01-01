@@ -1280,7 +1280,7 @@ def start_proxy(*, allowlist_id: str, refuse_all: bool = False,
     )
 
 
-PRIVATE_PROXY_ALLOWLISTS = frozenset({"gemini", "codex", "grok", GROK_REVIEW_ALLOWLIST})
+PRIVATE_PROXY_ALLOWLISTS = frozenset({"gemini", "codex", "grok", GROK_REVIEW_ALLOWLIST, "claude"})
 
 
 def start_private_proxy(
