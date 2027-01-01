@@ -310,6 +310,9 @@ def rehearse(repo: Path, root: Path, *, small: bool = False) -> dict[str, object
     shutil.copytree(repo / SOURCE, checkout / SOURCE, dirs_exist_ok=True,
                     ignore=shutil.ignore_patterns("__pycache__", "*.egg-info"))
     git("add", "-A", SOURCE)
+    # Session 1 refuses where its records already are, and the rehearsal writes its own.
+    git("rm", "-qf", "--ignore-unmatch", "plans/evidence/seat-qualification/claude-w0/w0-b*.json",
+        "plans/evidence/seat-qualification/claude-w0-tui-digests.json")
     if small:
         git("rm", "-rqf", "--ignore-unmatch", "phase-loop-runtime/tests", "docs", "specs",
             "phase-loop-skills", f"{SOURCE}/phase_loop_runtime/skills_bundle",
