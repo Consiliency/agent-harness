@@ -470,10 +470,9 @@ def resolve_repo(repo: str | Path | None = None, *, git_env=None, strict=False) 
         out = subprocess.check_output(
             ["git", "-C", str(base), "rev-parse", "--show-toplevel"],
             env=git_env,
-            text=True,
             stderr=subprocess.DEVNULL,
         )
-        return Path(out.removesuffix("\n") if strict else out.strip()).resolve()
+        return Path(os.fsdecode(out.removesuffix(b"\n"))).resolve()
     except Exception:
         if strict:
             raise

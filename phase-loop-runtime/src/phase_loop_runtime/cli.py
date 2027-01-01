@@ -3077,10 +3077,9 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
             else:
                 from .review_stage import host_git
 
-                canonical_repo_authority = Path(host_git(
-                    Path.cwd(), "rev-parse", "--show-toplevel", check=True,
-                    capture_output=True, text=True,
-                ).stdout.strip()).resolve()
+                canonical_repo_authority = Path(os.fsdecode(host_git(
+                    Path.cwd(), "rev-parse", "--show-toplevel", check=True, capture_output=True,
+                ).stdout.removesuffix(b"\n"))).resolve()
             prepare_review_composition_authorization()
         except (OSError, subprocess.SubprocessError, UnicodeError, ValueError) as exc:
             print(f"advisor-board: review isolation unavailable: {exc}", file=sys.stderr)

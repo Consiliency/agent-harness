@@ -2662,9 +2662,9 @@ def _train_canonical_repo_authority(
     try:
         completed = subprocess.run(
             ["git", "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True, timeout=15, check=False,
+            capture_output=True, timeout=15, check=False,
         )
-        top = completed.stdout.strip() if completed.returncode == 0 else ""
+        top = os.fsdecode(completed.stdout.removesuffix(b"\n")) if completed.returncode == 0 else ""
     except (OSError, subprocess.SubprocessError):
         # No git on PATH, or a hung resolution: not an authority, fall through to the
         # node workspaces (board r1, agent-harness#914).

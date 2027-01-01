@@ -47,6 +47,17 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   of `none`, and what the board observed before its time limit is read. A board that refuses to
   run is recorded the same way, its code is shown and kept in the private notes, and the session
   goes on. Before, the kit could stop with "the board ran another lineup" (agent-harness#1820).
+- A long error of the BAML worker is now cut at the end of a line, and the kept end of its error
+  output is redacted before it is cut. Before, a cut could split a value. The worker's own error
+  text now goes through the same redaction as the other messages. That redaction is faster for a
+  text with a very long word.
+- A review seat is now also refused (`seat_output_inside_readonly_input`) when one of its read-only
+  inputs contains the default staging root (`~/.cache/phase-loop/sandboxes`), staging was moved with
+  `PHASE_LOOP_SANDBOX_STAGING_DIR`, and files are still in the old folder. When no review is running,
+  save what you need from it and remove the rest. An empty folder can stay.
+- A repository whose folder name ends in white space is no longer taken for the folder without it.
+  This affected the board command, reviews, runs, validation and publication settings. These
+  paths are now read with the encoding of the file system.
 - The Claude W0 measurement kit ties each recorded request to the connection it came on. Several
   open connections to one host no longer make a capture incomplete. A connection without a
   request, one that was not terminated or a request that fits no connection still does. A

@@ -72,3 +72,64 @@ def test_a_review_without_a_replaceable_output_needs_no_staging_root(home, monke
     monkeypatch.setattr(sandbox_policy, "staging_root", fails)
     repo = home / "code/repo"
     assert repo in _build(cwd=repo, readonly_paths=(repo,)).readonly_paths
+
+
+@pytest.fixture
+def moved(home, tmp_path, monkeypatch):
+    """The same home after its operator moved staging out of it; the default folder."""
+    monkeypatch.setenv("PHASE_LOOP_SANDBOX_STAGING_DIR", str(tmp_path / "elsewhere"))
+    assert sandbox_policy.staging_root() == tmp_path / "elsewhere"
+    return home / ".cache/phase-loop/sandboxes"
+
+
+@pytest.mark.parametrize("linked", (False, True))
+def test_files_left_in_the_default_staging_root_count_after_a_move(home, moved, tmp_path, linked, caplog):
+    if linked:  # the default path leads to a folder somewhere else in the input
+        moved.rmdir()
+        moved.symlink_to(home / "code")
+        home = home / "code"
+    (moved / "pl-panel-old").mkdir()
+    output = tmp_path / "out.txt"
+    with pytest.raises(sandbox_egress.SeatIdentityUnverified, match=REFUSED):
+        _build(cwd=tmp_path, readonly_paths=(home,), outputs=(output,))
+    assert not os.path.lexists(output), "refused before anything is created"
+    assert str(moved) in caplog.text and "when no review is running, remove" in caplog.text
+
+
+@pytest.mark.parametrize("state", ("empty", "absent", "never made"))
+def test_a_moved_staging_root_without_a_rest_passes(home, moved, state):
+    if state != "empty":
+        moved.rmdir()
+    if state == "never made":
+        moved.parent.rmdir()
+    assert home in _build(cwd=home, readonly_paths=(home,)).readonly_paths
+
+
+def test_files_left_outside_the_inputs_do_not_matter(home, moved):
+    (moved / "pl-panel-old").mkdir()
+    repo = home / "code/repo"
+    assert repo in _build(cwd=repo, readonly_paths=(repo,)).readonly_paths
+
+
+def test_a_default_staging_root_that_cannot_be_listed_counts_as_in_use(home, moved, monkeypatch):
+    def fails(_path):
+        raise PermissionError("not listed")
+
+    monkeypatch.setattr(sandbox_policy.os, "listdir", fails)
+    assert sandbox_policy.default_staging_in_use() == moved
+    monkeypatch.setattr(sandbox_policy, "_user_cache_dir", lambda: None)
+    assert sandbox_policy.default_staging_in_use() is None
+
+
+@pytest.mark.parametrize("state", ("fresh", "0700", "0755", "sticky cache folder"))
+def test_an_ordinary_default_staging_root_is_still_used(home, state):
+    root = home / ".cache/phase-loop/sandboxes"
+    if state == "fresh":
+        root.rmdir()
+    elif state.startswith("0"):
+        root.chmod(int(state, 8))
+    else:
+        (home / ".cache").chmod(0o1777)
+    assert sandbox_policy.staging_root() == root
+    repo = home / "code/repo"
+    assert repo in _build(cwd=repo, readonly_paths=(repo,)).readonly_paths

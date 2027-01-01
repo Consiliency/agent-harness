@@ -1471,11 +1471,11 @@ def _staged_tree_digest(canonical_repo_authority: Path | str | None) -> str | No
     # one actually staged, and the mismatch would only surface as a refusal at launch.
     candidate = Path(canonical_repo_authority) if canonical_repo_authority is not None else Path.cwd()
     try:
-        root = host_git(
+        root = os.fsdecode(host_git(
             candidate, "rev-parse", "--show-toplevel", check=True,
-            text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3,
             offline=True,
-        ).stdout.strip()
+        ).stdout.removesuffix(b"\n"))
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
     if not root:
@@ -1499,19 +1499,19 @@ def _canonical_repo_digest(canonical_repo_authority: Path | str | None) -> str:
 
     candidate = Path(canonical_repo_authority) if canonical_repo_authority is not None else Path.cwd()
     try:
-        root = host_git(
+        root = os.fsdecode(host_git(
             candidate, "rev-parse", "--show-toplevel", check=True,
-            text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             timeout=3,
             offline=True,
-        ).stdout.strip()
+        ).stdout.removesuffix(b"\n"))
+        name = str(Path(root).resolve()).encode("utf-8")
     except (OSError, ValueError, subprocess.SubprocessError):
         raise ValueError("HARDEN review has no canonical repository authority") from None
     if not root:
         raise ValueError("HARDEN review has no canonical repository authority")
-    return sha256(str(Path(root).resolve()).encode("utf-8")).hexdigest()
+    return sha256(name).hexdigest()
 
 
 def set_review_instruction_digest(instructions: str):

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -162,14 +163,13 @@ def find_repo_root(cwd: str | Path) -> Path | None:
         proc = subprocess.run(
             ["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
             capture_output=True,
-            text=True,
             check=False,
         )
     except FileNotFoundError:
         return None
     if proc.returncode != 0:
         return None
-    root = proc.stdout.strip()
+    root = os.fsdecode(proc.stdout.removesuffix(b"\n"))
     return Path(root) if root else None
 
 

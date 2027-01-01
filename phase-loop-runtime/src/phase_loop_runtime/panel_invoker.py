@@ -6340,11 +6340,11 @@ def _canonical_review_repo_authority(repo_dir: Path | str | None) -> Path:
     """Resolve a repository identity for authorization, never for provider access."""
     candidate = Path(repo_dir) if repo_dir is not None else Path.cwd()
     try:
-        root = _review_stage.host_git(
+        root = os.fsdecode(_review_stage.host_git(
             candidate, "rev-parse", "--show-toplevel", check=True,
-            text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3,
             offline=True,
-        ).stdout.strip()
+        ).stdout.removesuffix(b"\n"))
     except (OSError, subprocess.SubprocessError):
         raise ValueError("HARDEN review has no canonical repository authority") from None
     if not root:
@@ -10460,7 +10460,8 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
     a read-only input or a system mount -- is refused before any transcript, output file
     or holder is created and before anything is launched
     (``seat_output_inside_readonly_input``). So is every launch, with or without such an
-    output, whose inputs contain the staging root. An unusable staging root is refused
+    output, whose inputs contain the staging root, or the default one while files are left in
+    it. An unusable staging root is refused
     before any transcript or output file is created or emptied
     (``seat_output_staging_unavailable``). Once the output's placement and staging root
     are accepted the host file is this launch's: content an earlier launch left in it is
@@ -10497,6 +10498,13 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
     if staging is not None and _seat_host_exposed(layers, staging):
         logging.getLogger(__name__).warning(
             "the staging root %s is inside a read-only input of this seat", staging)
+        raise _sandbox_egress.SeatIdentityUnverified("seat_output_inside_readonly_input")
+    # So do the files that earlier rounds left in the default one, after staging was moved.
+    earlier = _sandbox_policy.default_staging_in_use()
+    if earlier is not None and _seat_host_exposed(layers, earlier):
+        logging.getLogger(__name__).warning(
+            "the default staging root %s still holds files and is inside a read-only input of this "
+            "seat; when no review is running, remove what earlier reviews left in it", earlier)
         raise _sandbox_egress.SeatIdentityUnverified("seat_output_inside_readonly_input")
     if delivered:
         holder = _seat_output_holder(staging)
