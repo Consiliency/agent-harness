@@ -172,7 +172,7 @@ def repo_root(repo: Path) -> Path:
     proc = _git(repo, "rev-parse", "--show-toplevel")
     if proc.returncode != 0:
         raise PublicationConfigError(f"{repo}: not inside a git work tree")
-    return Path(proc.stdout.decode().strip())
+    return Path(os.fsdecode(proc.stdout.removesuffix(b"\n")))
 
 
 def read_repo_mode(root: Path) -> str | None:

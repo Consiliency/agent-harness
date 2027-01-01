@@ -42,7 +42,7 @@ def _git(repo: Path, *args: str, timeout: float | None = 30.0) -> bytes:
 
 
 def _clean_exact_source(repo: Path, sha: str) -> None:
-    root = _git(repo, "rev-parse", "--show-toplevel").decode().strip()
+    root = os.fsdecode(_git(repo, "rev-parse", "--show-toplevel").removesuffix(b"\n"))
     if Path(root).resolve() != repo.resolve():
         raise ValueError("falsifier repository is not its canonical Git root")
     if _git(repo, "rev-parse", "HEAD").decode().strip() != sha:

@@ -3043,8 +3043,8 @@ def apply_proofgate_mutation_anchor(
     replacement_bytes: str,
 ) -> dict[str, Any]:
     try:
-        root = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip()
-        repo_root = Path(root)
+        root = subprocess.check_output(["git", "rev-parse", "--show-toplevel"])
+        repo_root = Path(os.fsdecode(root.removesuffix(b"\n")))
     except Exception:
         repo_root = Path.cwd()
 
@@ -3171,9 +3171,8 @@ def execute_proofgate_mutation_manifest(
                 "applied_replacements": 0,
             }
         try:
-            repo_root = Path(
-                subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip()
-            )
+            root = subprocess.check_output(["git", "rev-parse", "--show-toplevel"])
+            repo_root = Path(os.fsdecode(root.removesuffix(b"\n")))
             candidate = subprocess.check_output(
                 ["git", "rev-parse", f"{candidate_oid}^{{commit}}"], cwd=repo_root, text=True
             ).strip()

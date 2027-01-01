@@ -47,6 +47,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   inputs contains the default staging root (`~/.cache/phase-loop/sandboxes`), staging was moved with
   `PHASE_LOOP_SANDBOX_STAGING_DIR`, and files are still in the old folder. When no review is running,
   save what you need from it and remove the rest. An empty folder can stay.
+- A repository whose folder name ends in white space is no longer taken for the folder without it.
+  This affected the board command, reviews, runs, validation and publication settings. These
+  paths are now read with the encoding of the file system.
 - The Claude W0 measurement kit ties each recorded request to the connection it came on. Several
   open connections to one host no longer make a capture incomplete. A connection without a
   request, one that was not terminated or a request that fits no connection still does. A

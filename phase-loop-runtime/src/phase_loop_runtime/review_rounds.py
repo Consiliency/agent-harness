@@ -149,7 +149,10 @@ def _git_text(repo: Path, *args: str) -> str:
 
 
 def _toplevel(repo: Path) -> Path:
-    return Path(_git_text(Path(repo), "rev-parse", "--show-toplevel")).resolve(strict=True)
+    return Path(os.fsdecode(host_git(
+        Path(repo), "rev-parse", "--show-toplevel", capture_output=True, check=True,
+        timeout=_GIT_TIMEOUT_S, offline=True,
+    ).stdout.removesuffix(b"\n"))).resolve(strict=True)
 
 
 def _commit(repo: Path, revision: str) -> str:

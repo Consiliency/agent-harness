@@ -6340,11 +6340,11 @@ def _canonical_review_repo_authority(repo_dir: Path | str | None) -> Path:
     """Resolve a repository identity for authorization, never for provider access."""
     candidate = Path(repo_dir) if repo_dir is not None else Path.cwd()
     try:
-        root = _review_stage.host_git(
+        root = os.fsdecode(_review_stage.host_git(
             candidate, "rev-parse", "--show-toplevel", check=True,
-            text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3,
             offline=True,
-        ).stdout.strip()
+        ).stdout.removesuffix(b"\n"))
     except (OSError, subprocess.SubprocessError):
         raise ValueError("HARDEN review has no canonical repository authority") from None
     if not root:

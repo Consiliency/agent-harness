@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 import shlex
 from dataclasses import replace
@@ -305,11 +306,10 @@ def _roadmap_repo_root(roadmap: Path) -> Path:
     resolved = roadmap.expanduser().resolve()
     cwd = resolved.parent if resolved.parent.exists() else Path.cwd()
     try:
-        output = subprocess.check_output(
+        output = os.fsdecode(subprocess.check_output(
             ["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
-            text=True,
             stderr=subprocess.DEVNULL,
-        ).strip()
+        ).removesuffix(b"\n"))
         if output:
             return Path(output).resolve()
     except Exception:
