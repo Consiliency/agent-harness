@@ -662,8 +662,12 @@ def _sanitize_error(exc: BaseException) -> str:
 # Redaction for every message and diagnostic this module publishes: known
 # values first, then the shared pipeline, then key/value patterns, bearer
 # values and common token shapes.
+# The key pattern reads a name (a run of word characters and "-") once: it starts only where a
+# run starts, keeps the first key word in it and never gives characters back. No other start can
+# match more, because every key word of a run has the same end of the run behind it.
 _SECRET_KV_RE = re.compile(
-    r"(?i)(api[_-]?key|authorization|token|secret|password|passwd|credential)[\w-]*"
+    r"(?i)(?<![\w-])(?>(?P<before>[\w-]*?)"
+    r"(?P<key>api[_-]?key|authorization|token|secret|password|passwd|credential))[\w-]*+"
     r"(?P<value>[\"']?\s*[:=]\s*[\"']?(?:bearer\s+)?[^\s,;\"']*|\s+bearer\s+[^\s,;\"']*)"
 )
 _BEARER_RE = re.compile(r"(?i)\bbearer\s+[^\s,;\"']+")
@@ -685,7 +689,7 @@ def _redact_secrets(text: str) -> str:
     for value in _known_secret_values():
         text = text.replace(value, "<redacted>")
     text = redact_text(text, identity=((), ()))  # not this host's user name: it can be an ordinary word
-    text = _SECRET_KV_RE.sub(lambda m: m.group(1) + "=<redacted>", text)  # a key WITH a value only
+    text = _SECRET_KV_RE.sub(lambda m: m["before"] + m["key"] + "=<redacted>", text)  # a key WITH a value only
     text = _BEARER_RE.sub("Bearer <redacted>", text)
     return _TOKEN_SHAPES_RE.sub("<redacted>", text)
 
@@ -874,6 +878,7 @@ class _Gen:
 
 
 _STDERR_TAIL_BYTES = 2048
+_STDERR_FILTER_BYTES = 16 * 1024  # what is filtered before the tail is cut from it
 
 
 def _stderr_tail(err_file) -> str:
@@ -881,11 +886,15 @@ def _stderr_tail(err_file) -> str:
         if err_file.closed:
             return ""
         size = err_file.seek(0, os.SEEK_END)
-        err_file.seek(max(0, size - _STDERR_TAIL_BYTES))
-        data = err_file.read(_STDERR_TAIL_BYTES)
+        start = max(0, size - _STDERR_FILTER_BYTES)
+        err_file.seek(start)
+        data = err_file.read(_STDERR_FILTER_BYTES)
     except (OSError, ValueError):
         return ""
     text = data.decode("utf-8", "replace") if isinstance(data, bytes) else str(data)
+    if start:
+        text = text.partition("\n")[2]  # its first line is cut
+    text = _redact_secrets(text)[-_STDERR_TAIL_BYTES:]  # a cut before the filter could split a value
     return _sanitize_text(text) if text.strip() else ""
 
 
@@ -1719,7 +1728,7 @@ class _Client:
         (outcome,) = outcome_keys
         value = frame[outcome]
         if outcome == "fault":
-            self._fail(gen, "init_fault" if gen.state == "init" else "fault", f"worker fault: {value}")
+            self._fail(gen, "init_fault" if gen.state == "init" else "fault", _sanitize_text(f"worker fault: {value}"))
             return
         if frame["fingerprint"] != gen.fp:
             self._fail(gen, "fingerprint", "worker fingerprint does not match the source snapshot")

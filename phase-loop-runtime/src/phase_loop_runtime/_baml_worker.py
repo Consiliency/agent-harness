@@ -25,6 +25,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
 
 
@@ -100,6 +101,11 @@ _OP_FUNCTIONS = {
 # The client caps a request frame at 4 MiB + 1 KiB; anything larger here is a
 # client bug or a hostile writer, and is refused rather than buffered forever.
 _MAX_REQUEST_LINE = 4 * 1024 * 1024 + 1024 + 4096
+# The client filters a fault's text, so it must not get part of a value that only the
+# whole value would show: a longer text ends at the end of a line. The bridge ends its message
+# with its text in quotes, so there a line end is written as a backslash and an "n".
+_MAX_FAULT_TEXT = 500
+_ESCAPE_OR_LINE_END_RE = re.compile(r"\\.|\n")
 _WATCHDOG_INTERVAL_S = 0.5
 _PR_SET_PDEATHSIG = 1
 
@@ -107,6 +113,20 @@ _PR_SET_PDEATHSIG = 1
 def fingerprint(files: dict[str, str]) -> str:
     canonical = json.dumps(files, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
     return hashlib.sha256(canonical.encode("ascii")).hexdigest()
+
+
+def _fault_text(text: str) -> str:
+    if len(text) <= _MAX_FAULT_TEXT:
+        return text
+    quote = min((text.find(mark) for mark in "\"'" if mark in text), default=-1)
+    if not text.endswith(text[quote]):
+        quote = -1  # an apostrophe in a text without quotes, for example
+    end = 0
+    for match in _ESCAPE_OR_LINE_END_RE.finditer(text, 0, _MAX_FAULT_TEXT + 2):
+        quoted = match.group() == "\\n" and 0 <= quote < match.start()
+        if (quoted or match.group() == "\n") and match.start() <= _MAX_FAULT_TEXT:
+            end = match.start()
+    return text[:end] or "(the message is too long)"
 
 
 def _set_pdeathsig(owner_pid: int) -> None:
@@ -182,7 +202,7 @@ class _Worker:
                 raise RuntimeError(f"bridge {op} returned key {key!r}")
             self.send({"id": req_id, "fingerprint": self.fp, key: value})
         except BaseException as exc:  # noqa: BLE001 - every op failure is a typed fault
-            message = f"{type(exc).__module__}.{type(exc).__qualname__}: {str(exc)[:500]}"
+            message = f"{type(exc).__module__}.{type(exc).__qualname__}: {_fault_text(str(exc))}"
             self.send({"id": req_id, "fingerprint": self.fp, "fault": message})
 
     def init(self, req: dict) -> dict:

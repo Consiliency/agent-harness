@@ -39,6 +39,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   of `none`, and what the board observed before its time limit is read. A board that refuses to
   run is recorded the same way, its code is shown and kept in the private notes, and the session
   goes on. Before, the kit could stop with "the board ran another lineup" (agent-harness#1820).
+- A long error of the BAML worker is now cut at the end of a line, and the kept end of its error
+  output is redacted before it is cut. Before, a cut could split a value. The worker's own error
+  text now goes through the same redaction as the other messages. That redaction is faster for a
+  text with a very long word.
 - The Claude W0 measurement kit ties each recorded request to the connection it came on. Several
   open connections to one host no longer make a capture incomplete. A connection without a
   request, one that was not terminated or a request that fits no connection still does. A
