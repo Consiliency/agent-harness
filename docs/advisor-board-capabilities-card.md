@@ -703,18 +703,28 @@ run toolless and never counted toward the reviewer floor (agent-harness#1244).
 
 ### Jailed Claude transports (SEATS CLAUDE, agent-harness#1820)
 
-The jailed Claude seat reads `PHASE_LOOP_PANEL_CLAUDE_ROUTE`. Unset or blank keeps it on the
-TUI, the jailed default the print-route record's §4a item 2 sets, until the owner records a
-default (OD-3b) and a separate switch ships it. `tui` selects the TUI. `print` selects the
-jailed print transport: the jailed TUI command plus `-p`, stream-json output with the prompt on
-stdin, and `--no-session-persistence`, never `--bare`, in the same jail, staged clone, tool set
-and teardown. **The `print` selection is experimental and unqualified**: it has no row window
-yet (§4a items 6 and 7), and it runs on open egress until CLAUDENET confines the Claude seat.
-It admits only one successful `result` for its own session after a `system/init` reporting
-`apiKeySource: "none"`, and salvages nothing. `sdk` is refused
-(`panel_claude_transport_not_admitted`), and any other value is `panel_claude_route_invalid`.
-A refused value launches nothing, and no outcome of one transport launches another: choosing
-`tui` is the operator's selection, never an automatic fallback.
+**Jailed Claude default:** `print`, an interim choice (OD-3b, the print-route record's §4c); it runs on open egress until CLAUDENET exits and awaits its row window.
+
+The jailed Claude seat reads `PHASE_LOOP_PANEL_CLAUDE_ROUTE`. Unset or blank selects `print`.
+`tui` selects the TUI, the default before. Each transport needs its own qualification pass on a
+host, so the first jailed Claude review after the change qualifies the jail once more. Use your
+own Claude login to review your own work; the record does not cover a seat on another person's
+login. `print` is the jailed print transport: the jailed TUI command plus `-p`, stream-json
+output with the prompt on stdin, and `--no-session-persistence`, never `--bare`, in the same
+jail, staged clone, tool set and teardown. **`print` is experimental and unqualified, also as
+the default**: it has no row window yet (§4a items 6 and 7), and it runs on open egress until
+CLAUDENET confines the Claude seat. It admits only one successful `result` for its own session
+after a `system/init` reporting `apiKeySource: "none"`, and salvages nothing. `sdk` is refused
+(`panel_claude_transport_not_admitted`), and any other value is `panel_claude_route_invalid`. A
+refused value launches nothing, and no outcome of one transport launches another: choosing
+`tui` is the operator's selection, never an automatic fallback. The exception for open egress
+ends on 2027-02-02 at the latest.
+
+**When a `print` review fails**, it says less than the TUI. A used-up usage limit, a login that
+is rejected or expires during the run, and a hang all end as `claude_seat_result_unproven`,
+without a reset time. A review that runs out of time ends as an unknown failure, not as
+`TIMEOUT`. Check your plan's usage and your login before you run the seat again, or select
+`tui` to see the exact reason.
 
 Before any jailed transport launches, the seat proves its login (agent-harness#1532): no Claude
 token or `ANTHROPIC_*` variable in the launching environment, a first-party subscription login
@@ -960,8 +970,8 @@ with.
   - **Not renewed in time:** the seat is degraded and does not run, with
     `claude_seat_login_token_expiring` (fix: run `claude auth login`, or use Claude to
     refresh it, then re-run). The rest of the board runs.
-  - A token that expires during a run ends the leg with `claude_seat_login_token_expired`.
-    Re-running it reads a fresh token.
+  - A token that expires during a run ends the leg with `claude_seat_login_token_expired` on
+    `tui` and with `claude_seat_result_unproven` on `print`. Re-running it reads a fresh token.
 - **Switching subscriptions:** `claude auth login` to another subscription takes effect at the
   next launch.
 - **No credential:** with no login and no override, the seat is degraded and does not run,
@@ -1018,11 +1028,12 @@ launch, so you can swap it between legs or rounds. Run `phase-loop seat-sandbox 
 again. It replaces the record (the token and its account together) with one rename, so no
 launch reads half a record or a token bound to another account. A leg that is already
 running keeps its own token. Replacing the token does not
-change the jail's digest or invalidate its recorded qualification. If a leg reports
+change the jail's digest or invalidate its recorded qualification. If a `tui` leg reports
 `claude_seat_token_rate_limited`, the override's subscription hit a rate or usage limit. With
 the login, the same outcome is `claude_seat_login_rate_limited`. The leg's detail names the
 reset time when the provider gives one. Rotate or replace the credential, or wait for the
-reset. The jail itself is fine.
+reset. The jail itself is fine. A `print` leg reports a limit only as
+`claude_seat_result_unproven`.
 
 **Notices.** Each seat's notices are `{code, seat_key, what, why, fix}` in the
 `advisor-board --json` payload (`notices`, `legs[].notices`) and in the text summary. The

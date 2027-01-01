@@ -273,6 +273,12 @@
       ],
       "reason": "Frozen plan RecordCitation digest for decision-claude-print-subscription-route (non-vendor CLI)."
     },
+    "phase-loop-runtime/src/phase_loop_runtime/claude_seat_transport.py": {
+      "pinned_literals": [
+        "4e24f67bf06e6bed719f6f5ae7894808c6582e72b95e073d9669ff6232ffcb94"
+      ],
+      "reason": "RecordCitation digest of this repository's own decision record section 4c (non-vendor CLI)."
+    },
     "phase-loop-runtime/src/phase_loop_runtime/conformance/outside_agent_conform_evidence.py": {
       "pinned_literals": [
         "10ecef63141ba46a55ca28cec5f85c519aad4b49448e2afd9f3b95b5945eb18a",

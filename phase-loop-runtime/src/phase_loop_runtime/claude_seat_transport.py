@@ -79,11 +79,16 @@ _SECTION_HEADING_RULE: Mapping[str, re.Pattern[str]] = {
     "default": re.compile(r"## 4[c-z]\. .*\bOD-3b\b"),
 }
 
-#: The shipped default for the jailed seat (§4a item 2). It changes only in a switch PR that
-#: edits this value and :data:`JAILED_DEFAULT_AUTHORITY` and nothing in the decision record
-#: (EC-CLAUDE-4); ``tui`` may also cite an OD-3b section.
-JAILED_CLAUDE_DEFAULT: ClaudeTransport = "tui"
-JAILED_DEFAULT_AUTHORITY: RecordCitation | None = None
+#: The shipped default for the jailed seat (§4c, interim; §4a item 2 before it). It changes
+#: only in a switch PR that edits this value and :data:`JAILED_DEFAULT_AUTHORITY` and nothing in
+#: the decision record (EC-CLAUDE-4); ``tui`` may also cite an OD-3b section.
+JAILED_CLAUDE_DEFAULT: ClaudeTransport = "print"
+JAILED_DEFAULT_AUTHORITY: RecordCitation | None = RecordCitation(
+    record="plans/decision-claude-print-subscription-route-20261008.md",
+    section="4c",
+    section_sha256="4e24f67bf06e6bed719f6f5ae7894808c6582e72b95e073d9669ff6232ffcb94",
+    pr="agent-harness#2887",
+)
 
 # --------------------------------------------------------------------------------------
 # The typed codes (OD-10 class, what, why, fix). None is on the closed descend list, and no

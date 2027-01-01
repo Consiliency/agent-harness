@@ -105,9 +105,10 @@ def none_admitted(monkeypatch):
 # --------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("raw, admitted, expected", [
-    (None, (), ("tui", None)),
-    ("", (), ("tui", None)),
-    ("   ", (), ("tui", None)),
+    (None, ("print",), ("print", None)),
+    ("", ("print",), ("print", None)),
+    ("   ", ("print",), ("print", None)),
+    (None, (), (None, ct.NOT_ADMITTED)),
     ("tui", (), ("tui", None)),
     (" TUI ", (), ("tui", None)),
     ("print", (), (None, ct.NOT_ADMITTED)),
@@ -141,12 +142,19 @@ def test_a_module_short_of_the_three_exports_is_not_admitted(monkeypatch, varian
     assert ct.resolve_jailed_claude_transport({ct.ROUTE_ENV: "print"}) == (None, ct.NOT_ADMITTED)
 
 
-def test_tui_is_always_admitted_and_is_the_shipped_default():
+def test_tui_is_always_admitted():
     assert ct.is_admitted("tui")
-    assert ct.JAILED_CLAUDE_DEFAULT in ct.TRANSPORTS
+
+
+def test_the_shipped_default_is_what_a_blank_route_selects(monkeypatch):
+    """The interim default of the decision record's §4c (2027-01-01)."""
+    assert ct.JAILED_CLAUDE_DEFAULT == "print"
+    _install(monkeypatch, "print")
+    for env in ({}, {ct.ROUTE_ENV: "  "}):
+        assert ct.resolve_jailed_claude_transport(env) == ("print", None)
     record = (Path(__file__).resolve().parents[2] / ct.DECISION_RECORD).read_bytes()
     assert ct.default_rule_failures(ct.JAILED_CLAUDE_DEFAULT, ct.JAILED_DEFAULT_AUTHORITY,
-                                    record, ()) == [] or ct.JAILED_CLAUDE_DEFAULT != "tui"
+                                    record, ("print",)) == []
 
 
 def test_no_transport_module_imports_the_agent_sdk_in_the_parent():

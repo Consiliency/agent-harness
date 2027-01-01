@@ -28,8 +28,8 @@ reads every frame as it arrives and admits exactly one result:
 
 Observations (:mod:`claude_print_observations`) are bounded and metadata-only, and never
 change admission. ``ADMITTED`` is true with the recorded §4a ``ACTIVATION`` citation from
-agent-harness#1775. Transport selection remains explicit; the shipped jailed
-Claude default is ``tui`` in ``claude_seat_transport``.
+agent-harness#1775. The shipped jailed Claude default is
+``claude_seat_transport.JAILED_CLAUDE_DEFAULT``.
 
 ``panel_invoker`` helpers are late-bound through the package facade (PANELSPLIT-compatible)
 and none is changed. This module never imports the Agent SDK.

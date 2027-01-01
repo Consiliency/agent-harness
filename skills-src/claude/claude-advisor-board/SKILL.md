@@ -176,7 +176,7 @@ only once its verdict is bound (EC-REVIEWTRUTH-14).
 | host ↓ / seat vendor → | Anthropic (`claude-opus-5-6` / Fable) | OpenAI (`gpt-6.3-astra`) | Google (`gemini-4-neon`) | xAI (`grok-4.7`) |
 |---|---|---|---|---|
 | Claude Code | native sub-agent (emit → fill → invoke) | `codex` CLI | `agy` CLI | `grok` CLI |
-| `codex` | CLI adapter (jailed self-PTY TUI by default; print opt-in) | native `codex` subagent | `agy` CLI | `grok` CLI |
+| `codex` | CLI adapter (jailed print by default, experimental and unqualified; TUI opt-in) | native `codex` subagent | `agy` CLI | `grok` CLI |
 | `agy` (Antigravity) | CLI adapter | `codex` CLI | native, where the CLI offers subagents | `grok` CLI |
 | `opencode` | CLI adapter | `codex` CLI | `agy` CLI | `grok` CLI |
 | standalone runner | CLI adapter | `codex` CLI | `agy` CLI | `grok` CLI |
@@ -188,7 +188,7 @@ launched as a CLI subprocess; the remaining cells are tracked on agent-harness#9
 **Fable and Opus seats: the adapter drives them on non-native hosts; under Claude Code YOU fill them natively (REVIEWTRUTH early slice, EC-REVIEWTRUTH-14, agent-harness#396).**
 On a non-native host the runtime requires the homebrew backing and the subscription-proven Claude CLI adapter
 (Amended 2026-10-08 by the agent-harness#1391 `claude -p` ruling:
-a review seat runs in its jail on the self-PTY TUI by default, and `PHASE_LOOP_PANEL_CLAUDE_ROUTE=print` selects the experimental jailed print transport; the non-jailed routes (`--advisory` runs and the president) default to `claude -p --output-format stream-json` on in-band-proven subscription OAuth — `system/init.apiKeySource == "none"`, never `--bare` — with `PHASE_LOOP_PANEL_CLAUDE_ROUTE=tui` as the fallback; non-jailed print failures are `claude_print_subscription_unproven`, `claude_print_auth_drift` and `claude_print_stalled`.)
+a review seat runs in its jail on the experimental and unqualified jailed print transport by default, and `PHASE_LOOP_PANEL_CLAUDE_ROUTE=tui` selects the self-PTY TUI; the non-jailed routes (`--advisory` runs and the president) default to `claude -p --output-format stream-json` on in-band-proven subscription OAuth — `system/init.apiKeySource == "none"`, never `--bare` — with `PHASE_LOOP_PANEL_CLAUDE_ROUTE=tui` as the fallback; non-jailed print failures are `claude_print_subscription_unproven`, `claude_print_auth_drift` and `claude_print_stalled`.)
 and rejects alternate backings before gateway access; it launches the exact requested model only after a metadata-only probe proves a logged-in first-party subscription, scrubs tokens, API helpers, custom request headers, alternate endpoints and cloud-provider selectors, and isolates user/project/local settings.
 Never add an API/SDK/direct-HTTP fallback.
 Inside Claude Code the runtime defers every claude seat that is not backing-refused (`tui_backing_required` stays a refusal) as `UNAVAILABLE/under_claude_code` carrying a `NativeAgentLegRequest`, and the driving session fills it with a native sub-agent under the read-only review posture in force — the fill is DATA handed back, never a launch, and it counts only once its verdict is bound to the exact staged artifact, resolved brief, board composition and seat.
