@@ -1452,7 +1452,9 @@ def test_r5_session_waits_for_the_text_flushed_after_its_thinking(tmp_path, monk
         )
     finally:
         guard.cancel()
-    assert text == "Review complete\nAGREE", (rc, text, log)
+    assert not guard.fired
+    # A session that timed out can return the same text.
+    assert (rc, log, text) == (0, "claude_tui_broker_final_assistant", "Review complete\nAGREE")
 
 
 # --- round 5 (codex F001): a request replay is a replay whatever its completion metadata -------
