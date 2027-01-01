@@ -120,6 +120,9 @@ amendment fixes the following. The 18-run plan and its six blocks do not change.
 - **Timed-out runs.** A record that is `timed_out` keeps the code its Claude seat had ended with.
   With code `none`, that seat had reported no failure, or had not reported at all. The same
   private file names a run whose board was stopped before that seat reported.
+- **Invalid diagnostics.** Four item-7 predicates need a stream that the diagnostic reader knows:
+  `seat_diagnostics`, `exact_model_match`, `read_completed` and `staged_path_digest`. When a run has other frames, its record shows `fail`, and the same private file
+  names the first reason, such as `block_shape` or `tool_limit`. It holds no content.
 - **OD-3b (V7).** An OD-3b heading whose section id is on more than one heading fails.
   Otherwise only the latest OD-3b section, by letter, is checked here, and earlier
   sections are history. The latest section needs exactly one line of each of these:

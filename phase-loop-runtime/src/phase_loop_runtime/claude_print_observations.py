@@ -27,17 +27,26 @@ ERROR_CATEGORIES = frozenset({
 })
 _MODEL = re.compile(r"claude-(?:fable|opus|sonnet|haiku)-[0-9]{1,2}(?:-[0-9]{1,2})?(?:-[0-9]{8})?", re.ASCII)
 _TOOL_ID = re.compile(r"[A-Za-z0-9_-]{1,128}", re.ASCII)
-MAX_EVENTS = 512
-MAX_TOOLS = 64
+# One review is bounded by its deadline (30 minutes by default). In local 2.1.358 sessions the
+# busiest 30 minutes held 200 tool calls and 643 of these frames; the largest frame content was
+# 682 KB with an image and 188 KB without. What is kept grows only with the first two limits
+# (two digests a frame, one small entry a tool); content is encoded one string at a time and
+# dropped, and the transport caps the whole stream.
+MAX_EVENTS = 1024
+MAX_TOOLS = 256
 MAX_MODELS = 4
 MAX_ERRORS = 32
 MAX_BLOCKS = 128
-MAX_FINGERPRINT_BYTES = 65536
+MAX_FINGERPRINT_BYTES = 1 << 20
+MAX_FINGERPRINT_INT_BITS = 65536
 MAX_FINGERPRINT_DEPTH = 64
 _SERVER_TOOLS = frozenset({
     "advisor", "web_search", "web_fetch", "code_execution", "bash_code_execution",
     "text_editor_code_execution", "tool_search_tool_regex", "tool_search_tool_bm25",
 })
+#: How the model itself calls a tool. A call made by other code has another ``caller``.
+_DIRECT_CALLER = {"type": "direct"}
+_IMAGE_TYPES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
 
 
 # These labels describe reducer decisions only; no native value becomes a label.
@@ -45,7 +54,8 @@ INVALID_REASONS = frozenset({
     "decode", "json", "duplicate_key", "frame_shape", "session", "nested_frame",
     "uuid_shape", "uuid_replay", "ordering", "result_flag", "error_shape",
     "retry_replay", "assistant_replay", "user_replay", "message_shape",
-    "block_shape", "tool_correlation", "bounds",
+    "block_kind", "block_shape", "tool_caller", "result_part", "tool_correlation",
+    "bounds", "event_limit", "tool_limit", "content_limit",
 })
 MAX_OBSERVATION_MS = 86_400_000
 
@@ -61,40 +71,61 @@ def bounded_milliseconds(seconds: object) -> tuple[int | None, bool]:
     return int(seconds * 1000), False
 
 
-def _block_shape(block: object, role: str) -> bool:
-    # Closed diagnostic compatibility subset of the pinned decoder. Extra block
-    # fields and unsupported variants are unproven, never silently discarded.
+def _result_part(part: object) -> bool:
+    """One part of a tool result's content list, in the forms Claude Code 2.1.358 writes:
+    text, a base64 image, or the name of a tool that a tool search found."""
+    if not isinstance(part, dict):
+        return False
+    kind = part.get("type")
+    if kind == "text":
+        return part.keys() == {"type", "text"} and isinstance(part["text"], str)
+    if kind == "tool_reference":
+        return part.keys() == {"type", "tool_name"} and isinstance(part["tool_name"], str)
+    if kind == "image":
+        source = part.get("source")
+        return (part.keys() == {"type", "source"} and isinstance(source, dict)
+                and source.keys() == {"type", "media_type", "data"} and source["type"] == "base64"
+                and isinstance(source["media_type"], str) and source["media_type"] in _IMAGE_TYPES
+                and isinstance(source["data"], str))
+    return False
+
+
+def _block_problem(block: object, role: str) -> str | None:
+    """Why ``block`` is outside the closed diagnostic subset, as one of the labels above."""
+    # Extra block fields and unsupported variants are unproven, never silently discarded.
     # Tool inputs remain opaque dictionaries; only Read.file_path is observed.
     if not isinstance(block, dict):
-        return False
+        return "block_shape"
     kind = block.get("type")
     if kind == "text":
-        return block.keys() == {"type", "text"} and isinstance(block["text"], str)
-    if kind == "thinking" and role == "assistant":
-        return (block.keys() == {"type", "thinking", "signature"}
-                and isinstance(block["thinking"], str) and isinstance(block["signature"], str))
-    if kind in ("tool_use", "server_tool_use") and role == "assistant":
-        return (block.keys() == {"type", "id", "name", "input"}
-                and _tool_key(block["id"]) is not None
-                and isinstance(block["name"], str)
-                and (kind == "tool_use" or block["name"] in _SERVER_TOOLS)
-                and isinstance(block["input"], dict))
-    if kind == "tool_result" and role == "user":
-        if (not {"type", "tool_use_id"} <= block.keys()
-                or block.keys() - {"type", "tool_use_id", "content", "is_error"}
-                or _tool_key(block["tool_use_id"]) is None
-                or type(block.get("is_error", False)) is not bool):
-            return False
+        known = block.keys() == {"type", "text"} and isinstance(block["text"], str)
+    elif kind == "thinking" and role == "assistant":
+        known = (block.keys() == {"type", "thinking", "signature"}
+                 and isinstance(block["thinking"], str) and isinstance(block["signature"], str))
+    elif kind in ("tool_use", "server_tool_use") and role == "assistant":
+        # Session files of Claude Code 2.1.358 carry ``caller`` on every tool_use block; older ones
+        # have none. No print stream with it has been recorded.
+        if kind == "tool_use" and "caller" in block and block["caller"] != _DIRECT_CALLER:
+            return "tool_caller"
+        known = (block.keys() - ({"caller"} if kind == "tool_use" else set())
+                 == {"type", "id", "name", "input"}
+                 and _tool_key(block["id"]) is not None
+                 and isinstance(block["name"], str)
+                 and (kind == "tool_use" or block["name"] in _SERVER_TOOLS)
+                 and isinstance(block["input"], dict))
+    elif kind == "tool_result" and role == "user":
         content = block.get("content")
-        # The pinned decoder leaves nested dicts opaque. Our supported nested
-        # subset is text only, with no recursion; images/documents/new variants
-        # need an explicit compatibility review before they can prove a Read.
-        return (content is None or isinstance(content, str)
-                or isinstance(content, list) and len(content) <= MAX_BLOCKS
-                and all(isinstance(part, dict) and part.keys() == {"type", "text"}
-                        and part.get("type") == "text" and isinstance(part["text"], str)
-                        for part in content))
-    return False
+        if isinstance(content, list) and not all(map(_result_part, content[:MAX_BLOCKS])):
+            return "result_part"
+        known = ({"type", "tool_use_id"} <= block.keys()
+                 and not block.keys() - {"type", "tool_use_id", "content", "is_error"}
+                 and _tool_key(block["tool_use_id"]) is not None
+                 and type(block.get("is_error", False)) is bool
+                 and (content is None or isinstance(content, str)
+                      or isinstance(content, list) and len(content) <= MAX_BLOCKS))
+    else:
+        return "block_kind"
+    return None if known else "block_shape"
 
 
 def _fingerprint_budget(value: object, budget: list[int], depth: int = 0) -> bool:
@@ -112,7 +143,7 @@ def _fingerprint_budget(value: object, budget: list[int], depth: int = 0) -> boo
     if isinstance(value, list):
         return all(_fingerprint_budget(item, budget, depth + 1) for item in value)
     if type(value) is int:
-        return value.bit_length() <= MAX_FINGERPRINT_BYTES
+        return value.bit_length() <= MAX_FINGERPRINT_INT_BITS
     return value is None or isinstance(value, (str, int, float, bool))
 
 
@@ -222,7 +253,7 @@ class ClaudePrintObservations:
             return
         if self.events >= MAX_EVENTS:
             self.truncated = True
-            self.malformed("bounds")
+            self.malformed("event_limit")
             return
         self.events += 1
         if self._session is None or event.get("session_id") != self._session:
@@ -277,7 +308,10 @@ class ClaudePrintObservations:
             if not isinstance(error, str):
                 self.malformed("error_shape")
             category = self._error(error, closed=True)
-            # Retry observations participate in semantic replay detection too.
+            # A long review can meet several retries of one category. Each has its own uuid,
+            # which the check above found new; a frame without one is compared by content.
+            if "uuid" in event:
+                return
             # Use only the closed category; distinct unknown native errors are
             # conservatively ambiguous without retaining or hashing their text.
             fingerprint = _frame_fingerprint("system", "api_retry", category)
@@ -306,7 +340,7 @@ class ClaudePrintObservations:
         fingerprint = _frame_fingerprint(kind, message.get("model") if kind == "assistant" else None, content)
         if fingerprint is None:
             self.truncated = True
-            self.malformed("bounds")
+            self.malformed("content_limit")
             return
         if fingerprint in self._fingerprints:
             self.malformed("assistant_replay" if kind == "assistant" else "user_replay")
@@ -322,8 +356,9 @@ class ClaudePrintObservations:
             self.malformed("bounds")
             return
         for block in content:
-            if not _block_shape(block, kind):
-                self.malformed("block_shape")
+            problem = _block_problem(block, kind)
+            if problem is not None:
+                self.malformed(problem)
                 continue
             block_kind = block.get("type")
             if block_kind == "tool_use" and kind == "assistant":
@@ -333,7 +368,7 @@ class ClaudePrintObservations:
                     continue
                 if len(self.tools) >= MAX_TOOLS:
                     self.truncated = True
-                    self.malformed("bounds")
+                    self.malformed("tool_limit")
                     continue
                 name = "Read" if block.get("name") == "Read" else "other"
                 inputs = block.get("input")
@@ -346,6 +381,11 @@ class ClaudePrintObservations:
                 tool = self.tools.get(key) if key is not None else None
                 if tool is None or tool["result"] != "pending":
                     self.malformed("tool_correlation")
+                    continue
+                parts = block.get("content")
+                if tool["name"] == "Read" and isinstance(parts, list) and any(
+                        part["type"] == "tool_reference" for part in parts):
+                    self.malformed("result_part")  # a file's content never has this form
                     continue
                 error = block.get("is_error", False)
                 tool["result"] = "success" if error is False else "error" if error is True else "unknown"

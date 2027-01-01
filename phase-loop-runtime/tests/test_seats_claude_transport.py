@@ -580,6 +580,15 @@ def test_a_w0_run_writes_one_closed_observation_per_launch(monkeypatch, tmp_path
     assert seen["login_proof"] == [sc.SOURCE_LOGIN, "oauth_token", "none"]
     assert seen["jail_profile_digest"] == "d" * 64 and seen["read_path_sha256"] == ["e" * 64]
     assert "secret_text" not in seen and "provider_prompt_sha256" not in seen
+    assert seen["first_invalid_reason"] is None
+
+
+@pytest.mark.parametrize("reason, kept", [
+    ("block_shape", "block_shape"), (None, None), (ACCESS, None), (["block_shape"], None)])
+def test_a_w0_observation_keeps_only_a_known_reason(reason, kept):
+    evidence = {"claude_item7_diagnostics": {"valid": False, "first_invalid_reason": reason}}
+    seen = ct.w0_observation("print", None, evidence, ("OK", "x"), None, None)
+    assert seen["first_invalid_reason"] == kept and ACCESS not in json.dumps(seen)
 
 
 def test_a_refused_w0_launch_is_observed_with_its_code(monkeypatch, tmp_path):
