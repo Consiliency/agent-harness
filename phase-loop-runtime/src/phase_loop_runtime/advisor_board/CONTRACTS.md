@@ -2243,7 +2243,7 @@ of the W0 head; its output is discarded.
   `claude_seat_delivery_refused` (an ended turn whose output the route could not accept,
   see the transcript outcomes above), `seat_output_inside_readonly_input` (a
   replaceable output placed where it cannot be private, or a seat whose read-only inputs
-  contain the staging root, refused before launch), and
+  contain the staging root or files left in the default one, refused before launch), and
   `seat_output_staging_unavailable` (an unusable staging root for a replaceable output,
   refused before launch with a fix line naming `PHASE_LOOP_SANDBOX_STAGING_DIR`) are
   terminal degraded refusals, in neither `SEALED_FALLBACK_CODES` nor
@@ -2298,7 +2298,8 @@ of the W0 head; its output is discarded.
       resolved; and a staging root that is inside one of the seat's read-only inputs
       (resolving a configured staging directory creates it, as it does for every round).
       The staging root is checked for every seat of this owner, also one without a
-      replaceable output and the executor's `review` action.
+      replaceable output and the executor's `review` action. If staging was moved, the default
+      staging root is checked in the same way while anything is left in it.
       Refused with `seat_output_staging_unavailable` (naming
       `PHASE_LOOP_SANDBOX_STAGING_DIR` in its fix line), before any transcript or output
       file is created or emptied: a staging root that is missing, not a directory, not

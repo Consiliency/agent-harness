@@ -764,6 +764,22 @@ def _staging_candidates() -> list[tuple[Path, Path | None]]:
     return candidates
 
 
+def default_staging_in_use() -> Path | None:
+    """The default staging directory, wherever staging is now, if it still has content: files
+    of earlier rounds stay there after ``PHASE_LOOP_SANDBOX_STAGING_DIR`` is set. One that
+    cannot be listed counts as in use."""
+    cache = _user_cache_dir()
+    if cache is None:
+        return None
+    path = cache / "phase-loop" / "sandboxes"
+    try:
+        return path if os.listdir(path) else None
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return path
+
+
 def _staging_usable(candidate: Path, base: Path | None) -> bool:
     return _usable(candidate) if base is None else _private(candidate, base)
 
