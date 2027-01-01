@@ -2,7 +2,7 @@
 phase_loop_plan_version: 1
 phase: REMOTE
 roadmap: specs/phase-plans-seats-v1.md
-roadmap_sha256: 24930d405aa079a8ff8e2b0728da60f9dd6bc5a80fd57e575a817de9338ec4c5
+roadmap_sha256: 623ddd27db9e1375d88501d34558da15b0f35f4756294a77781dfc3d7c2aa4c0
 automation:
   suite_command: ["timeout", "900", "env", "PYTEST_ADDOPTS=", "python3", "-m", "pytest", "-p", "no:cacheprovider", "-q", "phase-loop-runtime/tests/test_seat_remote_contract.py", "phase-loop-runtime/tests/test_seat_route_contract.py", "phase-loop-runtime/tests/test_seat_remote_vectors.py", "phase-loop-runtime/tests/test_seat_remote_credentials.py", "phase-loop-runtime/tests/test_seat_remote_link.py", "phase-loop-runtime/tests/test_seat_remote_activation.py", "phase-loop-runtime/tests/test_seat_remote_invocation.py", "phase-loop-runtime/tests/test_seat_remote_rung.py", "phase-loop-runtime/tests/test_seat_remote_cli.py", "phase-loop-runtime/tests/test_seat_reference_inventory.py", "phase-loop-runtime/tests/test_agent_cli_scratch_inventory_1147.py", "phase-loop-runtime/tests/test_seat_launch_helpers_trusted.py"]
 ---

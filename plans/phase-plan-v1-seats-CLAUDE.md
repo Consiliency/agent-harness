@@ -2,7 +2,7 @@
 phase_loop_plan_version: 1
 phase: CLAUDE
 roadmap: specs/phase-plans-seats-v1.md
-roadmap_sha256: 24930d405aa079a8ff8e2b0728da60f9dd6bc5a80fd57e575a817de9338ec4c5
+roadmap_sha256: 623ddd27db9e1375d88501d34558da15b0f35f4756294a77781dfc3d7c2aa4c0
 automation:
   suite_command: ["timeout", "1800", "uv", "run", "--quiet", "--project", "phase-loop-runtime", "--group", "test", "--extra", "visual", "--extra", "claude-sdk", "--with", "pytest-xdist==3.8.0", "--python", "3.14", "--locked", "python", "-m", "pytest", "-n", "0", "-p", "no:cacheprovider", "-q", "phase-loop-runtime/tests/test_seats_claude_login_proof.py", "phase-loop-runtime/tests/test_seats_claude_bakeoff.py", "phase-loop-runtime/tests/test_seats_claude_transport.py", "phase-loop-runtime/tests/test_seats_claude_order.py", "phase-loop-runtime/tests/test_seats_claude_records.py", "phase-loop-runtime/tests/test_seats_claude_print.py", "phase-loop-runtime/tests/test_seats_claude_print_observations.py", "phase-loop-runtime/tests/test_claude_transport_seam.py", "phase-loop-runtime/tests/test_panel_claude_print_route.py", "phase-loop-runtime/tests/test_seats_claude_sdk.py", "phase-loop-runtime/tests/test_seats_claude_sdk_adapter.py", "phase-loop-runtime/tests/test_seat_credentials.py", "phase-loop-runtime/tests/test_seat_login_wait_a3_1166.py", "phase-loop-runtime/tests/test_seat_reference_inventory.py", "phase-loop-runtime/tests/test_executable_dependency_startup.py"]
 ---
@@ -31,7 +31,8 @@ Amendment 2026-11-06 (SL-3 landing): `suite_command` regains both SDK operands a
 `--extra claude-sdk`. `sdk` stays unadmitted; GL-2 still needs every gate below.
 
 Owner decisions obeyed: the print-vs-SDK bake-off with T3 Code's SDK route as the control;
-OD-3a in its own reviewed PR before any `sdk` activation, W0 `sdk` run or default change;
+OD-3a in its own reviewed PR before any `sdk` activation, W0 `sdk` run or default change
+(except the switch to §4c's interim `print` default, owner 2027-01-01);
 the owner picks the default (OD-3b); TUI last; open egress as a named exception until
 CLAUDENET exits. No jail profile digest changes, and no lane edits `seat_jail.py`, a profile
 builder or an egress allowlist.
