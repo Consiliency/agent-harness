@@ -6,7 +6,8 @@ agent-harness#1804). The plan's text is updated in the same change and stays the
 that states lanes, owned files and interfaces. This file gives the reasons and the detail.
 No roadmap criterion changes.
 
-It is the plan's first amendment under roadmap principle 6. Earlier edits renewed the roadmap
+Sections 1 to 8 are the plan's first amendment under roadmap principle 6. Section 9 is the
+second, of 2027-01-01, after W0's session 1. Earlier edits renewed the roadmap
 pin or followed roadmap and FIRSTSEAT K-1 changes. An owner renewal of the exception is a
 principle 3 record, not a plan amendment.
 
@@ -149,9 +150,12 @@ the case is inconclusive and fails.
 
 ## 7. Open owner decisions
 
-Both are open. Offline work in SL-1 to SL-3 does not wait for them.
+Only 7.2 is open. Offline work in SL-1 to SL-3 does not wait for it.
 
-### 7.1 OPEN: `print` as the jailed Claude default after W0's first session
+### 7.1 ANSWERED 2027-01-01, yes: `print` as the jailed Claude default after W0's first session
+
+The print-route decision record's §4c holds the owner's answer. The case "If yes" applies. The
+rest of this section is the question as it was asked.
 
 The shipped default is `tui`, which W0 does not measure. One Claude profile, and so one
 allowlist, covers every transport.
@@ -208,3 +212,112 @@ Outside the SL-2 task table, these files change only to follow the new launch sh
 
 No assertion about a refusal, a secret scan or cleanup is removed or weakened. SL-2 runs every
 test file it changes, besides the plan's suite command.
+
+## 9. Second amendment: corrections after W0's session 1
+
+The three control reviews of W0's session 1 read this plan and disagreed with it. Their
+findings were checked against the code. What held is corrected here and in the plan.
+
+### 9.1 SL-2 waits for a measured default
+
+§7.1 said that SL-2 must not land while the default is a transport that no source record
+measured. The plan did not. It is now a landing gate, a stop condition and a test of SL-2.
+With `print` as the default (decision record §4c and its switch PR), the gate is met by session
+1's three `print` records.
+
+The gate also holds for the way back. If the default returns to `tui` after SL-2, for example because
+the rule on charging ends (decision record §4c), SL-2's test turns red. That step needs an owner
+decision, and the change that follows it also changes that test.
+
+### 9.2 `tui` after SL-2
+
+`tui` stays selectable, and it runs behind the same allowlist, because one profile covers every
+transport. Its own requests are not measured. So a `tui` seat may fail on a request the list
+refuses. It then ends degraded with the transport's existing code and never falls back to open
+egress or to another transport. The card and the release note say that `tui` is not measured on
+this list. No row is added for `tui` except through the CLAUDETUI amendment to EC-CLAUDENET-1.
+
+### 9.3 A transport that comes later
+
+The list names the W0 digest and the session it runs through, and its test reads only those
+records. Records of a later session therefore neither break the shipped list nor change it.
+
+SL-1.6 derives the list again once a further transport has source records, and lands it before that
+transport's admission. A changed list changes the boundary, so each host qualifies the jail once more.
+
+**`sdk` cannot get there with the present kit.** Session 2 is refused until `sdk` is admitted,
+one command runs the capture and the boards together, and a source needs an admitted jailed
+review. So the list would need the record, the record the admission, and the jailed review the
+list. A separate reviewed change comes before the admission of `sdk`. It lets the SDK twin run
+and publish its request set without a board and before the admission, and lets such a set be a
+source, and adapts SL-1.6. SL-1 and SL-2 do not wait for it, because `sdk` is not admitted on
+their base. CLAUDE's SL-4 owns the kit and so this change, and CLAUDE's GL-2 now waits for it.
+
+### 9.4 The login check
+
+Both login-check jails go behind the proxy with SL-2, and W0 did not record their requests. Claude
+jails get a proxy only with SL-2, so `VM` runs the check's command outside the jail, on the
+developer host and behind the list. It uses the argv and the environment that
+`_build_claude_auth_jail` gives the jailed check, an empty home, the developer's own access token
+through the descriptor, and the proxy and CA variables of IF-0-CLAUDENET-1. It does not run in the
+developer's normal home, where the command may send other requests. It is not a review and asks no
+model. SL-3 then runs the real jailed check behind the proxy, provider-free. A refused request
+that the check can do without is recorded in `allowlist-probes.json` with its method, host and
+path template only, also when its host is an allowed one. One that it needs stops SL-1, because W0
+gives no source for it.
+
+### 9.5 Window rows
+
+`WindowRows` takes `(path, surface)` pairs and locations with a host backing. The Claude rows are:
+
+| Tree path | Surface |
+| --- | --- |
+| `.claude/settings.json` | `hooks` |
+| `.claude/settings.local.json` | `project_settings` |
+| `.mcp.json` | `mcp_servers` |
+
+| Location | Jail path | Host backing |
+| --- | --- | --- |
+| `tree` | `/seat/tree` | `reviewed-tree` |
+| `home` | `/seat/home` | `seat-home` |
+| `provider_config` | `/seat/home/.claude` | `seat-home/.claude` |
+
+No tree path stands for `provider_overrides`: Claude reads them from the `env` block of the same
+settings files, and a path carries one surface. SL-3's planted-config case covers that surface with a
+harmless `env` marker in `.claude/settings.local.json`, and its record says so.
+
+Under `provider_config` the same paths land in `/seat/home/.claude/.claude/`, which Claude does
+not read. The `home` rows cover the real place of the two settings files. Whether Claude reads
+`/seat/home/.mcp.json` is not tested; SL-3's planted case finds out. Codex has the same rows, and
+the window adapter notes it.
+
+### 9.6 Prefixes and the token endpoint
+
+Session 1 gives one template with `{id}`, `POST /api/eval/{id}`, and so the prefix `/api/eval/`.
+A prefix with a single literal segment, such as `/api/`, would open most of the host, so it now
+stops SL-1, as `/` did. A prefix that matches the token endpoint stops it too.
+
+### 9.7 Smaller corrections
+
+- `seat_profiles digest-receipt` is no source for the digest data file. It reads the host's own
+  system paths, and it stops with an error when it is started with `-m`. The file holds digests
+  under the fixed paths of `test_seat_profiles.py`.
+- `test_grok_seat_egress.py` asserts the exact set of allowlist files. SL-1 owns that line.
+- `V1` and the suite command run every kit test file that SL-1 owns.
+- The module commands run this checkout (`R`), not an installed release.
+- SL-4 owns the lines about the jailed Claude seat in `docs/TEAM-ONBOARDING.md`.
+- `VB` and the worker's `VL` are the CLAUDE plan's commands. `VL` in this plan is SL-3's.
+
+### 9.8 The release receipt tool
+
+`scripts/seat_profile_receipt.py` holds its own table of each leg's allowlist, with none for
+Claude. Once SL-2 registers the Claude allowlist, the tool stops with "unexpected packaged
+allowlist declaration", and the release workflow stops with it. So no release with SL-2 could be
+built. SL-2 owns the tool, its tests and its pins. It adds Claude's id, and
+`seat_claude_containment.py` where the audited member lists need it. The v3 receipt schema also
+fixes Claude's row as `no_packaged_allowlist` and the list of wheel members. As the [release
+document](../../docs/releases/github-release-publication.md) asks, this is a new tool version and
+a new schema version, v4. The manifest schema v2 refers to receipt v3, so it gets a new version
+too, v3. The old files stay as they are, and the new hashes are appended to the version pins. A
+new test compares the table with the registered profiles. The reviewed copy of the tool that a
+release uses is renewed before the release that holds SL-2.
