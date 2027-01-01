@@ -29,19 +29,19 @@ derives a topological execution order, and drives:
 
 ## Nodes
 
-### Node: <repo> / <plan-path>
+### Node: <repo> / <roadmap-path>
 
 **Depends on:** (none)
 **Channel:** (none)
 
-### Node: <downstream-repo> / <downstream-plan>
+### Node: <downstream-repo> / <downstream-roadmap>
 
-**Depends on:** <repo> / <plan-path>
+**Depends on:** <repo> / <roadmap-path>
 **Channel:** submodule path=<path-to-submodule>
 ```
 
-One `### Node:` block per repo/plan pair. Node identifiers
-(`<repo> / <plan-path>`) must be unique within the train.
+One `### Node:` block per repo/roadmap pair. Node identifiers
+(`<repo> / <roadmap-path>`) must be unique within the train.
 
 A node can declare only one upstream. A comma-separated `**Depends on:**` list is rejected.
 To place a node after several others, chain them.
@@ -59,7 +59,7 @@ if that line is another field, which is then not read. Write `(none)` or remove 
 
 | Attribute | Values | Default | Meaning |
 |-----------|--------|---------|---------|
-| `**Mode:**` | `execute` \| `prebuilt` | `execute` | `execute` runs the per-repo `run_loop` to build the node's phase, then publishes what it produced. `<plan-path>` is that repo's phase roadmap, and the node gets one `run_loop` action: the roadmap must have only one unfinished phase, and that phase must already have a current plan, or the node is blocked. `prebuilt` lands an **already-committed, independently-verified branch** WITHOUT re-executing the phase (no executor dispatch) — see below. |
+| `**Mode:**` | `execute` \| `prebuilt` | `execute` | `execute` runs the per-repo `run_loop` to build the node's phase, then publishes what it produced. `<roadmap-path>` is that repo's phase roadmap, and the node gets one `run_loop` action: the roadmap must have only one unfinished phase, and that phase must already have a current plan, or the node is blocked. `prebuilt` lands an **already-committed, independently-verified branch** WITHOUT re-executing the phase (no executor dispatch) — see below. |
 | `**Workspace:**` | absolute path | `<workspace-root>/<repo>` | Per-node checkout location, for nodes that live on arbitrary paths/volumes. Overridden by the `--workspace <repo>=<path>` CLI flag. |
 
 An unknown `**Mode:**` value is rejected at parse time with a coded, node-named
@@ -154,7 +154,7 @@ outside node checkouts, the ledger, and `.phase-loop`. Output components may not
 be symlinks. `ready=true` means material preparation, not source approval.
 
 The version-1 JSON manifest has exactly `schema_version: 1` and `nodes`, an
-object keyed by every exact train node ID: `<repo>/<plan-path>` with no spaces around the
+object keyed by every exact train node ID: `<repo>/<roadmap-path>` with no spaces around the
 first slash, for example `platform-lib/specs/feature-x.md`. Each node requires:
 
 - `head_sha`: full admitted Git OID.
@@ -401,7 +401,7 @@ Each row then gains these fields.
 | Field | Meaning |
 |-------|---------|
 | `kind` | `"node"` for a declared node, `"train_review"` for the `_train_review_` ledger record, `"ledger_only"` for any other ledger entry. |
-| `repo`, `plan_path`, `mode` | The node's declared repo, plan path and mode. `null` on other rows. |
+| `repo`, `plan_path`, `mode` | The node's declared repo, roadmap path and mode. `null` on other rows. |
 | `depends_on` | Direct upstream node IDs in first-seen order without duplicates. `[]` for a root and `null` on other rows. |
 | `ledger_status` | Status of the latest ledger record. `null` when the node has no record. |
 | `admitted_head_sha` | Head on the node's latest ledger record, if that record is `pr_open` or `merged` and the head is not blank. `null` otherwise. |

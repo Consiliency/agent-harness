@@ -1031,11 +1031,11 @@ class TestIssue60FormatHandling:
         errors = validate_train(r)
         assert [e for e in errors if "(T-D)" in e], f"got: {errors}"
 
-    # --- Gap C: empty repo / plan-path component rejected at parse -----------
+    # --- Gap C: empty repo / roadmap-path component rejected at parse -----------
 
     def test_empty_plan_path_rejected(self) -> None:
         bad = "# Release Train: t\n\n## Nodes\n\n### Node: spec /\n\n**Depends on:** (none)\n**Channel:** (none)\n"
-        with pytest.raises(ValueError, match="plan-path"):
+        with pytest.raises(ValueError, match="roadmap-path"):
             parse_train_roadmap(bad)
 
     def test_empty_repo_rejected(self) -> None:

@@ -2584,6 +2584,27 @@ def _advisory_labels(brief: str, *, composed_board: str | None = None) -> dict[s
     return labels
 
 
+_SYSTEM_TEMP_DIRS = ("/tmp", "/var/tmp")
+
+
+def _board_scratch_parent() -> str:
+    """The first writable temporary folder outside every git work tree, for a normal run's scratch
+    directory. Without one the run stops.
+
+    The scratch directory is a normal run's ``repo_dir``. Inside a repository, that repository would
+    answer the tier check, and the records of a ``heartbeat_only`` run without a stream directory
+    could change the tree under review.
+    """
+    import tempfile
+
+    from .panel_invoker import _outside_any_git_work_tree
+
+    for parent in (tempfile.gettempdir(), *_SYSTEM_TEMP_DIRS):
+        if _outside_any_git_work_tree(parent) and os.access(parent, os.W_OK | os.X_OK):
+            return parent
+    raise OSError("no writable temporary folder outside a git work tree; set TMPDIR to one")
+
+
 def _advisory_review_authority(root: Path) -> Path:
     """A private, empty HARDEN review authority for ``--advisory`` (agent-harness#802).
 
@@ -3280,7 +3301,8 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
             return 2
     # Constrain the spawn cwd (write boundary): the native/claude route otherwise
     # gets Write access to the process CWD. A dedicated scratch dir bounds the blast
-    # radius for this standalone entrypoint. The artifact is passed by ABSOLUTE ref so
+    # radius for this standalone entrypoint (an advisory run names its private
+    # authority instead). The artifact is passed by ABSOLUTE ref so
     # the constrained cwd never hides it.
     # PRESROUTE: a president-tier board binds the president seam to THIS driving process
     # (so the Fable rung defers natively under Claude Code) and a durable stream dir the
@@ -3386,10 +3408,15 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
     leg_log_run = None if "stream_dir" in president_kwargs else LegLogRun.start()
     log_legs: tuple = ()
     try:
-        with tempfile.TemporaryDirectory(prefix="advisor-board-") as scratch:
+        # An advisory run and a capture name no repository of the caller; they keep the default place.
+        scratch_parent = None if advisory or capture is not None else _board_scratch_parent()
+        with tempfile.TemporaryDirectory(prefix="advisor-board-", dir=scratch_parent) as scratch:
             invoke_kwargs: dict[str, object] = {
                 "artifact_ref": str(artifact_path.resolve()),
-                "repo_dir": scratch,
+                # ``invoke_board`` asks the repository around ``repo_dir`` whether a tier is needed,
+                # and the caller's if there is none. An advisory run never uses the caller's
+                # (agent-harness#2798), so it names its private authority.
+                "repo_dir": canonical_repo_authority if advisory else scratch,
                 **({"native_leg_fills": native_leg_fills} if native_leg_fills else {}),
                 **({"brief_ref": advisory_brief_ref} if advisory else {}),
                 "agy_canary_capture": capture,

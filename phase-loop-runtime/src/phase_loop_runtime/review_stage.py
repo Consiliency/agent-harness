@@ -1328,7 +1328,8 @@ def trusted_review_control(repo: Path, relative: str) -> bytes | None:
             break
     if base is None or re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", base) is None:
         raise ValueError("review_base_unavailable")
-    entry = host_git(repo, "ls-tree", "-z", base, "--", relative,
+    # ``--full-tree``: ``relative`` starts at the repository root, also when ``repo`` is a folder in it.
+    entry = host_git(repo, "ls-tree", "--full-tree", "-z", base, "--", relative,
                      capture_output=True, check=True, timeout=3, offline=True).stdout
     if not entry:
         return None

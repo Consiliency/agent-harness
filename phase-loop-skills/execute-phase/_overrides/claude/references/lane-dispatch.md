@@ -100,7 +100,7 @@ pending ──► running ──► verify-ok ──► merged
 ## Parallelism contract
 
 - When the parallel-execution requirements in [interactive-steps.md](interactive-steps.md) are met, all lanes whose dependencies are satisfied at the same time MUST be dispatched in the same message (parallel `Agent` tool calls), up to `EXECUTE_MAX_PARALLEL_LANES`; otherwise dispatch one lane at a time. `--serial` sets the batch size to one; the ceiling stays 4 otherwise.
-- Lanes must not share files. The plan's lane-validation checklist guarantees disjoint ownership; claude-execute-phase trusts the plan and does not re-verify file-glob intersections.
+- Lanes must not share files. The plan validator's check (D) refuses the same `Owned files` glob in two lanes and compares different globs only by the files Git already tracks, so it can miss an overlap on a file that a lane will create. claude-execute-phase does not compare the globs again before dispatch.
 - Shared generated files (e.g., barrel index files, generated types) are called out in the plan's `## Execution Notes`; only the lane that lists them under `Owned files` may modify them.
 
 ## Model selection quick-reference

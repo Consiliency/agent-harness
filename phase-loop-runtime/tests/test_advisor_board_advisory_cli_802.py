@@ -23,6 +23,7 @@ import os
 import platform
 import subprocess
 import sys
+import tempfile
 from contextlib import redirect_stderr, redirect_stdout
 from hashlib import sha256
 from pathlib import Path
@@ -44,6 +45,8 @@ from phase_loop_runtime.panel_invoker import PanelLegResult, PanelResult
 _REAL_COMPOSE = comp_mod.compose_review_board
 _REAL_PREPARE_COMPOSITION = backing_mod.prepare_review_composition_authorization
 _REAL_INVOKE_BOARD = pi.invoke_board
+# conftest replaces this check in every test, so that a scratch directory never reads the cwd.
+_REAL_AUTHORITY_SWITCHED = pi._govlean_authority_switched
 _REAL_PREPARE_ISOLATION = backing_mod.prepare_review_isolation_authorization
 _REAL_RESOLVE_ARTIFACT = pi._resolve_artifact
 _VENDORS = {"codex", "gemini", "claude", "grok"}
@@ -286,6 +289,103 @@ def test_advisory_run_inside_a_repository_never_uses_it(monkeypatch, bundle, no_
     assert Path(prepared["canonical_repo_authority"]) == authority
     assert authority != repo and repo not in authority.parents
     assert invoked["_authority_tracked"] == ["ADVISORY-AUTHORITY"]
+
+
+def _governed_repo(root: Path, *, switched: bool) -> Path:
+    """A repository whose main branch does, or does not, record the v10-GOVLEAN authority switch."""
+    manifest = root / "plans" / "manifest.json"
+    manifest.parent.mkdir(parents=True)
+    (root / "docs").mkdir()
+    manifest.write_text(json.dumps({"plans": [
+        {"slug": "v10-GOVLEAN", "lifecycle": [{"transition": "authority_switch"}] if switched else []},
+    ]}), encoding="utf-8")
+    for argv in (
+        ["init", "-q", "--initial-branch=main"],
+        ["add", "plans/manifest.json"],
+        ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false",
+         "commit", "-qm", "governed"],
+    ):
+        subprocess.run(["git", "-C", str(root), *argv], check=True)
+    return root
+
+
+def _real_tier_check(monkeypatch, *argv: str) -> tuple[int, str]:
+    """Run the CLI with the real ``invoke_board`` and tier check; the authorization stays a stand-in,
+    so a run that gets past the tier check is refused right after it, before any seat."""
+    monkeypatch.setattr(tempfile, "tempdir", None)  # read TMPDIR again
+    monkeypatch.setattr(pi, "_govlean_authority_switched", _REAL_AUTHORITY_SWITCHED)
+    run = _Run(monkeypatch)
+    monkeypatch.setattr(pi, "invoke_board", _REAL_INVOKE_BOARD)
+    rc, out, err = run(["advisor-board", *argv, "--json"])
+    return rc, out + err
+
+
+@pytest.fixture(params=["temporary folder outside git", "temporary folder in a repository"])
+def two_repositories(request, tmp_path, monkeypatch, no_git_env) -> tuple[Path, Path, bool]:
+    """A repository that demands a tier and one that does not. The run's temporary folder is
+    outside both, or the test puts it (``TMPDIR``) inside one of them."""
+    governed = _governed_repo(tmp_path / "governed", switched=True)
+    ordinary = _governed_repo(tmp_path / "ordinary", switched=False)
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    return governed, ordinary, request.param.endswith("repository")
+
+
+@pytest.mark.parametrize("folder", [".", "docs"])
+def test_advisory_run_inside_a_governed_repository_needs_no_tier(monkeypatch, bundle, two_repositories, folder):
+    """agent-harness#2798: the caller's repository records the authority switch, but an advisory
+    run never uses that repository, so the real ``invoke_board`` must not ask it for a tier."""
+    governed, _ordinary, inside = two_repositories
+    monkeypatch.chdir(governed / folder)
+    if inside:
+        monkeypatch.setenv("TMPDIR", str(governed))
+    _rc, output = _real_tier_check(monkeypatch, str(bundle), "--advisory")
+    assert "review_landing_tier_required" not in output
+    assert "HARDEN review authorization" in output  # the check that follows the tier check
+
+
+@pytest.mark.parametrize("folder", [".", "docs"])
+def test_a_default_run_follows_the_repository_it_runs_from(monkeypatch, bundle, two_repositories, folder):
+    governed, ordinary, inside = two_repositories
+    for here, elsewhere, needs_tier in ((governed, ordinary, True), (ordinary, governed, False)):
+        monkeypatch.chdir(here / folder)
+        if inside:
+            monkeypatch.setenv("TMPDIR", str(elsewhere))
+        rc, output = _real_tier_check(monkeypatch, str(bundle))
+        assert ("review_landing_tier_required" in output) is needs_tier, output
+        assert (rc == 2) is needs_tier
+
+
+def test_the_scratch_directory_stays_out_of_every_work_tree(monkeypatch, tmp_path, bundle, no_git_env):
+    """Among the reviewed files, the records of a ``heartbeat_only`` run would change the tree after
+    its approval."""
+    reviewed = _governed_repo(tmp_path / "ordinary", switched=False)
+    monkeypatch.chdir(reviewed)
+    for temporary in (reviewed, reviewed / "docs"):
+        monkeypatch.setenv("TMPDIR", str(temporary))
+        monkeypatch.setattr(tempfile, "tempdir", None)  # read TMPDIR again
+        run = _Run(monkeypatch)
+        rc, _out, err = run(["advisor-board", str(bundle), "--json"])
+        assert rc == 0, err
+        assert not Path(run.invoke_calls[0]["repo_dir"]).resolve().is_relative_to(reviewed.resolve())
+
+
+@pytest.mark.parametrize("advisory", [False, True], ids=["normal", "advisory"])
+def test_a_normal_run_stops_without_a_temporary_folder_outside_git(
+    monkeypatch, tmp_path, bundle, no_git_env, advisory,
+):
+    """An advisory run goes on: it names its private authority, not the scratch directory."""
+    governed = _governed_repo(tmp_path / "governed", switched=True)
+    ordinary = _governed_repo(tmp_path / "ordinary", switched=False)
+    monkeypatch.setattr(cli, "_SYSTEM_TEMP_DIRS", ())
+    for here, elsewhere in ((governed, ordinary), (ordinary, governed), (governed, governed)):
+        monkeypatch.chdir(here)
+        monkeypatch.setenv("TMPDIR", str(elsewhere))
+        monkeypatch.setattr(tempfile, "tempdir", None)  # read TMPDIR again
+        run = _Run(monkeypatch)
+        rc, _out, err = run(["advisor-board", str(bundle), "--json", *(["--advisory"] if advisory else [])])
+        assert len(run.invoke_calls) == (1 if advisory else 0)
+        if not advisory:
+            assert rc == 2 and "set TMPDIR to one" in err
 
 
 def test_advisory_text_output_is_labelled_non_gating(monkeypatch, bundle, outside_git):
