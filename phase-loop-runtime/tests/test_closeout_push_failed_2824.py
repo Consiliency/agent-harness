@@ -29,8 +29,12 @@ SCHEDULERS = ("off", "concurrent")
 
 
 @pytest.fixture
-def made(tmp_path):
+def made(tmp_path, monkeypatch):
     """Phases A and B (B needs A), a bare ``origin`` and a second clone of it."""
+    # The handoff names the pull request that CI runs for, and its branch can have any name.
+    for name in ("PHASE_LOOP_PR_HEAD_REF", "PHASE_LOOP_PR_BASE_REF", "PHASE_LOOP_PR_URL",
+                 "GITHUB_HEAD_REF", "GITHUB_BASE_REF"):
+        monkeypatch.delenv(name, raising=False)
     repo, roadmap, plans = _make(tmp_path, {"A": (), "B": ("A",)}, ())
     _with_origin(tmp_path, repo)
     return repo, roadmap, plans

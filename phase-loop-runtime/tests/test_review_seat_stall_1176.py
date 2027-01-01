@@ -131,6 +131,14 @@ def test_missing_transcript_is_not_terminal(tmp_path):
 
 # --- the live TUI session: a fake provider that keeps its heartbeat alive ---------------------
 
+# For a test whose session must end by itself: the guard, and the silence after which a bounded
+# session counts as stalled. Both only stop a session that hangs, so they leave a slow machine time
+# to start the provider and journal the records (agent-harness#2871). The falsifiers called
+# "verbatim" below had shorter values here.
+_HANG_GUARD_S = 15
+_HANG_STALL_S = 8
+
+
 class _ProviderTimer:
     """A test guard measured from the moment the provider exists (agent-harness#1282).
 
@@ -458,7 +466,7 @@ def test_grok_a_session_never_turns_a_completed_answer_into_a_degraded_give_up(t
         rc, text, log, _tail = panel._run_claude_tui_session(
             command=_provider(transcript, [REQUEST, ANSWER, api_error("max_output_tokens")], release),
             cwd=tmp_path, prompt="input", output_file=tmp_path / "absent", timeout_s=600,
-            backstop_s=600, stall_threshold_s=1.5, env=os.environ,
+            backstop_s=600, stall_threshold_s=_HANG_STALL_S, env=os.environ,
             allow_transcript_final=True, broker_transcript_path=transcript,
         )
     finally:
@@ -848,7 +856,7 @@ def test_r2_session_returns_the_completed_review_not_the_stray_error(tmp_path, m
         rc, text, log, _tail = panel._run_claude_tui_session(
             command=_provider(transcript, [REQUEST, ANSWER, api_error("max_output_tokens")], release),
             cwd=tmp_path, prompt="input", output_file=tmp_path / "absent", timeout_s=600,
-            backstop_s=600, stall_threshold_s=1.5, env=os.environ, review_monitor=monitor,
+            backstop_s=600, stall_threshold_s=_HANG_STALL_S, env=os.environ, review_monitor=monitor,
             allow_transcript_final=True, broker_transcript_path=transcript,
         )
     finally:
@@ -899,7 +907,7 @@ def test_codex_r2_f001_completed_review_survives_stray_error(tmp_path, monkeypat
         tmp_path / "monitor.json", "review", 0, threading.Event(),
         stall_notice_s=3600,
     )
-    guard = _ProviderTimer(monkeypatch, 3, monitor.cancel.set)
+    guard = _ProviderTimer(monkeypatch, _HANG_GUARD_S, monitor.cancel.set)
     guard.start()
     try:
         rc, text, log, _ = panel._run_claude_tui_session(
@@ -979,7 +987,7 @@ def test_codex_r3_f001_unseen_open_replay_cannot_hold_a_give_up_open(tmp_path, m
         tmp_path / "monitor.json", "review", 0, threading.Event(),
         stall_notice_s=3600,
     )
-    guard = _ProviderTimer(monkeypatch, 3, monitor.cancel.set)
+    guard = _ProviderTimer(monkeypatch, _HANG_GUARD_S, monitor.cancel.set)
     guard.start()
     try:
         rc, text, log, _ = panel._run_claude_tui_session(
@@ -1242,13 +1250,13 @@ def test_codex_r4_f001_terminal_api_error_update_cannot_remain_pending(
         tmp_path / "monitor.json", "review", 0, threading.Event(),
         stall_notice_s=3600,
     )
-    guard = _ProviderTimer(monkeypatch, 2, monitor.cancel.set if heartbeat_only else None)
+    guard = _ProviderTimer(monkeypatch, _HANG_GUARD_S, monitor.cancel.set if heartbeat_only else None)
     guard.start()
     try:
         rc, text, log, _ = panel._run_claude_tui_session(
             command=_provider(transcript, records, release), cwd=tmp_path,
             prompt="input", output_file=tmp_path / "absent", timeout_s=10,
-            backstop_s=10, stall_threshold_s=.4, env=os.environ, mode=mode,
+            backstop_s=10, stall_threshold_s=_HANG_STALL_S, env=os.environ, mode=mode,
             review_monitor=monitor if heartbeat_only else None,
             allow_transcript_final=True, broker_transcript_path=transcript,
         )
@@ -1321,13 +1329,13 @@ def test_r5_session_ends_on_the_give_up_behind_an_earlier_requests_record(
     records = [REQUEST, ANSWER, REQ2, api_error("server_error"), LATE_EARLIER]
     monitor = panel._ReviewMonitor(
         tmp_path / "monitor.json", "review", 0, threading.Event(), stall_notice_s=3600)
-    guard = _ProviderTimer(monkeypatch, 3, monitor.cancel.set if heartbeat_only else None)
+    guard = _ProviderTimer(monkeypatch, _HANG_GUARD_S, monitor.cancel.set if heartbeat_only else None)
     guard.start()
     try:
         rc, text, log, _ = panel._run_claude_tui_session(
             command=_provider(transcript, records, release), cwd=tmp_path,
             prompt="input", output_file=tmp_path / "absent", timeout_s=10,
-            backstop_s=10, stall_threshold_s=.4, env=os.environ, mode=mode,
+            backstop_s=10, stall_threshold_s=_HANG_STALL_S, env=os.environ, mode=mode,
             review_monitor=monitor if heartbeat_only else None,
             allow_transcript_final=True, broker_transcript_path=transcript,
         )
@@ -1432,13 +1440,13 @@ def test_r5_session_waits_for_the_text_flushed_after_its_thinking(tmp_path, monk
     )
     monitor = panel._ReviewMonitor(
         tmp_path / "monitor.json", "review", 0, threading.Event(), stall_notice_s=3600)
-    guard = _ProviderTimer(monkeypatch, 6, monitor.cancel.set if heartbeat_only else None)
+    guard = _ProviderTimer(monkeypatch, _HANG_GUARD_S, monitor.cancel.set if heartbeat_only else None)
     guard.start()
     try:
         rc, text, log, _ = panel._run_claude_tui_session(
             command=["/usr/bin/python3", "-c", script], cwd=tmp_path,
             prompt="input", output_file=tmp_path / "absent", timeout_s=10,
-            backstop_s=10, stall_threshold_s=3, env=os.environ,
+            backstop_s=10, stall_threshold_s=_HANG_STALL_S, env=os.environ,
             review_monitor=monitor if heartbeat_only else None,
             allow_transcript_final=True, broker_transcript_path=transcript,
         )
@@ -1473,13 +1481,13 @@ def test_request_replay_cannot_hide_a_provider_give_up(
     release = tmp_path / "release"
     monitor = panel._ReviewMonitor(tmp_path / "monitor.json", "review", 0,
                                    threading.Event(), stall_notice_s=3600)
-    guard = _ProviderTimer(monkeypatch, 2, monitor.cancel.set if heartbeat_only else None)
+    guard = _ProviderTimer(monkeypatch, _HANG_GUARD_S, monitor.cancel.set if heartbeat_only else None)
     guard.start()
     try:
         rc, text, log, _ = panel._run_claude_tui_session(
             command=_provider(transcript, records, release), cwd=tmp_path,
             prompt="input", output_file=tmp_path / "absent", timeout_s=10,
-            backstop_s=10, stall_threshold_s=.4, env=os.environ, mode=mode,
+            backstop_s=10, stall_threshold_s=_HANG_STALL_S, env=os.environ, mode=mode,
             review_monitor=monitor if heartbeat_only else None,
             allow_transcript_final=True, broker_transcript_path=transcript,
         )
@@ -1529,13 +1537,17 @@ def test_an_earlier_sidechain_record_cannot_answer_the_current_request(
     release = tmp_path / "release"
     monitor = panel._ReviewMonitor(tmp_path / "monitor.json", "review", 0,
                                    threading.Event(), stall_notice_s=.2)
-    guard = _ProviderTimer(monkeypatch, 2, monitor.cancel.set if heartbeat_only else None)
+    # Without a terminal error the seat waits for more: a heartbeat_only one until this guard fires,
+    # a bounded one until it counts as stalled.
+    guard = _ProviderTimer(monkeypatch, _HANG_GUARD_S if terminal_error else 2,
+                           monitor.cancel.set if heartbeat_only else None)
     guard.start()
     try:
         rc, text, log, _ = panel._run_claude_tui_session(
             command=_provider(transcript, records, release), cwd=tmp_path,
             prompt="input", output_file=tmp_path / "absent", timeout_s=10,
-            backstop_s=10, stall_threshold_s=.8, env=os.environ, mode=mode,
+            backstop_s=10, stall_threshold_s=_HANG_STALL_S if terminal_error else .8,
+            env=os.environ, mode=mode,
             review_monitor=monitor if heartbeat_only else None,
             allow_transcript_final=True, broker_transcript_path=transcript,
         )
