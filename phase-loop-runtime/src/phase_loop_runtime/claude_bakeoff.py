@@ -55,6 +55,7 @@ from typing import Callable, Iterable, Iterator, Mapping, Sequence
 
 from . import claude_seat_transport as _transport
 from . import seat_uid as _seat_uid
+from .claude_print_observations import INVALID_REASONS
 
 EVIDENCE_DIR = "plans/evidence/seat-qualification/claude-w0"
 RECORD_FORMAT = "claude-bakeoff-record.v1"
@@ -2358,6 +2359,10 @@ def native_outcome(board: Mapping[str, object], observed: Observed, *,
         "exit": _pass(admitted),
         "verdict": _pass(admitted),
     }
+    if seen.get("diagnostics_valid") is not True:
+        reason = seen.get("first_invalid_reason")
+        known = isinstance(reason, str) and reason in INVALID_REASONS
+        notes.append(f"diagnostics invalid: {reason if known else 'no known reason'}")
     entrypoint = seen.get("entrypoint") or "unset"
     source = seen.get("api_key_source")
     return RunOutcome(

@@ -411,6 +411,8 @@ def w0_observation(transport: str, seat: object, evidence: object,
     """One launch, reduced to closed values: slugs, codes, digests, booleans and counts only.
     ``code`` is its refusal's or its admission's. ``codes`` holds every other typed code it met:
     what it raised, its recorded failures and its seat's notices."""
+    from .claude_print_observations import INVALID_REASONS
+
     evidence = evidence if isinstance(evidence, dict) else {}
     jail = getattr(seat, "jail", None)
     env = getattr(jail, "env", None) or {}
@@ -419,6 +421,7 @@ def w0_observation(transport: str, seat: object, evidence: object,
     diagnostics = evidence.get("claude_item7_diagnostics")
     diagnostics = diagnostics if isinstance(diagnostics, dict) else {}
     tools = diagnostics.get("tools") if isinstance(diagnostics.get("tools"), list) else []
+    reason = diagnostics.get("first_invalid_reason")
     source = evidence.get("claude_api_key_source")
     model = evidence.get("provider_model")
     count = evidence.get("claude_result_count")
@@ -452,6 +455,8 @@ def w0_observation(transport: str, seat: object, evidence: object,
         "model": model if isinstance(model, str) and _MODEL_RE.fullmatch(model) else None,
         "diagnostics_valid": diagnostics.get("valid") is True,
         "diagnostics_truncated": diagnostics.get("truncated") is not False,
+        "first_invalid_reason": reason if isinstance(reason, str) and reason in INVALID_REASONS
+        else None,
         "model_status": _slug(diagnostics.get("model_status")),
         "read_path_sha256": sorted({tool["path_sha256"] for tool in tools
                                     if isinstance(tool, dict) and tool.get("read_completed") is True

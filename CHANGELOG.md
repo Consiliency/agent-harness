@@ -8,6 +8,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- **Diagnostics of the jailed Claude `print` seat.** Local session files of Claude Code
+  2.1.358 carry a `caller` field on every tool call. The reader did not know that field, so a
+  stream with it was invalid. It now knows `caller` in its direct form, and image parts and tool-search names in a tool's result. It
+  takes up to 1024 frames, 256 tool calls and 1 MiB of content a frame (before: 512, 64 and
+  64 KiB), and several retries with one error category. Other unknown fields still make the
+  diagnostics invalid. The reason is one label of a fixed list, now with separate labels for the
+  limits; the W0 kit keeps it in its private notes. These forms come from session files and the
+  vendor's documentation, not from a recorded print stream. What admits a review has not changed.
 - **Files that a Git commit hook adds.** The runner now compares a commit of a phase with the
   write limits of its source bundle again after it was made. If a hook has added a file that they
   do not allow, the phase stops for a person and names the commit and the file. The commit stays,

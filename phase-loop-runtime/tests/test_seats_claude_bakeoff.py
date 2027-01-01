@@ -2813,6 +2813,25 @@ def test_each_predicate_fails_on_its_own_evidence(change, failed):
     assert observed == failed
 
 
+@pytest.mark.parametrize("change, note", [
+    ({}, ()),
+    ({"read_path_sha256": []}, ()),
+    ({"diagnostics_valid": False, "first_invalid_reason": "tool_caller"},
+     ("diagnostics invalid: tool_caller",)),
+    ({"diagnostics_valid": False}, ("diagnostics invalid: no known reason",)),
+    ({"diagnostics_valid": False, "first_invalid_reason": "print text of a file"},
+     ("diagnostics invalid: no known reason",)),
+    ({"diagnostics_valid": False, "first_invalid_reason": ["tool_caller"]},
+     ("diagnostics invalid: no known reason",)),
+])
+def test_the_private_notes_name_why_the_diagnostics_are_invalid(change, note):
+    outcome = bk.native_outcome(_payload(), bk.Observed((_seen(**change),)), timed_out=False,
+                                expected=_expected())
+    assert outcome.private_notes == note and outcome.canonical_output == "admitted"
+    assert "tool_caller" not in repr(outcome)
+    assert not any(line.split(" ", 1)[0] in bk.ARMS for line in note)
+
+
 @pytest.mark.parametrize("change", [{"transport": "tui"}, {"filesystem_confined": False},
                                     {"jail_profile_digest": None}])
 def test_an_unconfined_or_other_transport_run_is_absent_never_admitted(change):
