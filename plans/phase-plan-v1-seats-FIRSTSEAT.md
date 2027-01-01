@@ -2,7 +2,7 @@
 phase_loop_plan_version: 1
 phase: FIRSTSEAT
 roadmap: specs/phase-plans-seats-v1.md
-roadmap_sha256: 24930d405aa079a8ff8e2b0728da60f9dd6bc5a80fd57e575a817de9338ec4c5
+roadmap_sha256: 623ddd27db9e1375d88501d34558da15b0f35f4756294a77781dfc3d7c2aa4c0
 automation:
   suite_command:
     - 'timeout'

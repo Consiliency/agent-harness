@@ -146,3 +146,74 @@ bounded official-SDK exception and explicit solo-runner rollout defined there.
 Its conditions supersede this record's SDK exclusion for that scope only;
 the panel `sdk` selector remains refused. Until that ratification, section 6
 continues to apply without an SDK exception.
+## 4c. OD-3b, 2027-01-01: `print` is the jailed Claude default (interim)
+
+**Status:** CANDIDATE — effective only upon maintainer-authorized merge of this section to
+`main` after review.
+
+**Jailed Claude default:** `print`
+**W0 sessions:** 1
+**W0 evidence digest:** `587ff353ad7f3b2a814a036c39056bb5687c18e62392c93d502ad102870b6516`
+
+1. **The owner's decision.** On 2027-01-01 the owner was asked whether the jailed Claude seat
+   should use `print` by default, and answered: "Print mode if it's allowed with regular
+   subscription use". The question said that the choice is provisional, that four diagnostic
+   values had failed in every `print` record, and that the open-egress exception ends on
+   2027-02-02. After the check in item 2, the owner was told of its one doubtful sentence, was
+   asked whether `print` may become the default before OD-3a is ratified, and said yes.
+2. **The condition.** The coordinating agent checked it the same day on Anthropic's public
+   pages, and three independent reviewers read them too.
+   - Help-center article 15036540 ("Use the Claude Agent SDK with your Claude plan", dated
+     2026-10-30): "when you're signed in with your Claude plan, the Claude Agent SDK and
+     `claude -p` still draw from your subscription limits." Its update of 2026-06-15 says "For
+     now", because an earlier announced change is paused, not withdrawn.
+   - Claude Code, "Authentication": a token made with `claude setup-token` is meant "For CI
+     pipelines, scripts, or other environments where interactive browser login isn't
+     available", and it "authenticates with your Claude subscription".
+   - Claude Code, "Legal and compliance": the plan login is for ordinary use by those who
+     bought the plan, and developers who build products "should use API key authentication". The
+     page also says that "developers may not collect, store, or intermediate Claude.ai
+     credentials or session tokens — sign-in to a Claude account must complete through
+     Anthropic's own flow". The seat takes the operator's own login, made through that flow,
+     and hands its token through a pipe to the unmodified `claude` program in the operator's own
+     jail. `tui` does the same (§4a item 4), so `print` adds no new handling. We read the
+     sentence as being about other people's logins. The page does not say so in those words. It
+     does say that its rules do not "prevent an end user from signing in to the unmodified
+     Claude Code binary with their own Claude subscription".
+   - In this reading the condition holds for an operator who reviews their own work with their
+     own login. Running a seat on another person's login is outside this decision. This is a
+     reading of public pages on one day, not a legal opinion.
+   - Nothing in the runtime notices if Anthropic changes how `claude -p` is charged:
+     `apiKeySource` may still be `"none"`. The maintainers read these pages again before W0
+     session 2 and at each renewal of the open-egress exception. If the rule has ended, the
+     default goes back to the owner.
+3. **The evidence.** In W0 session 1 three jailed `print` reviews ran on real boards at W0 head
+   `3816873f6`. All three were admitted, each with `apiKeySource: "none"`. A separate capture
+   run outside the jail was complete. §4a item 6 says that the evidence contains no admitted
+   live result; that is now history.
+4. **What the evidence does not show.**
+   - `print` is not qualified (§4a item 7). In all three records `seat_diagnostics`,
+     `exact_model_match`, `read_completed` and `staged_path_digest` say `fail`. The likely cause
+     is the diagnostic reader, which refuses a field that Claude Code 2.1.358 adds. The raw
+     streams are deleted by design, so this is not proven for these runs.
+   - `billing` is `unknown`: no values were available for extra usage and API spend.
+   - `tui` was not measured, and `sdk` is not admitted.
+5. **What this changes in §4a.** This is the further amendment that §4a item 7 asks for before
+   `print` may be the jailed default. It is not the qualified claim of that item.
+   - It replaces §4a item 2: an unset or blank `PHASE_LOOP_PANEL_CLAUDE_ROUTE` selects `print`
+     for the jailed seat once a separate switch PR ships it. Until then the default is `tui`.
+   - §4a items 3 to 6 apply to `print` also when it is the default and nobody selected it.
+   - For this interim default only, it stands in place of §4a item 8's limit to the explicit
+     selection and of its rule that PANELSPLIT/PANEL own the default promotion.
+6. **Order.** By the owner's decision in item 1, the switch does not wait for OD-3a. OD-3a is
+   still required before any `sdk` run or activation. The switch ships before the row window,
+   and the capabilities card says so. The roadmap's sentences that ask for OD-3a before a change
+   of the default name this exception as of the PR that lands this section.
+7. **Interim.** This section rests on session 1 alone. Session 2, or another finding after a
+   repair of the diagnostic reader, may replace it with a later section. It closes neither
+   EC-CLAUDE-5 nor EC-CLAUDE-6.
+8. **Scope.** Only the jailed review seat. `tui` stays selectable. Capture and research seats
+   stay on the TUI. Tools, settings, jail and credential delivery do not change. Open egress
+   stays a named exception that ends on 2027-02-02 or when CLAUDENET exits, whichever is first;
+   this section does not extend it. Documentation keeps calling the route experimental and
+   unqualified.

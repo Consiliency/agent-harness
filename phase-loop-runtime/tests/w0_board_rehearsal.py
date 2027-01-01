@@ -28,6 +28,7 @@ import contextlib
 import functools
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -313,6 +314,11 @@ def rehearse(repo: Path, root: Path, *, small: bool = False) -> dict[str, object
     # Session 1 refuses where its records already are, and the rehearsal writes its own.
     git("rm", "-qf", "--ignore-unmatch", "plans/evidence/seat-qualification/claude-w0/w0-b*.json",
         "plans/evidence/seat-qualification/claude-w0-tui-digests.json")
+    # The same for a decision that cites them: it cannot hold for the rehearsal's own records.
+    decision = checkout / "plans/decision-claude-print-subscription-route-20261008.md"
+    decision.write_bytes(re.sub(rb"(?ms)^## 4[c-z]\. [^\n]*\bOD-3b\b.*?(?=^## |\Z)", b"",
+                                decision.read_bytes()))
+    git("add", decision)
     if small:
         git("rm", "-rqf", "--ignore-unmatch", "phase-loop-runtime/tests", "docs", "specs",
             "phase-loop-skills", f"{SOURCE}/phase_loop_runtime/skills_bundle",
