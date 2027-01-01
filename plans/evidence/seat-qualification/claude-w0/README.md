@@ -15,7 +15,10 @@ inherited descriptor, and capture-twin descendants are gone before a native run 
 boundary is against the jailed seat: a process of the owner's own uid stays outside it, so an
 observation is sound only if no such process misbehaved in the window, and a record names its
 unconfined co-seats in `co_seats_unconfined`.
-No record is here until W0 runs.
+Session 1 ran on 2026-12-31 at W0 head `3816873f6`: `w0-b1-*` and `w0-b2-*`. It was the second
+attempt. The first one, on the same day at `e4021b8e5`, ended after its capture run: all three
+boards refused to start (`review_landing_tier_required`, corrected by agent-harness#2884), and it
+wrote no record. Session 2 has not run.
 
 ## Digest table
 
