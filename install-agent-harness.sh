@@ -19,6 +19,7 @@
 #   AGENT_HARNESS_HOME   (persistent clone dir; default ~/.local/share/agent-harness)
 #   AGENT_HARNESS_SKILL_DEST (override the harness skill root)
 set -euo pipefail
+caller_path="$PATH"
 
 REPO="${AGENT_HARNESS_REPO:-https://github.com/Consiliency/agent-harness}"
 
@@ -264,14 +265,25 @@ if ! command -v uv >/dev/null 2>&1; then
     curl -LsSf https://astral.sh/uv/install.sh | sh
     export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 fi
-command -v uv >/dev/null 2>&1 || { echo "ERROR: uv not on PATH after install; add ~/.local/bin to PATH and re-run." >&2; exit 1; }
+uv_exe="$(type -P uv)" || { echo "ERROR: uv not on PATH after install; add ~/.local/bin to PATH and re-run." >&2; exit 1; }
+[[ "$uv_exe" = /* ]] || uv_exe="$PWD/$uv_exe"
 
 # --- 3) phase-loop runtime CLI from the resolved commit -----------------------
+# Ask the same uv that installs the tool. A stale phase-loop on PATH may replace
+# local skill data even if its version string matches the new installation.
+if ! tool_bin="$("$uv_exe" tool dir --bin)" || [[ "$tool_bin" != /* || "$tool_bin" == *$'\n'* ]]; then
+    echo "ERROR: uv tool dir --bin must report one absolute directory. Check your configuration or upgrade uv." >&2
+    echo "The runtime was not replaced." >&2
+    exit 1
+fi
+runtime="${tool_bin%/}/phase-loop"
 say "[3/4] installing phase-loop-runtime ${RESOLVED} from ${REPO}…"
-uv tool install --force "git+${REPO}@${RESOLVED}#subdirectory=phase-loop-runtime"
-hash -r 2>/dev/null || true
-export PATH="$HOME/.local/bin:$PATH"
-phase-loop --version
+"$uv_exe" tool install --force "git+${REPO}@${RESOLVED}#subdirectory=phase-loop-runtime"
+if [ ! -f "$runtime" ] || [ ! -x "$runtime" ] || ! runtime_version="$("$runtime" --version)"; then
+    echo "ERROR: cannot run the installed CLI at $runtime. Skills were not updated." >&2
+    exit 1
+fi
+printf '%s\n' "$runtime_version"
 
 # --- 4) workflow skills for each harness, from the resolved checkout ----------
 say "[4/4] installing workflow skills (${HARNESSES}) from ${REF} (${RESOLVED})…"
@@ -283,13 +295,16 @@ for _h in $HARNESSES; do
         _dest="$(skill_dest "$_h")"
     fi
     mkdir -p "$_dest"
-    phase-loop --repo "$HOME_DIR" install --harness "$_h" \
+    "$runtime" --repo "$HOME_DIR" install --harness "$_h" \
         --source "$HOME_DIR/phase-loop-skills" --destination "$_dest" --copy --apply
     echo "  ✓ ${_h} skills → ${_dest}"
 done
 
 say "Done — phase-loop CLI + skills (${HARNESSES}) installed from public agent-harness ${REF} (${RESOLVED})."
-echo "  runtime : $(command -v phase-loop)  ($(phase-loop --version 2>/dev/null))"
+echo "  runtime : $runtime  ($runtime_version)"
+if [ "$(PATH="$caller_path" command -v phase-loop || true)" != "$runtime" ]; then
+    echo "WARNING: your original PATH does not select $runtime. Put $tool_bin first on PATH before using phase-loop." >&2
+fi
 echo "  bundle  : ${HOME_DIR}/phase-loop-skills"
 # Report the update path from where THIS run's ref actually came, not from a proxy.
 # resolve_ref's local-pin branch needs BOTH a file-backed $0 AND a sibling RELEASE_PIN;

@@ -121,7 +121,10 @@ elif name == 'python3':
             sys.stderr.write(stub_err + '\\n')
         sys.exit(int(stub_rc))
     os.execv({sys.executable!r}, [{sys.executable!r}, *args])
-elif name == 'uv' and os.environ.get('INSTALL_TEST_UV_RC'):
+elif name == 'uv' and args == ['tool', 'dir', '--bin']:
+    print(os.environ.get('INSTALL_TEST_BIN', str(pathlib.Path(sys.argv[0]).parent)))
+    sys.exit(int(os.environ.get('INSTALL_TEST_QUERY_RC', '0')))
+elif name == 'uv' and args[:2] == ['tool', 'install'] and os.environ.get('INSTALL_TEST_UV_RC'):
     sys.exit(int(os.environ['INSTALL_TEST_UV_RC']))
 elif name == 'phase-loop' and 'install' in args:
     poison_dir = os.environ.get('INSTALL_TEST_POISON_DIR')
@@ -352,6 +355,76 @@ def test_an_unresolvable_ref_bootstraps_nothing_when_uv_is_absent(installation):
     assert not Path(env["AGENT_HARNESS_HOME"]).exists()
 
 
+@pytest.mark.parametrize("layout", ["first", "shadowed", "absent"])
+def test_uv_bin_controls_version_copies_and_footer(installation, tmp_path, layout):
+    env, _, _ = installation
+    tools = Path(env["PATH"].split(":")[0])
+    custom = tmp_path / "custom tool bin"
+    custom.mkdir()
+    command = custom / "phase-loop"
+    env.update(INSTALL_TEST_BIN=str(custom), AGENT_HARNESS_HARNESS="all")
+    stale = Path(env["HOME"]) / ".local/bin/phase-loop"
+    stale.parent.mkdir(parents=True)
+    stale.write_text("#!/bin/sh\necho stale-command >&2\nexit 42\n")
+    stale.chmod(0o755)
+    # Remove the fixture CLI from PATH while retaining its wrapper as a symlink target.
+    target = tmp_path / "real-cli"
+    (tools / "phase-loop").rename(target)
+    command.symlink_to(target)
+    if layout == "first":
+        env["PATH"] = f"{custom}:{env['PATH']}"
+    elif layout == "shadowed":
+        env["PATH"] = f"{stale.parent}:{custom}:{env['PATH']}"
+    result = run_installer(env)
+    assert result.returncode == 0, result.stderr
+    assert "stale-command" not in result.stderr
+    assert f"runtime : {command}  (phase-loop 1.2.3)" in result.stdout
+    assert ("WARNING:" in result.stderr) == (layout != "first")
+    if layout != "first":
+        assert str(command) in result.stderr and "PATH" in result.stderr
+    cli = [c for c in effects(env) if c[0] == "phase-loop"]
+    assert cli[0] == ["phase-loop", "--version"]
+    assert len(cli) == 5
+    assert [c[c.index("--harness") + 1] for c in cli[1:]] == ["claude", "codex", "gemini", "opencode"]
+
+
+@pytest.mark.parametrize("answer", [None, "", "relative/bin", "/tmp/first\n/tmp/second"])
+def test_uv_bin_query_refusal_precedes_runtime_replacement(installation, answer):
+    env, _, _ = installation
+    if answer is None:
+        env["INSTALL_TEST_QUERY_RC"] = "2"
+    else:
+        env["INSTALL_TEST_BIN"] = answer
+    result = run_installer(env)
+    assert result.returncode != 0
+    assert "uv tool dir --bin" in result.stderr and "upgrade uv" in result.stderr
+    assert "runtime was not replaced" in result.stderr
+    assert [c for c in effects(env) if c[0] in ("uv", "phase-loop")] == [["uv", "tool", "dir", "--bin"]]
+    assert not Path(env["AGENT_HARNESS_SKILL_DEST"]).exists()
+
+
+@pytest.mark.parametrize("kind", ["missing", "dangling", "directory", "nonexec", "bad-version"])
+def test_uv_bin_invalid_entry_never_falls_back_to_path(installation, tmp_path, kind):
+    env, _, _ = installation
+    directory = tmp_path / "other bin"
+    directory.mkdir()
+    env["INSTALL_TEST_BIN"] = str(directory)
+    entry = directory / "phase-loop"
+    if kind == "dangling":
+        entry.symlink_to(directory / "gone")
+    elif kind == "directory":
+        entry.mkdir()
+    elif kind in ("nonexec", "bad-version"):
+        entry.write_text("#!/bin/sh\nexit 23\n")
+        if kind == "bad-version":
+            entry.chmod(0o755)
+    result = run_installer(env)
+    assert result.returncode != 0
+    assert str(entry) in result.stderr
+    assert not any(c[0] == "phase-loop" for c in effects(env))
+    assert not Path(env["AGENT_HARNESS_SKILL_DEST"]).exists()
+
+
 def test_a_failure_after_resolution_leaves_a_checkout_a_rerun_accepts(installation):
     # board r1: a later failure (here the runtime install) must not leave a half-initialised
     # home that the next run refuses.
@@ -362,6 +435,8 @@ def test_a_failure_after_resolution_leaves_a_checkout_a_rerun_accepts(installati
     target = Path(env["AGENT_HARNESS_HOME"])
     assert (target / "RELEASE_PIN").is_file()
     assert git_run("-C", str(target), "status", "--porcelain").stdout == ""
+    assert [c[1:3] for c in effects(env) if c[0] == "uv"] == [["tool", "dir"], ["tool", "install"]]
+    assert not any(c[0] == "phase-loop" for c in effects(env))
     del env["INSTALL_TEST_UV_RC"]
     rerun = run_installer(env)
     assert rerun.returncode == 0, rerun.stderr
