@@ -142,11 +142,12 @@ CLAUDE SL-4, whose lane has landed; this phase owns only this change.
 ## 6. Planted-config falsifier
 
 The plan consumed a Claude planted-config harness from JAILCORE SL-3.6. No such test is in
-the tree. SL-3 writes it in its own files. It starts the real CLI in the real jail with no
-credential and a proxy that refuses everything, over a tree that holds each
-`config_surface.planted_paths` entry with a harmless marker. A positive control shows that the
-same markers load when the transport's isolating arguments are absent. Without that control
-the case is inconclusive and fails.
+the tree. SL-3 writes it in its own files. It starts the real CLI in the real jail with a
+made-up token and a proxy that refuses everything, over a tree that holds each
+`config_surface.planted_paths` entry with a harmless marker. The token is needed because the
+launch gate refuses a jail without one: it is not the qualified profile. A positive control shows
+that the same markers load when the transport's isolating arguments are absent. Without that
+control the case is inconclusive and fails.
 
 ## 7. Open owner decisions
 

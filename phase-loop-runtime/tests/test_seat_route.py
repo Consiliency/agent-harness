@@ -103,7 +103,11 @@ def _admitted_projection(monkeypatch, *, resolve_subject=True):
                     pytest.fail(f"could not construct the fixture boundary: {exc!r}")
             return verify() if consume is None else consume(verify, None)
         monkeypatch.setattr(seat_route, "_projection_for_launch", project)
-    monkeypatch.setattr(seat_isolation_pass, "preflight", lambda verify, projection, **_: ({}, verify()))
+
+    def admit(verify, projection, **_):
+        boundary = verify()
+        return {"boundary_digest": boundary.boundary.digest}, boundary
+    monkeypatch.setattr(seat_isolation_pass, "preflight", admit)
 
 
 @pytest.fixture

@@ -54,6 +54,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 - The shared isolation-probe contract includes `seat_egress_proxy.py`, which changes here. So every
   vendor's saved isolation pass is renewed once per host and account, without a provider call. The
   profile change for Claude does the same and ships in the same release, so it happens only once.
+- **Live containment tests for the jailed Claude seat (agent-harness#1820).**
+  `tests/test_seat_claude_provider_free.py` holds the cases of CLAUDENET SL-3 and a check of the
+  records they write. The live cases run only with `PHASE_LOOP_REQUIRE_LIVE_JAIL=1`. The hosted job
+  `grok-egress-ns` runs those with a stand-in CLI, and the shared boundary test of the jailed Claude
+  transports. On a seat host `tests/claude_containment_run.py` runs all of them as one service of the
+  account, with limits for memory, processes, CPU and time, and removes what they leave. No evidence
+  record is added here. The runtime does not change.
 
 ### Fixed
 

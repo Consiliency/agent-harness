@@ -983,36 +983,13 @@ def test_subject_resolution_refuses_with_a_typed_jail_code(
 REQUIRE_LIVE = os.environ.get("PHASE_LOOP_REQUIRE_LIVE_JAIL") == "1"
 
 
-def _host_state_home() -> Path:
-    import pwd
-
-    configured = os.environ.get("XDG_STATE_HOME")
-    if configured and os.path.isabs(configured):
-        return Path(configured)
-    return Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local" / "state"
-
-
-#: Captured at import, before any fixture isolates the state home: the host's recorded
-#: EC-EXECFIND-2 passes, read only and copied into each live test's private state home.
-HOST_PASS_DIR = _host_state_home() / "phase-loop" / "seat-jail-passes"
-
-
-def _seed_host_passes(state: Path) -> None:
-    import shutil
-
-    target = state / "phase-loop" / "seat-jail-passes"
-    for directory in (state, state / "phase-loop", target):
-        directory.mkdir(mode=0o700, exist_ok=True)
-        os.chmod(directory, 0o700)
-    for record in HOST_PASS_DIR.glob("*.json"):
-        shutil.copyfile(record, target / record.name)
-        os.chmod(target / record.name, 0o600)
-
-
 def require_live_jail() -> None:
-    """Skip only when PHASE_LOOP_REQUIRE_LIVE_JAIL is unset; with it set, a missing
-    prerequisite fails the test."""
-    from phase_loop_runtime import sandbox_egress
+    """Without PHASE_LOOP_REQUIRE_LIVE_JAIL=1: skip, before anything of the host is asked. With
+    it, a missing prerequisite fails the test. A recorded isolation pass is none of them:
+    :func:`live_call_site` gives the launch a stand-in for it."""
+    if not REQUIRE_LIVE:
+        pytest.skip("set PHASE_LOOP_REQUIRE_LIVE_JAIL=1 on a jail-capable host")
+    from phase_loop_runtime import sandbox_egress, seat_egress_proxy
 
     try:
         from ._seat_prereq import SEAT_UID_PREREQUISITE, seat_uid_ready
@@ -1026,26 +1003,60 @@ def require_live_jail() -> None:
         missing.append(SEAT_UID_PREREQUISITE)
     if not sandbox_egress.egress_isolation_available():
         missing.append("needs unshare + slirp4netns + iptables")
-    else:
-        try:
-            passed, _reason = seat_jail.pass_record_verdict(
-                seat_jail.jail_profile_digest("claude"), root=HOST_PASS_DIR)
-        except Exception:
-            passed = False
-        if not passed:
-            missing.append("no recorded EC-EXECFIND-2 pass for the claude jail on this host")
+    reason = seat_egress_proxy.unavailable_reason()
+    if reason is not None:
+        missing.append(reason)
     if missing:
-        message = "live jail unavailable: " + "; ".join(missing)
-        if REQUIRE_LIVE:
-            pytest.fail(message)
-        pytest.skip(message)
+        pytest.fail("live jail unavailable: " + "; ".join(missing))
+
+
+def _host_answers(monkeypatch, *, seat=True, network=True, layer=None):
+    from phase_loop_runtime import sandbox_egress, seat_egress_proxy
+
+    try:
+        from . import _seat_prereq
+    except ImportError:  # the same two ways as in require_live_jail
+        import _seat_prereq
+
+    asked = []
+    for module, name, answer in ((_seat_prereq, "seat_uid_ready", seat),
+                                 (sandbox_egress, "egress_isolation_available", network),
+                                 (seat_egress_proxy, "unavailable_reason", layer)):
+        monkeypatch.setattr(module, name, lambda name=name, answer=answer: asked.append(name) or answer)
+    return asked
+
+
+def test_the_gate_skips_before_any_probe_without_the_variable(monkeypatch):
+    asked = _host_answers(monkeypatch)
+    monkeypatch.setattr(sys.modules[__name__], "REQUIRE_LIVE", False)
+    with pytest.raises(pytest.skip.Exception):
+        require_live_jail()
+    assert asked == []
+
+
+@pytest.mark.skipif(not hasattr(os, "memfd_create"), reason="needs os.memfd_create")
+@pytest.mark.parametrize("missing, problem", [
+    ({"seat": False}, "D8 host prerequisite"), ({"network": False}, "slirp4netns"), ({"layer": "no layer"}, "no layer"),
+])
+def test_the_gate_fails_on_each_missing_prerequisite(monkeypatch, missing, problem):
+    monkeypatch.setattr(sys.modules[__name__], "REQUIRE_LIVE", True)
+    with monkeypatch.context() as host:
+        _host_answers(host)
+        require_live_jail()
+    _host_answers(monkeypatch, **missing)
+    with pytest.raises(pytest.fail.Exception, match=f"live jail unavailable: .*{problem}"):
+        require_live_jail()
 
 
 FAKE_SUBJECT = r'''#!/usr/bin/python3 -I
 """A fake `claude` at /seat/bin/claude: records what it was handed, answers minimally."""
 import hashlib, json, os, sys
 
+HELP = ""
 argv = sys.argv[1:]
+if argv == ["--help"]:
+    print(HELP)
+    sys.exit(0)
 fds = {}
 for name in sorted(os.listdir("/proc/self/fd"), key=int):
     try:
@@ -1091,10 +1102,21 @@ sys.exit(0)
 '''
 
 
+def _fake_help() -> str:
+    """The options the launcher looks for in the CLI's ``--help`` before it starts a turn."""
+    from phase_loop_runtime.seat_provider_compatibility import CLAUDE_OPTIONS
+
+    rows = [f"  {'-p, ' if name == '--print' else ''}{name}{' <value>' if takes_a_value else ''}"
+            f"{' (text, json, stream-json)' if name.endswith('put-format') else ''}"
+            for name, takes_a_value in CLAUDE_OPTIONS.items()]
+    return "\n".join(["Usage: claude [options] [prompt]", "", "Options:", *rows])
+
+
 def _fake_subject(tmp_path: Path) -> Path:
     path = tmp_path / "fake-bin" / "claude"
     path.parent.mkdir(mode=0o755)
-    path.write_text(FAKE_SUBJECT)
+    assert FAKE_SUBJECT.count('\nHELP = ""\n') == 1
+    path.write_text(FAKE_SUBJECT.replace('\nHELP = ""\n', f"\nHELP = {_fake_help()!r}\n"))
     path.chmod(0o755)
     os.chmod(tmp_path, 0o755)
     return path
@@ -1136,7 +1158,7 @@ def _live_login(monkeypatch, tmp_path: Path) -> bytes:
             monkeypatch.delenv(key)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
-    _seed_host_passes(tmp_path / "state")
+    (tmp_path / "state").mkdir(mode=0o700)
     return ACCESS.encode()
 
 
@@ -1146,6 +1168,7 @@ def live_call_site(monkeypatch, tmp_path: Path, transport: str, *, widen=None):
     jail. Only the HARDEN broker's process boundary and its authorization bookkeeping are
     stand-ins (the broker runs the same `_parent_infer` in-process). ``widen(jail)`` is a
     failing control applied to the review jail just before the transport launches."""
+    from phase_loop_runtime import seat_resource_caps
     from test_seat_notices import _FakeBroker
 
     subject = _fake_subject(tmp_path)
@@ -1211,11 +1234,15 @@ def live_call_site(monkeypatch, tmp_path: Path, transport: str, *, widen=None):
     monkeypatch.setattr(pi, "_canonical_review_repo_authority", lambda _p: repo)
     monkeypatch.setattr(pi, "_under_claude_code", lambda env=None: False)
     monkeypatch.setenv(ct.ROUTE_ENV, transport)
-    spawned = pi._default_spawn(
-        "claude", "ARTIFACT", repo_dir=repo, mode="review", model="claude-opus-5-5",
-        timeout_s=240, review_authorization=types.SimpleNamespace(staged_tree_sha256=digest),
-        canonical_repo_authority=repo,
-    )
+    # A normal leg first removes old directories of earlier legs. A test leaves those alone.
+    monkeypatch.setattr(pi, "_gc_stale_panel_scratch", lambda: None)
+    # Production enters this scope above the spawn. Without its key the launcher refuses.
+    with seat_resource_caps._seat_scope("test:claude-live-call-site"):
+        spawned = pi._default_spawn(
+            "claude", "ARTIFACT", repo_dir=repo, mode="review", model="claude-opus-5-5",
+            timeout_s=240, review_authorization=types.SimpleNamespace(staged_tree_sha256=digest),
+            canonical_repo_authority=repo,
+        )
     leg_launches = [launch for launch in launches if not launch["auth"]]
     observed["launch"] = leg_launches[-1] if leg_launches else {}
     return spawned, observed, (evidence_seen[0] if evidence_seen else {}), token
@@ -1305,6 +1332,16 @@ def _cli_delta(transport: str) -> tuple[str, ...]:
     return tuple(getattr(module, "CLI_DELTA", ()))
 
 
+def without_the_tuis_setting(argv) -> list[str]:
+    """The TUI's arguments without the one setting that only the TUI gets."""
+    argv = list(argv)
+    at = argv.index("--settings") + 1
+    settings = json.loads(argv[at])
+    assert settings.pop("skipDangerousModePermissionPrompt") is True
+    argv[at] = json.dumps(settings)
+    return argv
+
+
 def _admitted_transports() -> list[str]:
     return ["tui", *(t for t in ("print", "sdk") if ct.transport_module(t) is not None)]
 
@@ -1333,11 +1370,7 @@ def test_live_jail_every_admitted_transport_holds_the_jail_boundary(monkeypatch,
         records[transport] = {"leg": {**leg, "launch": observed["launch"]},
                               "digest": evidence.get("seat_jail_profile_digest")}
     baseline = records["tui"]
-    non_tui_argv = list(baseline["leg"]["argv"])
-    settings_index = non_tui_argv.index("--settings") + 1
-    settings = json.loads(non_tui_argv[settings_index])
-    assert settings.pop("skipDangerousModePermissionPrompt") is True
-    non_tui_argv[settings_index] = json.dumps(settings)
+    non_tui_argv = without_the_tuis_setting(baseline["leg"]["argv"])
     for transport, record in records.items():
         assert record["digest"] == baseline["digest"] == seat_jail.jail_profile_digest("claude")
         expected = baseline["leg"] if transport == "tui" else {**baseline["leg"], "argv": non_tui_argv}

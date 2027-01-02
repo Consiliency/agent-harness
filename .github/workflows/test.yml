@@ -415,6 +415,31 @@ jobs:
           path: ${{ runner.temp }}/grok-jail-boundary.xml
           if-no-files-found: error
 
+      - name: Jailed Claude seat behind its proxy, stand-in CLI (no skip)
+        working-directory: phase-loop-runtime
+        env:
+          PHASE_LOOP_REQUIRE_LIVE_JAIL: "1"
+        run: |
+          # SEATS CLAUDENET SL-3 on a fixture CLI: no Claude Code, login or provider is here. The
+          # two cases that start the installed CLI run on the seat host, which also records the
+          # evidence. The step comes after the upload, so its failure keeps that artifact.
+          PYTHONPATH=src:tests timeout 600 python -m pytest -p no:cacheprovider -q -rs \
+            --junitxml="$RUNNER_TEMP/claude-containment.xml" \
+            -k "live_jail and not installed_cli and not planted" \
+            tests/test_seat_claude_provider_free.py \
+            tests/test_seats_claude_transport.py::test_live_jail_every_admitted_transport_holds_the_jail_boundary
+          python3 - "$RUNNER_TEMP/claude-containment.xml" <<'PYEOF'
+          import sys
+          import xml.etree.ElementTree as ET
+          root = ET.parse(sys.argv[1]).getroot()
+          suites = [root] if root.tag == "testsuite" else list(root)
+          tests = sum(int(suite.get("tests", 0)) for suite in suites)
+          skipped = sum(int(suite.get("skipped", 0)) for suite in suites)
+          if tests == 0 or skipped:
+              sys.exit(f"claude containment check: {skipped} of {tests} tests skipped; none may")
+          print(f"claude containment check: {tests} tests, none skipped")
+          PYEOF
+
   baml-sources:
     name: BAML sources (pinned baml-cli fmt + check)
     # agent-harness#1135 (D3, release notes (e)): a sha-verified baml-cli whose
