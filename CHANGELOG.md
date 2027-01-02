@@ -54,6 +54,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 - The shared isolation-probe contract includes `seat_egress_proxy.py`, which changes here. So every
   vendor's saved isolation pass is renewed once per host and account, without a provider call. The
   profile change for Claude does the same and ships in the same release, so it happens only once.
+- **A qualification window can observe a jailed Claude `print` leg (agent-harness#1820).** The leg
+  calls the window's hooks just before the CLI starts and just before its seat is removed, and
+  reports how many tool calls ended without an error. If the hook cannot start, nothing is launched
+  and the leg ends as `seat_sandbox_refused:watch_unavailable`, as on the other seats. `tui` and
+  `sdk` have no such hooks and are refused in a window. Ordinary reviews do not change. No window
+  for Claude can run yet: its adapter and its grant are still missing.
 - **Live containment tests for the jailed Claude seat (agent-harness#1820).**
   `tests/test_seat_claude_provider_free.py` holds the cases of CLAUDENET SL-3 and a check of the
   records they write. The live cases run only with `PHASE_LOOP_REQUIRE_LIVE_JAIL=1`. The hosted job

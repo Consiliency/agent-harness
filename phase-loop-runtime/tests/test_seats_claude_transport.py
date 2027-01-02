@@ -661,6 +661,70 @@ def test_a_launch_that_raises_is_observed_with_every_code_it_met(monkeypatch, tm
         "seat_sandbox_retained_after_teardown"]
 
 
+class _Hooks:
+    """A window leg's observer that records its calls."""
+
+    def __init__(self, events, ends=None):
+        self.events, self.ends = events, ends
+
+    def spawning(self, argv):
+        self.events.append("spawning")
+        return True
+
+    def before_teardown(self):
+        self.events.append("before_teardown")
+        if self.ends is not None:
+            raise self.ends
+
+
+@pytest.mark.parametrize("ends", [None, OSError("the hook failed")], ids=["ends", "hook-fails"])
+@pytest.mark.parametrize("refusal", ["proof", "not-admitted"])
+def test_a_refusal_before_the_launch_ends_the_observer_before_the_teardown(
+        monkeypatch, tmp_path, refusal, ends):
+    events: list = []
+    module = _install(monkeypatch, "print", admitted=refusal == "proof")
+    monkeypatch.setattr(pi, "_cleanup_jailed_seat", lambda seat, **k: events.append("cleanup"))
+
+    def prove():
+        raise ct.TransportRefused(sc.LOGIN_UNPROVEN)
+
+    with pytest.raises(ct.TransportRefused) as raised:
+        ct.launch_jailed("print", _observed_seat(tmp_path), prove_login=prove,
+                         observer=_Hooks(events, ends), broker_evidence={})
+    assert raised.value.code == (sc.LOGIN_UNPROVEN if refusal == "proof" else ct.NOT_ADMITTED)
+    assert events == ["before_teardown", "cleanup"] and module.calls == []
+
+
+@pytest.mark.parametrize("ends", [None, OSError("the hook failed")], ids=["ends", "hook-fails"])
+@pytest.mark.parametrize("transport", ["tui", "sdk"])
+def test_a_transport_that_calls_no_observer_is_refused_with_one(
+        monkeypatch, tmp_path, transport, ends):
+    """Without the refusal the window's leg would run unobserved."""
+    events: list = []
+    module = _install(monkeypatch, "sdk")
+    monkeypatch.setattr(pi, "_exec_jailed_claude_leg",
+                        lambda *a, **k: pytest.fail("the TUI was launched"))
+    monkeypatch.setattr(pi, "_cleanup_jailed_seat", lambda seat, **k: events.append("cleanup"))
+    sink: list = []
+    assert ct.launch_jailed(transport, _observed_seat(tmp_path), observer=_Hooks(events, ends),
+                            prove_login=lambda: pytest.fail("the login was proven"),
+                            broker_evidence={}, failure_detail_sink=sink) == ("DEGRADED", "")
+    assert [failure.template for failure in sink] == ["seat_sandbox_refused:watch_unavailable"]
+    assert events == ["before_teardown", "cleanup"] and module.calls == []
+
+
+def test_only_a_window_leg_hands_its_observer_to_print(monkeypatch, tmp_path):
+    module = _install(monkeypatch, "print")
+    monkeypatch.setattr(pi, "_cleanup_jailed_seat", lambda seat, **k: None)
+    seat, observer = _observed_seat(tmp_path), _Hooks([])
+    ct.launch_jailed("print", seat, prove_login=lambda: PROVEN, broker_evidence={})
+    ct.launch_jailed("print", seat, prove_login=lambda: PROVEN, broker_evidence={},
+                     observer=observer)
+    plain, observed = module.calls
+    assert "observer" not in plain and observed["observer"] is observer
+    assert observer.events == []  # the transport calls it, not the seam
+
+
 class _Seat(types.SimpleNamespace):
     """A seat a weak reference can follow."""
 

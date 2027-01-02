@@ -1936,7 +1936,8 @@ def _hook_calls(function):
 
 def test_k1_t8_each_existing_leg_has_exactly_one_hook_call_site():
     from phase_loop_runtime import panel_invoker as panel
-    for leg in (panel._exec_jailed_gemini_leg, panel._exec_jailed_codex_leg):
+    for leg in (panel._exec_jailed_gemini_leg, panel._exec_jailed_codex_leg,
+                panel._ClaudeWindowObserver):
         assert _hook_calls(leg) == {"start": 1, "finish": 1}, leg.__name__
 
 
@@ -2070,6 +2071,67 @@ def test_k1_t8_the_runtime_binding_digests_the_spawned_argv(tmp_path, monkeypatc
         review_authorization=SimpleNamespace(staged_tree_sha256="c" * 64))
     spawned = [event[1] for event in events if isinstance(event, tuple)]
     assert runtime.started_argv == spawned
+    assert runtime.binding.argv_sha256 == panel._window_json_digest(spawned[0])
+    assert runtime.watch == "watch" and runtime.tool_steps == 1
+
+
+@pytest.mark.parametrize("sentinel", [True, False])
+def test_k1_t8_the_claude_order_through_the_print_observer(monkeypatch, sentinel):
+    """K1-T8's Claude part, which K-1 SL-7 starts from: the real board runtime behind the real
+    seam and the real ``print`` transport, with only the watch, the fence and the CLI doubled."""
+    from claude_seat_fakes import without_login
+    from phase_loop_runtime import claude_seat_transport as ct, panel_invoker as panel
+    from phase_loop_runtime import seat_credentials, seat_window_supply
+    from test_seats_claude_print import _call, _review, _seat
+    events, sink = [], []
+    seat = _seat()
+    seat.image_sha256, seat.admission_class = "b" * 64, None
+    watch = SimpleNamespace(
+        prove_sentinel=lambda run: events.append("sentinel") or sentinel,
+        drain_and_close=lambda quiescent: events.append("drained") or "watch")
+    supplier = SimpleNamespace(
+        host_path_map=lambda seat_, credential: {},
+        arm_watch=lambda layout, paths, kind: events.append(f"armed:{kind}") or watch)
+    monkeypatch.setattr(seat_window_supply, "available", {"claude": supplier}.get)
+    monkeypatch.setattr(panel._seat_uid, "read_in_h", without_login(panel._seat_uid.read_in_h))
+    monkeypatch.setattr(panel, "_jail_boundary", lambda _: _fixture_boundary("claude"))
+    monkeypatch.setattr(panel._seat_egress_proxy, "fence", lambda proxy, edge, scope: (
+        events.append(f"fence:{edge}") or SimpleNamespace(acknowledged=True)))
+    monkeypatch.setattr(panel._sandbox_egress, "wait_bridge_exit", lambda prefix: True)
+    monkeypatch.setattr(panel, "_cleanup_jailed_seat", lambda *a, **k: events.append("cleanup"))
+
+    def cli(command, *, stdout_guard, **kwargs):
+        events.append(("cli", tuple(command)))
+        stdout_guard(_review(_call(1))(command[command.index("--session-id") + 1]))
+        return panel._LegRun(0, "", "")
+    monkeypatch.setattr(panel, "_run_leg_with_liveness", cli)
+
+    runtime = panel._WindowBoardLegRuntime(SimpleNamespace(layout=SimpleNamespace()),
+                                           leg="claude")
+    runtime.proxy = SimpleNamespace(allowlist_sha256="6" * 64, allowlist_digest="6" * 64,
+                                    allowlist_id=_fixture_boundary("claude").boundary.allowlist_id)
+    latch = panel._ProviderQuiescenceLatch()
+
+    def prove():
+        events.append("login")
+        return seat_credentials.LoginProof(seat_credentials.SOURCE_LOGIN, "oauth_token", "none")
+    status, _text = ct.launch_jailed(
+        "print", seat, prove_login=prove, timeout_s=3, backstop_s=3, model=None, effort=None,
+        prompt="frame", broker_evidence={}, failure_detail_sink=sink, quiescence_latch=latch,
+        observer=panel._ClaudeWindowObserver(
+            runtime, seat, "frame", latch, SimpleNamespace(staged_tree_sha256="c" * 64)))
+    spawned = [event[1] for event in events if isinstance(event, tuple)]
+    names = [event if isinstance(event, str) else "cli" for event in events]
+    if not sentinel:
+        assert (status, [failure.template for failure in sink]) == (
+            "DEGRADED", ["seat_sandbox_refused:watch_unavailable"])
+        assert names == ["login", "armed:board", "sentinel", "drained", "cleanup"]
+        assert runtime.binding is None and runtime.tool_steps is None
+        return
+    assert (status, sink) == ("OK", [])
+    assert names == ["login", "armed:board", "sentinel", "fence:start", "cli", "fence:end",
+                     "drained", "cleanup"]
+    assert runtime.started_argv == spawned and len(spawned) == 1
     assert runtime.binding.argv_sha256 == panel._window_json_digest(spawned[0])
     assert runtime.watch == "watch" and runtime.tool_steps == 1
 

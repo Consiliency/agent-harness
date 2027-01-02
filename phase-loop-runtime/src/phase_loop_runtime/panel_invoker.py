@@ -22532,10 +22532,12 @@ def _window_prepare_leg(
             # prepare sets no image digest; Codex's admission path has no admission class.
             return replace(seat, image_sha256=_window_bound_image_sha256(seat))
         if leg == "claude":
-            return _prepare_jailed_claude(
+            seat = _prepare_jailed_claude(
                 review_dir, seat_dir, authorization, seat_id, holder_pid, prompt_parts,
                 credential_mode=credential_mode, copy_transform=copy_transform, egress=egress,
             )
+            # The production prepare sets no image digest for Claude either.
+            return replace(seat, image_sha256=_window_bound_image_sha256(seat))
     raise ValueError("contract_bug")
 
 
@@ -23660,6 +23662,31 @@ def _window_leg_hook(
     run = _registered_window_board(authorization)
     # A runtime registered without a leg is the pre-K-1 shape, which served Gemini only.
     return run if run is not None and getattr(run, "leg", "gemini") == leg else None
+
+
+class _ClaudeWindowObserver:
+    """K-1 §5.4, ruling Q-C(b): the board-leg hook of a jailed Claude leg. Its transport builds
+    and tears down the command itself, so it calls this object where the other legs call
+    ``window_board``."""
+
+    def __init__(
+        self, window_board: _WindowBoardLegRuntime, seat: _JailedSeat, prompt: str,
+        latch: _ProviderQuiescenceLatch, authorization: ReviewIsolationAuthorization,
+    ) -> None:
+        self._window_board, self._seat, self._prompt = window_board, seat, prompt
+        self._latch, self._authorization = latch, authorization
+
+    def spawning(self, command: Sequence[str]) -> bool:
+        window_board = self._window_board
+        return window_board.start(self._seat, window_board.proxy, self._latch, command,
+                                  self._prompt, self._authorization)
+
+    def before_teardown(self) -> None:
+        window_board = self._window_board
+        window_board.finish(self._seat, _EGRESS_LAUNCH_PREFIX.get(), self._latch)
+
+    def tool_steps(self, count: int | None) -> None:
+        self._window_board.tool_steps = count
 
 
 @contextmanager
@@ -28200,6 +28227,8 @@ def _default_spawn(
                     if leg == "claude" and jailed:
                         claude_sink: list[_LegFailure] = []
                         broker.evidence["claude_transport"] = claude_transport
+                        if window_board is not None:
+                            window_board.proxy = gemini_egress
                         try:
                             seat = _prepare_jailed_claude(
                                 review_dir, base / "seat", review_authorization, seat_id,
@@ -28266,6 +28295,10 @@ def _default_spawn(
                                     failure_detail_sink=claude_sink,
                                     quiescence_latch=broker_latch, review_monitor=review_monitor,
                                     session_name=claude_session_name,
+                                    **({} if window_board is None else {
+                                        "observer": _ClaudeWindowObserver(
+                                            window_board, seat, sealed_prompt, broker_latch,
+                                            review_authorization)}),
                                 )
                         except _ReviewOperationCancelled:
                             if claude_transport not in _CLAUDE_CLI_TRANSPORTS:

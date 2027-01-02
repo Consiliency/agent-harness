@@ -394,6 +394,13 @@ class ClaudePrintObservations:
             elif block_kind in ("tool_use", "tool_result"):
                 self.malformed("block_shape")
 
+    def completed_tool_steps(self) -> int | None:
+        """How many tool calls came back without an error; ``None`` when the stream leaves it
+        unproven."""
+        if self.invalid or self.truncated:
+            return None
+        return sum(tool["result"] == "success" for tool in self.tools.values())
+
     def snapshot(self) -> dict[str, object]:
         init, assistant = self.models["init"], self.models["assistant"]
         if self.invalid:

@@ -14,6 +14,7 @@ import ast
 import contextlib
 import dataclasses
 import datetime as dt
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -439,12 +440,12 @@ def spawn(monkeypatch, tmp_path):
     monkeypatch.setattr(pi, "_prepare_jailed_claude", prepared)
     monkeypatch.setattr(pi, "_claude_sdk_preflight", lambda: object())
 
-    def run(transport):
+    def run(transport, authorization=None):
         monkeypatch.setattr(pi._claude_seat_transport, "resolve_jailed_claude_transport",
                             lambda env=None: (transport, None))
         calls.result = pi._default_spawn(
             "claude", "ARTIFACT", mode="review", model="claude-opus-4-6",
-            review_authorization=SimpleNamespace(staged_tree_sha256="a" * 64),
+            review_authorization=authorization or SimpleNamespace(staged_tree_sha256="a" * 64),
             canonical_repo_authority=tmp_path)
         return calls
 
@@ -542,15 +543,57 @@ def test_every_code_of_the_egress_layer_is_a_refusal_and_no_other_text_is():
             seat_jail.SeatSandboxRefused(code)
 
 
-def test_a_window_control_passes_its_proxy(monkeypatch, tmp_path):
+def test_a_window_control_passes_its_proxy_and_names_its_image(monkeypatch, tmp_path):
     seen = []
+    provider = tmp_path / "claude"
+    provider.write_bytes(b"the bound image")
+    jail = SimpleNamespace(provider_path=str(provider), dependency=None)
+    seat = pi._JailedSeat(jail=jail, probe_jail=jail, holder_pid=1, token=b"",
+                          review_dir=tmp_path, seat_dir=tmp_path)
     monkeypatch.setattr(pi, "_prepare_jailed_claude",
-                        lambda *a, **k: seen.append(k["egress"]) or "seat")
+                        lambda *a, **k: seen.append(k["egress"]) or seat)
     proxy = object()
-    assert pi._window_prepare_leg(
+    prepared = pi._window_prepare_leg(
         "claude", tmp_path, tmp_path, None, 1, 1, ("", ""), proxy, credential_mode="none",
-        copy_transform=None) == "seat"
+        copy_transform=None)
     assert seen == [proxy]
+    assert prepared == dataclasses.replace(
+        seat, image_sha256=hashlib.sha256(b"the bound image").hexdigest())
+
+
+@pytest.mark.parametrize("window_leg", ["claude", "codex"])
+def test_the_windows_hook_reaches_the_claude_transport_only_on_its_own_leg(
+        spawn, monkeypatch, window_leg):
+    """K1-T8 through the production dispatch: the observer calls the window's own runtime with
+    this launch's seat, proxy, latch, prompt and authorization."""
+    seat = SimpleNamespace(jail=SimpleNamespace(), notices=[])
+    launched, hooks = [], []
+    monkeypatch.setattr(pi, "_prepare_jailed_claude", lambda *a, **k: seat)
+
+    def launch(transport, _seat, **kwargs):
+        launched.append(kwargs)
+        if "observer" in kwargs:
+            kwargs["observer"].spawning(("cli", "--flag"))
+            kwargs["observer"].before_teardown()
+            kwargs["observer"].tool_steps(3)
+        return "DEGRADED", ""
+
+    monkeypatch.setattr(pi._claude_seat_transport, "launch_jailed", launch)
+    authorization = SimpleNamespace(staged_tree_sha256="a" * 64)
+    with pi._window_board_registration(authorization, SimpleNamespace(), leg=window_leg) as run:
+        run.start = lambda *args: hooks.append(("start", *args)) or True
+        run.finish = lambda *args: hooks.append(("finish", *args))
+        spawn("print", authorization)
+    (kwargs,) = launched
+    if window_leg != "claude":
+        assert "observer" not in kwargs and hooks == []
+        assert run.proxy is None and run.tool_steps is None
+        return
+    latch = kwargs["quiescence_latch"]
+    assert hooks == [
+        ("start", seat, spawn.proxy, latch, ("cli", "--flag"), kwargs["prompt"], authorization),
+        ("finish", seat, ("fixture",), latch)]
+    assert run.proxy is spawn.proxy and run.tool_steps == 3
 
 
 def test_the_qualification_probe_builds_the_same_shape(monkeypatch, tmp_path):
