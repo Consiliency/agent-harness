@@ -64,7 +64,7 @@ def installation(tmp_path):
     git_run("-C", str(template), "tag", "v1.2.3")
 
     wrapper = f"""#!{sys.executable}
-import json, os, pathlib, subprocess, sys
+import json, os, pathlib, signal, subprocess, sys
 args = sys.argv[1:]
 name = pathlib.Path(sys.argv[0]).name
 rest = list(args)
@@ -72,6 +72,17 @@ while name == 'git' and rest[:1] in (['-C'], ['-c']):
     rest = rest[2:]  # the subcommand follows any -C <dir> / -c <key=value> options
 command = rest[0] if rest else ''
 
+reuse = os.environ.get('INSTALL_TEST_REUSE_STAGE')
+if reuse and name == 'git' and command == 'checkout':
+    pathlib.Path(reuse).write_text(args[1])  # `git -C <stage> checkout ...`
+elif reuse and name == 'git' and command == 'rev-parse' and args[-1] == 'HEAD':
+    # The post-publish check: someone else now owns the moved stage's old path.
+    stage = pathlib.Path(pathlib.Path(reuse).read_text())
+    stage.mkdir()
+    (stage / 'sentinel').write_text('not ours')
+    if 'INSTALL_TEST_SIGNAL_PID' not in os.environ:
+        sys.exit(1)
+    os.kill(int(os.environ['INSTALL_TEST_SIGNAL_PID']), signal.SIGTERM)
 if name == 'git' and command not in ('fetch', 'checkout', 'clone'):
     os.execv({git!r}, [{git!r}, *args])
 with open(os.environ['INSTALL_TEST_LOG'], 'a') as log:
@@ -548,3 +559,31 @@ def test_shadow_ctypes_in_cwd_and_pythonpath_cannot_hijack_publish(installation,
     target = Path(env["AGENT_HARNESS_HOME"])
     assert git_run("-C", str(target), "rev-parse", "HEAD").stdout.strip() == expected
     assert _stages(env) == []
+
+
+def _run_with_reused_stage_path(env, tmp_path, *, signalled):
+    env["INSTALL_TEST_REUSE_STAGE"] = str(tmp_path / "stage-path")
+    command = ["bash", str(INSTALLER)]
+    if signalled:  # `exec` keeps the pid, so the git wrapper can signal the installer itself
+        command = ["bash", "-c", 'export INSTALL_TEST_SIGNAL_PID=$$; exec bash "$0"', str(INSTALLER)]
+    result = subprocess.run(command, env=env, capture_output=True, text=True)
+    stage = Path((tmp_path / "stage-path").read_text())
+    assert stage.name.startswith(".agent-harness-install.")
+    assert (Path(env["AGENT_HARNESS_HOME"]) / "RELEASE_PIN").is_file(), result.stderr
+    assert not any(call[0] == "uv" and "install" in call for call in effects(env))
+    return result, stage
+
+
+def test_a_failed_check_after_publication_does_not_remove_the_old_stage_path(installation, tmp_path):
+    # agent-harness#1023: once the stage has moved, its old path is not this run's to delete.
+    env, _, _ = installation
+    result, stage = _run_with_reused_stage_path(env, tmp_path, signalled=False)
+    assert result.returncode == 1, result.stderr
+    assert (stage / "sentinel").is_file(), "cleanup removed a path this run no longer owned"
+
+
+def test_a_signal_after_publication_does_not_remove_the_old_stage_path(installation, tmp_path):
+    env, _, _ = installation
+    result, stage = _run_with_reused_stage_path(env, tmp_path, signalled=True)
+    assert result.returncode == 143, result.stderr
+    assert (stage / "sentinel").is_file(), "cleanup removed a path this run no longer owned"
