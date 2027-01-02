@@ -45,6 +45,19 @@
       ]
     },
     {
+      "surface": "seat-claude",
+      "decision": "docs_updated",
+      "reason": "CLAUDENET SL-4 records the Claude seat's allowlist id and digest, the end of its open-egress exception, the row window that requalifies the profile change, the limits of the containment records and the seat's need for the egress layer. The catalog rescan helper is absent; manual catalog audit: .claude/docs-catalog.json lists none of the review-seat documents, so it is unchanged, and no launch reference changed. The row stays candidate. The Claude row window, its record and the closure of agent-harness#1804 remain.",
+      "evidence": [
+        "plans/phase-plan-v1-seats-CLAUDENET.md#sl-4--row-window-and-documentation-reducer-sl-docs",
+        "docs/review-seats-readiness.md",
+        "docs/advisor-board-capabilities-card.md",
+        "phase-loop-runtime/src/phase_loop_runtime/advisor_board/CONTRACTS.md",
+        "docs/TEAM-ONBOARDING.md",
+        "CHANGELOG.md"
+      ]
+    },
+    {
       "surface": "supervised-run-status",
       "decision": "docs_updated",
       "reason": "JOURNAL SL-2 documents the internal run_status and run_status_projection API, fixed per-user root, storage layout, trust checks, reservation and fsync order, crash windows, manual quarantine, diagnostics, caps, closed phrases, the Linux-only writer and the unsupported same-login forgery boundary. No CLI or public configuration changes. A manual catalog audit found that .claude/docs-catalog.json lists no supervised docs, so it is unchanged.",

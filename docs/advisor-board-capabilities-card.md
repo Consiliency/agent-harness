@@ -729,7 +729,8 @@ record: `denied_targets` counts what was refused, and a request outside the list
 `GET api.anthropic.com <other>`. So does one for a listed address whose path is not in the
 normalised form; `denied_causes` counts those as `path_form`. With an expired login, Claude Code
 also asks for `GET /api/oauth/profile` and one more `/api/` path, which the list refuses. So check
-your Claude login first.
+your Claude login first. What the containment tests of this seat cover, and what they do not, is in
+[review seat readiness](./review-seats-readiness.md).
 
 **When a `print` review fails**, it names the cause that Claude Code states: a used-up limit
 (`claude_seat_login_rate_limited`, or `claude_seat_token_rate_limited` with the seat token), with

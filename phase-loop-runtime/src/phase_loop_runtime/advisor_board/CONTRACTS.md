@@ -2139,7 +2139,9 @@ are recorded on agent-harness#1132.
   evidence. `print` (`claude_seat_print`, admitted citing §4a, agent-harness#1775) is the
   jailed TUI command plus `CLI_DELTA`; it is experimental and unqualified. Every transport runs
   behind the seat's own proxy and the `claude` allowlist, with `DISABLE_UPDATES=1`; the list is
-  measured with `print`, not with `tui`. After the run, and before the teardown, each transport
+  measured with `print`, not with `tui`. The host needs the proxy layer, installed once per user
+  with `phase-loop seat-egress install`; without it the seat is DEGRADED and not run
+  (`seat_egress_not_installed`). After the run, and before the teardown, each transport
   looks for a login file in the seat's home: one that is there, or a check that cannot run, ends
   the leg as `claude_seat_token_refreshed_in_jail`, after a token in the output and before every
   other code. `print`'s parent-side reader admits one successful `result` after an
