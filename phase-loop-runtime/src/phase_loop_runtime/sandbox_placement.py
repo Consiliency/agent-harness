@@ -2623,25 +2623,29 @@ class _FileLock:
     """``flock`` on a 0600 lock file; ``blocking=False`` reports whether it was taken.
     With a ``deadline`` the lock is retried until that deadline, then reported not held;
     with ``retry=False`` as well it is tried once, and not at all once the deadline passed.
+    With ``first_try`` it is tried once even then, so a slow host never misses a free lock;
+    a held lock also gets one more try when its time ends.
     A ``cancelled`` event ends the retrying the same way: the first try happens unless the
     deadline has already passed, and once the event is set a contended lock is reported
     not held without waiting."""
 
     def __init__(self, path: Path, *, blocking: bool, deadline: "_Deadline | None" = None,
-                 retry: bool = True, cancelled: threading.Event | None = None) -> None:
+                 retry: bool = True, cancelled: threading.Event | None = None,
+                 first_try: bool = False) -> None:
         self.path, self.blocking, self.fd, self.held = path, blocking, None, False
+        self.first_try = first_try
         self.deadline, self.retry, self.cancelled = deadline, retry, cancelled
 
     def __enter__(self) -> bool:
         import fcntl
 
-        if self.deadline is not None and self.deadline.expired():
+        if self.deadline is not None and self.deadline.expired() and not self.first_try:
             return False
         self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         # With a deadline the kernel lock is never waited on: it is retried non-blocking.
         nonblocking = self.deadline is not None or not self.blocking
         while True:
-            if self.deadline is not None and self.deadline.expired():
+            if self.deadline is not None and self.deadline.expired() and not self.first_try:
                 return False
             try:
                 fcntl.flock(self.fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
@@ -4658,22 +4662,24 @@ class PlacementLifecycle:
         if any(ranks.get(path.parent, -1) > level for path in _HELD_LOCKS.get()):
             raise LifecycleError("placement_lock_order")
 
-    def _generation_lock(self, directory: str, key: str, timeout_s: float) -> _FileLock:
+    def _generation_lock(self, directory: str, key: str, timeout_s: float,
+                         first_try: bool = False) -> _FileLock:
         self._check_launch_lock_order({"leases": 0, "operations": 1, "requests": 3}[directory])
         deadline = _Deadline.after(timeout_s)
         self._launch_prepare()
         return _FileLock(self._launch_dir(directory) / (key + ".lock"), blocking=False,
-                         deadline=deadline)
+                         deadline=deadline, first_try=first_try)
 
     def launch_request_lock(self, request_id: str, *, timeout_s: float) -> _FileLock:
         if not _LAUNCH_KEY.fullmatch(request_id):
             raise LifecycleError("placement_internal")
         return self._generation_lock("requests", request_id, timeout_s)
 
-    def launch_lease_lock(self, reservation_id: str, *, timeout_s: float) -> _FileLock:
+    def launch_lease_lock(self, reservation_id: str, *, timeout_s: float,
+                          first_try: bool = False) -> _FileLock:
         if not _ISSUED_RESERVATION.fullmatch(reservation_id):
             raise LifecycleError("placement_internal")
-        return self._generation_lock("leases", reservation_id, timeout_s)
+        return self._generation_lock("leases", reservation_id, timeout_s, first_try)
 
     def launch_operation_lock(self, reservation_id: str, generation: str, *,
                               timeout_s: float) -> _FileLock:

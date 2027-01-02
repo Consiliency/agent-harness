@@ -75,6 +75,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   TUI. A server that limits requests for a while ("not your usage limit") is no longer called your
   limit; the leg ends as `claude_seat_provider_api_error`. On `print`, a hang in the middle of a line
   ends as `claude_print_stalled`, and a rejected login that is followed by a hang keeps its name.
+- **A launch on a busy host is not refused over a free lease.** The launch supervisor waits only 0.05
+  seconds for a lease that another supervisor holds. That time also covered the work before the first
+  try, so on a busy host a free lease could end as `sandbox_placement_operation_timeout`. A free lease
+  is now always tried once. A held lease still refuses as soon as before.
 - **The W0 kit after an interruption.** When a capture run of `claude_bakeoff` is interrupted or
   killed, its Claude process and everything that it started now end too. The working directory of a
   killed run is removed when the next capture starts.

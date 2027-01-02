@@ -1398,7 +1398,9 @@ def run_supervisor(handoff: SupervisorHandoff, *, effects: SupervisorEffects) ->
             deadline=time.monotonic() + ANSWER_BOUND_S,
         )
 
-    with life.launch_lease_lock(h.reservation_id, timeout_s=0.05) as lease:
+    # A held lease refuses soon. The time before the first try is not the lease's: on a busy
+    # host the state directories alone can take longer, and a free lease must not refuse.
+    with life.launch_lease_lock(h.reservation_id, timeout_s=0.05, first_try=True) as lease:
         if not lease:
             with life.launch_lock(h.reservation_id, timeout_s=ANSWER_BOUND_S) as lock:
                 claim = life.launch_claim_record(h.reservation_id) if lock.held else None
