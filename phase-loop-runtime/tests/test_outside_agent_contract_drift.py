@@ -27,6 +27,7 @@ from _outside_agent_canonical import (
     source_runtime_available,
     submission_entries,
 )
+from _package_build_copy import outside_the_package
 
 
 def _assert_installed_wheel_invocations(wheel_path: Path, target: Path, label: str) -> None:
@@ -330,13 +331,7 @@ def test_sdist_and_wheel_include_only_digest_enumerated_contract_mirror(tmp_path
     # An sdist build writes its staging directory into the source tree. Build a copy: another
     # test checks at the same time that the checkout is clean (agent-harness#1127).
     build_root = tmp_path / "phase-loop-runtime"
-    shutil.copytree(
-        runtime_root,
-        build_root,
-        ignore=shutil.ignore_patterns(
-            ".venv", "__pycache__", "build", "dist", "*.egg-info", "tests"
-        ),
-    )
+    shutil.copytree(runtime_root, build_root, ignore=outside_the_package(runtime_root))
     completed = subprocess.run(
         [
             sys.executable,

@@ -4171,8 +4171,10 @@ def launch(
                     # Closing the inherited pipe writer (either via descendant cleanup or
                     # naturally at the drain boundary) lets the reader enqueue any final
                     # partial/unterminated line; collect it within a brief bounded window
-                    # while keeping drain_incomplete=True.
-                    final_deadline = time.monotonic() + 0.1
+                    # while keeping drain_incomplete=True. With every writer gone the reader
+                    # will reach the end, so a busy host gets up to 1 s for it; the wait
+                    # ends at the reader's end mark.
+                    final_deadline = time.monotonic() + (1.0 if pipe_writers_all_closed() else 0.1)
                     try:
                         if _codex_usage_observer is not None:
                             drain(deadline_override=final_deadline)

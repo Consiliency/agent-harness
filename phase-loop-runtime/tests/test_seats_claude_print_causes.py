@@ -242,6 +242,12 @@ def test_a_throttle_of_the_server_is_not_the_users_limit(monkeypatch, tmp_path, 
         monkeypatch, tmp_path, INIT, *events, *before, failed(THROTTLE, **fields)))
 
 
+@pytest.mark.parametrize("text", [THROTTLE + ": rate limit exceeded",
+                                  "Rate limit exceeded (not your usage limit)"])
+def test_a_throttle_without_a_status_is_not_the_users_limit_either(monkeypatch, tmp_path, text):
+    failed_as("claude_seat_provider_api_error")(review(monkeypatch, tmp_path, INIT, failed(text)))
+
+
 # -- a rejected or expired credential ----------------------------------------------------
 
 @pytest.mark.parametrize("source, code", [
@@ -289,6 +295,42 @@ CUT = '{"type":"assistant","mess'
 def test_a_hang_in_the_middle_of_a_line_is_a_hang(monkeypatch, tmp_path, tail):
     failed_as(cp.STALLED)(review(
         monkeypatch, tmp_path, INIT, said("reading"), hang=True, stall_s=1.0, tail=tail))
+
+
+@pytest.mark.parametrize("tail", [
+    '{"a":1}} garbage {', '{"a":1 "b":2}', '{"a":tru}', '{"a":"x"e', '{"a":"\\q"}', '{"a":1}\n{"b" 1',
+    "[1}"])
+def test_a_fault_before_the_end_of_the_last_line_is_no_cut(monkeypatch, tmp_path, tail):
+    failed_as(cp.STREAM_UNSAFE, cp.STREAM_UNSAFE)(review(
+        monkeypatch, tmp_path, INIT, hang=True, stall_s=1.0, tail=tail))
+
+
+def test_every_beginning_of_a_line_is_a_cut_and_a_fault_in_it_is_none():
+    line = ('{"a": [true, false, null, -1.5e-3, 0, 12E+4], "\u20ac": "x\\n\\u00e9\\"\\\\ \u20ac", '
+            '"c": {"d": {}, "e": []}, "f": ""}').encode()
+    json.loads(line)
+    for end in range(1, len(line)):
+        assert cp._only_cut(line[:end]), line[:end]
+        assert not cp._only_cut(line[:end] + b"\xff" + line[end:]), end
+    for raw in (b'{"a":"\x01', b'{"a":1}\xe2', b'{"a":1,}', b'{"a":"\\u12x4"', b'{"a":nulx', b"{a",
+                b'{"a":"\\a', b'{"a":"\\d1'):
+        assert not cp._only_cut(raw), raw
+    assert cp._only_cut(b"no frame \xe2\x82") and not cp._only_cut(b"no frame \xff")
+
+
+def test_a_cut_line_is_read_as_far_as_it_goes(monkeypatch, tmp_path):
+    escaped = "".join(f"\\u{ord(c):04x}" for c in LEAK)
+    for tail in ('{"type":"result","result":"' + escaped, '{"type":"assistant","x":"\\/' + escaped + ' \\'):
+        failed_as(cp.TOKEN_IN_OUTPUT, cp.TOKEN_IN_OUTPUT)(review(
+            monkeypatch, tmp_path, INIT, hang=True, stall_s=1.0, tail=tail))
+
+
+def test_the_escapes_of_a_cut_line_are_resolved_once(monkeypatch, tmp_path):
+    seen, real = [], cp._unescaped
+    monkeypatch.setattr(cp, "_unescaped", lambda raw: seen.append(raw) or real(raw))
+    failed_as("claude_print_stalled")(review(
+        monkeypatch, tmp_path, INIT, hang=True, stall_s=1.0, tail=CUT))
+    assert seen == [CUT.encode()]
 
 
 def test_a_line_that_the_cli_itself_left_unfinished_stays_unsafe(monkeypatch, tmp_path):
@@ -350,8 +392,9 @@ def test_the_deadline_is_a_timeout(monkeypatch, tmp_path, ends, deadline_s, deta
     assert ended(leg) == ("TIMEOUT", "", detail)
 
 
-def test_a_board_cancel_ends_the_seat(monkeypatch, tmp_path):
-    leg = review(monkeypatch, tmp_path, INIT, said("reading"), hang=True,
+@pytest.mark.parametrize("tail", ["", CUT])
+def test_a_board_cancel_ends_the_seat(monkeypatch, tmp_path, tail):
+    leg = review(monkeypatch, tmp_path, INIT, said("reading"), hang=True, tail=tail,
                  ends="operation_cancelled")
     assert ended(leg) == ("UNAVAILABLE", "", "review_operation_cancelled")
 

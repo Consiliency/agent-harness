@@ -2154,8 +2154,9 @@ are recorded on agent-harness#1132.
   `claude_seat_result_unproven`. An `authentication_failed` retry stays `claude_print_auth_drift`
   unless the login token is past its expiry. The deadline is `TIMEOUT`, and a board cancel
   reaches the leg as it does on `tui`. `claude_seat_stream_unsafe`, a token in the output and the
-  credential-source codes win over each of these. The evidence field `claude_admission` keeps
-  `claude_seat_result_unproven`, so the cause never decides what is admitted.
+  credential-source codes win over each of these; after a hang or a cancel, a last line that is
+  not whole JSON is unsafe only if the JSON reader stops at a fault before its end. The evidence
+  field `claude_admission` keeps `claude_seat_result_unproven`, so the cause never decides what is admitted.
   `claude_seat_transport.CODES` carries each code's OD-10 class; the mode line accepts
   `seat_jail.NOTICE_CODES | CODES`. The ratification order (EC-CLAUDE-4) is checked by
   `python -m phase_loop_runtime.claude_seat_transport audit-order`, a step of the required lint

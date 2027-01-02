@@ -14,6 +14,7 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
+import threading
 import types
 
 import pytest
@@ -349,6 +350,19 @@ def test_the_stderr_cap_refuses_the_stream(monkeypatch):
     status, text, codes, _e, _s = drive(monkeypatch, lambda s: _lines(_init(s), _result(s)),
                                         stderr="w" * 4096, chunk=512)
     assert (status, text, codes) == ("DEGRADED", "", [cp.STREAM_UNSAFE])
+
+
+@pytest.mark.parametrize("last, ending", [
+    (b'{"type":"assistant","mess', ("UNAVAILABLE", "review_operation_cancelled", [])),
+    (b'{"type" "assistant","mess', ("DEGRADED", "", [cp.STREAM_UNSAFE]))], ids=["cut", "faulty"])
+def test_a_cancel_by_the_monitor_may_cut_the_last_line(monkeypatch, last, ending):
+    monitor = types.SimpleNamespace(cancel=threading.Event())
+
+    def script(session):
+        monitor.cancel.set()
+        return _lines(_init(session)) + last
+
+    assert drive(monkeypatch, script, rc=1, review_monitor=monitor)[:3] == ending
 
 
 def test_cancel_comes_from_the_monitor_not_from_cli_text(monkeypatch):

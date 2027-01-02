@@ -619,12 +619,12 @@ class SDKBridge:
         stopped = self.admission.feed(chunk)
         return self._admitted_actions(stopped)
 
-    def cli_stdout_eof(self) -> list[tuple]:
+    def cli_stdout_eof(self, *, cut: bool = False) -> list[tuple]:
         """Raw EOF on the CLI's stdout: a final unterminated line is read, then the worker
-        is told the stream ended."""
+        is told the stream ended. ``cut``: the CLI did not end by itself."""
         actions: list[tuple] = []
         if self.violation is None:
-            self.admission.finish()
+            self.admission.finish(cut=cut)
             actions = self._admitted_actions(self.admission.violation is not None)
         self.cli_eof = True
         if self.violation is None and self.state not in ("new", "hello", "ready"):
@@ -1533,10 +1533,10 @@ def run_jailed(
                 refreshed = seat_claude_containment.check_after_launch(seat)
             if refreshed:
                 if ended is not None and not bridge.cli_eof:
-                    bridge.cli_stdout_eof()  # the cut last line, which may hold the token
+                    bridge.cli_stdout_eof(cut=True)  # the cut last line, which may hold the token
                 found = (*(outcome or ()), bridge.violation, bridge.admission.violation)
                 seat_claude_containment.record_login(
-                    broker_evidence, None if ended is not None else primary,
+                    broker_evidence, refreshed, None if ended is not None else primary,
                     token_seen=TOKEN_IN_OUTPUT in found)
                 result = fail(TOKEN_IN_OUTPUT if TOKEN_IN_OUTPUT in found
                               else seat_claude_containment.REFRESHED_CODE)

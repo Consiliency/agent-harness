@@ -182,6 +182,26 @@ def test_prepare_jailed_grok_refuses_bad_proxy_before_creating_seat_dir(
     assert not seat_dir.exists()
 
 
+def test_prepare_jailed_grok_without_the_certificate_cannot_build_its_jail(tmp_path, monkeypatch):
+    from phase_loop_runtime import seat_grok_credential
+
+    monkeypatch.setattr(pi, "_approved_stage_or_refuse", lambda review_dir, auth: review_dir)
+    monkeypatch.setattr(grok_jail_surface, "staged_config_bytes", lambda: b"cfg")
+    monkeypatch.setattr(
+        grok_jail_surface, "resolve_subject",
+        lambda env=None: SimpleNamespace(path="/usr/bin/true", sha256="a" * 64),
+    )
+    monkeypatch.setattr(seat_grok_credential, "stage_grok_seat_credential", lambda *a, **k: None)
+    egress = SimpleNamespace(
+        ca_cert=tmp_path / "gone.pem", proxy_url=PROXY_URL, private_proxy_token=b"tok")
+    with pytest.raises(seat_jail.SeatSandboxRefused) as exc:
+        pi._prepare_jailed_grok(
+            tmp_path / "review", tmp_path / "seat", SimpleNamespace(staged_tree_sha256="c" * 64),
+            1, 2, ("artifact", "instructions"), egress, deadline_s=60.0,
+        )
+    assert exc.value.code == "seat_sandbox_refused:jail_build"
+
+
 @pytest.mark.parametrize(
     "proxy_url,proxy_token,expected",
     [

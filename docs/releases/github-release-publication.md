@@ -234,20 +234,20 @@ reports `evaluator_sandbox_launch_failed` if it cannot start the evaluator.
 
 | Leg | Permission-related callback tokens | Controls outside the callback |
 | --- | --- | --- |
-| Claude | The callback carries none of the jailed seat's permission controls. Its TUI tokens select accessibility, safe-mode and Chrome behavior. [Callback][claude-callback] | The jailed TUI wrapper sets the permission mode, tools, settings and settings sources, bypass-prompt policy, MCP config, agents and slash-command control. The separate builder digest measures these fixed cases. Other inputs can change audited source without changing either digest. The `print` and `sdk` transports add their own flags outside the builder, from files in neither audited member list, so a change there moves no published value. [TUI builder][claude-builder] |
-| Gemini | The callback includes the provider's skip-permissions flag. [Callback][gemini-callback] | The wrapper sets cwd, disables slash commands and selects streaming and print controls. The separate builder digest measures these fixed inputs. [Jailed command builder][gemini-builder] |
-| Codex | Disabled features, config and rules suppression, ephemeral execution, cwd, sandbox and approval policy, and credential-store selection. [Callback][codex-callback] | Jailed dispatch uses the callback directly. Runtime configuration, credential and projection enforcement are outside the argv digest. [Dispatch][codex-dispatch] |
-| Grok | The staged callback supplies permission mode, allowed and disallowed tools, and disables web search, memory and subagents. [Callback][grok-callback] [Staged form][grok-staged] | Jailed dispatch uses the callback directly. Tool configuration, credentials and launch admission are outside the argv digest. [Dispatch][grok-dispatch] |
+| Claude | The callback carries none of the jailed seat's permission controls. Its TUI tokens select accessibility, safe-mode and Chrome behavior. Callback: [`_claude_argv`][claude-callback] | The jailed TUI wrapper sets the permission mode, tools, settings and settings sources, bypass-prompt policy, MCP config, agents and slash-command control. The separate builder digest measures these fixed cases. Other inputs can change audited source without changing either digest. The `print` and `sdk` transports add their own flags outside the builder, from files in neither audited member list, so a change there moves no published value. TUI builder: [`_broker_claude_tui_command`][claude-builder] |
+| Gemini | The callback includes the provider's skip-permissions flag. Callback: [`_gemini_argv`][gemini-callback] | The wrapper sets cwd, disables slash commands and selects streaming and print controls. The separate builder digest measures these fixed inputs. Jailed command builder: [`_jailed_gemini_command`][gemini-builder] |
+| Codex | Disabled features, config and rules suppression, ephemeral execution, cwd, sandbox and approval policy, and credential-store selection. Callback: [`jailed_codex_command`][codex-callback] | Jailed dispatch uses the callback directly. Runtime configuration, credential and projection enforcement are outside the argv digest. Dispatch: [`_exec_jailed_codex_leg`][codex-dispatch] |
+| Grok | The staged callback supplies permission mode, allowed and disallowed tools, and disables web search, memory and subagents. Callback: [`jailed_grok_command`][grok-callback]. Staged form: [`_grok_brokered_form`][grok-staged] | Jailed dispatch uses the callback directly. Tool configuration, credentials and launch admission are outside the argv digest. Dispatch: [`_exec_jailed_grok_leg`][grok-dispatch] |
 
-[claude-callback]: ../../phase-loop-runtime/src/phase_loop_runtime/seat_profiles.py#L294
-[gemini-callback]: ../../phase-loop-runtime/src/phase_loop_runtime/seat_profiles.py#L305
-[claude-builder]: ../../phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py#L13913
-[gemini-builder]: ../../phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py#L11954
-[codex-callback]: ../../phase-loop-runtime/src/phase_loop_runtime/seat_profile_codex.py#L31
-[codex-dispatch]: ../../phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py#L21360
-[grok-callback]: ../../phase-loop-runtime/src/phase_loop_runtime/seat_profile_grok.py#L209
-[grok-staged]: ../../phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py#L12049
-[grok-dispatch]: ../../phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py#L21785
+[claude-callback]: ../../phase-loop-runtime/src/phase_loop_runtime/seat_profiles.py
+[gemini-callback]: ../../phase-loop-runtime/src/phase_loop_runtime/seat_profiles.py
+[claude-builder]: ../../phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py
+[gemini-builder]: ../../phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py
+[codex-callback]: ../../phase-loop-runtime/src/phase_loop_runtime/seat_profile_codex.py
+[codex-dispatch]: ../../phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py
+[grok-callback]: ../../phase-loop-runtime/src/phase_loop_runtime/seat_profile_grok.py
+[grok-staged]: ../../phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py
+[grok-dispatch]: ../../phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py
 
 Candidate code computes the fixed profiles, target filters, allowlist references
 and argv results and can misreport them. A successful reproduction cannot

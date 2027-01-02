@@ -20485,12 +20485,16 @@ _AUTH_LIMIT_PHRASES = re.compile(r"(usage limit) (?:reached|exceeded)|rate limit
 
 
 def _auth_tail_limit(tail: str) -> str | None:
-    """The limit's code when limit phrases are all that `_AUTH_SIGNATURE` finds in ``tail``."""
+    """The limit's code when limit phrases are all that `_AUTH_SIGNATURE` finds in ``tail``, or
+    the provider's own failure when the text says that the limit is not the user's."""
     text = _ANSI_CSI_RE.sub("", _log_tail(tail))
     found = [match[1] for match in _AUTH_LIMIT_PHRASES.finditer(text)]
     if not found or _AUTH_SIGNATURE.search(_AUTH_LIMIT_PHRASES.sub("", text)):
         return None
-    return "usage_limit" if any(found) else "claude_seat_rate_limited"
+    if any(found):
+        return "usage_limit"
+    return (_CLAUDE_GAVE_UP_OTHER if _CLAUDE_SERVER_THROTTLE_RE.search(text)
+            else "claude_seat_rate_limited")
 
 
 def _classify_jailed_claude_failure(
@@ -20755,7 +20759,7 @@ def _exec_jailed_claude_leg(
             refreshed = _seat_claude_containment.check_after_launch(seat)
             if refreshed:
                 _seat_claude_containment.record_login(
-                    broker_evidence, active_exc, token_seen=bool(token_seen or pty_secret_found))
+                    broker_evidence, refreshed, active_exc, token_seen=bool(token_seen or pty_secret_found))
                 containment_code = _seat_claude_containment.REFRESHED_CODE
         finally:
             cleanup_primary = (
@@ -21684,7 +21688,10 @@ def _prepare_jailed_grok(
         config = seat_dir / grok.HOST_GROK_CONFIG_DIRNAME
         credential = cred.stage_grok_seat_credential(config, margin_s=float(deadline_s) + 300.0)
         grok.write_mask_sources(seat_dir)
-        ca = _write_egress_ca(seat_dir, egress.ca_cert)
+        try:
+            ca = _write_egress_ca(seat_dir, egress.ca_cert)
+        except OSError as exc:
+            raise _seat_jail.SeatSandboxRefused(_seat_jail.refused("jail_build")) from exc
         artifact, instructions = prompt_parts
         jail = _build_jail_with_owned_inputs(
             "grok", seat_dir, executable, tree=tree,

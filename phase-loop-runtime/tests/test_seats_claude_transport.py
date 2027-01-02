@@ -1407,16 +1407,53 @@ WIDENINGS = {"environment": _add_env, "pass-fd": _add_pass_fd, "mount": _add_mou
              "digest": _change_digest}
 
 
+#: What each widening ends with: the code that refuses it before the CLI starts, or the
+#: difference that the record of the started CLI must show.
+REFUSED_WIDENINGS = {"environment": "seat_sandbox_refused:identity",
+                     "mount": "seat_sandbox_refused:identity",
+                     "digest": "claude_seat_login_unproven"}
+SHOWN_WIDENINGS = {"pass-fd": "pass_fds", "tool": "argv --tools", "descriptor": "descriptors"}
+
+
+def widening_outcome(spawned, baseline: dict, record: dict | None) -> str | list[str]:
+    """The refusal code of a leg whose CLI did not start, else the record's differences."""
+    if record is None:
+        detail = tuple(spawned)[2]
+        return str(getattr(detail, "template", detail))
+    return boundary_violations(baseline, record)
+
+
+def widening_shown(widening: str, outcome: str | list[str]) -> bool:
+    """Whether a widening ended as it must. Any other refusal proves nothing about it."""
+    if widening in REFUSED_WIDENINGS:
+        return outcome == REFUSED_WIDENINGS[widening]
+    return isinstance(outcome, list) and SHOWN_WIDENINGS[widening] in outcome
+
+
+def test_a_widening_is_shown_only_by_its_own_outcome():
+    assert {*REFUSED_WIDENINGS, *SHOWN_WIDENINGS} == {*WIDENINGS, "tool", "descriptor"}
+    other = types.SimpleNamespace(template="seat_sandbox_refused:namespace")
+    for widening, code in REFUSED_WIDENINGS.items():
+        refused = ("DEGRADED", "", types.SimpleNamespace(template=code))
+        assert widening_shown(widening, widening_outcome(refused, {}, None))
+        assert not widening_shown(widening, widening_outcome(("DEGRADED", "", other), {}, None))
+        assert not widening_shown(widening, ["environment", "pass_fds"])
+    for widening, difference in SHOWN_WIDENINGS.items():
+        assert widening_shown(widening, ["cwd", difference])
+        assert not widening_shown(widening, ["cwd"])
+        assert not widening_shown(widening, widening_outcome(("DEGRADED", "", other), {}, None))
+
+
 @pytest.mark.parametrize("widening", [*WIDENINGS, "tool", "descriptor"])
 def test_live_jail_a_widening_stub_transport_fails(monkeypatch, tmp_path, widening):
     """Stub transports are failing controls only: each widens one thing at the real call
-    site in a real jail, and the boundary must not hold for it (refused at launch, or its
-    record differs from the TUI baseline)."""
+    site in a real jail, and the boundary must not hold for it: it is refused with the code
+    of its own, or the started CLI's record shows it against the TUI baseline."""
     require_live_jail()
     with monkeypatch.context() as m:
         base = tmp_path / "baseline"
         base.mkdir()
-        _s, observed, evidence, _t = live_call_site(m, base, "tui")
+        _s, observed, _evidence, _t = live_call_site(m, base, "tui")
     baseline = {**observed["seat:leg"], "launch": observed["launch"]}
 
     def tool_stub(seat, **kwargs):
@@ -1449,16 +1486,13 @@ def test_live_jail_a_widening_stub_transport_fails(monkeypatch, tmp_path, wideni
                  (lambda seat, **kwargs: pi._exec_jailed_claude_leg(seat, **kwargs)))
         base = tmp_path / "stub"
         base.mkdir()
-        spawned, observed, stub_evidence, _t = live_call_site(
+        spawned, observed, _evidence, _t = live_call_site(
             m, base, "print", widen=WIDENINGS.get(widening))
     record = observed.get("seat:leg")
-    refused_at_launch = record is None
     if record is not None:
         record = {**record, "launch": observed["launch"]}
-    widened = (refused_at_launch
-               or boundary_violations(baseline, record) != []
-               or stub_evidence.get("seat_jail_profile_digest") != evidence.get("seat_jail_profile_digest"))
-    assert widened, (widening, tuple(spawned)[:3])
+    outcome = widening_outcome(spawned, baseline, record)
+    assert widening_shown(widening, outcome), (widening, outcome, tuple(spawned)[:3])
 
 
 # --------------------------------------------------------------------------------------

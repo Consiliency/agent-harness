@@ -1064,15 +1064,15 @@ def test_the_notices_say_what_happens_when_it_ends_and_the_command():
     # agent-harness#1482's login-wait setting ignored notice, agent-harness#1487's
     # replaceable-output staging-root refusal, SEATS CLAUDENET's refreshed-login code, and
     # agent-harness#2166's four Codex/Grok private-proxy refusal notices (excluded from
-    # NOTICE_CODES).
+    # NOTICE_CODES) and the egress layer's five own codes.
     firstseat = {"leg_auth_signed_out", "leg_auth_unavailable", "leg_execution_failed",
                  "leg_exec_record_unavailable", "grok_tool_surface_unverified"}
     assert firstseat <= seat_jail.NOTICES.keys()
     from test_grok_seat_vocabulary import BOUNDARY_QUALIFICATION_CODES
 
     assert BOUNDARY_QUALIFICATION_CODES <= seat_jail.NOTICE_CODES
-    assert len(seat_jail.NOTICES.keys() - firstseat - BOUNDARY_QUALIFICATION_CODES) == 127
-    assert len(seat_jail.NOTICE_CODES - firstseat - BOUNDARY_QUALIFICATION_CODES) == 117
+    assert len(seat_jail.NOTICES.keys() - firstseat - BOUNDARY_QUALIFICATION_CODES) == 132
+    assert len(seat_jail.NOTICE_CODES - firstseat - BOUNDARY_QUALIFICATION_CODES) == 122
 
 
 def test_the_suite_never_sleeps_through_a_real_long_gemini_login_sleep(host):
