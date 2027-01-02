@@ -37,6 +37,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
     requests (`egress_observation`).
   - The release evidence has new versions, because Claude now has a packaged list: receipt v4,
     receipt tool v4 and manifest v3. Verifiers must review and pin the new tool.
+- **A seat's proxy takes only paths in the normalised form of a URL.** For every seat it now refuses
+  any other path: one with `.` or `..` segments (also encoded), a
+  backslash, a fragment or a character that a URL would encode. Under a rule for a path prefix it
+  also refuses `%2f`, `%5c` and `%25`. Queries and other encoded characters pass as before. Such a
+  request is recorded like any other that the list does not have. The address lists do not change.
 
 ### Added
 
@@ -51,6 +56,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- **Seats that start at the same time on a new host.** The first seat behind a proxy creates the
+  host's proxy certificate. When several started before it existed, one of them was refused with
+  `seat_egress_start_failed` or `seat_egress_integrity_failed`. Now one certificate stays and every
+  start uses it.
 - **The W0 kit after an interruption.** When a capture run of `claude_bakeoff` is interrupted or
   killed, its Claude process and everything that it started now end too. The working directory of a
   killed run is removed when the next capture starts.

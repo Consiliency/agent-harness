@@ -64,7 +64,7 @@
       "append": "\nexport const fixturePolicyMode = \"changed\";\n",
       "outcome": "policy_sensitive_outcome",
       "golden_changes": {
-        "permissions/proxy_policy_sha256/phase_loop_runtime~1seat_egress~1proxy.mjs": "1c468a235a162175fa18a0ebf7ba00573a156aa992dcab0bff2c72d1a36c51ff"
+        "permissions/proxy_policy_sha256/phase_loop_runtime~1seat_egress~1proxy.mjs": "0f1901d0dda257da6b13225619802e8900e47fcd005390285d796023bd9849c6"
       }
     },
     "change_outside_helper_imports": {

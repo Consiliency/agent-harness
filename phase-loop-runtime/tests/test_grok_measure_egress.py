@@ -248,7 +248,7 @@ let server;
 let filter;
 async function run(script) {
   let verdicts;
-  const decide = r => filter(new Request(r.url, { method: r.method }));
+  const decide = r => filter(new Request(r.parsed ? new URL(r.url) : r.url, { method: r.method }));
   if (script.concurrent) {
     verdicts = (await Promise.all(script.requests.map(decide))).map(v => v.action);
   } else {
