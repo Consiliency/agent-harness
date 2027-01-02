@@ -19,6 +19,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from . import docs_surfaces as ds
+from ._changelog_fragments import (
+    AUDIT_OPT_IN, FRAGMENT_DIR, GUIDE, REGULAR_GIT_MODES, FragmentError, fragment_key, validate_body,
+)
+
 
 _MAX_JSON_DEPTH = 128
 
@@ -75,8 +80,6 @@ def _loads_strict(raw: bytes | str) -> object:
         parse_constant=_reject_non_finite_constant,
         parse_float=_finite_float,
     )
-
-from . import docs_surfaces as ds
 
 #: git's well-known empty-tree object — the diff base for a first push / first tag,
 #: where the whole tree is "new" and there is no prior ref to diff against.
@@ -168,6 +171,47 @@ def changed_paths(repo: Path, base: str, op: str = "...", head: str = "HEAD") ->
     return [p for p in completed.stdout.splitlines() if p.strip()]
 
 
+def _changelog_fragments(repo: Path, base: str, op: str) -> set[str] | None:
+    """Valid added/modified fragments, or None for a repository without the head opt-in."""
+    def git_bytes(*args: str) -> bytes:
+        try:
+            return subprocess.check_output(["git", "-C", str(repo), *args], stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            raise DiffUnavailable(str(exc)) from exc
+
+    guide = f"{FRAGMENT_DIR}/{GUIDE}"
+    entry = git_bytes("ls-tree", "HEAD", "--", guide)
+    if not entry or entry.split(maxsplit=1)[0] not in REGULAR_GIT_MODES:
+        return None
+    if AUDIT_OPT_IN not in git_bytes("show", f"HEAD:{guide}").splitlines():
+        return None
+
+    changed = git_bytes(
+        "diff", "--name-only", "-z", "--find-renames", "--diff-filter=AM",
+        f"{base}{op}HEAD", "--",
+    ).split(b"\0")
+    prefix = f"{FRAGMENT_DIR}/".encode()
+    candidates = {path for path in changed if path.startswith(prefix)}
+    if not candidates:
+        return set()
+
+    accepted = set()
+    for record in git_bytes("ls-tree", "-rz", "HEAD", "--", f"{FRAGMENT_DIR}/").split(b"\0")[:-1]:
+        metadata, path = record.split(b"\t", 1)
+        mode, _, oid = metadata.split()
+        if path not in candidates or mode not in REGULAR_GIT_MODES:
+            continue
+        relative = os.fsdecode(path)
+        name = relative.removeprefix(f"{FRAGMENT_DIR}/")
+        try:
+            fragment_key(name)
+            validate_body(name, git_bytes("cat-file", "blob", oid.decode()))
+        except FragmentError:
+            continue
+        accepted.add(relative)
+    return accepted
+
+
 def load_decisions(repo: Path, path: str | None = None) -> dict[str, dict[str, Any]]:
     """Read the repo-visible decision artifact. Missing file → no decisions.
 
@@ -224,9 +268,14 @@ class AuditReport:
         }
 
 
-def evaluate(changed: list[str], decisions: dict[str, dict[str, Any]]) -> AuditReport:
+def evaluate(
+    changed: list[str], decisions: dict[str, dict[str, Any]], *, changelog_fragments: set[str] | None = None,
+) -> AuditReport:
     """Apply the per-surface, relevance-bound decision contract to a changed-path set."""
     changed_docs = [p for p in changed if ds.is_doc_surface(p)]
+    if changelog_fragments is not None:
+        changed_docs = [p for p in changed_docs if not p.startswith(f"{FRAGMENT_DIR}/")]
+        changed_docs.extend(sorted(changelog_fragments))
     release_surfaces = [p for p in changed if ds.classify_surface(p) == "release" and not ds.is_doc_surface(p)]
     general_surfaces = [p for p in changed if ds.classify_surface(p) == "general" and not ds.is_doc_surface(p)]
 
@@ -236,6 +285,8 @@ def evaluate(changed: list[str], decisions: dict[str, dict[str, Any]]) -> AuditR
         required = ds.required_docs_for(surface)
         if required:
             relevant_changed = any(ds._match(d, pat) for d in changed_docs for pat in required)
+            if changelog_fragments and any(ds._match("CHANGELOG.md", pattern) for pattern in required):
+                relevant_changed = True
         else:
             relevant_changed = bool(changed_docs)
         if not relevant_changed:
@@ -293,7 +344,9 @@ def run_audit(repo: Path, base: str | None = None, decisions_path: str | None = 
             evidence={"base": resolved, "context": context},
         )
     try:
-        changed = changed_paths(repo, resolved, _diff_op(context))
+        op = _diff_op(context)
+        changed = changed_paths(repo, resolved, op)
+        fragments = _changelog_fragments(repo, resolved, op)
     except DiffUnavailable as exc:
         return AuditReport(
             "blocked",
@@ -308,7 +361,7 @@ def run_audit(repo: Path, base: str | None = None, decisions_path: str | None = 
             }],
             evidence={"base": resolved, "context": context},
         )
-    report = evaluate(changed, load_decisions(repo, decisions_path))
+    report = evaluate(changed, load_decisions(repo, decisions_path), changelog_fragments=fragments)
     report.evidence = {"base": resolved, "context": context, "changed_count": len(changed)}
     return report
 

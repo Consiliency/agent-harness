@@ -551,6 +551,7 @@ def test_driver_defaults_have_no_code_or_current_prose_duplicates():
         Path(config.__file__).with_name("CONTRACTS.md"),
         Path(config.__file__).parent / "fixtures/advisor-boards.example.toml",
         root / "CHANGELOG.md",
+        *(path for path in (root / "changelog.d").glob("*.md") if path.name != "README.md"),
     ]
     for document in documents:
         text = document.read_text()

@@ -175,6 +175,57 @@ class GitLevelAuditTest(unittest.TestCase):
             r = docs_audit.run_audit(repo, base=base)
             self.assertEqual(r.docs_freshness, "passed")
 
+    def test_changelog_fragments_require_opt_in_and_valid_added_or_modified_entries(self):
+        marker = "# Fragments\n<!-- agent-harness:changelog-fragments -->\n"
+        valid = "- Changelog entry.\n"
+        for case, expected in (
+            ("generic", "blocked"),
+            ("uncommitted-opt-in", "blocked"),
+            ("added", "passed"),
+            ("modified", "passed"),
+            ("deleted", "blocked"),
+            ("renamed", "blocked"),
+            ("readme", "blocked"),
+            ("bad-name", "blocked"),
+            ("bad-body", "blocked"),
+            ("symlink", "blocked"),
+            ("unrelated", "blocked"),
+        ):
+            with self.subTest(case=case), TemporaryDirectory() as d:
+                repo = Path(d)
+                _init_repo(repo)
+                original = {"pyproject.toml": 'version = "0.1.0"\n'}
+                if case not in {"generic", "uncommitted-opt-in"}:
+                    original["changelog.d/README.md"] = marker
+                if case in {"modified", "deleted", "renamed"}:
+                    original["changelog.d/10.fixed.md"] = "- Original.\n"
+                base = _commit(repo, "base", original)
+                files = {"pyproject.toml": 'version = "0.2.0"\n'}
+                if case == "deleted":
+                    (repo / "changelog.d/10.fixed.md").unlink()
+                elif case == "renamed":
+                    (repo / "changelog.d/10.fixed.md").rename(repo / "changelog.d/11.fixed.md")
+                elif case == "readme":
+                    files["changelog.d/README.md"] = marker + "Edited guide.\n"
+                elif case == "bad-name":
+                    files["changelog.d/10.fixed.1.md"] = valid
+                elif case == "bad-body":
+                    files["changelog.d/10.fixed.md"] = "### Not a bullet\n"
+                elif case == "unrelated":
+                    files["notes.md"] = valid
+                elif case == "symlink":
+                    files["other.txt"] = valid
+                    (repo / "changelog.d/10.fixed.md").symlink_to("../other.txt")
+                else:
+                    files["changelog.d/10.fixed.md"] = valid
+                _commit(repo, "bump", files)
+                if case == "uncommitted-opt-in":
+                    (repo / "changelog.d/README.md").write_text(marker)
+                report = docs_audit.run_audit(repo, base=base)
+                self.assertEqual(report.docs_freshness, expected)
+                if expected == "passed":
+                    self.assertIn("changelog.d/10.fixed.md", report.surfaces["docs"])
+
     def test_unresolvable_base_fails_closed(self):
         with TemporaryDirectory() as d:
             repo = Path(d)
