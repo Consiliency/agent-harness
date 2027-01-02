@@ -89,6 +89,7 @@ def seat_uid_switch_refusal() -> str | None:
     import tempfile
     from pathlib import Path
 
+    from claude_seat_fakes import jail_egress
     from phase_loop_runtime import panel_invoker as pi
     from phase_loop_runtime import sandbox_egress, seat_jail, seat_uid
 
@@ -114,7 +115,8 @@ def seat_uid_switch_refusal() -> str | None:
                     "claude", seat_dir, Path("/usr/bin/true"), tree=tree,
                     bundle_memfd=seat_jail.memfd_with("b", b"B"),
                     instructions_memfd=seat_jail.memfd_with("i", b"I"),
-                    token_fd=seat_jail.token_pipe(b"UID-SWITCH-PROBE"), seat_ids=(n, n))
+                    token_fd=seat_jail.token_pipe(b"UID-SWITCH-PROBE"), seat_ids=(n, n),
+                    **jail_egress(Path(scratch)))
                 try:
                     pi._require_canonical_jail(jail)
                     done = subprocess.run(

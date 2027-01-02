@@ -1127,7 +1127,7 @@ def test_sdk_worker_launch_reference_is_owned_and_fixture_digest_is_pinned():
         "count": 1, "function": "_launch_claude_sdk_worker", "module": "panel_invoker",
         "primitive": "subprocess.Popen", "role": "owned",
     } in inventory
-    expected = "84c486a669cddd7cc70be8105bb16abd98cf2036835ce5dbd5e96c14fae5a9cb"
+    expected = "09d8cb0c4be772e900345f8fbbf2f45dc1167cbb70abdfda4a51c853328e6278"
     fixture_paths = (
         Path(panel_invoker.__file__).parent / "data" / "claude_sdk" / "launch-v1.json",
         Path(__file__).parent / "data" / "seats_claude_sdk" / "launch-v1.json",

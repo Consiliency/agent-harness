@@ -20,6 +20,7 @@ from phase_loop_runtime import claude_seat_transport as ct
 from phase_loop_runtime import seat_credentials as sc
 from phase_loop_runtime import seat_jail
 from phase_loop_runtime import seat_subject
+from claude_seat_fakes import seat_proxy
 
 ACCESS_A = "fake-login-access-1531-" + "a" * 20
 ACCESS_B = "fake-login-access-1531-" + "b" * 20
@@ -381,6 +382,7 @@ def test_prepare_jailed_claude_to_login_proof_uses_one_store_read(
         ("artifact", "instructions"),
         timeout_s=60,
         transport="tui",
+        egress=seat_proxy(tmp_path),
     )
     assert reads == 1
     assert seat.token == ACCESS_A.encode("ascii")

@@ -71,8 +71,10 @@ Claude advisor-board seats run headless `claude -p` by default. The runtime chec
 Claude Code's own help for the options this needs, such as `--permission-prompts` (first in
 2.1.259); `PHASE_LOOP_PANEL_CLAUDE_ROUTE=tui` restores the PTY adapter. A jailed Claude
 seat also uses its jailed print transport by default. That transport is experimental and
-unqualified and runs on open egress until CLAUDENET; `PHASE_LOOP_PANEL_CLAUDE_ROUTE=tui` keeps
-the seat on the TUI. Use your own Claude login to review your own work.
+unqualified. Every jailed Claude seat reaches only its address list, through a proxy that you
+install once per user with `phase-loop seat-egress install` (Node 22.12 or newer, npm, and the
+system tools `which`, `bwrap`, `socat` and `rg`);
+`PHASE_LOOP_PANEL_CLAUDE_ROUTE=tui` keeps the seat on the TUI. Use your own Claude login to review your own work.
 Inside a Claude Code session the runtime launches no Claude seat. That session can fill a seat
 that reports `under_claude_code`; the commands are in the
 [capabilities card](./advisor-board-capabilities-card.md#invoking-a-board).

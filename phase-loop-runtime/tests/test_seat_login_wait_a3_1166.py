@@ -206,6 +206,7 @@ def _route_claude_jailed(monkeypatch, *, fake_capacity=True):
     """Configure the real JAILCORE resolver for a provider-free jailed Claude seat."""
     import dataclasses
 
+    from claude_seat_fakes import stand_in_egress_layer
     from phase_loop_runtime import seat_profiles
     from test_seat_route import _admitted_projection
 
@@ -229,6 +230,8 @@ def _route_claude_jailed(monkeypatch, *, fake_capacity=True):
 
     if fake_capacity:
         monkeypatch.setattr(pi._seat_uid, "SeatIdCapacity", Capacity)
+        # A provider-free seat gets a fake proxy; the real call sites start their own.
+        stand_in_egress_layer(monkeypatch)
     pi._JAILCORE_ROUTE_CACHE.clear()
 
 def _spawn(monkeypatch, tmp_path, outcome, *, review_monitor=None, waited=30.0, jailed_leg=None,

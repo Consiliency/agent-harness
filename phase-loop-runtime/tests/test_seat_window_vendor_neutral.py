@@ -19,6 +19,7 @@ from typing import Mapping
 
 import pytest
 import tempfile
+from claude_seat_fakes import seat_proxy
 
 GOLDEN = Path(__file__).parent / "data" / "seat_window_gemini_k1_golden.json"
 FIXED_NOW = dt.datetime(2026, 11, 4, 12, tzinfo=dt.timezone.utc)
@@ -1753,7 +1754,7 @@ def _prepare_claude(tmp_path, name, **kwargs):
     from phase_loop_runtime import panel_invoker as panel
     return panel._prepare_jailed_claude(
         tmp_path / "review", tmp_path / name, SimpleNamespace(staged_tree_sha256="c" * 64), 1, 2,
-        ("artifact", "instructions"), transport="print", **kwargs)
+        ("artifact", "instructions"), transport="print", egress=seat_proxy(tmp_path), **kwargs)
 
 
 def test_k1_claude_seam_live_none_and_expired(tmp_path, monkeypatch):
@@ -3047,8 +3048,17 @@ def _expiring_claude_ledger(tmp_path, clock):
     return ledger
 
 
+@pytest.fixture
+def dated_claude_row(monkeypatch):
+    """A Claude profile without an allowlist: the one vendor row that still has an end date."""
+    from phase_loop_runtime import seat_profiles
+    monkeypatch.setitem(seat_profiles._REGISTRY, "claude", dataclasses.replace(
+        seat_profiles.profile_for("claude"), allowlist_id=None))
+
+
 @pytest.mark.parametrize("started", ["before_expiry", "after_expiry"])
-def test_k1_bot_a_prepaid_start_rechecks_its_route_expiry(tmp_path, monkeypatch, started):
+def test_k1_bot_a_prepaid_start_rechecks_its_route_expiry(
+        tmp_path, monkeypatch, dated_claude_row, started):
     """A reservation made just before the route's exception expires: the start that
     consumes it is checked again, and refuses (without a second debit) once expired."""
     from phase_loop_runtime import panel_invoker as panel, seat_profiles
@@ -3076,7 +3086,7 @@ def test_k1_bot_a_prepaid_start_rechecks_its_route_expiry(tmp_path, monkeypatch,
         assert lines[1]["route"] == "vendor:claude" and lines[1]["expiry"] is not None
 
 
-def test_k1_bot_the_verifier_checks_prepaid_starts(row_world):
+def test_k1_bot_the_verifier_checks_prepaid_starts(dated_claude_row, row_world):
     """A start line (no debit) that ran after its route's exception expired fails
     verification, as a dispatch would."""
     ctx = row_world.record()["context_id"]

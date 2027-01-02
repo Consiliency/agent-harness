@@ -9,6 +9,7 @@ import json
 import pytest
 
 from phase_loop_runtime import panel_invoker as pi
+from claude_seat_fakes import without_login
 
 _HOST_ENV = {"PATH": "/host/bin:/usr/bin:/bin", "HOME": "/host/home",
              "CLAUDE_CONFIG_DIR": "/host/home/.claude"}
@@ -135,7 +136,7 @@ def _attempt(monkeypatch, tmp_path, *, proof="pass", log_text=None, tail="", rc=
     tui: list = []
     monkeypatch.setattr(pi, "_parent_auth_state",
                         lambda leg, env=None: probes.append(leg) or "signed_out")
-    monkeypatch.setattr(pi._seat_uid, "read_in_h", lambda *a, **k: b"")
+    monkeypatch.setattr(pi._seat_uid, "read_in_h", without_login(lambda *a, **k: b""))
     monkeypatch.setattr(pi._seat_uid, "teardown_in_h", lambda *a, **k: [])
     monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda jail: None)
     monkeypatch.setattr(pi, "_broker_claude_tui_command", lambda **k: ["/seat/bin/claude"])

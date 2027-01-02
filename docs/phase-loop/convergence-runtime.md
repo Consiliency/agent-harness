@@ -277,8 +277,10 @@ selection is recorded in the leg's evidence as `sandbox_root_*`.
   (`sandbox_placement_driver_unavailable`), and no stage is sent to it. Autonomous Pi
   execution lanes are separate: with `PHASE_LOOP_THIN_OPENSHELL_CONFIG` set they can run on
   configured `openshell://` roots (see [`docs/thin-pi-oauth.md`](../thin-pi-oauth.md)).
-- Review seats reach the public internet and nothing in private address ranges. If a seat must
-  reach a service there, name it in the same user file by exact address and port:
+- A jailed Claude, Codex, Gemini or Grok review seat reaches only the requests of its own address
+  list. Every other sandboxed review seat reaches the public internet and nothing in private
+  address ranges. If such a seat must reach a service there, name it in the same user file by exact
+  address and port:
 
   ```toml
   [sandbox]
@@ -288,7 +290,7 @@ selection is recorded in the leg's evidence as `sandbox_root_*`.
   Only the user file can set this: not a repository, a plan or an environment variable. Host
   names, ranges and wildcards are refused, and a malformed entry refuses the review launch.
   Name only what a reviewer may use, because reviewed content can influence a seat. Seats that
-  run behind an allowlisting proxy (jailed Codex, Gemini and Grok) do not get these endpoints.
+  run behind an address list (jailed Claude, Codex, Gemini and Grok) do not get these endpoints.
   An address of the machine itself stays denied. Releases before this setting refuse a
   `[sandbox]` table that has it: add it after the update, and remove it before a downgrade.
   `phase-loop doctor` shows how many endpoints are open, not which.

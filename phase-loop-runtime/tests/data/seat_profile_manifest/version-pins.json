@@ -1,9 +1,12 @@
 {
   "receipt_tool": {
-    "3": "3f43445685816499e3390aa2f625c9e307de5d229266bfd092100160b710498b"
+    "3": "3f43445685816499e3390aa2f625c9e307de5d229266bfd092100160b710498b",
+    "4": "7d3025547f519de24015cfd71f5a124518997a2b2579602be91df3ed9d5df3ee"
   },
   "schemas": {
     "urn:phase-loop-runtime:seat-profile-manifest:v2": "d04e9a6c777f8bcd1c1af72c3c07b161678a2948693850bae953eb9844bee6d8",
-    "urn:phase-loop-runtime:seat-profile-receipt:v3": "ee2b777af1a245c192051dda9635323b689155354ad28bd3ca8f1cfc5bd72191"
+    "urn:phase-loop-runtime:seat-profile-manifest:v3": "0d200a0f01b4cefba551b0dd47b4b8e67417786c7bdf158623acb14436bfd699",
+    "urn:phase-loop-runtime:seat-profile-receipt:v3": "ee2b777af1a245c192051dda9635323b689155354ad28bd3ca8f1cfc5bd72191",
+    "urn:phase-loop-runtime:seat-profile-receipt:v4": "c6fa98fc4201b56804b41d16bf01c86c0a74b143b1abf3cca3eb6081771078e9"
   }
 }

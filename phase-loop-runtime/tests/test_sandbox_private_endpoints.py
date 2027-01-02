@@ -20,6 +20,8 @@ import pytest
 from phase_loop_runtime import doctor, panel_invoker, sandbox_egress, sandbox_placement, sandbox_policy
 from phase_loop_runtime.advisor_board import config
 
+from claude_seat_fakes import stand_in_egress_layer
+
 from .test_sandbox_placement import _env, _repo, _setup_branch, _spawn
 
 #: An address of the shared range that only this file uses.
@@ -182,7 +184,10 @@ def _namespace(monkeypatch, seen: list) -> None:
     """The launch path with the real rules and no real namespace."""
     @contextlib.contextmanager
     def isolated_network(*args, **kwargs):
-        seen.append((bool(kwargs.get("seat_uid_map")), sandbox_egress.egress_rules()))
+        rules = sandbox_egress.egress_rules()  # reads the setting, as before every launch
+        if kwargs.get("proxy_socket") or kwargs.get("private_proxy"):
+            rules = sandbox_egress.proxy_only_rules(kwargs["proxy_port"])
+        seen.append((bool(kwargs.get("seat_uid_map")), rules))
         yield ("/usr/bin/env",)
 
     monkeypatch.setattr(sandbox_egress, "isolated_network", isolated_network)
@@ -208,7 +213,9 @@ def test_a_refused_seat_names_the_settings(user_file, tmp_path, monkeypatch, jai
 
 
 @pytest.mark.parametrize("jailed", [False, True], ids=["unjailed", "jailed"])
-def test_the_setting_reaches_the_seat_and_not_its_evidence(user_file, tmp_path, monkeypatch, jailed):
+def test_the_setting_reaches_only_a_seat_without_an_address_list(user_file, tmp_path, monkeypatch, jailed):
+    """A jailed Claude seat runs behind its proxy, so the setting opens nothing there. No
+    seat's evidence names the address."""
     user_file(_setting(f'["{ADDRESS}:8080"]'))
     _env(monkeypatch, tmp_path)
     repo = _repo(tmp_path)
@@ -216,10 +223,11 @@ def test_the_setting_reaches_the_seat_and_not_its_evidence(user_file, tmp_path, 
     if jailed:
         monkeypatch.setattr(panel_invoker, "_seat_route_for_spawn",
                             lambda *a, **k: (SimpleNamespace(jailed=True), [], None))
+        stand_in_egress_layer(monkeypatch)
     seen: list = []
     _namespace(monkeypatch, seen)
     result = _spawn("claude", repo)
-    assert [(uid_map, ACCEPT in rules) for uid_map, rules in seen] == [(jailed, True)]
+    assert [(uid_map, ACCEPT in rules) for uid_map, rules in seen] == [(jailed, not jailed)]
     evidence = result.sandbox_placement_evidence
     assert evidence["sandbox_network_filtered"] is True
     assert ADDRESS not in repr((tuple(result), vars(result), evidence))

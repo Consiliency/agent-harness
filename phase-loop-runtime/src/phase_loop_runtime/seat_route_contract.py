@@ -317,6 +317,8 @@ _SECURITY_CODES = frozenset({
     "claude_sdk_worker_contract_violation",
     "claude_seat_api_key_source",
     "claude_seat_token_in_output",
+    # SEATS CLAUDENET, IF-0-CLAUDENET-3
+    "claude_seat_token_refreshed_in_jail",
     # SEATS CODEX, IF-0-CODEX-5
     "codex_seat_token_in_output",
     "codex_seat_token_refreshed_in_jail",

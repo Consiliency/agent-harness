@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 
 from phase_loop_runtime import panel_invoker, sandbox_egress, seat_jail, seat_uid
+from claude_seat_fakes import jail_egress, seat_proxy
 
 
 GOLDEN = json.loads((Path(__file__).parent / "data" / "seat_jail_1132_sealed_golden.json")
@@ -491,7 +492,8 @@ def _fake_jail(tmp_path: Path, **kw) -> seat_jail.SeatJail:
         "claude", review, Path("/usr/bin/true"),
         bundle_memfd=seat_jail.memfd_with("b", b"B"),
         instructions_memfd=seat_jail.memfd_with("i", b"I"),
-        token_fd=seat_jail.token_pipe(b"tok"), seat_ids=(3, 3), **kw)
+        token_fd=seat_jail.token_pipe(b"tok"), seat_ids=(3, 3),
+        **{**jail_egress(tmp_path), **kw})
 
 
 def test_jailed_claude_argv_has_full_tools_and_a_closed_config_surface(tmp_path):
@@ -1007,7 +1009,7 @@ def test_each_jailed_leg_launches_with_the_token_current_at_its_launch(monkeypat
         review = tmp_path / name / "review"
         (review / seat_jail.HOST_TREE_DIRNAME).mkdir(parents=True)
         return panel_invoker._prepare_jailed_claude(review, tmp_path / name / "seat", auth, 1, 1,
-                                         ("bundle", "instructions"))
+                                         ("bundle", "instructions"), egress=seat_proxy(tmp_path))
 
     sc.store_override(b"TOKEN-SUBSCRIPTION-A")
     first = _launch("leg-1")
@@ -1063,7 +1065,7 @@ def test_a_seat_launched_with_an_override_bound_elsewhere_uses_the_login(monkeyp
     (review / seat_jail.HOST_TREE_DIRNAME).mkdir(parents=True)
     seat = panel_invoker._prepare_jailed_claude(
         review, tmp_path / "leg" / "seat", types.SimpleNamespace(staged_tree_sha256="a" * 64),
-        1, 1, ("bundle", "instructions"))
+        1, 1, ("bundle", "instructions"), egress=seat_proxy(tmp_path))
     assert delivered == [b"TOKEN-LOGIN-SUBSCRIPTION-A"]
     assert seat.source == sc.SOURCE_LOGIN
     assert seat.notices == [sc.OVERRIDE_OTHER_SUBSCRIPTION]

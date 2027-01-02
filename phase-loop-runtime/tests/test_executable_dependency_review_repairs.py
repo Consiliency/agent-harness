@@ -16,6 +16,7 @@ from phase_loop_runtime import gemini_heartbeat, launcher, panel_invoker as pane
 from phase_loop_runtime.executable_dependency import (
     ExecutableDependencyError, ProjectionPolicy, admit_executable_dependency,
 )
+from claude_seat_fakes import seat_proxy
 
 
 def _admit(fixture, **kwargs):
@@ -584,7 +585,7 @@ def test_second_jail_revalidation_failure_closes_all_inputs(tmp_path, monkeypatc
             args = (review, tmp_path / 'seat', authorization, 1, os.getpid(), ('bundle', 'brief'))
             with pytest.raises(ExecutableDependencyError, match='source_changed'):
                 if provider == 'claude':
-                    panel._prepare_jailed_claude(*args)
+                    panel._prepare_jailed_claude(*args, egress=seat_proxy(tmp_path))
                 else:
                     panel._prepare_jailed_gemini(*args, egress, env={'HOME': str(tmp_path)})
             assert len(built) == 1

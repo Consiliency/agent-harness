@@ -39,6 +39,7 @@ from phase_loop_runtime import panel_invoker as pi
 from phase_loop_runtime import seat_credentials as sc
 from phase_loop_runtime import seat_jail
 from phase_loop_runtime import seat_preflight as sp
+from claude_seat_fakes import jail_egress, without_login
 
 PROVEN = sc.LoginProof(sc.SOURCE_LOGIN, "oauth_token", "none")
 ACCESS = "fake-login-access-" + "t" * 24
@@ -453,12 +454,19 @@ def _route_key(**changes):
 
 
 def _keyed_claude_seat(tmp_path, key):
+    from phase_loop_runtime import seat_egress_proxy
+
+    egress = jail_egress(tmp_path)
+
     def jail(qualification_key):
         return seat_jail.SeatJail(
             leg="claude", process_owner=(), path_map={}, env={}, pass_fds=(),
             seccomp_fd=-1, profile_id="fixture", profile_digest=key.profile_digest,
             filter_digest="b" * 64, seat_ids=(1, 1), provider_argv0="/seat/bin/claude",
             provider_path="/x", qualification_key=qualification_key,
+            egress_ca=str(egress["egress_ca"]), egress_proxy=egress["egress_proxy"],
+            isolation_allowlist_digest=seat_egress_proxy.allowlist_ref("claude").content_digest,
+            isolation_egress_mode="private-proxy",
         )
 
     seat = pi._JailedSeat(jail=jail(key), probe_jail=jail(key), holder_pid=1, token=b"",
@@ -1907,7 +1915,8 @@ def test_run_jailed_needs_the_seats_prepared_launch_and_never_rereads_it(sealed_
 
 
 @pytest.mark.parametrize("seen", ["bridge", "admission"])
-def test_an_sdk_violation_is_kept_when_the_run_then_raises(monkeypatch, seen):
+def test_an_sdk_violation_is_kept_when_the_run_then_raises(monkeypatch, tmp_path, seen):
+    monkeypatch.setattr(pi._seat_uid, "read_in_h", without_login(pi._seat_uid.read_in_h))
     monkeypatch.setattr(pi, "_cleanup_jailed_seat", lambda seat, **k: None)
     prepared = types.SimpleNamespace(install=None)
     monkeypatch.setattr(sdk, "still_current", lambda _prepared: prepared)
@@ -1920,7 +1929,7 @@ def test_an_sdk_violation_is_kept_when_the_run_then_raises(monkeypatch, seen):
 
     monkeypatch.setattr(pi, sdk.PARENT_LEG_HELPER, helper)
     seat = types.SimpleNamespace(jail=sdk_tests.fake_jail(), token=sdk_tests.SEAT_TOKEN,
-                                 sdk_prepared=prepared)
+                                 sdk_prepared=prepared, holder_pid=1, seat_dir=tmp_path)
     evidence: dict = {}
     sink: list = []
     with pytest.raises(pi.ProviderProcessGroupQuiescenceError):

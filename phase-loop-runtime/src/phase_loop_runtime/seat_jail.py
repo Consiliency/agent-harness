@@ -129,6 +129,9 @@ GEMINI_WRITABLE_DOTDIR_DIRS: tuple[str, ...] = ("config",)
 HOST_GEMINI_WRITABLE_DIRNAME = ".agy-rw"
 SEAT_GEMINI_WORKSPACE = SEAT_HOME + "/workspace"
 SEAT_EGRESS_CA = SEAT_ROOT + "/egress-ca.pem"
+#: The seat's proxy address, equal to ``seat_egress_proxy.SEAT_PROXY_URL``. The Claude
+#: environment takes it from here because the jail digest covers every module it imports.
+SEAT_EGRESS_PROXY_URL = "http://127.0.0.1:3128"
 
 # Host layout under a leg's review dir.
 HOST_TREE_DIRNAME = "reviewed-tree"
@@ -720,6 +723,13 @@ NOTICES: Mapping[str, tuple[str, str, str]] = {
         "run `phase-loop agy-qualification run` to qualify it on this host, or re-enable "
         "`[agy] self_qualification` in your user board config if you opted out "
         "(see `phase-loop agy-qualification status`)"),
+    # SEATS CLAUDENET (agent-harness#1820), IF-0-CLAUDENET-3.
+    "claude_seat_token_refreshed_in_jail": (
+        "leg ended",
+        "a claude login was found in the seat's home after the run, or the check for one could "
+        "not run",
+        "report the outcome privately; the seat stays degraded. In the private report, first "
+        "check whether the seat's namespace had already ended, which gives this code too"),
     # SEATS CODEX (agent-harness#1820), IF-0-CODEX-5: the jailed Codex seat's own codes. Each
     # has one OD-10 entry in `seat_route_contract.OD10_CLASSES`; all are terminal.
     "codex_seat_credential_missing": (

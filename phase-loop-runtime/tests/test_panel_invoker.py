@@ -861,10 +861,11 @@ def test_seats_firstseat_exec_record_claude_adapters(tmp_path, monkeypatch, rout
 @pytest.mark.parametrize("vendor,exit_code", [("gemini", 43), ("claude", 44)])
 def test_seats_firstseat_exec_record_jailed_adapters(tmp_path, monkeypatch, vendor, exit_code):
     from types import SimpleNamespace
+    from claude_seat_fakes import without_login
     from phase_loop_runtime import panel_invoker as pi
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     monkeypatch.setattr(pi, "_cleanup_jailed_seat", lambda *a, **k: None)
-    monkeypatch.setattr(pi._seat_uid, "read_in_h", lambda *a, **k: b"")
+    monkeypatch.setattr(pi._seat_uid, "read_in_h", without_login(lambda *a, **k: b""))
     monkeypatch.setattr(pi, "_parent_auth_state", lambda *a: "healthy")
     jail = SimpleNamespace(env={}, leg=vendor, provider_argv0="/seat/bin/" + vendor,
         profile_digest="d", profile_id="p", filter_digest="f",
@@ -2213,6 +2214,7 @@ def test_fresh_window_launch_jails_rewrites_token_fd_in_process_owner(tmp_path):
     """Cloning a token-bearing SeatJail updates env, pass_fds, token_fd, and Bubblewrap's
     --setenv CLAUDE_TOKEN_FD_ENV argument in process_owner so bwrap passes the fresh pipe."""
     import os
+    from claude_seat_fakes import jail_egress
     from phase_loop_runtime import panel_invoker as pi, seat_jail
 
     provider_bin = tmp_path / "claude"
@@ -2224,7 +2226,7 @@ def test_fresh_window_launch_jails_rewrites_token_fd_in_process_owner(tmp_path):
 
     template = pi._build_jail_with_owned_inputs(
         "claude", subdir, provider_bin, artifact=b"bundle", instructions=b"instr",
-        seat_ids=(2, 2), token=b"template-token",
+        seat_ids=(2, 2), token=b"template-token", **jail_egress(tmp_path),
     )
     try:
         assert template.token_fd is not None

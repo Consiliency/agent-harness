@@ -36,6 +36,7 @@ import pytest
 from phase_loop_runtime import review_stage, seat_jail, seat_keyring_exec
 
 from ._seat_prereq import requires_userns
+from claude_seat_fakes import jail_egress
 
 X86 = seat_jail.AUDIT_ARCH_X86_64
 I386 = seat_jail.AUDIT_ARCH_I386
@@ -285,7 +286,8 @@ def _jail(tmp_path: Path, *, token: bytes | None = SENTINEL_TOKEN, **kw) -> seat
     token_fd = seat_jail.token_pipe(token) if token is not None else None
     return seat_jail.build_seat_jail("claude", review, Path("/usr/bin/true"),
                                      bundle_memfd=bundle, instructions_memfd=brief,
-                                     token_fd=token_fd, seat_ids=(1, 1), **kw)
+                                     token_fd=token_fd, seat_ids=(1, 1),
+                                     **{**jail_egress(tmp_path), **kw})
 
 
 def _run_in(jail: seat_jail.SeatJail, script: str, *args: str,

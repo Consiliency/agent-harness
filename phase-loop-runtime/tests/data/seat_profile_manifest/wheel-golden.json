@@ -2,7 +2,8 @@
   "permissions": {
     "allowlists": {
       "claude": {
-        "state": "no_packaged_allowlist"
+        "content_digest": "422906a6883630d0377de0d736b6a362c36e61a1ae338489932b51731baa9fcb",
+        "id": "claude"
       },
       "codex": {
         "content_digest": "559e7973c7c0d4e1234d1d23db3d5eab6c83996dfaaf75ff65482f19abffa21e",

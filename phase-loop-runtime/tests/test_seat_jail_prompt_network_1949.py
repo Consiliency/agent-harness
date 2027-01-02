@@ -1,8 +1,8 @@
 """Regression tests for Consiliency/agent-harness#1949:
 Derive ``model_only_network`` on jailed review pointer prompts from the seat's egress
 configuration (allowlisted proxy / ``profile.allowlist_id``) rather than hardcoding
-``leg == "gemini"``, so jailed Codex (and other allowlisted jailed seats) are told they
-have no network beyond their model while jailed Claude keeps its open-egress preamble.
+``leg == "gemini"``, so every allowlisted jailed seat is told that it has no network beyond its
+model. Jailed Claude is one of them since its profile names an allowlist (agent-harness#1820).
 """
 
 from __future__ import annotations
@@ -39,9 +39,9 @@ def test_jailed_seat_model_only_network_follows_allowlist_and_proxy(codex_profil
     assert pi._jailed_seat_model_only_network("codex") is True
     assert pi._jailed_seat_model_only_network("gemini") is True
     assert pi._jailed_seat_model_only_network("grok") is True
-    assert pi._jailed_seat_model_only_network("claude") is False
+    assert pi._jailed_seat_model_only_network("claude") is True
     # An active allowlisting egress proxy forces model-only even for an unknown leg.
-    assert pi._jailed_seat_model_only_network("claude", egress_proxy=SimpleNamespace()) is True
+    assert pi._jailed_seat_model_only_network("unregistered-leg", egress_proxy=SimpleNamespace()) is True
     assert pi._jailed_seat_model_only_network("unregistered-leg") is False
 
 
@@ -191,7 +191,7 @@ def test_default_spawn_jailed_grok_receives_model_only_network_prompt(
 
 
 @pytest.mark.parametrize("route", [None, "print", "tui"])
-def test_default_spawn_jailed_claude_keeps_open_egress_network_prompt(
+def test_default_spawn_jailed_claude_receives_model_only_network_prompt(
     tmp_path, monkeypatch, route
 ):
     if route is None:
@@ -199,5 +199,5 @@ def test_default_spawn_jailed_claude_keeps_open_egress_network_prompt(
     else:
         monkeypatch.setenv("PHASE_LOOP_PANEL_CLAUDE_ROUTE", route)
     prompt = _run_jailed_default_spawn(monkeypatch, tmp_path, "claude")
-    assert "you MAY use the PUBLIC internet" in prompt
-    assert "no network beyond your own model" not in prompt
+    assert "There is no network beyond your own model:" in prompt
+    assert "PUBLIC internet" not in prompt

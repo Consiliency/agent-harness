@@ -23,8 +23,8 @@ from email.parser import BytesHeaderParser
 from pathlib import Path
 from types import SimpleNamespace
 
-SCHEMA = "seat-profile-receipt.v3"
-TOOL_VERSION = "3"
+SCHEMA = "seat-profile-receipt.v4"
+TOOL_VERSION = "4"
 RECIPE_ID = "seat_fixed_system_mounts.v1"
 CALLBACK_RECIPE_ID = "seat_provider_argv_callbacks.v1"
 DISPATCH_BUILDER_RECIPE_ID = "seat_jailed_dispatch_builders.v1"
@@ -46,9 +46,9 @@ SEGMENT = re.compile(r"[A-Za-z0-9_.+!\-]+")
 DIST_INFO = re.compile(r"phase_loop_runtime-([A-Za-z0-9_.+!]+)\.dist-info")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 DEPENDENCY = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,127}")
-ALLOWLIST_IDS = {"claude": None, "gemini": "gemini", "codex": "codex", "grok": "grok-review"}
+ALLOWLIST_IDS = {"claude": "claude", "gemini": "gemini", "codex": "codex", "grok": "grok-review"}
 ALLOWLIST_MEMBERS = frozenset(f"seat_egress/{id_}-allowlist.json"
-                              for id_ in ALLOWLIST_IDS.values() if id_ is not None)
+                              for id_ in ALLOWLIST_IDS.values())
 PROXY_MEMBERS = frozenset(f"seat_egress/{name}" for name in
                           ("proxy.mjs", "ca.mjs", "package.json", "package-lock.json"))
 # The Gemini admission lookup runs during the Grok callback's import chain.
@@ -87,7 +87,7 @@ PERMISSION_MEMBERS = frozenset({
     "pipeline_adapter/flag.py", "pipeline_adapter/markers.py", "profiles.py", "provenance.py",
     "provider_tree_proof.py", "roadmap_authority.py", "roadmap_lint.py", "run_scratch.py",
     "runtime_paths.py", "runtime_resources.py", "sandbox_placement.py", "sandbox_retention.py",
-    "seat_credentials.py", "seat_host_namespace.py", "seat_jail_autoqualify.py", "seat_preflight.py",
+    "seat_claude_containment.py", "seat_credentials.py", "seat_host_namespace.py", "seat_jail_autoqualify.py", "seat_preflight.py",
     "seat_route.py", "seat_session_label.py", "seat_tool_evidence.py", "seat_uid.py",
     "seat_window_supply.py", "skill_inventory.py", "state_degradation.py",
 }) | ALLOWLIST_MEMBERS
@@ -335,13 +335,10 @@ def evaluate_permissions() -> dict:
         profile = profile_for(leg)
         if profile is None or profile.allowlist_id != id_:
             raise ValueError("unexpected packaged allowlist declaration")
-        if id_ is None:
-            allowlists[leg] = {"state": "no_packaged_allowlist"}
-        else:
-            reference = allowlist_ref(id_)
-            if reference.id != id_:
-                raise ValueError("unexpected packaged allowlist reference")
-            allowlists[leg] = {"id": reference.id, "content_digest": reference.content_digest}
+        reference = allowlist_ref(id_)
+        if reference.id != id_:
+            raise ValueError("unexpected packaged allowlist reference")
+        allowlists[leg] = {"id": reference.id, "content_digest": reference.content_digest}
         cases = {
             "defaults": ArgvInputs(provider_argv0="<provider>"),
             "explicit": ArgvInputs(provider_argv0="<provider>", model="<model>", effort="high",
@@ -509,11 +506,8 @@ def valid_permissions(value) -> bool:
         return False
     for leg, id_ in ALLOWLIST_IDS.items():
         row = rows[leg]
-        if id_ is None:
-            if row != {"state": "no_packaged_allowlist"}:
-                return False
-        elif (not isinstance(row, dict) or row.keys() != {"id", "content_digest"} or row["id"] != id_
-              or not isinstance(row["content_digest"], str) or not SHA256.fullmatch(row["content_digest"])):
+        if (not isinstance(row, dict) or row.keys() != {"id", "content_digest"} or row["id"] != id_
+                or not isinstance(row["content_digest"], str) or not SHA256.fullmatch(row["content_digest"])):
             return False
     return True
 

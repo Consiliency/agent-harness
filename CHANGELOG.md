@@ -11,10 +11,32 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 - **Jailed Claude reviewers use print mode by default.** With `PHASE_LOOP_PANEL_CLAUDE_ROUTE`
   unset or blank, a jailed Claude review seat now runs `claude -p` instead of the TUI. This is
   an interim choice of the owner after the first measurement session (decision record §4c).
-  Print mode is still experimental and unqualified, and it has open internet access until the
-  Claude address list is in place. The first jailed Claude review on a host after the update
-  qualifies the jail once more, because a pass counts for one transport.
+  Print mode is still experimental and unqualified. The first jailed Claude review on a host after
+  the update qualifies the jail once more, because a pass counts for one transport.
   `PHASE_LOOP_PANEL_CLAUDE_ROUTE=tui` keeps the TUI.
+- **A jailed Claude seat reaches only its address list (agent-harness#1820).** `print`, `tui` and
+  `sdk` now run behind a proxy of their own that lets through only the requests of
+  `seat_egress/claude-allowlist.json`. The dated exception for open egress ends with this.
+  - **What to do:** run `phase-loop seat-egress install` once per user on a host with Claude seats
+    (Node 22.12 or newer, npm, and the system tools `which`, `bwrap`, `socat` and `rg`). Without it
+    the seat does not run and reports `seat_egress_not_installed`. `phase-loop seat-egress status`
+    shows before the update whether it is there. With `PHASE_LOOP_SANDBOX_EGRESS_OPTIONAL=1` it
+    reports `seat_sandbox_egress_opt_out`.
+  - A list that is missing or damaged refuses the seat (`seat_egress_allowlist_missing`,
+    `seat_egress_integrity_failed`). There is no way back to open egress.
+  - **`tui` is not measured on this list.** A `tui` seat may fail on a request that the list
+    refuses; it then ends degraded with its usual code.
+  - A jailed Claude reviewer is now told that it has no network beyond its own model. It can no
+    longer look anything up on the web.
+  - `[sandbox] allow_private_endpoints` no longer opens anything for a jailed Claude seat.
+  - After every run the seat's home is searched for a Claude login. One that is there, or a check
+    that cannot run, ends the leg as the new security code `claude_seat_token_refreshed_in_jail`.
+    A token in the output is still named first.
+  - The seat sets `DISABLE_UPDATES=1`. A Claude leg's evidence now names the list and its digest,
+    and notes a teardown that failed beside a found login. The leg record already counts refused
+    requests (`egress_observation`).
+  - The release evidence has new versions, because Claude now has a packaged list: receipt v4,
+    receipt tool v4 and manifest v3. Verifiers must review and pin the new tool.
 
 ### Added
 
@@ -22,9 +44,7 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `seat_egress/claude-allowlist.json`. It allows seven requests, all to `api.anthropic.com`.
   Claude Code 2.1.358 made them in the W0 measurement of the `print` transport. It also asked for
   a log host, which the list refuses: one real review behind the list asked for that host, was
-  refused and still completed. `start_private_proxy` accepts the id `claude`. This alone changes
-  nothing for a seat: the Claude profile does not name the list yet, so a jailed Claude seat keeps
-  its open network access until the profile change that follows.
+  refused and still completed. `start_private_proxy` accepts the id `claude`.
 - The shared isolation-probe contract includes `seat_egress_proxy.py`, which changes here. So every
   vendor's saved isolation pass is renewed once per host and account, without a provider call. The
   profile change for Claude does the same and ships in the same release, so it happens only once.

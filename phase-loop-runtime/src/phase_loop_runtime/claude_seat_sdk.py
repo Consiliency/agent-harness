@@ -1456,9 +1456,13 @@ def run_jailed(
     one refuses. Without the parent leg helper (:data:`PARENT_LEG_HELPER`) it refuses
     ``claude_sdk_worker_unavailable`` and launches nothing. Tears the seat down whatever
     happens."""
-    from . import seat_jail as _seat_jail
+    from . import seat_claude_containment, seat_jail as _seat_jail
 
     pi = _pi()
+    outcome: tuple[str, str] | None = None  # the bridge's verdict, once the CLI was launched
+    result: tuple[str, str] = ("DEGRADED", "")
+    launched = refreshed = False
+    ended: BaseException | None = None  # a cancellation or the time limit
 
     def fail(code: str, status: str = "DEGRADED") -> tuple[str, str]:
         if failure_detail_sink is not None:
@@ -1466,6 +1470,15 @@ def run_jailed(
         if broker_evidence is not None:
             broker_evidence["claude_admission"] = {"outcome": "refused", "code": code}
         return status, ""
+
+    def decided(verdict: str, value: str) -> tuple[str, str]:
+        if verdict != "admitted":
+            return fail(value)
+        if broker_evidence is not None:
+            broker_evidence.update(bridge.admission.evidence())
+            broker_evidence["claude_admission"] = {"outcome": "admitted", "code": "none"}
+        status = pi._classify_leg(0, value.strip(), "claude_print_result", "review")
+        return (status, value.strip()) if status == "OK" else fail(RESULT_UNPROVEN)
 
     bridge: SDKBridge | None = None
     try:
@@ -1500,27 +1513,46 @@ def run_jailed(
         effort_value = command[command.index("--effort") + 1] if "--effort" in command else None
         options = frozen_options(model=requested, effort=effort_value, session_id=session_id,
                                  settings=pi._claude_panel_settings(env))
+        launched = True
         try:
             run = helper(command, spec=spec, bridge=bridge, prepared=prepared, options=options,
                          cwd=Path(_seat_jail.SEAT_TREE), env=cli_env(jail),
                          deadline_s=float(max(1, int(backstop_s))), seat=seat,
                          quiescence_latch=quiescence_latch, review_monitor=review_monitor)
         except TransportRefused as refusal:
-            return fail(refusal.code)
-        verdict, value = bridge.outcome(int(getattr(run, "returncode", 1)))
-        if verdict != "admitted":
-            return fail(value)
-        if broker_evidence is not None:
-            broker_evidence.update(bridge.admission.evidence())
-            broker_evidence["claude_admission"] = {"outcome": "admitted", "code": "none"}
-        status = pi._classify_leg(0, value.strip(), "claude_print_result", "review")
-        return (status, value.strip()) if status == "OK" else fail(RESULT_UNPROVEN)
+            outcome = ("refused", refusal.code)
+        except (pi._ReviewOperationCancelled, pi.subprocess.TimeoutExpired) as exc:
+            ended = exc  # raised again below, unless the seat holds a login
+        else:
+            outcome = bridge.outcome(int(getattr(run, "returncode", 1)))
     finally:
-        if sys.exception() is not None and bridge is not None:
-            seen = bridge.violation or bridge.admission.violation
-            if seen is not None:
-                fail(seen)  # the outcome is not reached: keep what the stream already showed
-        pi._cleanup_jailed_seat(seat, primary=sys.exception())
+        primary = ended if ended is not None else sys.exception()
+        try:
+            if launched:
+                # Before the teardown removes the seat's home, whatever ended the CLI.
+                refreshed = seat_claude_containment.check_after_launch(seat)
+            if refreshed:
+                if ended is not None and not bridge.cli_eof:
+                    bridge.cli_stdout_eof()  # the cut last line, which may hold the token
+                found = (*(outcome or ()), bridge.violation, bridge.admission.violation)
+                result = fail(TOKEN_IN_OUTPUT if TOKEN_IN_OUTPUT in found
+                              else seat_claude_containment.REFRESHED_CODE)
+                if primary is None:
+                    # The leg already has its result: a failed teardown must not replace it.
+                    primary = _seat_jail.SeatSandboxRefused(
+                        seat_claude_containment.REFRESHED_CODE)
+            elif primary is not None and bridge is not None:
+                seen = bridge.violation or bridge.admission.violation
+                if seen is not None:
+                    fail(seen)  # the outcome is not reached: keep what the stream showed
+            elif outcome is not None:
+                result = decided(*outcome)  # recorded first: the teardown may raise
+        finally:
+            pi._cleanup_jailed_seat(seat, primary=primary)
+            seat_claude_containment.record_cleanup(broker_evidence, primary)
+    if ended is not None and not refreshed:
+        raise ended
+    return result
 
 
 # --------------------------------------------------------------------------------------

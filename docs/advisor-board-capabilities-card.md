@@ -703,7 +703,7 @@ run toolless and never counted toward the reviewer floor (agent-harness#1244).
 
 ### Jailed Claude transports (SEATS CLAUDE, agent-harness#1820)
 
-**Jailed Claude default:** `print`, an interim choice (OD-3b, the print-route record's §4c); it runs on open egress until CLAUDENET exits and awaits its row window.
+**Jailed Claude default:** `print`, an interim choice (OD-3b, the print-route record's §4c); its open egress ended with CLAUDENET, and it awaits its row window.
 
 The jailed Claude seat reads `PHASE_LOOP_PANEL_CLAUDE_ROUTE`. Unset or blank selects `print`.
 `tui` selects the TUI, the default before. Each transport needs its own qualification pass on a
@@ -712,13 +712,23 @@ own Claude login to review your own work; the record does not cover a seat on an
 login. `print` is the jailed print transport: the jailed TUI command plus `-p`, stream-json
 output with the prompt on stdin, and `--no-session-persistence`, never `--bare`, in the same
 jail, staged clone, tool set and teardown. **`print` is experimental and unqualified, also as
-the default**: it has no row window yet (§4a items 6 and 7), and it runs on open egress until
-CLAUDENET confines the Claude seat. It admits only one successful `result` for its own session
+the default**: it has no row window yet (§4a items 6 and 7). It admits only one successful `result` for its own session
 after a `system/init` reporting `apiKeySource: "none"`, and salvages nothing. `sdk` is refused
 (`panel_claude_transport_not_admitted`), and any other value is `panel_claude_route_invalid`. A
 refused value launches nothing, and no outcome of one transport launches another: choosing
-`tui` is the operator's selection, never an automatic fallback. The exception for open egress
-ends on 2027-02-02 at the latest.
+`tui` is the operator's selection, never an automatic fallback.
+
+**What a jailed Claude seat can reach.** Every transport runs behind a proxy of its own that lets
+through only the requests of `seat_egress/claude-allowlist.json`, all to `api.anthropic.com`.
+The seat has no other network. The proxy is installed once per user with `phase-loop seat-egress
+install`; without it the seat does not run and reports `seat_egress_not_installed`. The seat also
+sets `DISABLE_UPDATES=1`. The list was measured with `print` only. **`tui` is not measured on this
+list**, so a `tui` seat may fail on a request that the list refuses; it then ends degraded with
+its usual code. If a seat fails without a clear cause, look at `egress_observation` in the leg's
+record: `denied_targets` counts what was refused, and a request outside the list shows as
+`GET api.anthropic.com <other>`. With an expired login, Claude Code also asks for
+`GET /api/oauth/profile` and one more `/api/` path, which the list refuses. So check your Claude
+login first.
 
 **When a `print` review fails**, it names the cause that Claude Code states: a used-up limit
 (`claude_seat_login_rate_limited`, or `claude_seat_token_rate_limited` with the seat token), with
@@ -741,6 +751,7 @@ reported privately to the owner, never in a public issue.
 | Code | OD-10 class | Meaning |
 |---|---|---|
 | `claude_seat_token_in_output` | security | the seat's output carried its credential |
+| `claude_seat_token_refreshed_in_jail` | security | a Claude login was in the seat's home after the run, or the check for one could not run |
 | `claude_seat_api_key_source` | security | the CLI reported a credential source other than the subscription login |
 | `claude_sdk_provenance_refused` | security | the sdk worker install or packaged binding did not verify |
 | `claude_sdk_worker_contract_violation` | security | the sdk worker or stream broke the worker contract |
@@ -850,9 +861,8 @@ profile, remote placement, native fill, then degraded. A failed local rung desce
 `seat_sandbox_unavailable_host`, `seat_sandbox_unavailable_tiocsti`,
 `seat_sandbox_unavailable_seat_uid` or `seat_egress_not_installed`, unless a reviewed
 routed-remote row or capacity grant explicitly selects remote. All other route failures are
-terminal and retain their typed route code. Grok's `unconfined` and Claude's `open egress`
-exceptions expire with a typed refusal. Codex review seats have a registered profile,
-so their legacy `unconfined` exception is never consulted.
+terminal and retain their typed route code. Every registered profile names an address list,
+so no exception for open or unconfined egress is consulted.
 
 The `remote` mode is inactive in the shipped kit: its descend set and packaged capacity
 grants are empty. Local capacity exhaustion therefore remains degraded unless a later remote

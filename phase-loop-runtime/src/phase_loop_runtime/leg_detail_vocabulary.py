@@ -235,6 +235,7 @@ HARNESS_DETAIL_CODES: frozenset[str] = frozenset({
     "seat_sandbox_egress_opt_out", "seat_sandbox_root_fell_back", "seat_sandbox_root_unapplied",
     "seat_staging_below_floor", "seat_filesystem_unconfined", "seat_tool_denied",
     "claude_seat_token_missing", "claude_seat_token_rejected", "claude_seat_token_in_output",
+    "claude_seat_token_refreshed_in_jail",
     "claude_seat_token_rate_limited", "claude_seat_bypass_ack_blocked",
     "claude_seat_login_rate_limited", "claude_seat_login_rejected",
     "claude_seat_override_other_subscription",

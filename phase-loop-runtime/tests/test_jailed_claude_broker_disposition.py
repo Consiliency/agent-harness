@@ -30,6 +30,7 @@ from phase_loop_runtime.advisor_board.fixtures import DEFAULT_SEATS
 from phase_loop_runtime.advisor_board.matrix import default_matrix
 from phase_loop_runtime.advisor_board.schema import Board
 from .harden_tdd_guard import invoke_sanctioned_board_control
+from claude_seat_fakes import without_login
 
 
 class _FakeJail:
@@ -81,7 +82,7 @@ def _patch_jailed_seat_io(monkeypatch, *, transcript: bytes = b"", output: bytes
 
             shutil.rmtree(snapshots, ignore_errors=True)
 
-    monkeypatch.setattr(pi._seat_uid, "read_in_h", fake_read)
+    monkeypatch.setattr(pi._seat_uid, "read_in_h", without_login(fake_read))
     monkeypatch.setattr(pi, "_cleanup_jailed_seat", fake_cleanup)
     monkeypatch.setattr(pi, "_broker_claude_tui_command", lambda **k: ["/seat/bin/claude"])
     monkeypatch.setattr(pi, "_record_executable_dependency_evidence", lambda *a, **k: None)
@@ -157,6 +158,7 @@ def _patch_jailed_claude_spawn_env(
         )
     else:
         monkeypatch.setattr(pi, "_await_claude_login", login_wait_fn)
+    monkeypatch.setattr(pi._seat_uid, "read_in_h", without_login(pi._seat_uid.read_in_h))
     fake_seat = _FakeSeat(tmp_path)
     monkeypatch.setattr(pi, "_prepare_jailed_claude", lambda *a, **k: fake_seat)
     monkeypatch.setattr(

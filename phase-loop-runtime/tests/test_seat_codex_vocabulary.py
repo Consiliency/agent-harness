@@ -257,6 +257,9 @@ def test_removing_the_codex_entries_leaves_the_base_table():
 
     later = {code for code in contract.OD10_CLASSES if code.startswith(LATER_SEAT_PREFIXES)}
     later |= BOUNDARY_QUALIFICATION_CODES
+    # CLAUDENET's one entry, held by `test_seat_claude_containment.py`. Without it the table
+    # is still the base table.
+    later.add("claude_seat_token_refreshed_in_jail")
     base = {code: cls for code, cls in contract.OD10_CLASSES.items()
             if not code.startswith("codex_seat_") and code not in later}
     assert len(BASE_OD10_CLASSES) == 131

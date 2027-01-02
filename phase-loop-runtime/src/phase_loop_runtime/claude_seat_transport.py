@@ -1213,6 +1213,9 @@ SDK_PROOF_UNBOUND: Mapping[str, frozenset[str]] = MappingProxyType({
         "_LEG_POST_EXIT_GRACE_S", "_LEG_STALL_THRESHOLD_S", "_OWNED_LAUNCH",
         "_ProviderQuiescenceLatch", "_ReviewMonitor", "_ReviewOperationCancelled",
         "_await_gemini_login", "_build_jail_with_owned_inputs", "_child_scratch_kwargs",
+        # CLAUDENET: the seat proxy of `_prepare_jailed_claude`. Launch egress machinery in
+        # the parent, outside the worker, which has no network at all.
+        "_claude_jail_egress_inputs", "_claude_seat_egress", "_require_private_proxy_token",
         # Grok tool-surface, lane L2b: wraps the grok rehearsal's spawn hook for the capped
         # spawn boundary. `launch_provider` references it only when a caller passes
         # `spawn_hook`, which only the rehearsal does; classified like `_count_provider_spawn`.
@@ -1272,7 +1275,8 @@ SDK_DEPENDENCY_INVENTORY: tuple[str, ...] = (
     "__future__", "argparse", "ast", "base64", "dataclasses", "errno", "hashlib",
     "importlib", "json", "os", "platform", "pwd", "re", "secrets", "shutil", "stat",
     "struct", "sys", "tempfile", "pathlib", "types", "typing", "uuid", "zipfile",
-    ".claude_seat_transport", ".claude_seat_print", ".seat_jail", ".seat_uid",
+    ".claude_seat_transport", ".claude_seat_print", ".seat_claude_containment",
+    ".seat_jail", ".seat_uid",
     ".panel_invoker", ".",
 )
 #: The install and private bindings the canonical digest joins to the repository's, each
