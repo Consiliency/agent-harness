@@ -13,7 +13,12 @@ from phase_loop_runtime.launcher import (
 )
 from phase_loop_runtime.models import ExecutionPolicyRule, ModelSelection
 from phase_loop_runtime.profiles import _resolve_policy_model
-from phase_loop_runtime.profiles import resolve_execution_policy, resolve_model_selection_from_policy, resolve_profile_for_executor
+from phase_loop_runtime.profiles import (
+    resolve_execution_policy,
+    resolve_model_selection_from_policy,
+    resolve_profile_for_executor,
+    shipped_model_policy_rule,
+)
 
 
 class PhaseLoopExecutionPolicyTest(unittest.TestCase):
@@ -116,6 +121,90 @@ class PhaseLoopExecutionPolicyTest(unittest.TestCase):
         self.assertEqual(resolved.model, "gpt-5.6-sol")
         self.assertEqual(resolved.effort, "xhigh")
         self.assertEqual(resolved.execution_policy_source, "phase-plan policy")
+
+    def test_operator_executor_overrides_policy_and_drops_its_model(self):
+        plan = ExecutionPolicyRule(
+            selector="execute",
+            action="execute",
+            executor="codex",
+            model="gpt-5.6-sol",
+            effort="high",
+            source="plan:execute",
+        )
+
+        def resolve(operator_executor, **policies):
+            return resolve_execution_policy(
+                action="execute",
+                executor="claude",
+                model_selection=ModelSelection(profile="execute", model="claude-default", effort="medium"),
+                operator_executor=operator_executor,
+                **policies,
+            )
+
+        for layer in ("plan_policy", "roadmap_policy"):
+            with self.subTest(layer=layer):
+                resolved = resolve("claude", **{layer: plan})
+                self.assertEqual((resolved.executor, resolved.model), ("claude", "claude-default"))
+                self.assertEqual(resolved.effort, "high")
+                self.assertEqual(resolved.executor_source, "CLI/operator override")
+                self.assertEqual(
+                    resolved.execution_policy_override_reason,
+                    "operator supplied --executor; policy named `codex`",
+                )
+
+        # Without --executor the plan still decides, and an agreeing plan keeps its model.
+        self.assertEqual(resolve(None, plan_policy=plan).executor, "codex")
+        agreeing = ExecutionPolicyRule(executor="claude", model="claude-pinned", source="plan:execute")
+        self.assertEqual(resolve("claude", plan_policy=agreeing).model, "claude-pinned")
+
+    def _override_codex_line(self, *, executor="claude", operator_effort=None, action="execute", **line):
+        rule = ExecutionPolicyRule(
+            selector=action, action=action, executor="codex", model="gpt-5.6-sol", source=f"plan:{action}", **line
+        )
+        return resolve_execution_policy(
+            action=action,
+            executor=executor,
+            model_selection=resolve_profile_for_executor(action=action, executor=executor, effort=operator_effort),
+            operator_executor="claude",
+            operator_effort=operator_effort,
+            plan_policy=rule,
+            model_policy_rule=shipped_model_policy_rule(action, executor),
+        )
+
+    def test_overridden_effort_the_new_executor_cannot_run_becomes_its_default(self):
+        resolved = self._override_codex_line(effort="xhigh")
+        self.assertEqual((resolved.executor, resolved.effort), ("claude", "medium"))
+        self.assertEqual(
+            resolved.execution_policy_override_reason,
+            "operator supplied --executor; policy named `codex` and effort `xhigh`, which `claude` does not support",
+        )
+        # An effort it supports stays, and so does the line's own fallback.
+        self.assertEqual(self._override_codex_line(effort="max").effort, "max")
+        with_fallback = self._override_codex_line(
+            effort="xhigh", unsupported_policy_behavior="fallback", fallback="high"
+        )
+        self.assertEqual(with_fallback.effort, "high")
+        # A fallback model or executor does not say which effort to use.
+        for fallback in ("gpt-5.6-sol", "codex"):
+            self.assertEqual(
+                self._override_codex_line(
+                    effort="xhigh", unsupported_policy_behavior="fallback", fallback=fallback
+                ).effort,
+                "medium",
+            )
+        # An effort the operator gives is never replaced, supported or not.
+        self.assertEqual(self._override_codex_line(effort="xhigh", operator_effort="low").effort, "low")
+        with self.assertRaisesRegex(ValueError, "unsupported effort `xhigh`"):
+            self._override_codex_line(effort="medium", operator_effort="xhigh")
+
+    def test_overridden_reason_is_not_reported_for_a_fallback_executor(self):
+        resolved = self._override_codex_line(executor="gemini", override_reason="codex knows this code")
+        self.assertEqual(resolved.executor, "gemini")
+        self.assertNotIn("codex", resolved.execution_policy_override_reason or "")
+
+    def test_operator_executor_overrides_a_review_pin(self):
+        resolved = self._override_codex_line(action="review")
+        self.assertEqual((resolved.executor, resolved.executor_source), ("claude", "CLI/operator override"))
 
     def test_operator_model_and_effort_override_policy(self):
         plan = ExecutionPolicyRule(

@@ -29,7 +29,9 @@ lane count is not a test-worker allowance.
 
 Selection without disjoint ownership, conflicting executor pins, unavailable
 worktrees/specs, and capacity below two produce reason-coded serial fallback
-before launch. After any child starts, failures preserve recovery evidence and
+before launch. A lane that only inherits the phase's `execute:` pin does not conflict with
+`--executor`, which outranks that pin. A different executor on the lane's own policy line
+still does; the serial run then uses the phase's executor. After any child starts, failures preserve recovery evidence and
 block instead of launching a second coarse writer.
 
 That fallback is for the default local route. With `lane_placement: "enabled"` in the

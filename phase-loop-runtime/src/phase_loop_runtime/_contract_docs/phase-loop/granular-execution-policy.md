@@ -30,6 +30,8 @@ Execution policy resolution is deliberately boring and fail-closed:
 
 The layers merge field by field: a plan policy that sets only `executor` or `effort` still inherits the model class from the layer below. The shipped policy also carries a fallback to `high` for `roadmap`, `plan` and `review`, and `unsupported=block` in a plan does not displace it. `Dispatch Hints` choose the executor only, never the model or effort, and a policy line that names an executor outranks them.
 
+`--executor` outranks an `executor` named in a plan or roadmap policy. The model on that policy line is dropped with it, because it was chosen for the other executor; its effort, work unit and fallback still apply. If the executor that runs does not support that effort and the line names no fallback effort that it supports, the next layer's effort applies, normally the executor's default. The runner prints the override on stderr and records `executor_source` as `CLI/operator override`.
+
 An unsupported model, effort, executor, or capability blocks unless the active policy names an explicit fallback or says to inherit the provider default. Silent provider fallback is not allowed.
 
 ## Provider selection

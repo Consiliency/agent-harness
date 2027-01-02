@@ -721,6 +721,14 @@ Execution policy precedence is frozen as:
 5. `Dispatch Hints` (executor only)
 6. registry defaults
 
+`--executor` outranks an `executor` named in a plan or roadmap policy. The model that
+the policy line set goes with its executor, because it was chosen for that executor;
+the line's other fields still apply. When the executor that runs does not support the
+line's effort and the line names no fallback effort that it supports, the effort from the next layer applies,
+which is that executor's default unless another policy sets one. The runner prints what was overridden on stderr
+and records `executor_source` as `CLI/operator override`. Rotation is not an operator
+override (see executor rotation).
+
 Policy layers merge field by field: a policy that sets only `executor` still
 takes its model and effort from the next layer that sets them. `unsupported=block`
 in a plan or roadmap does not displace a fallback from a lower layer: a `review`
@@ -745,10 +753,10 @@ them does not mean that no other phase is blocked.
 resolved per-phase execution policy under an `execution_policy` block keyed by
 phase alias, with sub-keys for `plan`, `execute`, `repair`, and `review`. Each
 sub-key reports the resolved `executor`, `model`, `effort`, and `source`
-(`phase-plan policy` or `roadmap policy`). Rotation wrappers consult this block
-to pre-resolve executor pins before dispatching, avoiding the per-phase
-`sandbox_command_restriction` failures that arise when an external rotation
-pushes an executor that the plan policy pins to a different harness.
+(`phase-plan policy` or `roadmap policy`). Rotation wrappers read this block to
+find executor pins before dispatching. An executor that a wrapper passes with
+`--executor` outranks the pin, so a wrapper that wants to keep the pin leaves the
+flag out for that phase.
 
 `phase-loop status --runtime-projection --json` emits the
 `DotfilesRuntimeProjection` shape. The projection maps the selected
@@ -1387,6 +1395,7 @@ Default harness policy is explicit. Simple bounded scheduler-assigned lane
 execution defaults to `executor=pi`. A Pi dispatch whose `--model` starts with
 (ignoring case) `claude` or `anthropic/claude` makes Claude Code CLI the preferred
 executor instead, unless a phase plan or roadmap policy names an executor.
+A policy executor that `--executor` overrides does not count.
 Dispatch constraints and executor degradation still apply, so another executor
 can be selected or the dispatch can be blocked. A Claude model set only in a policy
 does not move the dispatch off Pi. Record a reason when a policy keeps a Claude

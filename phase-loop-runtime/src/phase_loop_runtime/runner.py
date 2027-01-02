@@ -286,11 +286,13 @@ from .pipeline_adapter.sibling_matcher import validate_phase_owned_evidence
 from .profiles import (
     apply_model_class_escalation,
     claude_model_executor_flip_target,
+    overridden_effort_unsupported,
     resolve_execution_policy,
     resolve_model_selection_from_policy,
     resolve_profile,
     resolve_profile_for_executor,
     shipped_model_policy_rule,
+    without_overridden_executor,
 )
 from .prompts import build_prompt
 from .provenance import event_provenance, snapshot_provenance, work_unit_provenance
@@ -3753,6 +3755,20 @@ def run_loop(
                 execution_policy_for_action(plan_execution_policy_doc, launch_action) if plan_execution_policy_doc is not None else None
             )
             roadmap_execution_policy = execution_policy_for_action(roadmap_execution_policy_doc, launch_action)
+            # The operator's --executor outranks an executor named in a policy.
+            effective_plan_policy = without_overridden_executor(plan_execution_policy, executor)
+            effective_roadmap_policy = without_overridden_executor(roadmap_execution_policy, executor)
+            for _policy_name, _rule, _effective in (
+                ("phase-plan policy", plan_execution_policy, effective_plan_policy),
+                ("roadmap policy", roadmap_execution_policy, effective_roadmap_policy),
+            ):
+                if _effective is not _rule:
+                    print(
+                        f"[executor] {alias} {launch_action}: --executor {executor} overrides "
+                        f"`{_rule.executor}` from the {_policy_name}"
+                        + (f" and its model `{_rule.model}`" if _rule.model else ""),
+                        file=sys.stderr,
+                    )
             plan_policy_dispatch_hints = execution_policy_dispatch_hints(plan_execution_policy)
             roadmap_policy_dispatch_hints = execution_policy_dispatch_hints(roadmap_execution_policy)
             effective_plan_dispatch_hints = plan_policy_dispatch_hints or plan_dispatch_hints
@@ -3857,8 +3873,8 @@ def run_loop(
                 _flipped_executor = claude_model_executor_flip_target(
                     executor="pi",
                     model=_pi_probe_selection.model,
-                    plan_policy=plan_execution_policy,
-                    roadmap_policy=roadmap_execution_policy,
+                    plan_policy=effective_plan_policy,
+                    roadmap_policy=effective_roadmap_policy,
                 )
                 if _flipped_executor is not None:
                     # agent-harness#1711: validate the post-flip Claude executor
@@ -3927,8 +3943,8 @@ def run_loop(
                         _cand_flipped = claude_model_executor_flip_target(
                             executor="pi",
                             model=_cand_selection.model,
-                            plan_policy=plan_execution_policy,
-                            roadmap_policy=roadmap_execution_policy,
+                            plan_policy=effective_plan_policy,
+                            roadmap_policy=effective_roadmap_policy,
                         )
                         if _cand_flipped is not None:
                             return _cand_flipped
@@ -4118,14 +4134,15 @@ def run_loop(
                 profile=model_profile,
                 model=model,
                 effort=effort,
-                plan_policy=plan_execution_policy,
-                roadmap_policy=roadmap_execution_policy,
+                plan_policy=effective_plan_policy,
+                roadmap_policy=effective_roadmap_policy,
             )
             try:
                 execution_policy = resolve_execution_policy(
                     action=launch_action,
                     executor=resolved_executor,
                     model_selection=selection,
+                    operator_executor=executor,
                     operator_model=model,
                     operator_effort=effort,
                     plan_policy=plan_execution_policy,
@@ -4141,6 +4158,16 @@ def run_loop(
                         else resolved_executor,
                     ),
                 )
+                for _policy_name, _rule in (
+                    ("phase-plan policy", plan_execution_policy),
+                    ("roadmap policy", roadmap_execution_policy),
+                ):
+                    if effort is None and overridden_effort_unsupported(_rule, executor, execution_policy.executor):
+                        print(
+                            f"[executor] {alias} {launch_action}: `{execution_policy.executor}` does not support "
+                            f"effort `{_rule.effort}` from the {_policy_name}; using `{execution_policy.effort}`",
+                            file=sys.stderr,
+                        )
                 if model_class_escalation_decision is not None:
                     escalation_application = apply_model_class_escalation(
                         execution_policy,
@@ -6949,7 +6976,8 @@ def run_loop(
                                 try:
                                     lane_result = execute_lane_waves(
                                         repo=repo, roadmap=roadmap, plan=prep.plan, phase=alias,
-                                        executor=prep.request.executor, max_workers=capacity.effective,
+                                        executor=prep.request.executor, operator_executor=executor,
+                                        max_workers=capacity.effective,
                                         prepare=prepare_lane, trusted_closeout=_trusted_concurrent_worker_closeout,
                                         event=lambda lane_id, metadata: lane_event(
                                             lane_id,
@@ -6976,7 +7004,8 @@ def run_loop(
                                 try:
                                     lane_result = execute_lane_waves(
                                         repo=repo, roadmap=roadmap, plan=prep.plan, phase=alias,
-                                        executor=prep.request.executor, max_workers=capacity.effective,
+                                        executor=prep.request.executor, operator_executor=executor,
+                                        max_workers=capacity.effective,
                                         prepare=prepare_lane, trusted_closeout=_trusted_concurrent_worker_closeout,
                                         event=lambda lane_id, metadata: lane_event(
                                             lane_id,
