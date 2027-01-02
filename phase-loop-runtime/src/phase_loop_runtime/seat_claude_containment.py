@@ -44,6 +44,20 @@ def check_after_launch(seat: object) -> bool:
     )
 
 
+def record_login(evidence: dict[str, object] | None, error: BaseException | None,
+                 *, token_seen: bool) -> None:
+    """Note in the leg's evidence that :func:`check_after_launch` found a login. ``error`` is
+    an exception that ends the leg instead of a result: the leg's record then names the code,
+    or the one for a token in the output, which comes first."""
+    from . import panel_invoker
+
+    if evidence is not None:
+        evidence["claude_seat_login"] = "found"
+    if error is not None:
+        panel_invoker._note_exec_refusal_code(
+            "claude_seat_token_in_output" if token_seen else REFRESHED_CODE)
+
+
 def record_cleanup(evidence: dict[str, object] | None, primary: BaseException | None) -> None:
     """Note in the leg's evidence that the teardown failed beside ``primary``. The teardown
     only adds notes to it, and a leg that ends on :data:`REFRESHED_CODE` never raises it."""
@@ -54,4 +68,4 @@ def record_cleanup(evidence: dict[str, object] | None, primary: BaseException | 
 
 
 __all__ = ["CLAUDE_CREDENTIAL_FILES", "REFRESHED_CODE", "check_after_launch",
-           "record_cleanup", "refreshed_in_jail"]
+           "record_cleanup", "record_login", "refreshed_in_jail"]

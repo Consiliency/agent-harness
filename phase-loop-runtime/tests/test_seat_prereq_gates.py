@@ -7,6 +7,7 @@ skip path fails instead under ``PHASE_LOOP_REQUIRE_LIVE_JAIL=1``.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import os
 import re
@@ -310,3 +311,39 @@ def test_sleep_unexpected_exit_fails(monkeypatch, tmp_path, outcome):
     _candidates(monkeypatch, tmp_path, sleep=True, gnusleep=True)
     _runs(monkeypatch, [outcome])
     _fails("failed unexpectedly", prereq.sleep_runnable_as_seat_provider, tmp_path / "work")
+
+
+# --- the seat uid switch probe itself ---------------------------------------------------
+
+@pytest.mark.skipif(not hasattr(os, "memfd_create"), reason="the jail builder needs memfds")
+def test_the_uid_switch_probe_builds_its_jail_and_reports_a_denial(monkeypatch):
+    """The probe takes every error for "no refusal", a jail that the builder refuses too. So
+    its jail goes through the real builder and the real check here, without a namespace."""
+    from phase_loop_runtime import panel_invoker as pi
+    from phase_loop_runtime import sandbox_egress, seat_jail, seat_uid
+
+    monkeypatch.setattr(prereq, "seat_uid_ready", lambda: True)
+    monkeypatch.setattr(sandbox_egress, "egress_isolation_available", lambda: True)
+    monkeypatch.setattr(sandbox_egress, "isolated_network",
+                        lambda **_kwargs: contextlib.nullcontext(("fixture",)))
+    monkeypatch.setattr(seat_uid, "subordinate_range", lambda _path: (100000, 65536))
+    monkeypatch.setattr(seat_uid, "seat_id_count", lambda _uids, _gids: 1)
+    monkeypatch.setattr(seat_uid, "lease_seat_id", lambda _count: contextlib.nullcontext(1))
+    monkeypatch.setattr(seat_uid, "holder_pid_from_prefix", lambda _prefix: 1)
+    monkeypatch.setattr(seat_uid, "teardown_in_h", lambda _holder, _root: [])
+    monkeypatch.setattr(pi, "_compose_seat_jail_prefix", lambda jail: ("jail", jail.leg))
+    built, commands, run = [], [], subprocess.run
+    build = seat_jail.build_seat_jail
+
+    def denied(command, *args, **kwargs):
+        if command[:1] != ["jail"]:
+            return run(command, *args, **kwargs)
+        commands.append(command)
+        return _done(prereq.SETPRIV_PRIVERR_EXIT, SETPRIV_EPERM)
+
+    monkeypatch.setattr(seat_jail, "build_seat_jail",
+                        lambda *a, **k: built.append(build(*a, **k)) or built[-1])
+    monkeypatch.setattr(prereq.subprocess, "run", denied)
+    refusal = prereq.seat_uid_switch_refusal.__wrapped__()
+    assert len(built) == 1 and commands == [["jail", "claude", "/bin/sh", "-c", "exit 0"]]
+    assert refusal == prereq.uid_switch_verdict(_done(127, SETPRIV_EPERM)) is not None

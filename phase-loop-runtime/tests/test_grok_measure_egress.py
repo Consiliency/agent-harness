@@ -40,6 +40,8 @@ from phase_loop_runtime import grok_tool_surface
 from phase_loop_runtime import panel_invoker as pi
 from phase_loop_runtime import sandbox_egress, seat_egress_proxy, seat_profiles
 
+from test_seat_egress_allowlist_codex import _DIAL_HOOK
+
 #: Contract section 8: these two must not move. Taken from origin/main before this lane.
 CODEX_ALLOWLIST_DIGEST = "559e7973c7c0d4e1234d1d23db3d5eab6c83996dfaaf75ff65482f19abffa21e"
 GEMINI_ALLOWLIST_DIGEST = "e29dc83b60705beed3d87c600b023dc959a51c76c5e1ab8df9001b1d7daaa296"
@@ -739,35 +741,6 @@ def test_the_completion_detail_says_what_the_stream_and_shutdown_showed():
 # --------------------------------------------------------------------------------------
 # The real proxy over the pinned srt, against a loopback fixture upstream.
 # --------------------------------------------------------------------------------------
-
-_DIAL_HOOK = r"""
-// Test-only: every TCP dial to port 443 from the proxy goes to the fixture upstream; a
-// unix-socket dial is left alone (the pattern of test_seat_egress_allowlist_codex.py).
-import net from 'node:net';
-import tls from 'node:tls';
-import { syncBuiltinESMExports } from 'node:module';
-const port = Number(process.env.PHASE_LOOP_FIXTURE_UPSTREAM_PORT);
-function redirect(options) {
-  if (options !== null && typeof options === 'object' && options.path == null
-      && options.socket == null && Number(options.port) === 443) {
-    options.host = '127.0.0.1';
-    options.port = port;
-    delete options.lookup;
-  }
-}
-const connect = net.Socket.prototype.connect;
-net.Socket.prototype.connect = function (...args) {
-  redirect(Array.isArray(args[0]) ? args[0][0] : args[0]);
-  return connect.apply(this, args);
-};
-const tlsConnect = tls.connect;
-tls.connect = function (...args) {
-  redirect(args[0]);
-  return tlsConnect.apply(this, args);
-};
-syncBuiltinESMExports();
-"""
-
 
 def _layer_or_skip() -> None:
     reason = seat_egress_proxy.unavailable_reason()

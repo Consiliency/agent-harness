@@ -43,6 +43,9 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Callable, Mapping, Sequence
 
+from .seat_route_contract import CODES as _ROUTE_CODES
+
+
 def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
     out: dict[str, object] = {}
     for key, value in pairs:
@@ -291,7 +294,10 @@ NOTICES: Mapping[str, tuple[str, str, str]] = {
     "seat_sandbox_refused:output_unsafe": (
         "leg rejected", "seat tampered with its output", "none"),
     "seat_sandbox_egress_opt_out": (
-        "ran unfiltered", "operator opt-out", "unset it on a capable host"),
+        "a jailed seat did not run; any other seat ran unfiltered",
+        "operator opt-out: PHASE_LOOP_SANDBOX_EGRESS_OPTIONAL is set, and a jailed seat runs "
+        "only with filtered egress",
+        "unset PHASE_LOOP_SANDBOX_EGRESS_OPTIONAL on a host that can filter egress, then re-run"),
     "seat_sandbox_root_fell_back": (
         "staged on fallback root", "configured root unreachable", "fix the root"),
     "seat_sandbox_root_unapplied": (
@@ -560,8 +566,10 @@ NOTICES: Mapping[str, tuple[str, str, str]] = {
     "gemini_seat_egress_unavailable": (
         "seat not run",
         "the Gemini seat's egress proxy cannot run on this host (srt not installed or not the "
-        "pinned package, node older than 22.12, or the egress CA directory not private)",
-        "run `phase-loop seat-egress install` (needs node 22.12+ and npm), then re-run"),
+        "pinned package, node older than 22.12, a system tool missing, or the egress CA "
+        "directory not private)",
+        "run `phase-loop seat-egress install` (needs node 22.12+, npm, and the system tools "
+        "`which`, `bwrap`, `socat` and `rg`), then re-run"),
     "gemini_seat_egress_unconfined": (
         "seat unavailable",
         "jail egress cannot be limited to agy's inference hosts, so the token's cloud-platform "
@@ -993,15 +1001,22 @@ def render_tool_sandbox_notice(seat_key: object, cause: object = None) -> Notice
     return Notice(code="seat_tool_sandbox_unavailable", seat_key=key, what=what, why=why, fix=fix)
 
 
+#: The egress layer's own codes (`seat_route_contract.CODES`). A layer that fails after the
+#: route check refuses the seat with the code that the route check would have given.
+_EGRESS_LAYER_CODES = frozenset(code for code in _ROUTE_CODES if code.startswith("seat_egress_"))
+
+
 class SeatSandboxRefused(RuntimeError):
-    """A refusal from the notice vocabulary, including ``_GEMINI_PROXY_REFUSALS``.
+    """A refusal from the notice vocabulary, including ``_GEMINI_PROXY_REFUSALS``, or from
+    ``_EGRESS_LAYER_CODES``.
 
     ``also`` lists
     sibling notices that explain it (never a second refusal code), e.g. an ignored seat-token
     override beside a missing login."""
 
     def __init__(self, code: str, message: str = "", also: tuple[str, ...] = ()) -> None:
-        if code not in NOTICES or any(extra not in NOTICES for extra in also):
+        if (code not in NOTICES and code not in _EGRESS_LAYER_CODES) or any(
+                extra not in NOTICES for extra in also):
             raise ValueError(f"unknown seat sandbox code {code!r}")
         super().__init__(message or code)
         self.code = code

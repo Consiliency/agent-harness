@@ -2351,13 +2351,15 @@ def test_an_inner_host_refusal_is_not_budget_exhausted(bench):
 
 
 def test_the_stream_carries_a_cause_only_from_a_budgeted_proxy():
+    """Except the one of a path in another form, which every proxy writes."""
     item = {"event": "request", "method": "POST", "host": gts.INFERENCE_HOST,
             "path": INFERENCE_PATH, "decision": "deny"}
     rules = seat_egress_proxy.allowlist_ref("grok-review").request_set
     assert seat_egress_proxy._valid_request_event(item, rules)
     for cause in sorted(seat_egress_proxy.EVENT_CAUSES):
         assert seat_egress_proxy._valid_request_event({**item, "cause": cause}, rules, budgeted=True)
-        assert not seat_egress_proxy._valid_request_event({**item, "cause": cause}, rules)
+        assert seat_egress_proxy._valid_request_event({**item, "cause": cause}, rules) is (
+            cause == seat_egress_proxy.PATH_FORM_CAUSE)
     assert not seat_egress_proxy._valid_request_event({**item, "cause": "because"}, rules,
                                                       budgeted=True)
 

@@ -1535,6 +1535,9 @@ def run_jailed(
                 if ended is not None and not bridge.cli_eof:
                     bridge.cli_stdout_eof()  # the cut last line, which may hold the token
                 found = (*(outcome or ()), bridge.violation, bridge.admission.violation)
+                seat_claude_containment.record_login(
+                    broker_evidence, None if ended is not None else primary,
+                    token_seen=TOKEN_IN_OUTPUT in found)
                 result = fail(TOKEN_IN_OUTPUT if TOKEN_IN_OUTPUT in found
                               else seat_claude_containment.REFRESHED_CODE)
                 if primary is None:

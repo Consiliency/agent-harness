@@ -1283,6 +1283,31 @@ def test_a_login_token_rejected_before_its_expiry_is_a_rejection(monkeypatch, tm
     assert seat.notices == ["claude_seat_login_rejected"]
 
 
+@pytest.mark.parametrize("tail, detail", [
+    ("usage limit reached", "usage_limit"), ("Usage limit exceeded", "usage_limit"),
+    ("\x1b[31mRate limit\x1b[0m exceeded", "claude_seat_rate_limited")])
+@pytest.mark.parametrize("log", ["claude_tui_pty_eof_no_output", "claude_seat_provider_api_error"])
+def test_a_limit_on_the_screen_is_no_rejected_login(monkeypatch, tmp_path, log, tail, detail):
+    seat, _status, _text, sink = _jailed_leg_ending_with(
+        monkeypatch, tmp_path, rc=1, review_text="", log_text=pi._HarnessCode(log), tail=tail,
+        source="login", expires_at=time.time() + 3600)
+    assert [f.template for f in sink] == [detail]
+    assert seat.notices == ["claude_seat_login_rate_limited"]
+
+
+@pytest.mark.parametrize("log, tail, detail", [
+    # A credential phrase beside the limit, and a session that the harness ended.
+    ("claude_tui_pty_eof_no_output", "Rate limit exceeded\n" + _AUTH_TAIL,
+     "claude_seat_login_rejected"),
+    ("claude_tui_stalled", "Rate limit exceeded", "claude_tui_stalled")])
+def test_a_limit_phrase_alone_decides_only_a_session_that_the_cli_ended(
+        monkeypatch, tmp_path, log, tail, detail):
+    _seat, _status, _text, sink = _jailed_leg_ending_with(
+        monkeypatch, tmp_path, rc=1, review_text="", log_text=pi._HarnessCode(log), tail=tail,
+        source="login", expires_at=time.time() + 3600)
+    assert [f.template for f in sink] == [detail]
+
+
 def test_a_rate_limited_login_names_the_subscription(monkeypatch, tmp_path):
     seat, _status, _text, sink = _jailed_leg_ending_with(
         monkeypatch, tmp_path, rc=1, review_text="",

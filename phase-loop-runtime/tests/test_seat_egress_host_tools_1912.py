@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from phase_loop_runtime import seat_egress_proxy
+from phase_loop_runtime import seat_egress_proxy, seat_jail
 
 _REAL_TOOL_DIRS = "/usr/bin:/bin"
 
@@ -155,3 +155,19 @@ def test_the_pinned_srt_agrees_on_its_host_tools(monkeypatch, tmp_path):
         missing: (missing is not None,) * 2
         for missing in (None, *seat_egress_proxy.SRT_HOST_TOOLS)
     }, observed
+
+
+def test_the_advice_names_every_host_tool():
+    """An operator who follows the Gemini seat's notice installs all that the layer needs."""
+    _what, why, fix = seat_jail.NOTICES["gemini_seat_egress_unavailable"]
+    assert "system tool missing" in why
+    for needed in (*seat_egress_proxy.SRT_HOST_TOOLS, "npm", "node {}.{}".format(
+            *seat_egress_proxy.NODE_MIN_VERSION), seat_egress_proxy.INSTALL_FIX):
+        assert needed in fix, needed
+
+
+def test_the_opt_out_says_that_a_jailed_seat_did_not_run_and_names_the_variable():
+    what, why, fix = seat_jail.NOTICES["seat_sandbox_egress_opt_out"]
+    assert "a jailed seat did not run" in what
+    for text in (why, fix):
+        assert "PHASE_LOOP_SANDBOX_EGRESS_OPTIONAL" in text

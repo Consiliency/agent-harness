@@ -10397,6 +10397,13 @@
   },
   {
     "count": 1,
+    "function": "_remove_ca_leftovers",
+    "module": "seat_egress_proxy",
+    "primitive": "io.lstat",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
     "function": "_start_proxy",
     "module": "seat_egress_proxy",
     "primitive": "subprocess.Popen",
