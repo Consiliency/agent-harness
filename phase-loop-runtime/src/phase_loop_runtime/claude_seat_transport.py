@@ -287,20 +287,48 @@ def _panel_invoker() -> ModuleType:
     return importlib.import_module(f"{__package__}.panel_invoker")
 
 
+#: A window leg whose observer could not start, as on the other legs.
+WATCH_UNAVAILABLE = "seat_sandbox_refused:watch_unavailable"
+
+
+def end_observed(observer: object | None) -> None:
+    """Call a window observer's end hook, just before its seat is torn down. The window judges
+    the run by what the observer recorded, so a hook that fails changes neither the leg's
+    outcome nor the teardown."""
+    if observer is not None:
+        try:
+            observer.before_teardown()  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
+
 def launch_jailed(
     transport: str,
     seat: object,
     *,
     prove_login: Callable[[], object],
+    observer: object | None = None,
     **kwargs: object,
 ) -> tuple[str, str]:
     """Launch the ONE selected transport on a prepared seat.
 
-    ``prove_login`` is the jailed login proof (IF-0-CLAUDE-4); it runs first on every
-    transport and raises on failure. A refusal here, from the proof or from admission, tears
+    ``prove_login`` is the jailed login proof (IF-0-CLAUDE-4); it runs before every launch and
+    raises on failure. A refusal here, from the proof or from admission, tears
     the prepared seat down and launches nothing; whatever the selected transport returns or
-    raises is the outcome, and no other transport is tried."""
+    raises is the outcome, and no other transport is tried.
+
+    ``observer`` is a window leg's hook (K-1 §5.4, ruling Q-C(b)): ``spawning(argv)`` directly
+    before the spawn, where false launches nothing, ``before_teardown()`` once before the seat's
+    teardown, and ``tool_steps(count)`` after an admitted result. An error in either of the last
+    two changes no outcome. Only ``print`` calls it, so a window leg on another transport is
+    refused, before the login proof."""
     pi = _panel_invoker()
+    if observer is not None and transport != "print":
+        try:
+            end_observed(observer)
+        finally:
+            pi._cleanup_jailed_seat(seat)
+        return pi._jailed_failure(WATCH_UNAVAILABLE, kwargs.get("failure_detail_sink"))
     module = None
     raised: BaseException | None = None
     observing = W0_OBSERVATION_ENV in os.environ
@@ -318,7 +346,10 @@ def launch_jailed(
             proof = prove_login()
         except BaseException as exc:
             refusal = getattr(exc, "code", None)
-            pi._cleanup_jailed_seat(seat, primary=exc)
+            try:
+                end_observed(observer)
+            finally:
+                pi._cleanup_jailed_seat(seat, primary=exc)
             raise
         evidence = kwargs.get("broker_evidence")
         if isinstance(evidence, dict):
@@ -329,6 +360,8 @@ def launch_jailed(
         if module is None:
             outcome = pi._exec_jailed_claude_leg(seat, **kwargs)
         else:
+            if observer is not None:
+                kwargs["observer"] = observer
             outcome = module.run_jailed(seat, **kwargs)
         return outcome
     except BaseException as exc:

@@ -65,14 +65,16 @@ def _lines(*frames) -> bytes:
 
 
 def drive(monkeypatch, script, *, rc=0, stderr="", chunk=None, evidence=None,
-          review_monitor=None):
+          review_monitor=None, observer=None):
     """Run the REAL ``run_jailed`` with the leg runner replaced by a scripted CLI.
     ``script(session_id)`` returns the stdout bytes; stderr and then stdout are fed through
     the production ``stderr_guard`` and ``stdout_guard`` in chunks, and a guard that stops
     the run ends the feed."""
     seen: dict[str, object] = {}
+    events = getattr(observer, "events", [])
 
     def runner(command, *, stdout_guard, input_text, **kwargs):
+        events.append(("cli", tuple(command)))
         seen["command"] = list(command)
         seen["stdin"] = input_text
         seen["kwargs"] = kwargs
@@ -92,12 +94,14 @@ def drive(monkeypatch, script, *, rc=0, stderr="", chunk=None, evidence=None,
 
     cleaned: list[object] = []
     monkeypatch.setattr(pi, "_run_leg_with_liveness", runner)
-    monkeypatch.setattr(pi, "_cleanup_jailed_seat", lambda seat, **k: cleaned.append(seat))
+    monkeypatch.setattr(pi, "_cleanup_jailed_seat",
+                        lambda seat, **k: (cleaned.append(seat), events.append("cleanup")))
     sink: list[object] = []
     evidence = {} if evidence is None else evidence
     status, text = cp.run_jailed(_seat(), timeout_s=60, backstop_s=60, model=None, effort=None,
                                  prompt="PROMPT", broker_evidence=evidence,
-                                 failure_detail_sink=sink, review_monitor=review_monitor)
+                                 failure_detail_sink=sink, review_monitor=review_monitor,
+                                 **({} if observer is None else {"observer": observer}))
     assert cleaned, "the seat is always torn down"
     codes = [getattr(f, "template", None) for f in sink]
     return status, text, codes, evidence, seen
@@ -608,6 +612,199 @@ def test_a_failing_receiver_stops_the_stream_with_the_policy_code():
     stream = cp.StreamAdmission(token=TOKEN, session_id="s", policy=STRICT, on_frame=refuse)
     assert stream.feed(_lines(_init("s"))) is True
     assert stream.violation == "strict_frame_refused"
+
+
+# --------------------------------------------------------------------------------------
+# A window leg's observer (K-1 §5.4, ruling Q-C(b)).
+# --------------------------------------------------------------------------------------
+
+WATCH = "seat_sandbox_refused:watch_unavailable"
+
+
+class Observer:
+    """Records the order of its calls; ``drive`` adds the CLI's start and the teardown."""
+
+    def __init__(self, *, starts=True, ends=None, counts=None):
+        self.events: list = []
+        self.starts, self.ends, self.counts = starts, ends, counts
+
+    def spawning(self, argv):
+        self.events.append(("spawning", tuple(argv)))
+        if isinstance(self.starts, Exception):
+            raise self.starts
+        return self.starts
+
+    def before_teardown(self):
+        self.events.append("before_teardown")
+        if self.ends is not None:
+            raise self.ends
+
+    def tool_steps(self, count):
+        self.events.append(("tool_steps", count))
+        if self.counts is not None:
+            raise self.counts
+
+    @property
+    def names(self):
+        return [event if isinstance(event, str) else event[0] for event in self.events]
+
+
+def _call(n, **result):
+    """One tool call and its result."""
+    return [{"type": "assistant", "message": {
+                "role": "assistant", "model": "claude-opus-5-5", "content": [
+                    {"type": "tool_use", "id": f"toolu_{n}", "name": "Read",
+                     "input": {"file_path": f"/seat/tree/{n}"}}]}},
+            {"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": f"toolu_{n}", "content": "text",
+                 **result}]}}]
+
+
+def _review(*calls, text=REVIEW):
+    return lambda session: _lines(
+        _init(session), *({**frame, "session_id": session} for call in calls for frame in call),
+        _result(session, text))
+
+
+def _raises(error):
+    def script(_session):
+        raise error
+    return script
+
+
+def test_the_observer_sees_the_spawned_argv_and_ends_before_the_teardown(monkeypatch):
+    observer = Observer()
+    status, _text, codes, _evidence, _seen = drive(monkeypatch, _review(_call(1)),
+                                                   observer=observer)
+    assert (status, codes) == ("OK", [])
+    assert observer.names == ["spawning", "cli", "before_teardown", "cleanup", "tool_steps"]
+    assert observer.events[0][1] == observer.events[1][1]
+
+
+def test_a_leg_whose_observer_cannot_start_launches_nothing(monkeypatch):
+    observer, evidence = Observer(starts=False), {}
+    checked = []
+    monkeypatch.setattr(cp._seat_claude_containment, "check_after_launch",
+                        lambda seat: checked.append(seat) or False)
+    status, text, codes, _evidence, seen = drive(monkeypatch, _review(), observer=observer,
+                                                 evidence=evidence)
+    assert (status, text, codes) == ("DEGRADED", "", [WATCH])
+    assert observer.names == ["spawning", "before_teardown", "cleanup"]
+    assert seen == {} and checked == [] and "claude_admission" not in evidence
+
+
+def test_a_start_hook_that_raises_launches_nothing_and_keeps_its_error(monkeypatch):
+    error = RuntimeError("the hook failed")
+    observer = Observer(starts=error, ends=OSError("the end hook failed too"))
+    with pytest.raises(RuntimeError) as raised:
+        drive(monkeypatch, _review(), observer=observer)
+    assert raised.value is error
+    assert observer.names == ["spawning", "before_teardown", "cleanup"]
+
+
+def test_a_leg_cancelled_before_its_start_still_ends_its_observer(monkeypatch):
+    observer = Observer()
+    cancelled = types.SimpleNamespace(cancel=types.SimpleNamespace(is_set=lambda: True))
+    assert drive(monkeypatch, _review(), observer=observer,
+                 review_monitor=cancelled)[0] == "UNAVAILABLE"
+    assert observer.names == ["before_teardown", "cleanup"]
+
+
+@pytest.mark.parametrize("script, status", [
+    (_raises(subprocess.TimeoutExpired("claude", 60)), "TIMEOUT"),
+    (lambda session: _lines(_init(session, apiKeySource="env"), _result(session)), "DEGRADED"),
+    (lambda session: _lines(_init(session)), "DEGRADED"),
+], ids=["deadline", "violation", "no-result"])
+def test_a_failed_leg_ends_its_observer_once_and_reports_no_tool_steps(
+        monkeypatch, script, status):
+    observer = Observer()
+    assert drive(monkeypatch, script, observer=observer)[0] == status
+    assert observer.names == ["spawning", "cli", "before_teardown", "cleanup"]
+
+
+@pytest.mark.parametrize("error", [pi._ReviewOperationCancelled("cancelled"),
+                                   RuntimeError("the launch failed")], ids=["cancelled", "error"])
+@pytest.mark.parametrize("ends", [None, OSError("the hook failed")], ids=["ends", "hook-fails"])
+def test_a_raised_end_keeps_its_error_and_its_teardown(monkeypatch, error, ends):
+    observer = Observer(ends=ends)
+    with pytest.raises(type(error)) as raised:
+        drive(monkeypatch, _raises(error), observer=observer)
+    assert raised.value is error
+    assert observer.names == ["spawning", "cli", "before_teardown", "cleanup"]
+
+
+def test_a_failing_end_hook_changes_no_review(monkeypatch):
+    observer = Observer(ends=OSError("the hook failed"))
+    status, text, codes, _evidence, _seen = drive(monkeypatch, _review(), observer=observer)
+    assert (status, text, codes) == ("OK", REVIEW, [])
+    assert observer.names == ["spawning", "cli", "before_teardown", "cleanup", "tool_steps"]
+
+
+def test_a_failing_tool_count_changes_no_review(monkeypatch):
+    observer = Observer(counts=OSError("the hook failed"))
+    status, text, codes, _evidence, _seen = drive(monkeypatch, _review(_call(1)),
+                                                  observer=observer)
+    assert (status, text, codes) == ("OK", REVIEW, [])
+    assert observer.events[-1] == ("tool_steps", 1)
+
+
+def test_the_teardown_runs_even_if_the_end_hook_is_interrupted(monkeypatch):
+    observer = Observer(ends=KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt):
+        drive(monkeypatch, _review(), observer=observer)
+    assert observer.names == ["spawning", "cli", "before_teardown", "cleanup"]
+
+
+@pytest.mark.parametrize("calls, count", [
+    ([], 0),
+    ([_call(1)], 1),
+    ([_call(1), _call(2, is_error=True), _call(3)], 2),
+    ([_call(1)[:1]], 0),  # a call without a result
+    ([_call(1), _call(2, surprise=1)], None),  # a stream the reader does not know
+], ids=["none", "one", "one-failed", "unanswered", "unproven"])
+def test_an_admitted_review_reports_its_completed_tool_steps(monkeypatch, calls, count):
+    observer = Observer()
+    assert drive(monkeypatch, _review(*calls), observer=observer)[0] == "OK"
+    assert observer.events[-1] == ("tool_steps", count)
+
+
+def test_an_observer_changes_neither_the_result_nor_the_evidence(monkeypatch):
+    monkeypatch.setattr(cp.uuid, "uuid4", lambda: "00000000-0000-4000-8000-000000000000")
+    plain = drive(monkeypatch, _review(_call(1)))
+    observed = drive(monkeypatch, _review(_call(1)), observer=Observer())
+    assert plain[:4] == observed[:4] and plain[4]["command"] == observed[4]["command"]
+
+
+SAID = {"type": "assistant", "message": {"role": "assistant", "model": "claude-opus-5-5",
+                                         "content": [{"type": "text", "text": "reading"}]}}
+
+
+@pytest.mark.parametrize("script, status, turn, verdict", [
+    (_review([SAID]), "OK", True, True),
+    (_review(), "OK", False, True),  # a result with no answer of a model before it
+    (_review([{**SAID, "message": {**SAID["message"], "model": "<synthetic>"}}]), "OK", False,
+     True),
+    (lambda session: _lines(_init(session), {**SAID, "session_id": session}), "DEGRADED", None,
+     None),
+], ids=["answered", "no-answer", "the-clis-own-message", "failed"])
+@pytest.mark.parametrize("observer", [None, Observer], ids=["ordinary", "window"])
+def test_an_admitted_review_records_its_model_turn_and_verdict(
+        monkeypatch, script, status, turn, verdict, observer):
+    """The leg's private record, which the window kit's verifier reads. A failed leg leaves
+    both open, as before."""
+    record: dict[str, object] = {"model_turn": None, "verdict": None}
+    token = pi._EXEC_OBSERVATION.set(record)
+    try:
+        assert drive(monkeypatch, script, observer=observer and observer())[0] == status
+    finally:
+        pi._EXEC_OBSERVATION.reset(token)
+    assert (record["model_turn"], record["verdict"]) == (turn, verdict)
+
+
+def test_an_argument_the_transport_does_not_know_is_refused():
+    with pytest.raises(TypeError, match="window_board"):
+        cp.run_jailed(_seat(), timeout_s=60, backstop_s=60, model=None, effort=None, prompt="P",
+                      broker_evidence=None, window_board=object())
 
 
 # --------------------------------------------------------------------------------------

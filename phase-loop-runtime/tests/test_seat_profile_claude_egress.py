@@ -14,6 +14,7 @@ import ast
 import contextlib
 import dataclasses
 import datetime as dt
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -24,7 +25,8 @@ import pytest
 from phase_loop_runtime import (
     claude_bakeoff, claude_seat_sdk, claude_seat_transport, leg_detail_vocabulary,
     panel_invoker as pi, seat_credentials, seat_egress_proxy, seat_isolation_pass, seat_jail,
-    seat_jail_qualification, seat_profiles, seat_route, seat_subject, seat_uid, seat_window)
+    seat_jail_qualification, seat_profiles, seat_route, seat_subject, seat_uid, seat_window,
+    seat_window_supply)
 from phase_loop_runtime.seat_route_contract import CODES as ROUTE_CODES, EnvInputs, NamedException, OwnerPaths
 from claude_seat_fakes import seat_proxy
 from source_checkout import is_source_checkout
@@ -439,12 +441,12 @@ def spawn(monkeypatch, tmp_path):
     monkeypatch.setattr(pi, "_prepare_jailed_claude", prepared)
     monkeypatch.setattr(pi, "_claude_sdk_preflight", lambda: object())
 
-    def run(transport):
+    def run(transport, authorization=None):
         monkeypatch.setattr(pi._claude_seat_transport, "resolve_jailed_claude_transport",
                             lambda env=None: (transport, None))
         calls.result = pi._default_spawn(
             "claude", "ARTIFACT", mode="review", model="claude-opus-4-6",
-            review_authorization=SimpleNamespace(staged_tree_sha256="a" * 64),
+            review_authorization=authorization or SimpleNamespace(staged_tree_sha256="a" * 64),
             canonical_repo_authority=tmp_path)
         return calls
 
@@ -542,15 +544,170 @@ def test_every_code_of_the_egress_layer_is_a_refusal_and_no_other_text_is():
             seat_jail.SeatSandboxRefused(code)
 
 
-def test_a_window_control_passes_its_proxy(monkeypatch, tmp_path):
+def test_a_window_control_passes_its_proxy_and_names_its_image(monkeypatch, tmp_path):
     seen = []
+    provider = tmp_path / "claude"
+    provider.write_bytes(b"the bound image")
+    jail = SimpleNamespace(provider_path=str(provider), dependency=None)
+    seat = pi._JailedSeat(jail=jail, probe_jail=jail, holder_pid=1, token=b"",
+                          review_dir=tmp_path, seat_dir=tmp_path)
     monkeypatch.setattr(pi, "_prepare_jailed_claude",
-                        lambda *a, **k: seen.append(k["egress"]) or "seat")
+                        lambda *a, **k: seen.append(k["egress"]) or seat)
     proxy = object()
-    assert pi._window_prepare_leg(
+    prepared = pi._window_prepare_leg(
         "claude", tmp_path, tmp_path, None, 1, 1, ("", ""), proxy, credential_mode="none",
-        copy_transform=None) == "seat"
+        copy_transform=None)
     assert seen == [proxy]
+    assert prepared == dataclasses.replace(
+        seat, image_sha256=hashlib.sha256(b"the bound image").hexdigest())
+
+
+@pytest.mark.parametrize("window_leg", ["claude", "codex"])
+def test_the_windows_hook_reaches_the_claude_transport_only_on_its_own_leg(
+        spawn, monkeypatch, window_leg):
+    """K1-T8 through the production dispatch: the observer calls the window's own runtime with
+    this launch's seat, proxy, latch, prompt and authorization."""
+    seat = SimpleNamespace(jail=SimpleNamespace(), notices=[])
+    launched, hooks = [], []
+    monkeypatch.setattr(pi, "_prepare_jailed_claude", lambda *a, **k: seat)
+
+    def launch(transport, _seat, **kwargs):
+        launched.append(kwargs)
+        if "observer" in kwargs:
+            kwargs["observer"].spawning(("cli", "--flag"))
+            kwargs["observer"].before_teardown()
+            kwargs["observer"].tool_steps(3)
+        return "DEGRADED", ""
+
+    monkeypatch.setattr(pi._claude_seat_transport, "launch_jailed", launch)
+    authorization = SimpleNamespace(staged_tree_sha256="a" * 64)
+    with pi._window_board_registration(authorization, SimpleNamespace(), leg=window_leg) as run:
+        run.start = lambda *args: hooks.append(("start", *args)) or True
+        run.finish = lambda *args: hooks.append(("finish", *args))
+        spawn("print", authorization)
+    (kwargs,) = launched
+    if window_leg != "claude":
+        assert "observer" not in kwargs and hooks == []
+        assert run.proxy is None and run.tool_steps is None
+        return
+    latch = kwargs["quiescence_latch"]
+    assert hooks == [
+        ("start", seat, spawn.proxy, latch, ("cli", "--flag"), kwargs["prompt"], authorization),
+        ("finish", seat, ("fixture",), latch)]
+    assert run.proxy is spawn.proxy and run.tool_steps == 3
+
+
+@pytest.mark.parametrize("leg", ["claude", "codex"])
+def test_a_window_control_without_its_image_cleans_up_the_prepared_seat(
+        monkeypatch, tmp_path, leg):
+    """The launcher does not hold the seat yet when its image cannot be read."""
+    jail = SimpleNamespace(provider_path=str(tmp_path / "missing"), dependency=None)
+    seat = pi._JailedSeat(jail=jail, probe_jail=jail, holder_pid=1, token=b"",
+                          review_dir=tmp_path, seat_dir=tmp_path)
+    cleaned = []
+    monkeypatch.setattr(pi, f"_prepare_jailed_{leg}", lambda *a, **k: seat)
+    monkeypatch.setattr(pi, "_cleanup_jailed_seat",
+                        lambda seat_, primary=None: cleaned.append((seat_, primary)))
+    with pytest.raises(FileNotFoundError) as raised:
+        pi._window_prepare_leg(leg, tmp_path, tmp_path, None, 1, 1, ("", ""), object(),
+                               credential_mode="none", copy_transform=None)
+    assert cleaned == [(seat, raised.value)]
+
+
+@pytest.fixture
+def window_spawn(spawn, monkeypatch, tmp_path):
+    """``window_spawn(vendor, transport, **caps)`` runs Claude's board leg of ``vendor``'s window
+    through the real dispatch, with that window's ledger, as the board's worker does."""
+    class Broker:
+        """The parent broker without its socket: it hands the leg's answer on."""
+
+        def __init__(self, *_args, **_kwargs):
+            self.evidence = {}
+
+        def run_credentialless_client(self, adapter, **_kwargs):
+            status, text = adapter.invoke()
+            return {"schema": "parent_unix_broker.v1", "status": status, "text": text}, {}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(pi, "ParentUnixBroker", Broker)
+
+    def run(vendor, transport="print", **caps):
+        seat = SimpleNamespace(jail=SimpleNamespace(), notices=[])
+        cleaned = []
+        monkeypatch.setattr(pi, "_prepare_jailed_claude", lambda *a, **k: seat)
+        monkeypatch.setattr(pi, "_cleanup_jailed_seat", lambda seat_, **k: cleaned.append(seat_))
+        monkeypatch.setattr(
+            pi, "_jailed_claude_login_proof",
+            lambda *a, **k: seat_profiles.window_provider_start(["claude", "-p"]) and None)
+        ledger = seat_window_supply.WindowLedger(
+            tmp_path / "ledger.jsonl",
+            {**seat_window_supply.required_envelope(vendor), **caps})
+        authorization = SimpleNamespace(staged_tree_sha256="a" * 64)
+        with pi._window_board_registration(authorization, SimpleNamespace(), leg=vendor,
+                                           ledger=ledger) as board:
+            ended = []
+            board.finish = lambda *args: ended.append(args)
+            with pi._window_worker_scope(authorization, "claude"):
+                result = spawn(transport, authorization).result
+        detail = result[2] if len(result) > 2 else None
+        return SimpleNamespace(
+            ended_as=(result[0], getattr(detail, "template", detail)),
+            seat=seat, cleaned=cleaned, board=board, ended=ended,
+            counts={item: count for item, count in ledger.counts().items() if count})
+
+    return run
+
+
+def _transport_that_starts(monkeypatch, launched):
+    """``launch_jailed`` up to the provider start, which takes the unit paid for it."""
+    def launch(_transport, _seat, *, prove_login, observer=None, **_kwargs):
+        prove_login()
+        seat_profiles.window_provider_start(["claude", "-p"])
+        launched.append(observer)
+        return "DEGRADED", ""
+
+    monkeypatch.setattr(pi._claude_seat_transport, "launch_jailed", launch)
+
+
+@pytest.mark.parametrize("vendor, item", [("claude", "subject"), ("codex", "claude_seat")])
+def test_claudes_board_leg_counts_as_what_its_window_says(
+        window_spawn, monkeypatch, vendor, item):
+    """K-1 §9.2: a subject start in Claude's own window, which plans no start of its co-seat
+    item, and a co-seat start in another vendor's. The login check keeps its own item."""
+    launched = []
+    _transport_that_starts(monkeypatch, launched)
+    assert seat_window_supply.required_envelope("claude")["claude_seat"] == 0
+    leg = window_spawn(vendor)
+    assert leg.counts == {item: 1, "claude_login_proof": 1}
+    assert [type(observer) for observer in launched] == [
+        pi._ClaudeWindowObserver if vendor == "claude" else type(None)]
+    assert leg.cleaned == []  # the transport's own, which is a stand-in here
+
+
+@pytest.mark.parametrize("vendor, item", [("claude", "subject"), ("codex", "claude_seat")])
+def test_a_refused_budget_starts_nothing_and_cleans_up_the_prepared_seat(
+        window_spawn, monkeypatch, vendor, item):
+    launched = []
+    _transport_that_starts(monkeypatch, launched)
+    leg = window_spawn(vendor, **{item: 0})
+    assert leg.ended_as == ("DEGRADED", "window_envelope_exceeded")
+    assert leg.counts == {} and launched == []
+    assert leg.cleaned == [leg.seat]
+
+
+@pytest.mark.parametrize("transport", ["tui", "sdk"])
+def test_a_window_leg_on_another_transport_is_refused_by_the_real_dispatch(
+        window_spawn, monkeypatch, transport):
+    started = []
+    monkeypatch.setattr(pi, "_exec_jailed_claude_leg", lambda *a, **k: started.append("tui"))
+    monkeypatch.setattr(claude_seat_sdk, "run_jailed", lambda *a, **k: started.append("sdk"))
+    leg = window_spawn("claude", transport)
+    assert leg.ended_as == ("DEGRADED", "seat_sandbox_refused:watch_unavailable")
+    assert started == []
+    assert leg.counts == {"subject": 1}  # no login check
+    assert leg.cleaned == [leg.seat] and len(leg.ended) == 1 and leg.board.binding is None
 
 
 def test_the_qualification_probe_builds_the_same_shape(monkeypatch, tmp_path):

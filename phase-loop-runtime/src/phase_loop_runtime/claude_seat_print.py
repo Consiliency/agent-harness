@@ -40,6 +40,7 @@ and none is changed. This module never imports the Agent SDK.
 from __future__ import annotations
 
 import codecs
+import contextlib
 import importlib
 import json
 import re
@@ -55,7 +56,7 @@ from typing import Callable, Mapping
 from . import seat_claude_containment as _seat_claude_containment
 from . import seat_jail as _seat_jail
 from .claude_print_observations import ClaudePrintObservations
-from .claude_seat_transport import RecordCitation
+from .claude_seat_transport import WATCH_UNAVAILABLE, RecordCitation, end_observed
 
 ADMITTED = True
 #: §4a of the print-route record, as merged by agent-harness#1775 (the plan's input pin).
@@ -502,6 +503,7 @@ class _Cause:
         self._stderr = b""
         self._claims_stall = False
         self.model_turn = False
+        self.answered = False  # a model's own frame, not only a result
         self.errored = False
         self.error: str | None = None
         self.quota: object = None
@@ -536,6 +538,7 @@ class _Cause:
             # The CLI's own error message stands in for a turn; it is not one.
             if not (isinstance(message, dict) and message.get("model") == "<synthetic>"):
                 self.model_turn, self.error = True, None
+                self.answered = True
             return
         if event.get("session_id") != self._session_id:
             return
@@ -622,10 +625,11 @@ def run_jailed(
     quiescence_latch: object | None = None,
     review_monitor: object | None = None,
     session_name: str | None = None,
-    **_unused: object,
+    observer: object | None = None,
 ) -> tuple[str, str]:
     """The ``print`` transport on a prepared, login-proven jailed seat. Returns
-    ``(status, text)``; tears the seat down whatever happens."""
+    ``(status, text)``; tears the seat down whatever happens. ``observer`` is a window leg's
+    hook (see ``claude_seat_transport.launch_jailed``)."""
     from .seat_provider_compatibility import CompatibilityTimedOut
 
     pi = _pi()
@@ -694,6 +698,8 @@ def run_jailed(
             cause.stderr(chunk)
             return stream.feed_stderr(chunk)
 
+        if observer is not None and not observer.spawning(command):  # type: ignore[attr-defined]
+            return pi._jailed_failure(WATCH_UNAVAILABLE, failure_detail_sink)
         launched = True
         try:
             run = pi._run_leg_with_liveness(
@@ -735,15 +741,26 @@ def run_jailed(
                     primary = _seat_jail.SeatSandboxRefused(
                         _seat_claude_containment.REFRESHED_CODE)
         finally:
-            pi._cleanup_jailed_seat(seat, primary=primary)
-            _seat_claude_containment.record_cleanup(broker_evidence, primary)
+            try:
+                end_observed(observer)
+            finally:
+                pi._cleanup_jailed_seat(seat, primary=primary)
+                _seat_claude_containment.record_cleanup(broker_evidence, primary)
     if refreshed and run is None:
         # The cut last line cannot change this outcome, unless it holds the token.
         stream.finish(cut=True)
     if cancelled is not None and not refreshed:
         raise cancelled
-    return _outcome(pi, stream, run, timed_out, broker_evidence, failure_detail_sink,
-                    seat=seat, review_monitor=review_monitor, cause=cause, refreshed=refreshed)
+    outcome = _outcome(pi, stream, run, timed_out, broker_evidence, failure_detail_sink,
+                       seat=seat, review_monitor=review_monitor, cause=cause, refreshed=refreshed)
+    if outcome[0] == "OK":
+        # As the other jailed legs record them; the window kit's verifier reads both.
+        pi._note_exec_signals(model_turn=cause.answered,
+                              verdict=pi.terminal_verdict(outcome[1]) is not None)
+        if observer is not None:
+            with contextlib.suppress(Exception):  # as the end hook: no count, same review
+                observer.tool_steps(stream.observations.completed_tool_steps())  # type: ignore[attr-defined]
+    return outcome
 
 
 def _classify_error(pi: ModuleType, text: str) -> str:
