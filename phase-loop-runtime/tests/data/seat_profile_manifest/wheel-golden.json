@@ -34,7 +34,7 @@
       "phase_loop_runtime/seat_egress/ca.mjs": "599cbd885919675f8607b84e186e93478d738a20e643792b97ab00572632290e",
       "phase_loop_runtime/seat_egress/package-lock.json": "5b2db03e995cd6cf9cec294d10888b155aebfe86a53ca39f3a07571a8fa6298a",
       "phase_loop_runtime/seat_egress/package.json": "4c0033bcdc134cd647cc0218309fc1d19acc20f625dafc73373190bc5e3ba28f",
-      "phase_loop_runtime/seat_egress/proxy.mjs": "2c52b0543f186d881b5d64be901f0919c3d59167e663e6d35b06b1d7a3478deb"
+      "phase_loop_runtime/seat_egress/proxy.mjs": "5d2be0322ff3327e18f9963fc5dccaed57b392c0515aab0b24eb53eda62a2944"
     }
   },
   "seccomp_sha256": {

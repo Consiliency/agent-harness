@@ -76,6 +76,17 @@ if (!dataGuardInForce) {
   process.exit(3);
 }
 
+// The request target as the client wrote it. srt builds the Request of the filter below from
+// the text that it forwards, and a Request shows only the normalised URL. So that text is kept
+// beside each Request, for forwardedPath.
+const writtenUrls = new WeakMap();
+globalThis.Request = class extends globalThis.Request {
+  constructor(input, init) {
+    super(input, init);
+    if (typeof input === 'string') writtenUrls.set(this, input);
+  }
+};
+
 const { SandboxManager } = await import(process.argv[2]);
 const config = JSON.parse(readFileSync(process.argv[3], 'utf8'));
 const FRONT_SUMMARY = config.front_summary === true;
@@ -121,9 +132,21 @@ let ended = false;
 let observedRequests = 0;
 let observedAllowedPosts = 0;
 
+// A prefix rule takes no path with an encoded slash, backslash or percent sign.
+function matches(rule, path) {
+  return rule.path !== undefined ? path === rule.path
+    : path.startsWith(rule.path_prefix) && !/%(?:2f|5c|25)/i.test(path);
+}
+
 function allowed(method, host, path) {
-  return rules.some(rule => rule.host === host && rule.method === method
-    && (rule.path !== undefined ? path === rule.path : path.startsWith(rule.path_prefix)));
+  return rules.some(rule => rule.host === host && rule.method === method && matches(rule, path));
+}
+
+// The path that srt will forward, without the query, or null when it is not the normalised
+// one that the rules are written for. A Request without its written text has no such path.
+function forwardedPath(request, url) {
+  const path = writtenUrls.get(request)?.slice(url.origin.length).split('?', 1)[0];
+  return path === url.pathname ? path : null;
 }
 
 // The inner Host must name the tunnel's own host: a request that names another host inside
@@ -176,8 +199,9 @@ async function filterRequest(request) {
     observe(request.method, url.hostname, url.pathname, 'deny', 'inner_host');
     return refuseRequest(request, 'the inner Host does not name the tunnel host');
   }
-  if (!allowed(request.method, url.hostname, url.pathname)) {
-    observe(request.method, url.hostname, url.pathname, 'deny', 'rules');
+  const path = forwardedPath(request, url);
+  if (path === null || !allowed(request.method, url.hostname, path)) {
+    observe(request.method, url.hostname, path ?? '<other>', 'deny', 'rules');
     return refuseRequest(request, 'not on the seat request allowlist');
   }
   if (remaining !== null) {
@@ -213,8 +237,7 @@ function observedHost(host) {
 
 function observedPath(host, path) {
   if (path === null) return null;
-  const rule = rules.find(r => r.host === host
-    && (r.path !== undefined ? path === r.path : path.startsWith(r.path_prefix)));
+  const rule = rules.find(r => r.host === host && matches(r, path));
   if (rule) return rule.path !== undefined ? rule.path : rule.path_prefix + '*';
   if (path === '/oauth2/v2/userinfo') return path;
   return path.startsWith('/oauth2/') ? '/oauth2/*' : '<other>';

@@ -23,6 +23,7 @@ from __future__ import annotations
 import base64
 import codecs
 import contextlib
+import errno
 import hashlib
 import json
 import math
@@ -504,37 +505,45 @@ def _private_file_problem(path: Path, *, key: bool) -> str | None:
 
 def ensure_ca(srt_index: Path, node: str) -> tuple[Path, Path]:
     """This host's CA, generated on first use with srt's own generator. Its directory must
-    be the operator's alone (0700), its key 0600; anything else refuses."""
+    be the operator's alone (0700), its key 0600; anything else refuses. Of several first
+    starts at once, one CA stays, and all of them use it."""
     directory = ca_dir()
     cert, key = ca_paths()
-    problem = _private_dir_problem(directory)
-    if problem == "missing":
+    if _private_dir_problem(directory) in (None, "missing") and not (
+            os.path.lexists(cert) or os.path.lexists(key)):
         try:
             _mkdir_private_tree(directory.parent)
-            directory.mkdir(mode=0o700)
-            os.chmod(directory, 0o700)
+            with tempfile.TemporaryDirectory(
+                    prefix=f".{directory.name}-", dir=directory.parent) as fresh:
+                made = Path(fresh) / "ca"
+                made.mkdir(mode=0o700)
+                try:
+                    done = subprocess.run(
+                        [node, str(_data_path("ca.mjs")), str(srt_index), str(made)],
+                        env=_proxy_env(node, made), capture_output=True, text=True,
+                        timeout=120, check=False,
+                    )
+                except (OSError, subprocess.SubprocessError) as exc:
+                    raise EgressLayerUnavailable(
+                        START_FAILED_CODE, "the seat egress CA could not be generated",
+                    ) from exc
+                if done.returncode != 0:
+                    raise EgressLayerUnavailable(
+                        START_FAILED_CODE, "the seat egress CA could not be generated")
+                try:
+                    # Both files appear at once, and never over those of another start.
+                    os.rename(made, directory)
+                except OSError as exc:
+                    if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                        raise
         except OSError as exc:
             raise EgressLayerUnavailable(
                 START_FAILED_CODE, "the seat egress CA directory could not be created",
             ) from exc
-        problem = None
+    problem = _private_dir_problem(directory)
     if problem is not None:
         raise EgressLayerUnavailable(
             INTEGRITY_CODE, f"the seat egress CA directory is {problem}: {directory}")
-    if not os.path.lexists(cert) and not os.path.lexists(key):
-        try:
-            done = subprocess.run(
-                [node, str(_data_path("ca.mjs")), str(srt_index), str(directory)],
-                env=_proxy_env(node, directory), capture_output=True, text=True,
-                timeout=120, check=False,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise EgressLayerUnavailable(
-                START_FAILED_CODE, "the seat egress CA could not be generated",
-            ) from exc
-        if done.returncode != 0:
-            raise EgressLayerUnavailable(
-                START_FAILED_CODE, "the seat egress CA could not be generated")
     for path, is_key in ((cert, False), (key, True)):
         problem = _private_file_problem(path, key=is_key)
         if problem is not None:

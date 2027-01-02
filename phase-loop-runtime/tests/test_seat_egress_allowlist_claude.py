@@ -330,6 +330,10 @@ def render(document) -> bytes:
 
 PROBES = Path(__file__).resolve().parents[2] / "plans/evidence/seat-claude/allowlist-probes.json"
 PROBES_SCHEMA = "seat_claude_allowlist_probes.v1"
+#: Where a CLI may renew its login. A measurement starts from all three, whatever an earlier
+#: one found.
+TOKEN_CANDIDATES = [{"method": "POST", "host": host, "path": "/v1/oauth/token"} for host in (
+    "platform.claude.com", "console.anthropic.com", "api.anthropic.com")]
 ABOUT = {"schema": PROBES_SCHEMA, "issue": "agent-harness#1820", "lane": "SEATS CLAUDENET SL-1",
          "redaction": "metadata only: methods, hosts, path templates, counts and outcomes; no "
                       "token, prompt, reply or command output"}
@@ -564,6 +568,7 @@ def test_the_shipped_list_is_what_the_w0_records_give():
     assert evidence_problems(evidence, document,
                              seat_egress_proxy.allowlist_ref("claude").content_digest,
                              _source(document)) == []
+    assert evidence["vm"]["turns"][0]["candidates"] == TOKEN_CANDIDATES
     assert SHIPPED.read_bytes() == render(document)
 
 
@@ -1621,13 +1626,12 @@ def _refuse() -> tuple[str, ...]:
 @pytest.mark.host_seat_credentials
 def test_measured_turn_provider_free(monkeypatch, codex_front):  # noqa: F811 - the fixture
     """No provider and no real login."""
-    cli, plan, document, evidence = _measuring()
-    candidates = evidence["token_endpoint"]["endpoints"]
+    cli, plan, document, _evidence = _measuring()
     upstream = codex_front(hosts=sorted({rule["host"] for rule in document["allow"]}
-                                        | {row["host"] for row in candidates}),
+                                        | {row["host"] for row in TOKEN_CANDIDATES}),
                            upstream_class=TokenUpstream)
-    record = measure_provider_free(monkeypatch, MEASURE_ROOT, cli, plan, document, candidates,
-                                   upstream)
+    record = measure_provider_free(monkeypatch, MEASURE_ROOT, cli, plan, document,
+                                   TOKEN_CANDIDATES, upstream)
     assert record["fixture"], "the CLI made no request at all"
     if record["status"] == "measured":
         assert record["renewed_login_files"] == [LOGIN_FILE], record
@@ -1755,8 +1759,9 @@ def _login_folder(parent: Path, name: str, account: int = 1) -> Path:
 
 @pytest.fixture
 def stand_in(tmp_path, monkeypatch, codex_front):  # noqa: F811 - the fixture
-    """The three cases in their order, on the list that the records alone give: as before the
-    measurement, with the logging host allowed and nothing refused."""
+    """The three cases in their order, on the list and the evidence as before the measurement:
+    the list that the records alone give, with the logging host allowed and nothing refused,
+    and every token endpoint candidate."""
     if not is_source_checkout():
         pytest.skip("repo-only evidence; this runtime is an installed wheel")
     _layer_or_skip()
@@ -1773,8 +1778,9 @@ def stand_in(tmp_path, monkeypatch, codex_front):  # noqa: F811 - the fixture
     document = {**document, "measured_and_refused": [], "allow": [
         *(rule for rule in document["allow"] if rule["host"] != LOGGING_HOST),
         {"host": LOGGING_HOST, "port": 443, "method": "POST", "path": "/api/v2/logs"}]}
-    evidence = json.loads(PROBES.read_text(encoding="utf-8"))
-    candidates = evidence["token_endpoint"]["endpoints"]
+    candidates = TOKEN_CANDIDATES
+    evidence = {**json.loads(PROBES.read_text(encoding="utf-8")), "vm": {"status": "pending"},
+                "token_endpoint": {"status": "not_measured", "endpoints": candidates}}
     assert derivation_problems(document, EVIDENCE, _admitted(), _endpoints(candidates)) == []
     cli = tmp_path / "bin/stand-in"
     cli.parent.mkdir()
@@ -1840,6 +1846,7 @@ def test_the_measurement_gives_the_list_and_the_evidence_to_commit(stand_in):
         ("CONNECT", LOGGING_HOST, None, "deny")}
     evidence = assemble_evidence(stand_in.root, stand_in.evidence, review)
     assert evidence["vm"]["refused_source_hosts"] == {LOGGING_HOST: "asked_and_refused"}
+    assert evidence["token_endpoint"] == {"status": "measured", "endpoints": TOKEN_CANDIDATES[:1]}
     document = json.loads((stand_in.root / NAME).read_text())
     assert document["measured_and_refused"] == review["refused_hosts"]
     assert {rule["host"] for rule in document["allow"]} == {API}
@@ -2135,6 +2142,13 @@ def test_only_a_login_in_a_named_folder_is_measured(tmp_path):
     (tmp_path / "one/.claude.json").unlink()
     with pytest.raises(pytest.fail.Exception, match="does not say which account"):
         _login_used(login, env)
+
+
+@pytest.mark.parametrize("row", TOKEN_CANDIDATES, ids=lambda row: row["host"])
+def test_a_measurement_names_whichever_candidate_the_cli_asks(stand_in, row):
+    free = stand_in.run("provider_free", token=list(*_endpoints([row])))
+    assert (free["status"], free["endpoints"]) == ("measured", [row])
+    assert free["candidates"] == TOKEN_CANDIDATES
 
 
 def test_a_cli_that_asks_no_token_endpoint_leaves_the_candidates(stand_in):

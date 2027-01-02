@@ -2,13 +2,18 @@ from __future__ import annotations
 
 import ast
 import base64
+from concurrent.futures import ThreadPoolExecutor
+import errno
 import hashlib
 import inspect
 import io
 import json
+import os
 from pathlib import Path
 import socket
+import stat
 import subprocess
+import threading
 import urllib.parse
 
 import pytest
@@ -153,6 +158,134 @@ def test_ca_integrity_and_generation_failure_are_split(tmp_path, monkeypatch):
         seat_egress_proxy.START_FAILED_CODE,
         lambda: seat_egress_proxy.ensure_ca(Path("/srt.js"), "/trusted/node"),
     )
+
+
+class _Generator:
+    """Stands in for ``ca.mjs``: each run writes a pair of its own, never over a file.
+    ``meanwhile`` runs once, inside the first run, before that writes anything."""
+
+    def __init__(self, meanwhile=None) -> None:
+        self.runs, self.meanwhile = 0, meanwhile
+
+    def __call__(self, argv, **_options):
+        self.runs += 1
+        number, (meanwhile, self.meanwhile) = self.runs, (self.meanwhile, None)
+        if meanwhile:
+            meanwhile()
+        try:
+            for name, mode in (("ca.key", 0o600), ("ca.crt", 0o644)):
+                with open(Path(argv[-1]) / name, "x", encoding="ascii") as out:
+                    out.write(f"{name} {number}")
+                os.chmod(out.name, mode)
+        except FileExistsError:
+            return subprocess.CompletedProcess(argv, 1, "", "exists")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+
+def _first_start(monkeypatch, directory: Path, generator: _Generator):
+    monkeypatch.setattr(seat_egress_proxy, "ca_dir", lambda: directory)
+    monkeypatch.setattr(seat_egress_proxy.subprocess, "run", generator)
+    return lambda: [path.read_text(encoding="ascii") for path in seat_egress_proxy.ensure_ca(
+        Path("/srt.js"), "/trusted/node")]
+
+
+@pytest.mark.parametrize("empty_directory", (False, True))
+def test_a_start_within_the_first_one_leaves_one_ca_for_both(tmp_path, monkeypatch,
+                                                            empty_directory):
+    directory, seen = tmp_path / "state/phase-loop/ca", []
+    if empty_directory:
+        directory.mkdir(mode=0o700, parents=True)
+    generator = _Generator(lambda: seen.append(start()))
+    start = _first_start(monkeypatch, directory, generator)
+    assert start() == ["ca.crt 2", "ca.key 2"] == seen[0]
+    assert start() == seen[0] and generator.runs == 2
+    assert [path.name for path in directory.parent.iterdir()] == ["ca"]
+    assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+
+
+def test_a_start_between_the_check_and_the_directory_is_not_refused(tmp_path, monkeypatch):
+    start = _first_start(monkeypatch, tmp_path / "phase-loop/ca", _Generator())
+    real, seen = seat_egress_proxy._mkdir_private_tree, []
+
+    def overtaken(target):
+        monkeypatch.setattr(seat_egress_proxy, "_mkdir_private_tree", real)
+        seen.append(start())
+        real(target)
+
+    monkeypatch.setattr(seat_egress_proxy, "_mkdir_private_tree", overtaken)
+    assert start() == seen[0] == ["ca.crt 1", "ca.key 1"]
+
+
+def test_no_part_of_a_ca_is_seen_before_it_is_whole(tmp_path, monkeypatch):
+    directory = tmp_path / "phase-loop/ca"
+    generator = _Generator(lambda: [] if not directory.exists() else pytest.fail("seen"))
+    assert _first_start(monkeypatch, directory, generator)() == ["ca.crt 1", "ca.key 1"]
+
+
+def test_a_directory_that_another_start_made_is_checked_too(tmp_path, monkeypatch):
+    directory = tmp_path / "phase-loop/ca"
+
+    def unsafe() -> None:
+        directory.mkdir()
+        _Generator()(["node", directory])
+        directory.chmod(0o755)
+
+    start = _first_start(monkeypatch, directory, _Generator(unsafe))
+    _assert_code(seat_egress_proxy.INTEGRITY_CODE, start)
+
+
+@pytest.mark.parametrize("name", ("ca.crt", "ca.key"))
+def test_one_file_of_two_is_not_completed(tmp_path, monkeypatch, name):
+    directory, generator = tmp_path / "ca", _Generator()
+    directory.mkdir(mode=0o700)
+    (directory / name).write_text("alone")
+    (directory / name).chmod(0o600)
+    _assert_code(seat_egress_proxy.INTEGRITY_CODE, _first_start(monkeypatch, directory, generator))
+    assert generator.runs == 0
+
+
+def test_a_ca_that_cannot_be_moved_in_is_a_failed_start(tmp_path, monkeypatch):
+    directory = tmp_path / "phase-loop/ca"
+    start = _first_start(monkeypatch, directory, _Generator(lambda: directory.write_text("")))
+    _assert_code(seat_egress_proxy.START_FAILED_CODE, start)
+
+
+@pytest.mark.parametrize("code", (errno.ENOTEMPTY, errno.EEXIST))
+def test_either_answer_of_the_system_to_a_ca_that_is_there_is_known(tmp_path, monkeypatch, code):
+    directory, seen = tmp_path / "phase-loop/ca", []
+    start = _first_start(monkeypatch, directory, _Generator(lambda: seen.append(start())))
+
+    def taken(source, target):
+        if seen:
+            raise OSError(code, os.strerror(code))
+        rename(source, target)
+
+    rename = os.rename
+    monkeypatch.setattr(seat_egress_proxy.os, "rename", taken)
+    assert start() == seen[0] == ["ca.crt 2", "ca.key 2"]
+
+
+def test_first_starts_at_the_same_time_share_one_ca(tmp_path, monkeypatch):
+    """The real ``ca.mjs``, over a stand-in for srt's generator; needs only node."""
+    try:
+        node = seat_egress_proxy._node()
+    except seat_egress_proxy.EgressLayerUnavailable as exc:
+        pytest.skip(f"node is unavailable here ({exc})")
+    srt = tmp_path / "index.mjs"
+    srt.write_text("""const id = `${process.pid}-${Math.random()}`;
+export const generateCa = () => ({ keyPem: id, certPem: id });
+""", encoding="ascii")
+    monkeypatch.setattr(seat_egress_proxy, "ca_dir", lambda: tmp_path / "state/phase-loop/ca")
+    together = threading.Barrier(4)
+
+    def start(_number) -> tuple[str, ...]:
+        together.wait(timeout=30)
+        return tuple(path.read_text("ascii") for path in seat_egress_proxy.ensure_ca(srt, node))
+
+    with ThreadPoolExecutor(4) as pool:
+        pairs = set(pool.map(start, range(4)))
+    [(cert, key)] = pairs
+    assert cert == key != ""
 
 
 class _FakeProcess:
