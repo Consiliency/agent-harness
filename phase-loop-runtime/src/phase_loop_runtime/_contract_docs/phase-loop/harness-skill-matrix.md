@@ -75,7 +75,7 @@ skill names and metadata; it does not collapse those routes into Pi Agent. The
 Gemini route (`--executor gemini`) launches the Antigravity CLI (`agy`), not the
 retired `gemini` CLI.
 
-Claude Code execution defaults to the Channel route. `PHASE_LOOP_CLAUDE_ROUTE`
+Claude Code execution defaults to the Agent View route. A configured Channel session that is registered is used instead. `PHASE_LOOP_CLAUDE_ROUTE`
 selects `channel`, `agent_view` or `print`; `print` is the first-party
 non-interactive `claude -p` path, is billing-sensitive, and is never an automatic
 fallback. In CI there is no default, so set the variable. Claude Code bridge and workflow skills do not imply Anthropic API-key
@@ -130,6 +130,6 @@ names.
   `execute-phase` paths are vestigial workflow candidates for later cleanup.
 - IF-0-DFSKILLCONTRACT-4: direct Codex, direct Gemini, and direct OpenCode
   routes remain compatibility-supported, and Claude Code runs through the route
-  selected by `PHASE_LOOP_CLAUDE_ROUTE` (Channel by default).
+  selected by `PHASE_LOOP_CLAUDE_ROUTE` (Agent View by default).
 - IF-0-SKILLPACK-1: this SKILLPACK manifest freezes the active workflow skill
   names and install targets for Codex, Claude Code, Gemini, and OpenCode.

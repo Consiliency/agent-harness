@@ -52,19 +52,16 @@ class ClaudeRouteSelectionTest(unittest.TestCase):
         self.assertEqual(resolve_claude_route("claude-channel").route, "claude_channel")
         self.assertEqual(resolve_claude_route("agent_view").route, "claude_agent_view")
         self.assertEqual(resolve_claude_route("print").route, "claude_print")
-        # DFCHROUTE: empty/unset non-CI route now defaults to Channel (was print).
-        self.assertEqual(resolve_claude_route("", env={}).route, "claude_channel")
+        self.assertEqual(resolve_claude_route("", env={}).route, "claude_agent_view")
         self.assertEqual(resolve_claude_route("tui").error, "unsupported Claude route `tui`")
 
     def test_route_default_contract_post_flip(self):
-        # IF-0-DFCHDEFAULT-1 + IF-0-DFCHROUTE-1 — the route-default contract AFTER the
-        # DFCHROUTE flip: unset interactive route -> Channel; CI must select a route
-        # explicitly (blocks otherwise); explicit print is billing-sensitive
-        # compatibility; invalid blocks. (Pre-flip this pinned unset->claude_print;
-        # DFCHROUTE inverts it to the v47-validated Channel default.)
+        # IF-0-DFCHDEFAULT-1 + IF-0-DFCHROUTE-1 — the route-default contract: unset
+        # interactive route -> Agent View; CI must select a route explicitly (blocks
+        # otherwise); explicit print is billing-sensitive compatibility; invalid blocks.
         unset = resolve_claude_route(None, env={})
-        self.assertEqual(unset.route, "claude_channel")
-        self.assertEqual(unset.reason, "default_channel")
+        self.assertEqual(unset.route, "claude_agent_view")
+        self.assertEqual(unset.reason, "default_agent_view")
         self.assertIsNone(unset.error)
         # CI without an explicit route BLOCKS (actionable error) — never a silent
         # billing-sensitive print default.
@@ -88,10 +85,9 @@ class ClaudeRouteSelectionTest(unittest.TestCase):
         self.assertEqual(resolve_claude_route("channel", env={}).route, "claude_channel")
         self.assertEqual(resolve_claude_route("agent_view", env={}).route, "claude_agent_view")
 
-    def test_dfchroute_unset_defaults_to_channel_and_clean_blocks_without_session(self):
-        # IF-0-DFCHROUTE-1 composition: an unset non-CI route resolves to Channel,
-        # and with no session reduces to the DFCHPREFLIGHT clean block — never a
-        # claude -p run. (The recoverable failure mode on a non-ready machine.)
+    def test_dfchroute_unset_defaults_to_agent_view_without_a_session(self):
+        # IF-0-DFCHROUTE-1 composition: an unset non-CI route starts an Agent View
+        # session, which needs no registered Channel session — never a claude -p run.
         clear = {
             "PHASE_LOOP_CLAUDE_ROUTE": "",
             "CI": "",
@@ -100,9 +96,9 @@ class ClaudeRouteSelectionTest(unittest.TestCase):
         }
         with patch.dict(os.environ, clear, clear=False):
             spec = build_launch_spec(self._request(Path("/tmp/repo")))
-        self.assertFalse(spec.available)
-        self.assertEqual(spec.claude_route, "claude_channel")
-        self.assertEqual(spec.claude_route_reason, "default_channel")
+        self.assertTrue(spec.available)
+        self.assertEqual(spec.claude_route, "claude_agent_view")
+        self.assertEqual(spec.claude_route_reason, "default_agent_view")
         for tok in ("-p", "--print", "--bare", "--output-format"):
             self.assertNotIn(tok, spec.command)
 

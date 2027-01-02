@@ -113,10 +113,11 @@ Phase-loop handoffs and terminal closeouts must preserve one `spec_delta_closeou
 
 Claude Code uses the shared runner contract, but autonomous live dispatch stays
 proof-blocked until a disposable roadmap proof completes on the Agent View route
-(`PHASE_LOOP_CLAUDE_ROUTE=agent_view`). Set that variable explicitly: when it is
-unset the runner selects the Channel route, which is refused without
-`PHASE_LOOP_CHANNEL_SESSION_ID` or `PHASE_LOOP_CLAUDE_CHANNEL_SESSION_ID`, and in CI
-an unset route is always refused. The Agent View route binds the session it launches
+(`PHASE_LOOP_CLAUDE_ROUTE=agent_view`). That is also the route when the variable is
+unset, except in CI, where an unset route is always refused. The Channel route is
+used instead when the sidecar reports the session in `PHASE_LOOP_CHANNEL_SESSION_ID` or
+`PHASE_LOOP_CLAUDE_CHANNEL_SESSION_ID`; with `PHASE_LOOP_CLAUDE_ROUTE=channel` a launch
+without that session is blocked. The Agent View route binds the session it launches
 (proven by a per-launch nonce in the session's own first turn), waits for it to
 finish with no deadline, and reduces its final message
 (agent-harness#409). A session that stops for input is reported blocked and left

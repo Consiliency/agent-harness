@@ -14,6 +14,7 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from socketserver import TCPServer
@@ -618,6 +619,14 @@ class ChannelSidecarClient:
         self.poll_interval_seconds = poll_interval_seconds
         self._opener = opener or request.urlopen
 
+    def is_registered(self) -> bool:
+        """True when the sidecar answers and knows this session, ready or not."""
+        try:
+            self._request_json("GET", f"/sessions/{self.session_id}")
+        except (ChannelSidecarClientError, OSError, ValueError):
+            return False
+        return True
+
     def preflight(self) -> dict[str, Any]:
         session = self._request_json("GET", f"/sessions/{self.session_id}")
         state = str(session.get("state") or "")
@@ -725,6 +734,9 @@ class ChannelSidecarClient:
             raise ChannelSidecarClientError(_client_http_reason(exc), status_code=exc.code) from exc
         except error.URLError as exc:
             raise ChannelSidecarClientError(f"channel sidecar unreachable: {exc.reason.__class__.__name__}") from exc
+        except HTTPException as exc:
+            # For example a session id with a space, or a port where something else listens.
+            raise ChannelSidecarClientError(f"channel sidecar request failed: {exc.__class__.__name__}") from exc
         if len(raw) > _MAX_HTTP_JSON_BYTES:
             raise ChannelSidecarClientError("channel sidecar response exceeded size limit")
         try:

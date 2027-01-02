@@ -29,9 +29,9 @@ execution-ready plan metadata, including `phase_loop_plan_version: 1`,
 rules.
 
 When this skill runs through the live phase-loop adapter, the child launch is a
-runtime-selected Claude session (Channel by default outside CI, with route `claude_channel` and reason
-`default_channel`; CI requires an explicit route, and Agent View is used only
-when explicitly selected) and the final response must still include a
+runtime-selected Claude session (Agent View by default outside CI, with route `claude_agent_view` and reason
+`default_agent_view`; CI requires an explicit route, and Channel is used
+when selected or when its configured session is registered) and the final response must still include a
 shared `automation:` closeout with `verification_status`. The repo-injected
 workflow bundle remains authoritative whether the adapter delivers it inline or
 through the run-local context-file fallback.

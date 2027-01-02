@@ -866,6 +866,12 @@ class ClaudeRouteSelection:
     warnings: tuple[str, ...] = ()
 
 
+CLAUDE_CHANNEL_SESSION_IGNORED_WARNING = (
+    "a Claude Channel session id is set, but PHASE_LOOP_CLAUDE_ROUTE is not and the sidecar "
+    "does not report that session, so this launch uses Agent View; register the session to use "
+    "Channel, or set PHASE_LOOP_CLAUDE_ROUTE=channel to stop instead when it is missing."
+)
+
 # DFCHROUTE (IF-0-DFCHROUTE-1): claude_print is an explicit, billing-sensitive
 # compatibility route — never an automatic fallback. Selecting it records this.
 CLAUDE_PRINT_BILLING_WARNING = (
@@ -957,7 +963,7 @@ def claude_route_fallback_posture(route: str | None, reason: str | None) -> str:
 
 def _claude_route_is_ci(environment) -> bool:
     """True in a CI/non-interactive context. Per the route-default contract, CI
-    must select a route explicitly rather than inherit the interactive Channel
+    must select a route explicitly rather than inherit the interactive Agent View
     default. Matches the `CI` env-var convention (e.g. GitHub Actions `CI=true`)."""
     value = environment.get("CI")
     return value is not None and str(value).strip().lower() not in {"", "0", "false", "no"}
@@ -967,10 +973,11 @@ def resolve_claude_route(value: str | None = None, *, env: dict[str, str] | None
     environment = env if env is not None else os.environ
     raw_value = value if value is not None else environment.get("PHASE_LOOP_CLAUDE_ROUTE")
     if raw_value is None or not str(raw_value).strip():
-        # DFCHROUTE: the default flip. An unset interactive route defaults to
-        # Channel (the v47-validated default); a CI/script context must select a
-        # route explicitly and blocks otherwise — never a silent billing-sensitive
-        # print default.
+        # An unset interactive route defaults to Agent View, which starts its own
+        # session. `build_claude_launch_spec` uses Channel instead when the sidecar knows
+        # the configured session; this function asks nobody. A CI/script context must
+        # select a route explicitly and blocks otherwise — never a silent
+        # billing-sensitive print default.
         if _claude_route_is_ci(environment):
             return ClaudeRouteSelection(
                 route="claude_channel",
@@ -981,11 +988,11 @@ def resolve_claude_route(value: str | None = None, *, env: dict[str, str] | None
                     "billing-sensitive print route."
                 ),
             )
+        channel_session = environment.get(CLAUDE_CHANNEL_SESSION_ID_ENV) or environment.get(CLAUDE_CHANNEL_SESSION_ID_ALT_ENV)
         return ClaudeRouteSelection(
-            route="claude_channel",
-            reason="default_channel",
-            sidecar_url=environment.get(CLAUDE_CHANNEL_SIDECAR_URL_ENV, DEFAULT_CLAUDE_CHANNEL_SIDECAR_URL),
-            session_id=environment.get(CLAUDE_CHANNEL_SESSION_ID_ENV) or environment.get(CLAUDE_CHANNEL_SESSION_ID_ALT_ENV),
+            route="claude_agent_view",
+            reason="default_agent_view",
+            warnings=(CLAUDE_CHANNEL_SESSION_IGNORED_WARNING,) if channel_session else (),
         )
     normalized = re.sub(r"[-\s]+", "_", str(raw_value).strip().lower())
     route = CLAUDE_ROUTE_ALIASES.get(normalized)
@@ -1402,11 +1409,29 @@ def build_codex_launch_spec(request: LaunchRequest, record: ExecutorCapabilityRe
     )
 
 
+def _registered_channel_route() -> ClaudeRouteSelection | None:
+    """The Channel route, when the sidecar knows the configured session."""
+    channel = resolve_claude_route("channel")
+    try:
+        registered = ChannelSidecarClient(
+            base_url=channel.sidecar_url or "",
+            session_id=channel.session_id or "",
+            bearer_token=os.environ.get(CLAUDE_CHANNEL_BEARER_TOKEN_ENV),
+            timeout_seconds=2,
+        ).is_registered()
+    except ValueError:
+        return None
+    return replace(channel, reason="default_channel") if registered else None
+
+
 def build_claude_launch_spec(request: LaunchRequest, record: ExecutorCapabilityRecord) -> LaunchSpec:
     capability = record
     closeout_schema, prompt_bundle, injection_metadata = _launch_preamble(request)
     delivery_mode = "context_file" if _claude_uses_context_file(prompt_bundle) else injection_metadata.injection_mode
     route_selection = resolve_claude_route()
+    if route_selection.reason == "default_agent_view":
+        # An operator who registered a Channel session keeps using it without naming a route.
+        route_selection = _registered_channel_route() or route_selection
     requested_mode = request.claude_execution_mode or capability.default_claude_execution_mode or "solo"
     requested_policy = request.claude_team_policy or _claude_policy_for_mode(capability, requested_mode)
     # #153 authoring auto-degrade: a claude `subagent`/`agent_team` run whose
@@ -1579,6 +1604,8 @@ def build_claude_launch_spec(request: LaunchRequest, record: ExecutorCapabilityR
             claude_channel_session_id=route_selection.session_id,
         )
     if route_selection.route == "claude_agent_view":
+        for warning in route_selection.warnings:
+            print(f"[claude-route] {warning}", file=sys.stderr)
         # Match the operator's own Claude settings (maintainer ruling on agent-harness#1101):
         # a permission mode is passed ONLY when the request explicitly asks for one. The
         # runner's one explicit request is --bypass-approvals; otherwise the session
@@ -1625,6 +1652,7 @@ def build_claude_launch_spec(request: LaunchRequest, record: ExecutorCapabilityR
             phase_team_eligibility=eligibility,
             claude_route=route_selection.route,
             claude_route_reason=route_selection.reason,
+            claude_route_warnings=route_selection.warnings,
         )
     return LaunchSpec(
         executor="claude",
@@ -2931,7 +2959,11 @@ def _launch_claude_agent_view(
         event_id=f"agent-view:{lifecycle.session_id}",
         status=route_status,
         text=route_text,
-        artifacts=({"kind": "claude_agent_view_lifecycle", **lifecycle.to_json()},),
+        artifacts=({
+            "kind": "claude_agent_view_lifecycle",
+            **lifecycle.to_json(),
+            **({"blocker_reason": blocker.reason} if blocker else {}),
+        },),
         auth_posture=lifecycle.auth_posture,
         billing_posture=lifecycle.billing_posture,
         trust_state=workspace_trust_state(cwd),

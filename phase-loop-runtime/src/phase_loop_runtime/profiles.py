@@ -421,8 +421,8 @@ def supervise_selection(vendor: str = "claude") -> TierResolution:
 #     note: resolve_profile_for_executor("maintain-skills", executor≠codex) would return
 #     gpt-6.3-astra via DEFAULT_PROFILES — unreachable today (maintain-skills is codex-fixed)
 #     but live code.
-#   • claude CHANNEL route (CR round-5 finding 3) — the PRODUCTION-DEFAULT interactive route
-#     (`claude-channel send`) binds NO `--model` (the print/agent_view routes DO). A send into
+#   • claude CHANNEL route (CR round-5 finding 3) — the opt-in route into an existing
+#     session (`claude-channel send`) binds NO `--model` (the print/agent_view routes DO). A send into
 #     an EXISTING claude session cannot rebind that session's model, so implementation on the
 #     channel route runs on the operator's ambient session model, NOT the resolved tier model.
 #     TRANSPORT-INHERENT carve-out (same logic as the supervise carve-out). The channel

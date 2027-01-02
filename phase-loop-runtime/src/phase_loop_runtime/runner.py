@@ -5106,12 +5106,14 @@ def run_loop(
                 validated_closeout=validated_plan_closeout,
             )
             if result.failed:
-                launch_blocker = _missing_cli_blocker(result) or launch_contract_blocker or _executor_launch_failure_blocker(
-                    spec.executor, alias, result.output, returncode=result.returncode,
-                    next_step=(
-                        "" if find_plan_artifact(repo, alias, roadmap=roadmap) is not None
-                        else _reopen_without_a_plan(repo, roadmap, alias)
-                    ),
+                next_step = (
+                    "" if find_plan_artifact(repo, alias, roadmap=roadmap) is not None
+                    else _reopen_without_a_plan(repo, roadmap, alias)
+                )
+                launch_blocker = _missing_cli_blocker(result) or _agent_view_blocker(
+                    result, alias, next_step=next_step
+                ) or launch_contract_blocker or _executor_launch_failure_blocker(
+                    spec.executor, alias, result.output, returncode=result.returncode, next_step=next_step,
                 )
                 if pi_plan is not None and launch_blocker is None:
                     launch_blocker = {
@@ -8182,7 +8184,7 @@ def launch_delegated_child(
                 quiet_blocker_seconds=quiet_blocker_seconds,
             )
         child_automation = _parsed_child_automation(result, spec)
-        missing_cli = _missing_cli_blocker(result)
+        missing_cli = _missing_cli_blocker(result) or _agent_view_blocker(result, parent_phase)
         terminal_status = "blocked" if missing_cli else "planned" if dry_run else ("unknown" if result.failed else "executed")
         preliminary_summary = {
             "terminal_status": terminal_status,
@@ -9259,8 +9261,8 @@ def launch_harness_lane_work_unit(
         if (not is_non_pi_laneexec and not spec.available
                 and not t3_codex_enabled(spec, dry_run=dry_run)
                 and (not dry_run or spec.unavailable_blocker_class is not None)):
-            # DFCHROUTE / Consiliency/agent-harness#302: a non-available spec (e.g. an unset route
-            # resolving to Channel with no session on a non-ready host, or an unmapped Gemini model
+            # DFCHROUTE / Consiliency/agent-harness#302: a non-available spec (e.g. the
+            # Channel route without a session id, an unset route in CI, or an unmapped Gemini model
             # id) must surface a clean blocked summary BEFORE persisting a `running` work-unit
             # launch state/event, not leave the lane stuck as `running` or raise an opaque
             # ValueError from launch_with_spec.
@@ -9642,9 +9644,9 @@ def launch_harness_lane_work_unit(
             work_unit_scratch, succeeded=wu_succeeded, keep_run_tmp=work_unit_keep_tmp
         )
         work_unit_scratch_finalized = True
-        missing_cli = _missing_cli_blocker(result)
+        missing_cli = _missing_cli_blocker(result) or _agent_view_blocker(result, assignment.phase)
         if missing_cli:
-            state = _settle_blocked(EXECUTOR_CLI_MISSING)
+            state = _settle_blocked(result.unavailable_reason or "agent_view_blocked")
         terminal_summary = build_terminal_summary(
             terminal_status="blocked" if missing_cli else "complete" if dry_run else "executing",
             terminal_blocker=missing_cli,
@@ -15512,6 +15514,45 @@ def _missing_cli_blocker(result: LaunchResult) -> dict[str, object] | None:
         "blocker_class": "account_or_billing_setup",
         "blocker_summary": result.output,
         "required_human_inputs": (),
+        "access_attempts": (),
+    }
+
+
+# Nothing is left running and nobody has to act first, so the next run may try again.
+_AGENT_VIEW_RETRY_REASONS = frozenset({"agent_view_failed", "agent_view_launch_failed", "agent_view_preexisting_unknown"})
+
+
+def _agent_view_blocker(result: LaunchResult, phase: str, *, next_step: str = "") -> dict[str, object] | None:
+    """The blocker of a Claude Agent View launch that stopped, with the reason it gave.
+
+    Most need a person: the folder is not trusted, or a session waits for input or may
+    still be running, and another run would start a second one beside it. A session that
+    was ended with ``claude stop`` gets no blocker, so the next run starts the phase again.
+    """
+    if not result.failed or result.claude_route != "claude_agent_view":
+        return None
+    lifecycle = next(
+        (
+            item
+            for item in (result.claude_route_result or {}).get("artifacts", ())
+            if isinstance(item, dict) and item.get("kind") == "claude_agent_view_lifecycle"
+        ),
+        {},
+    )
+    reason = lifecycle.get("blocker_reason")
+    if reason is None and lifecycle.get("state") == "stopped":
+        return None
+    retry = reason in _AGENT_VIEW_RETRY_REASONS
+    if retry and _ACCOUNT_OR_BILLING_FAILURE_RE.search(result.output):
+        return None  # _executor_launch_failure_blocker names the account problem.
+    summary = result.output.rstrip().rstrip(".") + "."
+    if not retry:
+        next_step = f'The phase stays blocked until you run `phase-loop reopen --phase {phase} --reason "<why>"`.'
+    return {
+        "human_required": not retry,
+        "blocker_class": "repeated_verification_failure" if retry else "admin_approval",
+        "blocker_summary": f"{summary} {next_step}".rstrip(),
+        "required_human_inputs": () if retry else (summary,),
         "access_attempts": (),
     }
 

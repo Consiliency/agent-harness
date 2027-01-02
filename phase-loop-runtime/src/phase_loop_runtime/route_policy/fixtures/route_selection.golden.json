@@ -1,35 +1,50 @@
 [
   {
-    "name": "unset_interactive_defaults_to_channel",
-    "description": "Unset route in a non-CI (interactive) context defaults to Channel — the v47-validated default, never a silent billing-sensitive print.",
+    "name": "unset_interactive_defaults_to_agent_view",
+    "description": "Unset route in a non-CI (interactive) context defaults to Agent View, which needs no registered session — never a silent billing-sensitive print.",
     "inputs": { "value": null, "env_vars": {} },
     "expected": {
-      "route": "claude_channel",
-      "reason": "default_channel",
+      "route": "claude_agent_view",
+      "reason": "default_agent_view",
       "billing_posture": "subscription_included",
       "fallback_posture": "none",
-      "sidecar_url": "http://127.0.0.1:8765",
+      "sidecar_url": null,
       "session_id": null,
       "error": null
     }
   },
   {
-    "name": "empty_string_interactive_defaults_to_channel",
-    "description": "An explicitly empty/blank route string is treated as unset and defaults to Channel in an interactive context.",
+    "name": "empty_string_interactive_defaults_to_agent_view",
+    "description": "An explicitly empty/blank route string is treated as unset and defaults to Agent View in an interactive context.",
     "inputs": { "value": "", "env_vars": {} },
     "expected": {
-      "route": "claude_channel",
-      "reason": "default_channel",
+      "route": "claude_agent_view",
+      "reason": "default_agent_view",
       "billing_posture": "subscription_included",
       "fallback_posture": "none",
-      "sidecar_url": "http://127.0.0.1:8765",
+      "sidecar_url": null,
       "session_id": null,
+      "error": null
+    }
+  },
+  {
+    "name": "unset_route_with_channel_session_uses_agent_view_and_warns",
+    "description": "A Channel session id alone does not select Channel: the unset route still defaults to Agent View and warns. The launch builder, not this policy, asks the sidecar and uses Channel when that session is registered.",
+    "inputs": { "value": null, "env_vars": { "PHASE_LOOP_CHANNEL_SESSION_ID": "s1" } },
+    "expected": {
+      "route": "claude_agent_view",
+      "reason": "default_agent_view",
+      "billing_posture": "subscription_included",
+      "fallback_posture": "none",
+      "sidecar_url": null,
+      "session_id": null,
+      "warning_contains": "PHASE_LOOP_CLAUDE_ROUTE=channel",
       "error": null
     }
   },
   {
     "name": "unset_ci_blocks_requires_explicit_route",
-    "description": "Unset route in a CI/script context BLOCKS with an actionable error — CI must select a route explicitly rather than inherit the interactive Channel default. Blocked route carries no billing posture and (being a block) no sidecar_url/session_id.",
+    "description": "Unset route in a CI/script context BLOCKS with an actionable error — CI must select a route explicitly rather than inherit the interactive Agent View default. Blocked route carries no billing posture and (being a block) no sidecar_url/session_id.",
     "inputs": { "value": null, "env_vars": { "CI": "true" } },
     "expected": {
       "route": "claude_channel",
@@ -43,7 +58,7 @@
   },
   {
     "name": "whitespace_only_route_ci_blocks_requires_explicit_route",
-    "description": "A whitespace-only route string is treated as unset; under CI it BLOCKS with ci_requires_explicit_route (not a Channel default). Covers the strip()-then-empty branch under CI that a TS port could diverge on.",
+    "description": "A whitespace-only route string is treated as unset; under CI it BLOCKS with ci_requires_explicit_route (not the Agent View default). Covers the strip()-then-empty branch under CI that a TS port could diverge on.",
     "inputs": { "value": "   ", "env_vars": { "CI": "true" } },
     "expected": {
       "route": "claude_channel",
@@ -56,15 +71,15 @@
     }
   },
   {
-    "name": "ci_false_is_interactive_defaults_to_channel",
-    "description": "CI set to a falsey literal (false) is not a CI context: unset route still defaults to Channel.",
+    "name": "ci_false_is_interactive_defaults_to_agent_view",
+    "description": "CI set to a falsey literal (false) is not a CI context: unset route still defaults to Agent View.",
     "inputs": { "value": null, "env_vars": { "CI": "false" } },
     "expected": {
-      "route": "claude_channel",
-      "reason": "default_channel",
+      "route": "claude_agent_view",
+      "reason": "default_agent_view",
       "billing_posture": "subscription_included",
       "fallback_posture": "none",
-      "sidecar_url": "http://127.0.0.1:8765",
+      "sidecar_url": null,
       "session_id": null,
       "error": null
     }
@@ -247,15 +262,15 @@
     }
   },
   {
-    "name": "env_unset_with_other_env_present_defaults_to_channel",
-    "description": "Precedence: a blank PHASE_LOOP_CLAUDE_ROUTE env with no arg falls through to the interactive default (Channel), not an error, when not in CI.",
+    "name": "env_unset_with_other_env_present_defaults_to_agent_view",
+    "description": "Precedence: a blank PHASE_LOOP_CLAUDE_ROUTE env with no arg falls through to the interactive default (Agent View), not an error, when not in CI.",
     "inputs": { "value": null, "env_vars": { "PHASE_LOOP_CLAUDE_ROUTE": "" } },
     "expected": {
-      "route": "claude_channel",
-      "reason": "default_channel",
+      "route": "claude_agent_view",
+      "reason": "default_agent_view",
       "billing_posture": "subscription_included",
       "fallback_posture": "none",
-      "sidecar_url": "http://127.0.0.1:8765",
+      "sidecar_url": null,
       "session_id": null,
       "error": null
     }

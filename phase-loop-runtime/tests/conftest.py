@@ -993,13 +993,11 @@ def pytest_pyfunc_call(pyfuncitem):
 def _pin_claude_print_route_by_default():
     """Pin PHASE_LOOP_CLAUDE_ROUTE=print as the suite-wide test default.
 
-    DFCHROUTE flipped the PRODUCTION default for an unset Claude route from
-    `claude_print` to `claude_channel` (the v47-validated default). The bulk of
+    The PRODUCTION default for an unset Claude route is `claude_agent_view`. The bulk of
     the suite, however, exercises the Claude *execution* path (closeout parsing,
     auth preflight, schema delivery, repair/closeout flow) and just needs a
     runnable Claude spec — it does not care about the route default. Without an
-    explicit route those tests would now resolve to `claude_channel`, which
-    correctly blocks with no session and so never produces a launchable spec.
+    explicit route those tests would start a background session instead.
 
     Pinning the explicit `print` route keeps the execution-path tests testing
     execution. The route-default FLIP itself is asserted explicitly (with explicit

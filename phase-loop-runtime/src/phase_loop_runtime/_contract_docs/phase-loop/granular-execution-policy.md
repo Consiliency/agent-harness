@@ -80,9 +80,9 @@ phase-loop run --repo <repo> --roadmap <roadmap> --executor opencode --max-phase
 Use Claude Code only with the current proof-blocked closeout posture:
 
 ```bash
-# With PHASE_LOOP_CLAUDE_ROUTE unset the route is `channel`, which needs a running
-# loopback sidecar and PHASE_LOOP_CHANNEL_SESSION_ID. `agent_view` starts a background
-# session: trust the workspace in Claude first, and add --bypass-approvals for
+# With PHASE_LOOP_CLAUDE_ROUTE unset the route is `agent_view`, or `channel` when the
+# loopback sidecar reports the session named in PHASE_LOOP_CHANNEL_SESSION_ID.
+# `agent_view` starts a background session: trust the workspace in Claude first, and add --bypass-approvals for
 # unattended runs. `print` runs billing-sensitive `claude -p`. In CI, name a route.
 PHASE_LOOP_CLAUDE_ROUTE=agent_view phase-loop run --repo <repo> --roadmap <roadmap> --executor claude --max-phases 1 --closeout-mode manual
 ```

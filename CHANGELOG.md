@@ -431,6 +431,15 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   name when none is set, and that address may be accepted, so set `user.name` and
   `user.email` to be sure. `PHASE_LOOP_ALLOW_SYNTHETIC_GIT_IDENTITY=1` still permits a configured test
   identity (agent-harness#2759).
+- Default Claude launches to Agent View when `PHASE_LOOP_CLAUDE_ROUTE` is not set. **Such a run now
+  starts real Claude sessions on your Claude plan.** The old default, Channel, stopped unless you
+  had registered a session with the sidecar. If you have, it is still used; a session id the
+  sidecar does not know gives a warning. Set `PHASE_LOOP_CLAUDE_ROUTE=channel` to stop instead.
+  - Trust the folder in Claude first. Trust in a parent folder does not count, so each worktree
+    needs its own. Unattended runs need `--bypass-approvals`. There is no default deadline.
+  - A launch that fails or waits now blocks the phase and gives the reason, for example an
+    untrusted folder or a session that waits for input. After `claude stop`, the next run starts
+    the phase again. CI must still name a route.
 
 ### Fixed
 
