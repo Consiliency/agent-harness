@@ -81,10 +81,10 @@ def home(tmp_path, monkeypatch):
 
 def test_a_home_without_a_login_is_clean(home):
     (home / ".claude" / ".claude.json").write_text("{}")
-    assert containment.refreshed_in_jail(1, home) is False
+    assert containment.refreshed_in_jail(1, home) == ""
     (home / ".claude" / ".claude.json").unlink()
     (home / ".claude").rmdir()
-    assert containment.refreshed_in_jail(1, home) is False
+    assert containment.refreshed_in_jail(1, home) == ""
 
 
 @pytest.mark.parametrize("kind", [
@@ -110,7 +110,9 @@ def test_an_entry_of_any_kind_is_a_login(home, tmp_path, kind):
         (tmp_path / "other").mkdir()
         entry.parent.rmdir()
         entry.parent.symlink_to(tmp_path / "other")
-    assert containment.refreshed_in_jail(1, home) is True
+    # Only what was read is known to be a file; the reader refuses every other kind.
+    state = "found" if kind in ("file", "empty") else "unchecked"
+    assert containment.refreshed_in_jail(1, home) == state
 
 
 @pytest.mark.parametrize("error", [
@@ -121,7 +123,7 @@ def test_a_check_that_cannot_run_is_no_clean_answer(monkeypatch, tmp_path, error
         raise error
 
     monkeypatch.setattr(seat_uid, "read_in_h", fail)
-    assert containment.refreshed_in_jail(1, tmp_path) is True
+    assert containment.refreshed_in_jail(1, tmp_path) == "unchecked"
 
 
 def test_every_credential_path_is_read(monkeypatch, tmp_path):
@@ -136,7 +138,7 @@ def test_every_credential_path_is_read(monkeypatch, tmp_path):
         raise seat_uid.SeatObjectMissing(path)
 
     monkeypatch.setattr(seat_uid, "read_in_h", read)
-    assert containment.refreshed_in_jail(7, tmp_path) is True
+    assert containment.refreshed_in_jail(7, tmp_path) == "found"
     assert seen == [(7, str(tmp_path), CREDENTIAL), (7, str(tmp_path), ".claude/other")]
 
 
@@ -285,10 +287,13 @@ def test_a_token_in_the_output_wins(world, monkeypatch, result):
 def test_a_dead_namespace_gives_the_code_too(world, monkeypatch, result):
     world.dead = True
     assert world.launch(result) == ("DEGRADED", [CODE])
+    assert world.evidence["claude_seat_login"] == "unchecked"
 
 
-def test_a_token_in_the_last_unfinished_line_wins_after_a_cancellation(monkeypatch, tmp_path):
-    """Written with JSON escapes, so only the parsed line shows it."""
+@pytest.mark.parametrize("lost", [0, 1], ids=["whole", "cut"])
+def test_a_token_in_the_last_unfinished_line_wins_after_a_cancellation(
+        monkeypatch, tmp_path, lost):
+    """Written with JSON escapes, so the raw line does not show it."""
     world = World(monkeypatch, tmp_path, "print")
     world.login = True
 
@@ -297,7 +302,7 @@ def test_a_token_in_the_last_unfinished_line_wins_after_a_cancellation(monkeypat
         escaped = "".join(f"\\u{byte:04x}" for byte in PLANTED)
         line = json.dumps(print_fixtures._result(session, "MARK"))
         stdout_guard(print_fixtures._lines(print_fixtures._init(session))
-                     + line.replace("MARK", escaped).encode())
+                     + line.replace("MARK", escaped).encode()[:-lost or None])
         raise pi._ReviewOperationCancelled("review_operation_cancelled")
 
     monkeypatch.setattr(pi, "_run_leg_with_liveness", run)
@@ -305,8 +310,9 @@ def test_a_token_in_the_last_unfinished_line_wins_after_a_cancellation(monkeypat
     assert world.launch("cancelled") == ("DEGRADED", [IN_OUTPUT])
 
 
+@pytest.mark.parametrize("lost", [0, 2], ids=["whole", "cut"])
 @pytest.mark.parametrize("ending", ["cancelled", "timeout"])
-def test_a_token_in_the_sdks_last_unfinished_line_wins_too(monkeypatch, tmp_path, ending):
+def test_a_token_in_the_sdks_last_unfinished_line_wins_too(monkeypatch, tmp_path, ending, lost):
     real_bridge = sdk.SDKBridge
     world = World(monkeypatch, tmp_path, "sdk")
     world.login = True
@@ -315,7 +321,8 @@ def test_a_token_in_the_sdks_last_unfinished_line_wins_too(monkeypatch, tmp_path
     escaped = "".join(f"\\u{byte:04x}" for byte in PLANTED)
 
     def run(*_args, bridge, **_kwargs):
-        bridge.cli_stdout(('{"type":"assistant","x":"' + escaped + '"}').encode())
+        line = '{"type":"assistant","x":"' + escaped + '"}'
+        bridge.cli_stdout(line.encode()[:-lost or None])
         world._raise(ending)
 
     monkeypatch.setattr(pi, sdk.PARENT_LEG_HELPER, run)
@@ -507,8 +514,10 @@ def test_a_token_in_the_output_stays_the_records_reason(world, record):
     assert world.launch("token") == ("DEGRADED", [IN_OUTPUT])
     assert record["refusal"] in (None, IN_OUTPUT)
     evidence, record["refusal"] = {}, None  # a token that only the leg's last reading finds
-    containment.record_login(evidence, None, token_seen=False)
+    containment.record_login(evidence, "found", None, token_seen=False)
     assert evidence == {"claude_seat_login": "found"} and record["refusal"] is None
+    containment.record_login(evidence, "unchecked", None, token_seen=False)
+    assert evidence == {"claude_seat_login": "unchecked"} and record["refusal"] is None
 
 
 def test_the_teardown_runs_even_if_the_check_is_interrupted(world, monkeypatch):

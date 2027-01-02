@@ -25,7 +25,7 @@ from phase_loop_runtime import (
     claude_bakeoff, claude_seat_sdk, claude_seat_transport, leg_detail_vocabulary,
     panel_invoker as pi, seat_credentials, seat_egress_proxy, seat_isolation_pass, seat_jail,
     seat_jail_qualification, seat_profiles, seat_route, seat_subject, seat_uid, seat_window)
-from phase_loop_runtime.seat_route_contract import EnvInputs, NamedException, OwnerPaths
+from phase_loop_runtime.seat_route_contract import CODES as ROUTE_CODES, EnvInputs, NamedException, OwnerPaths
 from claude_seat_fakes import seat_proxy
 from source_checkout import is_source_checkout
 from .test_jailed_claude_broker_disposition import _patch_jailed_claude_spawn_env
@@ -489,6 +489,29 @@ def test_a_proxy_that_fails_after_the_route_check_ends_with_its_own_code(spawn, 
     calls = spawn("print")
     assert calls.networks == calls.prepared == []
     assert (calls.result[0], calls.result[2]) == ("DEGRADED", code)
+    # The board shows the reason and the fix, not the code alone.
+    assert code in calls.result.seat_notices
+    notice = seat_jail.render_notice(code, "claude")
+    assert (notice.what, notice.why, notice.fix) == ROUTE_CODES[code][1:]
+
+
+@pytest.mark.parametrize("leg", ["codex", "gemini", "grok"])
+def test_the_proxy_of_every_other_seat_ends_with_its_own_code_too(spawn, monkeypatch, tmp_path, leg):
+    started = []
+
+    def fail(**kwargs):
+        started.append(kwargs["allowlist_id"])
+        raise seat_egress_proxy.EgressLayerUnavailable("seat_egress_start_failed", "fixture")
+
+    for name in ("start_private_proxy", "start_private_gemini_proxy"):
+        monkeypatch.setattr(pi._seat_egress_proxy, name, fail)
+    result = pi._default_spawn(
+        leg, "ARTIFACT", mode="review", model=None,
+        review_authorization=SimpleNamespace(staged_tree_sha256="a" * 64),
+        canonical_repo_authority=tmp_path)
+    assert started == [seat_profiles.profile_for(leg).allowlist_id]
+    assert (result[0], result[2]) == ("DEGRADED", "seat_egress_start_failed")
+    assert "seat_egress_start_failed" in result.seat_notices
 
 
 @pytest.mark.parametrize("code", EGRESS_LAYER_CODES)

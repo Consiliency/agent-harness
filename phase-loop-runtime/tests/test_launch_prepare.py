@@ -9,6 +9,7 @@ late-bound SL-8 seam).
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import json
 import os
@@ -237,8 +238,15 @@ def hold_lock(env, reservation, client="agent-toolkit"):
 def short_waits(monkeypatch):
     # The lock wait of a prepare is bounded by what is left of prepare_deadline_ms; these
     # cases shorten that bound so an injected lock holder costs a fraction of a second.
-    monkeypatch.setattr(sp, "ANSWER_BOUND_S", 0.2)
-    monkeypatch.setattr(sp, "_PREPARE_MIN_WAIT_S", 0.1)
+    # Only the prepare that meets the held lock runs under it: a reservation or a release
+    # has the same bound, and on a busy host 0.2 s is too short for its disk writes.
+    @contextlib.contextmanager
+    def shortened():
+        with monkeypatch.context() as bounds:
+            bounds.setattr(sp, "ANSWER_BOUND_S", 0.2)
+            bounds.setattr(sp, "_PREPARE_MIN_WAIT_S", 0.1)
+            yield
+    return shortened
 
 
 # -- construction -------------------------------------------------------------------------
@@ -383,7 +391,8 @@ def test_replay_after_an_injected_timeout_prepares_once(env, short_waits):
     reservation = env.reserve()
     fd = hold_lock(env, reservation)
     try:
-        response, _raw, code = prepare(service, reservation)
+        with short_waits():
+            response, _raw, code = prepare(service, reservation)
     finally:
         os.close(fd)
     assert (code, response.state, response.code, response.paths) == (20, "timeout", TIMEOUT, None)
@@ -401,9 +410,10 @@ def test_an_indeterminate_replay_journals_nothing(env, short_waits):
     reservation = env.reserve()
     fd = hold_lock(env, reservation)
     try:
-        prepare(service, reservation)
-        journaled = attempt(env, "prep-1")
-        response, _raw, code = prepare(service, reservation)
+        with short_waits():
+            prepare(service, reservation)
+            journaled = attempt(env, "prep-1")
+            response, _raw, code = prepare(service, reservation)
     finally:
         os.close(fd)
     assert (code, response.state, response.code) == (20, "timeout", TIMEOUT)
@@ -590,7 +600,8 @@ def test_an_unsettled_replay_after_caps_become_unreadable_refuses_before_any_res
     reservation = env.reserve()
     fd = hold_lock(env, reservation)
     try:
-        assert prepare(service, reservation)[2] == 20  # the lock wait: unsettled
+        with short_waits():
+            assert prepare(service, reservation)[2] == 20  # the lock wait: unsettled
     finally:
         os.close(fd)
     # Releasing first means a reservation read would answer reservation_unknown.

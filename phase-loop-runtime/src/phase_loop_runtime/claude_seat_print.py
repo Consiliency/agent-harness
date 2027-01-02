@@ -39,8 +39,10 @@ and none is changed. This module never imports the Agent SDK.
 
 from __future__ import annotations
 
+import codecs
 import importlib
 import json
+import re
 import subprocess
 import sys
 import uuid
@@ -152,6 +154,38 @@ class _Unsafe(Exception):
 
 #: The :class:`_Unsafe` reason of a line that does not parse, as a line that was cut.
 _UNPARSED = "unparsed"
+_JSON_ESCAPE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|(.))", re.DOTALL)
+_ESCAPED = {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+
+
+def _only_cut(raw: bytes) -> bool:
+    """Whether a line that does not parse lacks nothing but its end: some further bytes would
+    make it one JSON text. A fault before the end is no cut."""
+    try:
+        text = codecs.getincrementaldecoder("utf-8")("strict").decode(raw)  # an open last
+    except UnicodeDecodeError:  # character is no fault; any other is
+        return False
+    if text.lstrip()[:1] not in ("{", "["):
+        return True  # no frame, also when it is whole
+    try:
+        json.loads(text)
+    except json.JSONDecodeError as exc:
+        rest = text[exc.pos:]
+        if not rest.strip() or exc.msg.startswith("Unterminated string"):
+            return True
+        if exc.msg == "Expecting value":
+            return rest == "-" or any(word.startswith(rest) for word in ("true", "false", "null"))
+        if exc.msg.startswith("Invalid \\"):
+            return re.fullmatch(r"\\|\\?u[0-9a-fA-F]{0,4}", rest) is not None
+        return text[exc.pos - 1].isdigit() and re.fullmatch(r"\.|[eE][+-]?", rest) is not None
+    return False  # the text is whole, so the open character after it is extra
+
+
+def _unescaped(raw: bytes) -> bytes:
+    """One line with its JSON escapes resolved, also if it does not parse."""
+    return _JSON_ESCAPE.sub(
+        lambda found: chr(int(found[1], 16)) if found[1] else _ESCAPED.get(found[2], found[2]),
+        raw.decode("utf-8", errors="replace")).encode("utf-8", errors="surrogatepass")
 
 
 def _nesting(raw: bytes, bound: int) -> int:
@@ -275,8 +309,8 @@ class StreamAdmission:
         return self.violation is not None
 
     def finish(self, *, cut: bool = False) -> None:
-        """Read the last line without a line end. ``cut``: the runner ended a silent CLI, so
-        only a line that parses says anything; the raw scan for the token covers every line."""
+        """Read the last line without a line end. ``cut``: the CLI did not end by itself, so a
+        line that only lacks its end is no fault."""
         if self.violation is None and self._carry:
             line = bytes(self._carry)
             self._carry.clear()
@@ -294,7 +328,11 @@ class StreamAdmission:
         try:
             self._parse(raw)
         except (_Unsafe, RecursionError) as exc:
-            if not (cut and exc.args == (_UNPARSED,)):
+            cut = cut and exc.args == (_UNPARSED,)
+            text = _unescaped(raw) if cut else b""
+            if any(form in text for form in self._forms):
+                self._stop(TOKEN_IN_OUTPUT)
+            elif not (cut and _only_cut(raw)):
                 self._stop(self.policy.frame_violation)
         except Exception:  # any hostile value is a typed refusal, never an untyped failure
             self._stop(self.policy.frame_violation)
@@ -677,7 +715,8 @@ def run_jailed(
             if stream.violation is None:
                 cancelled = exc  # raised again below, unless the seat holds a login
         if run is not None:  # otherwise the kill may have cut the last line
-            stream.finish(cut=cause.stalled(run))
+            stream.finish(cut=cause.stalled(run) or (
+                review_monitor is not None and review_monitor.cancel.is_set()))  # type: ignore[attr-defined]
     finally:
         if stream is not None and stream.violation is not None:
             # Kept with the evidence here, because an exception skips `_outcome`.
@@ -689,7 +728,7 @@ def run_jailed(
                 refreshed = _seat_claude_containment.check_after_launch(seat)
                 if refreshed:
                     _seat_claude_containment.record_login(
-                        broker_evidence, None if cancelled is not None else primary,
+                        broker_evidence, refreshed, None if cancelled is not None else primary,
                         token_seen=stream.violation == TOKEN_IN_OUTPUT)
                 if refreshed and primary is None:
                     # The leg already has its result: a failed teardown must not replace it.
@@ -700,7 +739,7 @@ def run_jailed(
             _seat_claude_containment.record_cleanup(broker_evidence, primary)
     if refreshed and run is None:
         # The cut last line cannot change this outcome, unless it holds the token.
-        stream.finish()
+        stream.finish(cut=True)
     if cancelled is not None and not refreshed:
         raise cancelled
     return _outcome(pi, stream, run, timed_out, broker_evidence, failure_detail_sink,

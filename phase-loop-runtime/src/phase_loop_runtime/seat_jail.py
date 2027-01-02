@@ -184,6 +184,9 @@ SEAT_LOGIN_WAIT_SETTING_IGNORED = "seat_login_wait_setting_ignored"
 SEAT_OUTPUT_STAGING_UNAVAILABLE = "seat_output_staging_unavailable"
 
 NOTICES: Mapping[str, tuple[str, str, str]] = {
+    # The egress layer's own codes, with their text from the route contract. A layer that fails
+    # after the route check refuses the seat with the code that the check would have given.
+    **{code: row[1:] for code, row in _ROUTE_CODES.items() if code.startswith("seat_egress_")},
     REVIEW_BUNDLE_TOO_LARGE: (
         "seat unavailable", "the staged review bundle exceeds the caller's byte limit",
         "supply a short index and use staged tree reads where available, or raise "
@@ -1001,22 +1004,15 @@ def render_tool_sandbox_notice(seat_key: object, cause: object = None) -> Notice
     return Notice(code="seat_tool_sandbox_unavailable", seat_key=key, what=what, why=why, fix=fix)
 
 
-#: The egress layer's own codes (`seat_route_contract.CODES`). A layer that fails after the
-#: route check refuses the seat with the code that the route check would have given.
-_EGRESS_LAYER_CODES = frozenset(code for code in _ROUTE_CODES if code.startswith("seat_egress_"))
-
-
 class SeatSandboxRefused(RuntimeError):
-    """A refusal from the notice vocabulary, including ``_GEMINI_PROXY_REFUSALS``, or from
-    ``_EGRESS_LAYER_CODES``.
+    """A refusal from the notice vocabulary, including ``_GEMINI_PROXY_REFUSALS``.
 
     ``also`` lists
     sibling notices that explain it (never a second refusal code), e.g. an ignored seat-token
     override beside a missing login."""
 
     def __init__(self, code: str, message: str = "", also: tuple[str, ...] = ()) -> None:
-        if (code not in NOTICES and code not in _EGRESS_LAYER_CODES) or any(
-                extra not in NOTICES for extra in also):
+        if code not in NOTICES or any(extra not in NOTICES for extra in also):
             raise ValueError(f"unknown seat sandbox code {code!r}")
         super().__init__(message or code)
         self.code = code

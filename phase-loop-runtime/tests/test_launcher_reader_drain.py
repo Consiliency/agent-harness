@@ -1595,6 +1595,37 @@ def test_unterminated_final_line_with_inherited_writer_is_collected_after_cleanu
         _kill_pid_best_effort(marker)
 
 
+def test_a_late_reader_still_delivers_the_final_line_after_cleanup(tmp_path, monkeypatch):
+    """agent-harness#2892: on a busy host the reader may need more than 0.1 s after the
+    cleanup to hand on the last, unterminated line."""
+    marker = tmp_path / "late_reader_grandchild.pid"
+
+    class LateQueue(queue.Queue):
+        def put(self, item, block=True, timeout=None):
+            if item == "final-partial":
+                time.sleep(0.4)
+            super().put(item, block, timeout)
+
+    monkeypatch.setattr(launcher, "Queue", LateQueue)
+    child = f"import os, time; open({str(marker)!r}, 'w').write(str(os.getpid())); time.sleep(30)"
+    script = (
+        "import os, subprocess, sys, time\n"
+        f"subprocess.Popen([sys.executable, '-c', {child!r}])\n"
+        f"while not os.path.exists({str(marker)!r}) or not os.path.getsize({str(marker)!r}):\n"
+        "    time.sleep(0.01)\n"
+        "sys.stdout.write('first-line\\nfinal-partial')\n"
+        "sys.stdout.flush()\n"
+    )
+    log_path = tmp_path / "run" / "output.log"
+    try:
+        result = launcher.launch(_child(script), log_path=log_path)
+        assert result.returncode == 0 and result.drain_incomplete is True
+        assert result.output == "first-line\nfinal-partial"
+        assert "final-partial" in log_path.read_text(encoding="utf-8")
+    finally:
+        _kill_pid_best_effort(marker)
+
+
 def test_single_blocked_drain_write_respects_deadline_and_cleans_up_descendant(tmp_path, monkeypatch):
     """A single blocked output write during post-exit drain must not overrun the drain
     deadline or delay descendant process-group cleanup."""

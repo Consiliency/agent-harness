@@ -68,6 +68,11 @@ BASE_OD10_CLASSES = (140, "480be40e425717ff8c5a0698093290da67908c93c782e7737cdac
 # are still the base tables.
 CLAUDENET_CODES = frozenset({"claude_seat_token_refreshed_in_jail"})
 
+# The egress layer's own codes, whose notice rows are the route contract's own texts.
+EGRESS_LAYER_CODES = frozenset({
+    "seat_egress_allowlist_missing", "seat_egress_integrity_failed", "seat_egress_not_installed",
+    "seat_egress_start_failed", "seat_egress_tls_unterminated"})
+
 BASE_DESCEND_CODES = frozenset({
     "seat_sandbox_unavailable_host",
     "seat_sandbox_unavailable_tiocsti",
@@ -171,8 +176,10 @@ def test_descend_and_capacity_sets_keep_their_literal_values():
 def test_existing_notice_rows_are_byte_identical():
     base = {code: list(row) for code, row in seat_jail.NOTICES.items()
             if not code.startswith(PREFIX) and code in seat_jail.NOTICE_CODES
-            and code not in BOUNDARY_QUALIFICATION_CODES | CLAUDENET_CODES}
+            and code not in BOUNDARY_QUALIFICATION_CODES | CLAUDENET_CODES | EGRESS_LAYER_CODES}
     assert (len(base), _digest(base)) == BASE_NOTICES
+    for code in EGRESS_LAYER_CODES:
+        assert seat_jail.NOTICES[code] == contract.CODES[code][1:]
 
 
 def test_existing_od10_classes_are_unchanged_and_the_grok_entries_are_the_only_additions():

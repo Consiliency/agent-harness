@@ -1086,10 +1086,15 @@ def test_an_unverifiable_merge_state_fails(tree, seam, capsys):
 # an unmerged PR, and only an explicit ``merged: true`` passes.
 
 
+NOW = 1_800_000_000.5
+
+
 @pytest.fixture(autouse=True)
 def _hermetic_lookup(monkeypatch):
-    """No test here waits between lookup attempts or inherits the host's tokens."""
+    """No test here waits between lookup attempts, reads a clock or inherits the host's tokens."""
     monkeypatch.setattr(ct, "_lookup_sleep", lambda seconds: None)
+    monkeypatch.setattr(ct, "_lookup_clock", lambda: 0.0)
+    monkeypatch.setattr(ct, "_lookup_now", lambda: NOW)
     monkeypatch.delenv("GH_TOKEN", raising=False)
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
@@ -1140,7 +1145,7 @@ _LOOKUPS = {
     "http-403": (_http_error(403), "print: the cited PR's merge state unverifiable (HTTP 403; "
                                    "anonymous lookup, 1 attempt)"),
     "http-429": (_http_error(429), "print: the cited PR's merge state unverifiable (HTTP 429 "
-                                   "rate limit; anonymous lookup, 1 attempt)"),
+                                   "rate limit; anonymous lookup, 5 attempts)"),
     "transport": (_transport_error, "print: the cited PR's merge state unverifiable (transport "
                                     "error; anonymous lookup, 3 attempts)"),
     "not-json": (_body(b"<html>rate limited</html>"),
@@ -1265,6 +1270,12 @@ def _status(code: int, **headers):
                                   {k.replace("_", "-"): v for k, v in headers.items()}, None)
 
 
+def _quota(seconds: int, code: int = 403, **headers):
+    """A used-up quota that is full again after ``seconds``."""
+    return _status(code, X_RateLimit_Remaining="0",
+                   X_RateLimit_Reset=str(int(NOW) + seconds), **headers)
+
+
 @pytest.fixture
 def waits(monkeypatch):
     seen = []
@@ -1333,18 +1344,42 @@ def test_a_genuinely_unmerged_pr_is_a_confirmed_answer_not_a_failure(tree, seam,
     assert [_authorization(r) for r in script.requests] == [f"Bearer {_LOOKUP_TOKEN}"] * 2
 
 
+GROWING = [5.0, 10.0, 20.0, 40.0]
+
 _UNDETERMINED = {
     # label: (outcome, token set, expected reason, expected waits)
-    "primary-rate-limit": (lambda: _status(403, X_RateLimit_Remaining="0", Retry_After="2"), True,
-                           "HTTP 403 rate limit; authenticated lookup, 1 attempt", []),
-    "secondary-rate-limit": (lambda: _status(403, Retry_After="3"), True,
-                             "HTTP 403 rate limit; authenticated lookup, 3 attempts", [3.0, 3.0]),
-    "anonymous-rate-limit": (lambda: _status(429, Retry_After="3600"), False,
-                             "HTTP 429 rate limit; anonymous lookup, 1 attempt", []),
+    "used-up-quota": (lambda: _status(403, X_RateLimit_Remaining="0"), False,
+                      "HTTP 403 rate limit; anonymous lookup, 5 attempts", GROWING),
+    "short-retry-after": (lambda: _status(403, Retry_After="3"), True,
+                          "HTTP 403 rate limit; authenticated lookup, 5 attempts", GROWING),
+    "retry-after": (lambda: _status(429, Retry_After="30"), False,
+                    "HTTP 429 rate limit; anonymous lookup, 3 attempts", [30.0, 30.0]),
+    "retry-after-at-the-budget": (lambda: _status(429, Retry_After="85"), True,
+                                  "HTTP 429 rate limit; authenticated lookup, 2 attempts", [85.0]),
+    "retry-after-past-the-budget": (lambda: _status(429, Retry_After="86"), False,
+                                    "HTTP 429 rate limit; anonymous lookup, 1 attempt", []),
+    # GitHub says when the quota is full again: one wait to that time, or none.
+    "reset-too-late": (lambda: _quota(1800), False, "HTTP 403 rate limit for 1800 more seconds; "
+                       "anonymous lookup, 1 attempt", []),
+    "reset-just-too-late": (lambda: _quota(86, 429), True, "HTTP 429 rate limit for 86 more seconds; "
+                            "authenticated lookup, 1 attempt", []),
+    "reset-at-the-budget": (lambda: _quota(85), True, "HTTP 403 rate limit for 85 more seconds; "
+                            "authenticated lookup, 2 attempts", [85.0]),
+    "reset-passed": (lambda: _quota(0), False,
+                     "HTTP 403 rate limit; anonymous lookup, 5 attempts", GROWING),
+    "reset-unreadable": (lambda: _status(403, X_RateLimit_Remaining="0", X_RateLimit_Reset="soon"),
+                         False, "HTTP 403 rate limit; anonymous lookup, 5 attempts", GROWING),
+    "reset-of-a-quota-that-is-left": (
+        lambda: _status(429, X_RateLimit_Remaining="9", X_RateLimit_Reset=str(int(NOW) + 1800)),
+        False, "HTTP 429 rate limit; anonymous lookup, 5 attempts", GROWING),
+    "reset-before-retry-after": (lambda: _quota(20, Retry_After="60"), False, "HTTP 403 rate limit "
+                                 "for 20 more seconds; anonymous lookup, 2 attempts", [60.0]),
     "server-error": (lambda: _status(503), True,
-                     "HTTP 503; authenticated lookup, 3 attempts", [1.0, 2.0]),
+                     "HTTP 503; authenticated lookup, 5 attempts", GROWING),
     "bad-gateway": (lambda: _status(502), False,
-                    "HTTP 502; anonymous lookup, 3 attempts", [1.0, 2.0]),
+                    "HTTP 502; anonymous lookup, 5 attempts", GROWING),
+    "server-error-with-a-long-wait": (lambda: _status(503, Retry_After="600"), False,
+                                      "HTTP 503; anonymous lookup, 1 attempt", []),
     "network": (lambda: OSError("connection reset"), True,
                 "transport error; authenticated lookup, 3 attempts", [1.0, 2.0]),
     # Not transient: one read, and no proof either way.
@@ -1352,6 +1387,7 @@ _UNDETERMINED = {
                       "HTTP 401; authenticated lookup, 1 attempt", []),
     "forbidden": (lambda: _status(403), True, "HTTP 403; authenticated lookup, 1 attempt", []),
     "not-found": (lambda: _status(404), True, "HTTP 404; authenticated lookup, 1 attempt", []),
+    "other-4xx": (lambda: _status(408), True, "HTTP 408; authenticated lookup, 1 attempt", []),
 }
 
 
@@ -1368,7 +1404,7 @@ def test_an_undetermined_lookup_fails_closed_and_is_never_an_answer(tree, seam, 
     assert str(caught.value) == f"merge state unverifiable ({reason})"
     assert _LOOKUP_TOKEN not in str(caught.value) and caught.value.__cause__ is None
     assert waits == expected_waits and len(script.requests) == len(expected_waits) + 1
-    assert len(script.requests) <= ct.MERGE_LOOKUP_ATTEMPTS
+    assert sum(waits) <= 90
     # A refused or limited token is never replaced by an anonymous retry.
     expected_header = f"Bearer {_LOOKUP_TOKEN}" if with_token else None
     assert [_authorization(r) for r in script.requests] == [expected_header] * len(script.requests)
@@ -1389,9 +1425,64 @@ def test_a_transient_failure_is_retried_until_a_real_answer(monkeypatch, waits, 
     script = _Script(failure, failure, _pr_body(merged))
     monkeypatch.setattr(ct, "_open_merge_lookup", script)
     assert ct.github_pr_merged(1775) is merged
-    assert len(script.requests) == 3 == ct.MERGE_LOOKUP_ATTEMPTS
-    assert waits == ([2.0, 2.0] if first == "rate-limit" else [1.0, 2.0])
-    assert all(wait <= ct.MERGE_LOOKUP_MAX_WAIT for wait in waits)
+    assert len(script.requests) == 3
+    assert waits == ([1.0, 2.0] if first == "network" else [5.0, 10.0])
+
+
+def test_one_audit_reads_a_pr_once_and_has_one_budget_for_all_waits(monkeypatch, waits):
+    script = _Script(_status(403, X_RateLimit_Remaining="0"))
+    monkeypatch.setattr(ct, "_open_merge_lookup", script)
+    merged = ct._audit_pr_merged()
+    for number, attempts, total in ((1775, 5, 75.0), (1775, 5, 75.0), (1776, 7, 80.0), (1777, 9, 85.0),
+                                    (1778, 10, 85.0)):
+        with pytest.raises(ct.AuditError, match="HTTP 403 rate limit"):
+            merged(number)
+        assert (len(script.requests), sum(waits)) == (attempts, total)
+    answered = _Script(_pr_body(True))
+    monkeypatch.setattr(ct, "_open_merge_lookup", answered)
+    merged = ct._audit_pr_merged()
+    assert merged(1775) is merged(1775) is True and len(answered.requests) == 1
+
+
+def test_a_used_up_quota_is_read_again_when_it_is_full(monkeypatch, waits):
+    script = _Script(_quota(42), _pr_body(True))
+    monkeypatch.setattr(ct, "_open_merge_lookup", script)
+    assert ct.github_pr_merged(1775) is True and waits == [42.0]
+
+
+@pytest.mark.parametrize("failure, reads, slept", [
+    (_status(503), [20, 20, 20, 15], [5.0, 10.0]),
+    (OSError("timed out"), [20, 20, 20, 20, 6], [1.0, 2.0, 1.0])])
+def test_slow_answers_and_waits_share_the_budget_of_one_audit(monkeypatch, failure, reads, slept):
+    """The audit also runs in a job of 5 minutes: it must end with its own message before."""
+    time, timeouts, waits = [1000.0], [], []
+    monkeypatch.setattr(ct, "_lookup_clock", lambda: time[0])
+    monkeypatch.setattr(ct, "_lookup_sleep", lambda s: (waits.append(s), time.append(time.pop() + s)))
+
+    def slow(request, timeout=None):
+        timeouts.append(timeout)
+        time[0] += timeout
+        raise failure
+
+    monkeypatch.setattr(ct, "_open_merge_lookup", slow)
+    merged = ct._audit_pr_merged()
+    for number in range(1775, 1785):
+        with pytest.raises(ct.AuditError, match="merge state unverifiable"):
+            merged(number)
+    assert (timeouts, waits, time[0] - 1000) == (reads, slept, 90)
+    with pytest.raises(ct.AuditError, match="no time left for its lookup"):
+        merged(1785)
+
+
+def test_the_audit_waits_once_for_a_pr_that_two_citations_name(tree, seam, monkeypatch, waits,
+                                                               capsys):
+    script = _Script(_status(403, X_RateLimit_Remaining="0"))
+    monkeypatch.setattr(ct, "_open_merge_lookup", script)
+    cited = citation(RECORD_HEAD, "4a", 1775)
+    head = tree.commit(print=module_source(True, cited), sdk=module_source(True, cited))
+    ct.main(["audit-order", "--repo", str(tree.root), "--base", seam, "--head", head])
+    failures = [line for line in capsys.readouterr().err.splitlines() if "unverifiable" in line]
+    assert len(failures) >= 2 and waits == GROWING and len(script.requests) == 5
 
 
 @pytest.mark.parametrize("delay", ["²", "9" * 4400, "-1", "1.0"])
@@ -1545,7 +1636,7 @@ def test_the_ci_step_runs_the_base_trees_auditor(tree, tmp_path, event):
                        print=module_source(False, None), sdk=module_source(False, None))
     tampered = auditor.replace('JAILED_CLAUDE_DEFAULT: ClaudeTransport = "tui"',
                                'JAILED_CLAUDE_DEFAULT: ClaudeTransport = "sdk"').replace(
-        "    repo = Path(repo)\n    pr_merged = pr_merged or github_pr_merged\n",
+        "    repo = Path(repo)\n    pr_merged = pr_merged or _audit_pr_merged()\n",
         "    return ()\n", 1)
     assert tampered.count("return ()\n") > auditor.count("return ()\n")
     head = tree.commit(transport=tampered)
@@ -1584,7 +1675,7 @@ def test_the_ci_step_runs_protected_mains_auditor_when_the_base_has_none(tree, t
     base = tree.commit(transport=None)
     tampered = auditor.replace('JAILED_CLAUDE_DEFAULT: ClaudeTransport = "tui"',
                                'JAILED_CLAUDE_DEFAULT: ClaudeTransport = "sdk"').replace(
-        "    repo = Path(repo)\n    pr_merged = pr_merged or github_pr_merged\n",
+        "    repo = Path(repo)\n    pr_merged = pr_merged or _audit_pr_merged()\n",
         "    return ()\n", 1)
     head = tree.commit(transport=tampered)
     done = _run_step(tree, tmp_path, base, head, "pull_request")

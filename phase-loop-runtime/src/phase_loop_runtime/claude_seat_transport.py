@@ -1037,7 +1037,7 @@ def audit_order(
     (empty when it holds). ``event_base`` is the event's ``pull_request.base.sha``: when
     given, ``base`` must be that commit. ``pr`` is the PR under check."""
     repo = Path(repo)
-    pr_merged = pr_merged or github_pr_merged
+    pr_merged = pr_merged or _audit_pr_merged()
     base_commit = _commit(repo, base)
     if base_commit is None:
         return ("the base commit is unset or unavailable",)
@@ -1678,29 +1678,46 @@ def sdk_proof_failures(repo: Path | str, head: str, *,
     return problems
 
 
-#: The cited PR's merge state is read at most this many times.
-MERGE_LOOKUP_ATTEMPTS = 3
-#: The longest single wait between two attempts, in seconds.
-MERGE_LOOKUP_MAX_WAIT = 8.0
-_TRANSIENT_HTTP = frozenset({408, 500, 502, 503, 504})
+#: The waits before each new read of a merge state, in seconds: after GitHub's rate limit or a
+#: 5xx answer, and after a read that got no whole answer.
+MERGE_LOOKUP_WAITS = (5.0, 10.0, 20.0, 40.0)
+MERGE_LOOKUP_NETWORK_WAITS = (1.0, 2.0)
+#: The time of one audit for these waits and for GitHub's answers together, in seconds. The
+#: audit also runs in a job that ends after 5 minutes, and must report before that.
+MERGE_LOOKUP_BUDGET = 90.0
+#: What a wait must leave of it for the read that follows.
+MERGE_LOOKUP_READ_ROOM = 5.0
 
 
 class _LookupFailure(Exception):
     """One failed read of the merge state: never an answer about the PR."""
 
-    def __init__(self, reason: str, *, transient: bool = False, exchange: bool = False,
-                 retry_after: float | None = None):
+    def __init__(self, reason: str, *, waits: tuple[float, ...] = (), exchange: bool = False,
+                 retry_after: float = 0.0, reset_in: float = 0.0):
         super().__init__(reason)
         self.reason = reason
-        self.transient = transient
+        self.waits = waits  # before each new read; empty: the next read would say the same
         self.exchange = exchange  # the HTTP exchange failed (not the content of a 200)
         self.retry_after = retry_after
+        self.reset_in = reset_in  # until a used-up quota is full again; 0: not known
 
 
 def _lookup_sleep(seconds: float) -> None:
     import time
 
     time.sleep(seconds)
+
+
+def _lookup_clock() -> float:
+    import time
+
+    return time.monotonic()
+
+
+def _lookup_now() -> float:
+    import time
+
+    return time.time()
 
 
 def _lookup_token() -> str | None:
@@ -1719,18 +1736,21 @@ def _http_failure(exc: urllib.error.HTTPError) -> _LookupFailure:
     headers = exc.headers
     retry_after = headers.get("Retry-After") if headers is not None else None
     remaining = headers.get("X-RateLimit-Remaining", "") if headers is not None else ""
-    primary_limit = exc.code in (403, 429) and remaining.strip() == "0"
-    limited = primary_limit or exc.code == 429 or (exc.code == 403 and retry_after is not None)
-    seconds = retry_after.strip() if retry_after is not None else ""
-    wait = float(seconds) if len(seconds) <= 6 and seconds.isascii() and seconds.isdecimal() else None
-    # An exhausted primary quota must wait for its reset. A secondary limit without
-    # Retry-After calls for at least a minute. Both are outside this lookup's budget.
-    transient = not primary_limit and (limited or exc.code in _TRANSIENT_HTTP)
-    if limited or retry_after is not None:
-        transient = transient and wait is not None and wait <= MERGE_LOOKUP_MAX_WAIT
-    return _LookupFailure(f"HTTP {exc.code}" + (" rate limit" if limited else ""),
-                          transient=transient, exchange=True,
-                          retry_after=wait)
+    used_up = exc.code in (403, 429) and remaining.strip() == "0"
+    limited = used_up or exc.code == 429 or (exc.code == 403 and retry_after is not None)
+    waits = MERGE_LOOKUP_WAITS if limited or 500 <= exc.code <= 599 else ()
+    seconds = "0" if retry_after is None else retry_after.strip()
+    if not (len(seconds) <= 6 and seconds.isascii() and seconds.isdecimal()):
+        seconds, waits = "0", ()  # a wait that cannot be read cannot be kept
+    # Only a used-up quota ends at its reset: every answer carries this header.
+    reset = (headers.get("X-RateLimit-Reset") or "").strip() if used_up else ""
+    reset_in = 0
+    if len(reset) <= 12 and reset.isascii() and reset.isdecimal():
+        reset_in = max(0, int(reset) - int(_lookup_now()))
+    return _LookupFailure(f"HTTP {exc.code}" + (" rate limit" if limited else "")
+                          + (f" for {reset_in} more seconds" if reset_in else ""),
+                          waits=waits, exchange=True, retry_after=float(seconds),
+                          reset_in=float(reset_in))
 
 
 class _NoMergeLookupRedirects(urllib.request.HTTPRedirectHandler):
@@ -1762,14 +1782,14 @@ def _merge_lookup_once(request: urllib.request.Request, timeout: float, slug: st
             if outstanding or (declared is not None and (
                     not declared.isascii() or not declared.isdecimal()
                     or (declared.lstrip("0") or "0") != str(len(body)))):
-                raise _LookupFailure("incomplete response", transient=True, exchange=True)
+                raise _LookupFailure("incomplete response", waits=MERGE_LOOKUP_NETWORK_WAITS, exchange=True)
     except urllib.error.HTTPError as exc:
         exc.close()
         raise _http_failure(exc) from exc
     except http.client.HTTPException as exc:  # IncompleteRead and other framing errors
-        raise _LookupFailure("incomplete response", transient=True, exchange=True) from exc
+        raise _LookupFailure("incomplete response", waits=MERGE_LOOKUP_NETWORK_WAITS, exchange=True) from exc
     except (urllib.error.URLError, OSError) as exc:
-        raise _LookupFailure("transport error", transient=True, exchange=True) from exc
+        raise _LookupFailure("transport error", waits=MERGE_LOOKUP_NETWORK_WAITS, exchange=True) from exc
     try:
         payload = json.loads(body)
     except ValueError as exc:
@@ -1787,7 +1807,8 @@ def _merge_lookup_once(request: urllib.request.Request, timeout: float, slug: st
     return merged
 
 
-def github_pr_merged(number: int, *, repository: str | None = None, timeout: float = 20) -> bool:
+def github_pr_merged(number: int, *, repository: str | None = None, timeout: float = 20,
+                     budget: list[float] | None = None) -> bool:
     """Read-only GitHub API: is ``number`` a merged PR of the repository?
 
     A complete HTTP 200 response must identify the requested PR and carry a boolean
@@ -1795,7 +1816,14 @@ def github_pr_merged(number: int, *, repository: str | None = None, timeout: flo
 
     The lookup uses ``GH_TOKEN`` or ``GITHUB_TOKEN`` when available. The dedicated SDK
     audit clears both variables and uses an anonymous lookup. Requests reject
-    redirects, and retries stay within :data:`MERGE_LOOKUP_ATTEMPTS` and the wait budget."""
+    redirects.
+
+    A rate limit or a 5xx answer is read again after each of :data:`MERGE_LOOKUP_WAITS`, or
+    after the answer's longer ``Retry-After``, and a broken exchange after each of
+    :data:`MERGE_LOOKUP_NETWORK_WAITS`. A used-up quota is read again when it is full, if the
+    answer says when. ``budget`` holds the seconds left for waits and answers; a wait that does
+    not fit ends the lookup. By default it is one whole :data:`MERGE_LOOKUP_BUDGET`."""
+    budget = [MERGE_LOOKUP_BUDGET] if budget is None else budget
     slug = repository or os.environ.get("GITHUB_REPOSITORY") or "Consiliency/agent-harness"
     number = int(number)
     try:
@@ -1811,18 +1839,46 @@ def github_pr_merged(number: int, *, repository: str | None = None, timeout: flo
     mode = "authenticated" if token else "anonymous"
     attempt = 0
     while True:
+        if budget[0] <= 0:
+            raise AuditError("merge state unverifiable (no time left for its lookup)")
         attempt += 1
+        started = _lookup_clock()
         try:
-            return _merge_lookup_once(request, timeout, slug, number)
+            try:
+                return _merge_lookup_once(request, min(timeout, budget[0]), slug, number)
+            finally:
+                budget[0] -= _lookup_clock() - started
         except _LookupFailure as exc:
-            if exc.transient and attempt < MERGE_LOOKUP_ATTEMPTS:
-                wait = exc.retry_after if exc.retry_after is not None else float(2 ** (attempt - 1))
-                _lookup_sleep(min(MERGE_LOOKUP_MAX_WAIT, max(0.0, wait)))
-                continue
+            if attempt <= len(exc.waits):
+                wait = max(exc.reset_in or exc.waits[attempt - 1], exc.retry_after)
+                if wait + MERGE_LOOKUP_READ_ROOM <= budget[0]:
+                    budget[0] -= wait
+                    _lookup_sleep(wait)
+                    continue
             detail = exc.reason
             if exc.exchange:
                 detail += f"; {mode} lookup, {attempt} attempt{'s' if attempt != 1 else ''}"
             raise AuditError(f"merge state unverifiable ({detail})") from None
+
+
+def _audit_pr_merged() -> Callable[[int], bool]:
+    """:func:`github_pr_merged` for one audit: one time budget for every lookup, and one
+    lookup for a PR that several citations name."""
+    budget = [MERGE_LOOKUP_BUDGET]
+    known: dict[int, bool | AuditError] = {}
+
+    def merged(number: int) -> bool:
+        if number not in known:
+            try:
+                known[number] = github_pr_merged(number, budget=budget)
+            except AuditError as exc:
+                known[number] = exc
+        answer = known[number]
+        if isinstance(answer, AuditError):
+            raise AuditError(str(answer))
+        return answer
+
+    return merged
 
 
 def _event(path: str | None) -> dict:

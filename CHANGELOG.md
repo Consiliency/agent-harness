@@ -64,8 +64,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   What a killed first start leaves behind is removed by a later start, after an hour.
 - **A proxy that fails just before a launch is named.** If the egress layer of a jailed seat failed
   after the route check, the leg ended as `unknown failure`. For every seat with a proxy it now ends
-  with the code of the route check, for example `seat_egress_start_failed`.
-- A jailed Claude seat that cannot copy the proxy certificate now ends as
+  with the code of the route check, for example `seat_egress_start_failed`, and the board shows the
+  reason and the fix with it. The first isolation check on a host starts a proxy of its own; if that
+  one fails, the leg still ends with the code of the check.
+- A jailed Claude or Grok seat that cannot copy the proxy certificate now ends as
   `seat_sandbox_refused:jail_build`, as the Gemini and Codex seats do.
 - The advice of two seat codes is complete. `gemini_seat_egress_unavailable` names every system tool
   that the egress layer needs. `seat_sandbox_egress_opt_out` says that a jailed seat did not run and
@@ -73,12 +75,27 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 - **The cause of a failed Claude review is more exact.** An error that speaks of a usage or rate limit
   but has no status was named as a rejected login; it is now named as the limit, on `print` and on the
   TUI. A server that limits requests for a while ("not your usage limit") is no longer called your
-  limit; the leg ends as `claude_seat_provider_api_error`. On `print`, a hang in the middle of a line
-  ends as `claude_print_stalled`, and a rejected login that is followed by a hang keeps its name.
+  limit, also without a status. With a status, or if the text also says that a rate limit is exceeded,
+  the leg ends as `claude_seat_provider_api_error`. On `print`, the text
+  of an error with a 5xx status names no cause any more: it is the server's failure. On `print`, a hang
+  or a board cancel in the middle of a line ends as `claude_print_stalled` or as cancelled, and a
+  rejected login that is followed by a hang keeps its name. A last line that is faulty before its end
+  stays `claude_seat_stream_unsafe`.
 - **A launch on a busy host is not refused over a free lease.** The launch supervisor waits only 0.05
   seconds for a lease that another supervisor holds. That time also covered the work before the first
   try, so on a busy host a free lease could end as `sandbox_placement_operation_timeout`. A free lease
   is now always tried once. A held lease still refuses as soon as before.
+- **The order audit waits out a short rate limit.** `audit-order` asks GitHub whether a cited pull
+  request is merged. After a rate limit or a 5xx answer it now asks again after 5, 10, 20 and 40
+  seconds, or later if `Retry-After` says so. If a quota is used up and GitHub says when it is full
+  again, it waits until then, or fails at once if that is too late. Waits and answers take at most 90
+  seconds in one audit. It asks once for a pull request that several citations name. A state that stays
+  unknown still fails the audit. It no longer asks again after HTTP 408.
+- **The last line of a command that leaves a process behind.** When a launched command ends with a
+  line without a line end and a process of its group still holds the output, the launcher ends that
+  process and then collects the line. On a busy host 0.1 seconds was too short and the line was lost;
+  it now waits up to one second once the output is closed, also if that process ends by itself. A launch
+  can therefore end up to one second after its time limit (agent-harness#2892).
 - **The W0 kit after an interruption.** When a capture run of `claude_bakeoff` is interrupted or
   killed, its Claude process and everything that it started now end too. The working directory of a
   killed run is removed when the next capture starts.
