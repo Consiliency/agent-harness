@@ -51,8 +51,21 @@ designated seat host; source-checkout tests do not establish host readiness.
 
 The Claude profile names its allowlist, so the open-egress exception of the
 [2026-12-26 owner approval](../plans/amendments/seats-claude-open-egress-renewal-20261226.md)
-no longer applies. The separate W1
-grant and conservative evidence cutoffs both remain 2026-12-04T00:00Z.
+no longer applies. CLAUDENET ended it (agent-harness#1820). Releases up to v0.7.66 do not have this
+list. v0.7.64 to v0.7.66 keep the exception, with open egress, until 2027-02-02T00:00Z; in older
+releases it ends earlier (v0.7.63: 2027-01-03T00:00Z).
+The allowlist id is `claude`, and its content digest on 2027-01-02 is
+`422906a6883630d0377de0d736b6a362c36e61a1ae338489932b51731baa9fcb`; a later list has another one.
+The separate W1 grant and conservative evidence cutoffs both remain 2026-12-04T00:00Z.
+
+The change of the Claude profile (agent-harness#1804) requalifies in the first Claude row window
+after the EC-CLAUDENET-3 receipts land. These receipts are in `plans/evidence/seat-claude/`: the
+measured credential scope and the four containment records. The containment records come from a
+provider-free run, cover `print` and not `tui` or `sdk`, and qualify no row. The login, the server
+behind the proxy and the isolation pass, among others, were stand-ins, and only the planted
+configuration and one login check ran Claude Code itself; each record lists its stand-ins. The Claude
+row therefore stays `candidate`. Its window cannot start yet: among other things, the kit has no
+window adapter for Claude and `ROW_GRANTS` holds no pin.
 
 Grok's tool probe (`phase-loop seat-window probe-tools --vendor grok`) has two bases,
 and each row reports its `basis`. A build whose `--help` advertises `--list-tools` is

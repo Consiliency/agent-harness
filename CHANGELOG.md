@@ -37,6 +37,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
     requests (`egress_observation`).
   - The release evidence has new versions, because Claude now has a packaged list: receipt v4,
     receipt tool v4 and manifest v3. Verifiers must review and pin the new tool.
+  - `docs/review-seats-readiness.md` names the list and says what the seat's row still waits for. The
+    row stays `candidate`.
 - **A seat's proxy takes only paths in the normalised form of a URL.** For every seat it now refuses
   any other path: one with `.` or `..` segments (also encoded), a
   backslash, a fragment or a character that a URL would encode. Under a rule for a path prefix it
