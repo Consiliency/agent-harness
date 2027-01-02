@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -326,6 +327,16 @@ def test_sdist_and_wheel_include_only_digest_enumerated_contract_mirror(tmp_path
         "package-build prerequisites unavailable: "
         + ", ".join(missing_build_prerequisites)
     )
+    # An sdist build writes its staging directory into the source tree. Build a copy: another
+    # test checks at the same time that the checkout is clean (agent-harness#1127).
+    build_root = tmp_path / "phase-loop-runtime"
+    shutil.copytree(
+        runtime_root,
+        build_root,
+        ignore=shutil.ignore_patterns(
+            ".venv", "__pycache__", "build", "dist", "*.egg-info", "tests"
+        ),
+    )
     completed = subprocess.run(
         [
             sys.executable,
@@ -334,7 +345,7 @@ def test_sdist_and_wheel_include_only_digest_enumerated_contract_mirror(tmp_path
             "--no-isolation",
             "--outdir",
             str(dist_root),
-            str(runtime_root),
+            str(build_root),
         ],
         capture_output=True,
         text=True,
