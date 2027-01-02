@@ -10,6 +10,7 @@ launch code. Where the content does not matter the list is synthetic (hosts unde
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import dataclasses
 import datetime as dt
@@ -22,8 +23,8 @@ import pytest
 
 from phase_loop_runtime import (
     claude_bakeoff, claude_seat_sdk, claude_seat_transport, leg_detail_vocabulary,
-    panel_invoker as pi, seat_credentials, seat_egress_proxy, seat_jail, seat_jail_qualification,
-    seat_profiles, seat_route, seat_subject, seat_uid, seat_window)
+    panel_invoker as pi, seat_credentials, seat_egress_proxy, seat_isolation_pass, seat_jail,
+    seat_jail_qualification, seat_profiles, seat_route, seat_subject, seat_uid, seat_window)
 from phase_loop_runtime.seat_route_contract import EnvInputs, NamedException, OwnerPaths
 from claude_seat_fakes import seat_proxy
 from source_checkout import is_source_checkout
@@ -33,6 +34,10 @@ from . import test_seat_route as route_fixtures
 
 PROXY_URL = "http://127.0.0.1:3128"
 CLAUDE = seat_profiles.profile_for("claude")
+#: What the egress layer can refuse with, as literals.
+EGRESS_LAYER_CODES = ("seat_egress_not_installed", "seat_egress_integrity_failed",
+                      "seat_egress_start_failed", "seat_egress_allowlist_missing",
+                      "seat_egress_tls_unterminated")
 PROXY_NAMES = {"HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY", "NODE_EXTRA_CA_CERTS",
                "DISABLE_UPDATES"}
 #: The environment and notices before SL-2, which IF-0-CLAUDENET-1 adds to.
@@ -302,6 +307,27 @@ def test_a_launch_without_its_own_proxy_is_refused(prepare, tmp_path, changes, c
     assert refused.value.code == f"seat_sandbox_refused:{code}"
 
 
+@pytest.mark.parametrize("copies_before", [0, 1])
+def test_a_certificate_that_is_gone_refuses_the_launch(prepare, monkeypatch, tmp_path,
+                                                       copies_before):
+    """Gone before the review jail (0) and between it and its probe jail (1)."""
+    egress = seat_proxy(tmp_path)
+    write, calls = pi._write_egress_ca, []
+
+    def copy(directory, source):
+        if len(calls) == copies_before:
+            egress.ca_cert.unlink()
+        calls.append(directory)
+        return write(directory, source)
+
+    monkeypatch.setattr(pi, "_write_egress_ca", copy)
+    with pytest.raises(seat_jail.SeatSandboxRefused) as refused:
+        prepare(egress)
+    assert refused.value.code == "seat_sandbox_refused:jail_build"
+    assert isinstance(refused.value.__cause__, FileNotFoundError)
+    assert len(calls) == copies_before + 1 and len(prepare.tokens) == copies_before
+
+
 def test_a_profile_that_names_no_list_does_not_launch(prepare, monkeypatch, tmp_path):
     register_claude(monkeypatch, allowlist_id=None)
     for egress in (None, seat_proxy(tmp_path)):
@@ -445,12 +471,52 @@ def test_the_legs_evidence_names_the_proxys_list(spawn, monkeypatch):
     assert spawn("print").evidence["egress"] == {"allowlist_id": "claude"}
 
 
-@pytest.mark.parametrize("content", [None, "{"])
-def test_without_a_valid_list_nothing_is_prepared(spawn, monkeypatch, tmp_path, content):
+@pytest.mark.parametrize("content, code", [
+    (None, "seat_egress_allowlist_missing"), ("{", "seat_egress_integrity_failed")])
+def test_without_a_valid_list_nothing_is_prepared(spawn, monkeypatch, tmp_path, content, code):
     install_list(monkeypatch, tmp_path, content)
     calls = spawn("print")
     assert calls.started == ["claude"] and calls.networks == calls.prepared == []
-    assert calls.result[0] == "DEGRADED"
+    assert (calls.result[0], calls.result[2]) == ("DEGRADED", code)
+
+
+@pytest.mark.parametrize("code", EGRESS_LAYER_CODES)
+def test_a_proxy_that_fails_after_the_route_check_ends_with_its_own_code(spawn, monkeypatch, code):
+    def fail(**_kwargs):
+        raise seat_egress_proxy.EgressLayerUnavailable(code, "fixture")
+
+    monkeypatch.setattr(pi._seat_egress_proxy, "start_private_proxy", fail)
+    calls = spawn("print")
+    assert calls.networks == calls.prepared == []
+    assert (calls.result[0], calls.result[2]) == ("DEGRADED", code)
+
+
+@pytest.mark.parametrize("code", EGRESS_LAYER_CODES)
+def test_a_layer_that_fails_at_the_launch_check_keeps_its_own_code(monkeypatch, code):
+    def fail(_jail):
+        raise seat_egress_proxy.EgressLayerUnavailable(code, "fixture")
+
+    monkeypatch.setattr(pi, "_jail_boundary", fail)
+    monkeypatch.setattr(pi, "_require_canonical_jail", lambda jail: None)
+    monkeypatch.setattr(pi, "_grok_measurement_production_jail", lambda jail: jail)
+    monkeypatch.setattr(seat_isolation_pass, "preflight", lambda verify, *_a, **_k: verify())
+    with pytest.raises(seat_jail.SeatSandboxRefused) as refused:
+        pi._require_qualified_jail(SimpleNamespace(dependency=None, standalone_runtime=None))
+    assert refused.value.code == code
+
+
+def test_every_code_of_the_egress_layer_is_a_refusal_and_no_other_text_is():
+    source = ast.parse(Path(seat_egress_proxy.__file__).read_text(encoding="utf-8"))
+    raised = {node.args[0].id for node in ast.walk(source) if isinstance(node, ast.Call)
+              and getattr(node.func, "id", "") == "EgressLayerUnavailable"
+              and isinstance(node.args[0], ast.Name)}
+    codes = {getattr(seat_egress_proxy, name) for name in raised}
+    assert codes and codes <= set(EGRESS_LAYER_CODES)
+    for code in EGRESS_LAYER_CODES:
+        assert seat_jail.SeatSandboxRefused(code).code == code
+    for code in ("seat_egress_", "seat_egress_other", "seat_route_identity_invalid"):
+        with pytest.raises(ValueError):
+            seat_jail.SeatSandboxRefused(code)
 
 
 def test_a_window_control_passes_its_proxy(monkeypatch, tmp_path):

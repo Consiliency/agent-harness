@@ -150,6 +150,10 @@ class _Unsafe(Exception):
     pass
 
 
+#: The :class:`_Unsafe` reason of a line that does not parse, as a line that was cut.
+_UNPARSED = "unparsed"
+
+
 def _nesting(raw: bytes, bound: int) -> int:
     """The bracket depth of one JSON text, outside strings, stopping past ``bound``."""
     depth = deepest = 0
@@ -270,25 +274,28 @@ class StreamAdmission:
             return self._stop(STREAM_UNSAFE)
         return self.violation is not None
 
-    def finish(self) -> None:
+    def finish(self, *, cut: bool = False) -> None:
+        """Read the last line without a line end. ``cut``: the runner ended a silent CLI, so
+        only a line that parses says anything; the raw scan for the token covers every line."""
         if self.violation is None and self._carry:
             line = bytes(self._carry)
             self._carry.clear()
             if len(line) > self._line_cap:
                 self._stop(STREAM_UNSAFE)
             else:
-                self._frame(line)
+                self._frame(line, cut=cut)
 
     # -- one frame -------------------------------------------------------------------
 
-    def _frame(self, raw: bytes) -> None:
+    def _frame(self, raw: bytes, *, cut: bool = False) -> None:
         if not raw.strip():
             return
         self._parsed = None
         try:
             self._parse(raw)
-        except (_Unsafe, RecursionError):
-            self._stop(self.policy.frame_violation)
+        except (_Unsafe, RecursionError) as exc:
+            if not (cut and exc.args == (_UNPARSED,)):
+                self._stop(self.policy.frame_violation)
         except Exception:  # any hostile value is a typed refusal, never an untyped failure
             self._stop(self.policy.frame_violation)
         parsed, self._parsed = self._parsed, None
@@ -351,9 +358,9 @@ class StreamAdmission:
             event = json.loads(text, object_pairs_hook=unique)
         except ValueError:
             if not strict:
-                raise _Unsafe("utf-8") from None
+                raise _Unsafe(_UNPARSED) from None
             if opens:
-                raise _Unsafe("malformed") from None  # a frame that does not parse
+                raise _Unsafe(_UNPARSED) from None  # a frame that does not parse
             return  # not a frame; it supplies nothing and admits nothing
         if not isinstance(event, dict):
             return
@@ -455,6 +462,7 @@ class _Cause:
     def __init__(self, session_id: str) -> None:
         self._session_id = session_id
         self._stderr = b""
+        self._claims_stall = False
         self.model_turn = False
         self.errored = False
         self.error: str | None = None
@@ -468,7 +476,16 @@ class _Cause:
             pass
 
     def stderr(self, chunk: bytes) -> None:
+        mark = _STALL_MARK.encode()
+        if mark in self._stderr[-len(mark):] + chunk:
+            self._claims_stall = True  # the CLI wrote the runner's mark itself
         self._stderr = (self._stderr + chunk)[-_CAUSE_TEXT_CAP:]
+
+    def stalled(self, run: object) -> bool:
+        """Whether the runner ended the CLI as silent: its own last line says so, and never
+        text that the CLI could write."""
+        last = (getattr(run, "stderr", "") or "").rpartition("\n")[2]
+        return last.startswith(_STALL_MARK) and not self._claims_stall
 
     @property
     def stderr_text(self) -> str:
@@ -496,6 +513,8 @@ class _Cause:
             status = event.get("api_error_status")
             if status is not None:
                 self.error = _STATUS_ERRORS.get(status)
+            if isinstance(status, int) and status >= 500:
+                return  # the server's own failure, whatever its text says
             if event.get("stop_reason") != "refusal":  # a refusal's text is the model's
                 errors = event.get("errors")
                 parts = [event.get("result"), *(errors if isinstance(errors, list) else ())]
@@ -511,7 +530,9 @@ class _Cause:
         tail, quotable = self.stderr_text, self.model_turn
         if error in _STATUS_ERRORS.values():
             # A typed category is the CLI's own word, so nothing in it can be a quote.
-            log = pi._claude_give_up_code({"error": error, "quotaLimits": self.quota})
+            log = pi._claude_give_up_code({"error": error, "quotaLimits": self.quota,
+                                           "message": {"content": self.text}})
+            returncode = 1  # a later signal is not the cause
             tail, quotable = ("401 unauthorized" if error == "authentication_failed" else ""), False
         elif stalled:
             log, returncode = STALLED, 1  # the signal was the runner's, not the cause
@@ -522,8 +543,8 @@ class _Cause:
             "DEGRADED", returncode or int(self.errored), "", pi._HarnessCode(log), tail,
             model_turn=quotable, seat=seat, stall_diagnostic=())
         template = getattr(failure, "template", None)
-        if template == STALLED or template in _CREDENTIAL_CAUSES or _seat_jail.is_limit_detail(
-                template):
+        if template in (STALLED, pi._CLAUDE_GAVE_UP_OTHER) or template in _CREDENTIAL_CAUSES or (
+                _seat_jail.is_limit_detail(template)):
             return failure
         return None
 
@@ -656,7 +677,7 @@ def run_jailed(
             if stream.violation is None:
                 cancelled = exc  # raised again below, unless the seat holds a login
         if run is not None:  # otherwise the kill may have cut the last line
-            stream.finish()
+            stream.finish(cut=cause.stalled(run))
     finally:
         if stream is not None and stream.violation is not None:
             # Kept with the evidence here, because an exception skips `_outcome`.
@@ -666,6 +687,10 @@ def run_jailed(
             if launched:
                 # Before the teardown removes the seat's home, whatever ended the CLI.
                 refreshed = _seat_claude_containment.check_after_launch(seat)
+                if refreshed:
+                    _seat_claude_containment.record_login(
+                        broker_evidence, None if cancelled is not None else primary,
+                        token_seen=stream.violation == TOKEN_IN_OUTPUT)
                 if refreshed and primary is None:
                     # The leg already has its result: a failed teardown must not replace it.
                     primary = _seat_jail.SeatSandboxRefused(
@@ -731,11 +756,8 @@ def _outcome(pi, stream, run, timed_out, broker_evidence, sink, *, seat,
     returncode = int(getattr(run, "returncode", 1))
     if not stream.admitted(returncode):
         _admission(broker_evidence, "absent", RESULT_UNPROVEN)
-        # The runner's own last line, never text the CLI could write, means a hang.
-        stalled = (cause is not None and stderr.rpartition("\n")[2].startswith(_STALL_MARK)
-                   and _STALL_MARK not in cause.stderr_text)
         named = None if cause is None else cause.failure(
-            pi, stream, seat, returncode=returncode, stalled=stalled)
+            pi, stream, seat, returncode=returncode, stalled=cause.stalled(run))
         return fail(named or RESULT_UNPROVEN)
     text = (stream.result_text or "").strip()
     if _seat_jail.contains_secret(text.encode("utf-8", errors="surrogatepass"), seat.token):

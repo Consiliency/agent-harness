@@ -142,6 +142,13 @@ function allowed(method, host, path) {
   return rules.some(rule => rule.host === host && rule.method === method && matches(rule, path));
 }
 
+// Whether a refused request names a listed address, only with its path in another form.
+function otherForm(method, url) {
+  return rules.some(rule => rule.host === url.hostname && rule.method === method
+    && (rule.path !== undefined ? url.pathname === rule.path
+      : url.pathname.startsWith(rule.path_prefix)));
+}
+
 // The path that srt will forward, without the query, or null when it is not the normalised
 // one that the rules are written for. A Request without its written text has no such path.
 function forwardedPath(request, url) {
@@ -201,7 +208,8 @@ async function filterRequest(request) {
   }
   const path = forwardedPath(request, url);
   if (path === null || !allowed(request.method, url.hostname, path)) {
-    observe(request.method, url.hostname, path ?? '<other>', 'deny', 'rules');
+    observe(request.method, url.hostname, path ?? '<other>', 'deny',
+      otherForm(request.method, url) ? 'path_form' : 'rules');
     return refuseRequest(request, 'not on the seat request allowlist');
   }
   if (remaining !== null) {
@@ -244,8 +252,9 @@ function observedPath(host, path) {
 }
 
 // `cause` (grok tool-surface contract v1, errata 3 and 4) says which check decided, in a
-// closed vocabulary: allowed, budget, shutdown, rules, inner_host, front. Only a budgeted
-// proxy writes it, so a budgetless stream is what it was. `port` is the CONNECT authority's:
+// closed vocabulary: allowed, budget, shutdown, rules, path_form, inner_host, front. Only a
+// budgeted proxy writes it, except `path_form` (a listed address, its path in another form),
+// which every proxy writes. `port` is the CONNECT authority's:
 // a named observation is the exact authority, port 443 included.
 function observe(method, host, path, decision, cause, port = 443) {
   if (ended) return; // the end-of-stream marker is the last record
@@ -255,7 +264,7 @@ function observe(method, host, path, decision, cause, port = 443) {
   process.stdout.write(JSON.stringify({
     event: 'request', method: verb, host: exact ? name : observedHost(name),
     path: exact ? path : observedPath(name, path), decision,
-    ...(remaining !== null ? { cause } : {}),
+    ...(remaining !== null || cause === 'path_form' ? { cause } : {}),
   }) + '\n');
   observedRequests += 1;
   if (decision === 'allow' && verb === 'POST') observedAllowedPosts += 1;

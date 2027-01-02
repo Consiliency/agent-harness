@@ -40,8 +40,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 - **A seat's proxy takes only paths in the normalised form of a URL.** For every seat it now refuses
   any other path: one with `.` or `..` segments (also encoded), a
   backslash, a fragment or a character that a URL would encode. Under a rule for a path prefix it
-  also refuses `%2f`, `%5c` and `%25`. Queries and other encoded characters pass as before. Such a
-  request is recorded like any other that the list does not have. The address lists do not change.
+  also refuses `%2f`, `%5c` and `%25`. Queries and other encoded characters pass as before. The
+  address lists do not change. A leg's `egress_observation` counts such a request for a listed
+  address under the cause `path_form`; its path itself is not recorded.
 
 ### Added
 
@@ -60,6 +61,20 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   host's proxy certificate. When several started before it existed, one of them was refused with
   `seat_egress_start_failed` or `seat_egress_integrity_failed`. Now one certificate stays and every
   start uses it.
+  What a killed first start leaves behind is removed by a later start, after an hour.
+- **A proxy that fails just before a launch is named.** If the egress layer of a jailed seat failed
+  after the route check, the leg ended as `unknown failure`. For every seat with a proxy it now ends
+  with the code of the route check, for example `seat_egress_start_failed`.
+- A jailed Claude seat that cannot copy the proxy certificate now ends as
+  `seat_sandbox_refused:jail_build`, as the Gemini and Codex seats do.
+- The advice of two seat codes is complete. `gemini_seat_egress_unavailable` names every system tool
+  that the egress layer needs. `seat_sandbox_egress_opt_out` says that a jailed seat did not run and
+  names `PHASE_LOOP_SANDBOX_EGRESS_OPTIONAL`.
+- **The cause of a failed Claude review is more exact.** An error that speaks of a usage or rate limit
+  but has no status was named as a rejected login; it is now named as the limit, on `print` and on the
+  TUI. A server that limits requests for a while ("not your usage limit") is no longer called your
+  limit; the leg ends as `claude_seat_provider_api_error`. On `print`, a hang in the middle of a line
+  ends as `claude_print_stalled`, and a rejected login that is followed by a hang keeps its name.
 - **The W0 kit after an interruption.** When a capture run of `claude_bakeoff` is interrupted or
   killed, its Claude process and everything that it started now end too. The working directory of a
   killed run is removed when the next capture starts.

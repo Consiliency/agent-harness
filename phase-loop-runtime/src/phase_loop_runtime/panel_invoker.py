@@ -8295,7 +8295,9 @@ def _require_qualified_jail(jail: "_seat_jail.SeatJail",
             seat_isolation_pass.require_launch_binding(qualified, verify)
         except seat_isolation_pass.BoundaryUnavailable as exc:
             raise _seat_jail.SeatSandboxRefused(exc.code, str(exc)) from exc
-        except (ExecutableDependencyError, _seat_egress_proxy.EgressLayerUnavailable) as exc:
+        except _seat_egress_proxy.EgressLayerUnavailable as exc:
+            raise _seat_jail.SeatSandboxRefused(exc.code) from exc
+        except ExecutableDependencyError as exc:
             code = exc.code if exc.code in _seat_jail.NOTICES else _seat_jail.refused("identity")
             raise _seat_jail.SeatSandboxRefused(code) from exc
         except QualificationError as exc:
@@ -14680,12 +14682,29 @@ def _claude_request_walk(
         frozenset(uid for uid, position in first_seen.items() if position > start), turn_key
 
 
+#: The vendor's message for a throttle that the account's own limits did not cause.
+_CLAUDE_SERVER_THROTTLE_RE = re.compile(r"not your usage limit", re.IGNORECASE)
+
+
+def _claude_server_throttle(payload: dict) -> bool:
+    """Whether a ``rate_limit`` error record says in its own message that the server throttles."""
+    message = payload.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    texts = [content] if isinstance(content, str) else [
+        item.get("text") for item in content if isinstance(item, dict)
+    ] if isinstance(content, list) else []
+    return any(isinstance(text, str) and _CLAUDE_SERVER_THROTTLE_RE.search(text)
+               for text in texts)
+
+
 def _claude_give_up_code(payload: dict) -> str:
     error = payload.get("error")
     quota = payload.get("quotaLimits")
     if error == "rate_limit" and isinstance(quota, dict) and quota.get("status") == "rejected":
         reset = _claude_quota_reset(payload)
         return f"{_CLAUDE_GAVE_UP_USAGE}: usage_limit (resets {reset})" if reset else _CLAUDE_GAVE_UP_USAGE
+    if error == "rate_limit" and _claude_server_throttle(payload):
+        return _CLAUDE_GAVE_UP_OTHER
     return _CLAUDE_GAVE_UP_BY_ERROR.get(error if isinstance(error, str) else "", _CLAUDE_GAVE_UP_OTHER)
 
 
@@ -19911,9 +19930,13 @@ def _claude_seat_egress(egress):
 
 
 def _claude_jail_egress_inputs(directory: Path, egress) -> dict[str, object]:
-    """One Claude jail's CA copy, proxy address and boundary binding."""
-    return {"egress_ca": _write_egress_ca(directory, egress.ca_cert),
-            "egress_proxy": egress.proxy_url, "isolation_proxy": egress}
+    """One Claude jail's CA copy, proxy address and boundary binding. A CA that cannot be
+    copied refuses the jail, as for the Gemini and Codex seats."""
+    try:
+        egress_ca = _write_egress_ca(directory, egress.ca_cert)
+    except OSError as exc:
+        raise _seat_jail.SeatSandboxRefused(_seat_jail.refused("jail_build")) from exc
+    return {"egress_ca": egress_ca, "egress_proxy": egress.proxy_url, "isolation_proxy": egress}
 
 
 def _prepare_jailed_claude(
@@ -20456,6 +20479,20 @@ def _is_claude_broker_deadline_detail(
     )
 
 
+#: The phrases of `_AUTH_SIGNATURE` that tell of a limit, not of a credential.
+_AUTH_LIMIT_PHRASES = re.compile(r"(usage limit) (?:reached|exceeded)|rate limit exceeded",
+                                 re.IGNORECASE)
+
+
+def _auth_tail_limit(tail: str) -> str | None:
+    """The limit's code when limit phrases are all that `_AUTH_SIGNATURE` finds in ``tail``."""
+    text = _ANSI_CSI_RE.sub("", _log_tail(tail))
+    found = [match[1] for match in _AUTH_LIMIT_PHRASES.finditer(text)]
+    if not found or _AUTH_SIGNATURE.search(_AUTH_LIMIT_PHRASES.sub("", text)):
+        return None
+    return "usage_limit" if any(found) else "claude_seat_rate_limited"
+
+
 def _classify_jailed_claude_failure(
     status: str,
     rc: int,
@@ -20487,6 +20524,8 @@ def _classify_jailed_claude_failure(
                           and rc != 0 and model_turn is False
                           and terminal_verdict(review_text) is None
                           and str(log_text) in _CLAUDE_TUI_SELF_ENDED_CODES)
+    if seat_auth_rejected and (limit := _auth_tail_limit(pty_tail)) is not None:
+        failure, seat_auth_rejected = _LegFailure(template=limit), False
     # The tail is seat-rendered once a model turn has run, so it can quote a reviewed
     # tree: it names a credential's limit only with the provider's typed give-up, or
     # when the parent-held journal shows no turn.
@@ -20715,6 +20754,8 @@ def _exec_jailed_claude_leg(
             # Before the teardown removes the seat's home, whatever ended the session.
             refreshed = _seat_claude_containment.check_after_launch(seat)
             if refreshed:
+                _seat_claude_containment.record_login(
+                    broker_evidence, active_exc, token_seen=bool(token_seen or pty_secret_found))
                 containment_code = _seat_claude_containment.REFRESHED_CODE
         finally:
             cleanup_primary = (

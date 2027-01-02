@@ -96,6 +96,21 @@ def test_journaled_give_up_is_a_typed_terminal_state(tmp_path, kind, code):
     assert panel._claude_transcript_provider_gave_up(path) == code
 
 
+@pytest.mark.parametrize("error, quota, code", [
+    ("rate_limit", None, "claude_seat_provider_api_error"),
+    ("rate_limit", {"status": "rejected"}, "claude_seat_usage_limited"),
+    ("max_output_tokens", None, "claude_seat_output_budget_exhausted")])
+@pytest.mark.parametrize("as_text", [False, True])
+def test_a_throttle_of_the_server_is_not_the_accounts_limit(tmp_path, error, quota, code, as_text):
+    text = "API Error: Server is temporarily limiting requests (not your usage limit) · Rate limited"
+    record = api_error(error)
+    record["message"]["content"] = text if as_text else [{"type": "text", "text": text}]
+    if quota is not None:
+        record["quotaLimits"] = quota
+    path = write(tmp_path / "t.jsonl", [REQUEST, record])
+    assert panel._claude_transcript_provider_gave_up(path) == code
+
+
 @pytest.mark.parametrize("records,tail", [
     # (a) mid-retry: a max_tokens stop plus the CLI's own resume prompt is still in flight
     #     (agent-harness#1077 continues exactly this shape into a real answer).

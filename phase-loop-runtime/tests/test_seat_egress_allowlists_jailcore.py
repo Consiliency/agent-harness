@@ -9,6 +9,7 @@ import inspect
 import io
 import json
 import os
+import time
 from pathlib import Path
 import socket
 import stat
@@ -248,6 +249,69 @@ def test_a_ca_that_cannot_be_moved_in_is_a_failed_start(tmp_path, monkeypatch):
     directory = tmp_path / "phase-loop/ca"
     start = _first_start(monkeypatch, directory, _Generator(lambda: directory.write_text("")))
     _assert_code(seat_egress_proxy.START_FAILED_CODE, start)
+
+
+def _leftover(parent: Path, name: str, *, age_s: float) -> Path:
+    path = parent / name
+    (path / "ca").mkdir(mode=0o700, parents=True)
+    (path / "ca/ca.key").write_text("left")
+    os.utime(path, (time.time() - age_s,) * 2)
+    return path
+
+
+@pytest.mark.parametrize("made", (False, True))
+def test_what_a_killed_first_start_left_is_removed_later(tmp_path, monkeypatch, made):
+    """Also once the CA is there, because another start may have made it meanwhile."""
+    parent = tmp_path / "phase-loop"
+    start = _first_start(monkeypatch, parent / "ca", _Generator())
+    if made:
+        start()
+    old = _leftover(parent, ".ca-abc_1234", age_s=3700)
+    young = _leftover(parent, ".ca-abc_5678", age_s=600)  # may still be at work
+    others = [_leftover(parent, name, age_s=3700)
+              for name in (".ca-abc", ".ca-abc_1234.kept", "ca-abc_1234", ".cb-abc_1234")]
+    target = _leftover(tmp_path, "elsewhere", age_s=3700)
+    link = parent / ".ca-linked__"
+    link.symlink_to(target)
+    os.utime(link, (time.time() - 3700,) * 2, follow_symlinks=False)
+    assert start() == ["ca.crt 1", "ca.key 1"]
+    assert not old.exists() and target.joinpath("ca/ca.key").read_text() == "left"
+    for path in (young, link, *others):
+        assert path.joinpath("ca/ca.key").read_text() == "left"
+
+
+def test_a_leftover_of_another_user_or_that_cannot_be_removed_stops_no_start(tmp_path,
+                                                                             monkeypatch):
+    parent = tmp_path / "phase-loop"
+    start = _first_start(monkeypatch, parent / "ca", _Generator())
+    old = _leftover(parent, ".ca-abc_1234", age_s=3700)
+    with monkeypatch.context() as patch:
+        patch.setattr(seat_egress_proxy.os, "geteuid", lambda: os.getuid() + 1)
+        seat_egress_proxy._remove_ca_leftovers(parent / "ca")
+    assert old.exists()
+
+    scandir = os.scandir
+
+    def refused(path):
+        if path == parent:
+            raise PermissionError("fixture")
+        return scandir(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(seat_egress_proxy.os, "scandir", refused)
+        assert start() == ["ca.crt 1", "ca.key 1"]
+    _leftover(parent, ".ca-abc_5678", age_s=3700)
+    tried = []
+
+    def kept(path, ignore_errors=False):
+        tried.append(Path(path).name)
+        if not ignore_errors:
+            raise PermissionError("fixture")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(seat_egress_proxy.shutil, "rmtree", kept)
+        assert start() == ["ca.crt 1", "ca.key 1"]
+    assert sorted(tried) == [".ca-abc_1234", ".ca-abc_5678"]  # one that stays hides no other
 
 
 @pytest.mark.parametrize("code", (errno.ENOTEMPTY, errno.EEXIST))

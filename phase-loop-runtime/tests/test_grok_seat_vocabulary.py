@@ -61,7 +61,7 @@ BOUNDARY_QUALIFICATION_CODES = frozenset({
     "boundary_probe_source_unavailable",
 })
 
-BASE_NOTICES = (116, "65e7f04281df373afc0ac16645e688882024a351543a114e8ba1048a5eb8c7c8")
+BASE_NOTICES = (116, "f7efb39082a7ed87c7c3d7d81e16ea230cd770c4519afafd2e6579b786ac870d")
 BASE_OD10_CLASSES = (140, "480be40e425717ff8c5a0698093290da67908c93c782e7737cdac0b91b1f084e")
 
 # CLAUDENET's one entry, held by `test_seat_claude_containment.py`. Without it both tables

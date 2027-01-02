@@ -1401,7 +1401,8 @@ give-up detector are views of it, so they cannot disagree:
   `quotaLimits.status: rejected`, a subscription cap, followed by
   `: usage_limit (resets HH:MM, Mon D YYYY)` rendered in UTC from
   `quotaLimits.resetsAt` when present), `claude_seat_rate_limited` (any other
-  `rate_limit`) or `claude_seat_provider_api_error`.
+  `rate_limit`) or `claude_seat_provider_api_error`, also for a `rate_limit` whose own
+  message says that it is not the account's usage limit.
 - `rejected`: no answer, and the turn ended in a completed (`end_turn` /
   `stop_sequence`) answer carrying a text block that the route's parser refuses.
   The leg ends at once as DEGRADED with `claude_seat_transcript_rejected`.
@@ -1727,7 +1728,9 @@ are recorded on agent-harness#1132.
   item IDs, commands, paths, or output. Proxy-isolated jailed legs (Claude, Codex, Gemini, Grok)
   also retain a post-teardown `egress_observation` summary (`seat_egress_proxy.egress_observation_summary`)
   in `leg_exec.v1`, returned evidence/metadata, and streamed verdicts: allow/deny counts,
-  closed `denied_causes`, `final` (`eof` and `exited`) separately from `protocol_error`,
+  closed `denied_causes` (a seat without a request budget has only `path_form`, a listed address
+  whose path is not in the normalised form), `final` (`eof` and `exited`) separately from
+  `protocol_error`,
   and top-16 normalized target buckets where canary hosts collapse to `<canary>` and any
   host or path outside the static allowlist and token endpoints collapses to `<other>`,
   compacted if needed to stay within the 16 KiB private-record bound
@@ -2146,7 +2149,8 @@ are recorded on agent-harness#1132.
   A run without an admitted result names its cause through the TUI leg's classifier, read only
   from an error `result`, a `system`/`api_retry` frame and stderr, never from assistant text (a
   `rate_limit_event` adds only the reset time and whether the plan's window is used up): a
-  limit or a credential outcome (above), `claude_print_stalled` for a hang, and otherwise
+  limit or a credential outcome (above), `claude_seat_provider_api_error` for a throttle of the
+  server, `claude_print_stalled` for a hang, also in the middle of a line, and otherwise
   `claude_seat_result_unproven`. An `authentication_failed` retry stays `claude_print_auth_drift`
   unless the login token is past its expiry. The deadline is `TIMEOUT`, and a board cancel
   reaches the leg as it does on `tui`. `claude_seat_stream_unsafe`, a token in the output and the

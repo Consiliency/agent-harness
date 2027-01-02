@@ -182,7 +182,8 @@ class World:
 
     def launch(self, result="ok"):
         """``result``: ``ok``, ``token`` (in the output), ``failed``, ``timeout``,
-        ``cancelled``, ``token_cancelled`` or ``broken`` (an unexpected error)."""
+        ``cancelled``, ``token_cancelled``, ``broken`` (an unexpected error) or
+        ``token_broken``."""
         self._script(result)
         outcome = ct.launch_jailed(
             self.transport, self.seat, prove_login=lambda: None, timeout_s=60, backstop_s=60,
@@ -198,7 +199,7 @@ class World:
             raise subprocess.TimeoutExpired("claude", 60)
         if result.endswith("cancelled"):
             raise pi._ReviewOperationCancelled("review_operation_cancelled")
-        if result == "broken":
+        if result.endswith("broken"):
             raise RuntimeError("broken")
 
     def _script_print(self, result):
@@ -216,7 +217,7 @@ class World:
     def _script_sdk(self, result):
         verdict = {"ok": ("admitted", print_fixtures.REVIEW), "token": ("refused", IN_OUTPUT)}.get(
             result, ("refused", sdk.RESULT_UNPROVEN))
-        violation = IN_OUTPUT if result == "token_cancelled" else None
+        violation = IN_OUTPUT if result.startswith("token_") else None
         bridge = SimpleNamespace(
             violation=violation, admission=SimpleNamespace(violation=None, evidence=dict),
             cli_eof=True, outcome=lambda returncode: verdict)
@@ -261,7 +262,7 @@ def test_every_registered_transport_is_covered():
 def test_a_clean_run_is_the_transports_own_result(world, monkeypatch):
     assert world.launch() == ("OK", [])
     assert world.events == ["cli", "check", "cleanup"]
-    assert "claude_seat_cleanup" not in world.evidence
+    assert not {"claude_seat_cleanup", "claude_seat_login"} & set(world.evidence)
 
 
 @pytest.mark.parametrize("result", ["ok", "failed", "timeout", "cancelled"])
@@ -269,6 +270,7 @@ def test_a_login_in_the_home_ends_the_leg_however_the_cli_ended(world, monkeypat
     world.login = True
     assert world.launch(result) == ("DEGRADED", [CODE])
     assert world.events == ["cli", "check", "cleanup"]
+    assert world.evidence["claude_seat_login"] == "found"
     if world.transport != "tui":
         assert world.evidence["claude_admission"] == {"outcome": "refused", "code": CODE}
 
@@ -476,11 +478,37 @@ def test_a_clean_cancellation_is_still_raised(world, monkeypatch):
     assert world.primary is raised.value
 
 
-def test_an_unexpected_error_is_raised_after_the_teardown(world, monkeypatch):
-    world.login = True
+@pytest.fixture
+def record():
+    """The observations that the leg's record is made of."""
+    observations = {"refusal": None}
+    token = pi._EXEC_OBSERVATION.set(observations)
+    yield observations
+    pi._EXEC_OBSERVATION.reset(token)
+
+
+@pytest.mark.parametrize("result, login, refusal", [
+    ("broken", True, CODE), ("broken", False, None), ("token_broken", True, IN_OUTPUT)])
+def test_an_unexpected_error_is_raised_after_the_teardown(world, record, result, login, refusal):
+    """The error replaces the leg's result, so the evidence and the record name a found login."""
+    world.login = login
     with pytest.raises(RuntimeError, match="broken"):
-        world.launch("broken")
-    assert world.events[-1] == "cleanup"
+        world.launch(result)
+    assert world.events == ["cli", "check", "cleanup"]
+    assert world.evidence.get("claude_seat_login") == ("found" if login else None)
+    assert record["refusal"] == refusal
+    pi._note_exec_refusal(RuntimeError("broken"), "unknown")  # the leg's own, later ending
+    assert record["refusal"] == (refusal or "RuntimeError")
+
+
+def test_a_token_in_the_output_stays_the_records_reason(world, record):
+    """A leg with a result names its own code; the found login does not get there first."""
+    world.login = True
+    assert world.launch("token") == ("DEGRADED", [IN_OUTPUT])
+    assert record["refusal"] in (None, IN_OUTPUT)
+    evidence, record["refusal"] = {}, None  # a token that only the leg's last reading finds
+    containment.record_login(evidence, None, token_seen=False)
+    assert evidence == {"claude_seat_login": "found"} and record["refusal"] is None
 
 
 def test_the_teardown_runs_even_if_the_check_is_interrupted(world, monkeypatch):

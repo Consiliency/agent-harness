@@ -726,16 +726,18 @@ sets `DISABLE_UPDATES=1`. The list was measured with `print` only. **`tui` is no
 list**, so a `tui` seat may fail on a request that the list refuses; it then ends degraded with
 its usual code. If a seat fails without a clear cause, look at `egress_observation` in the leg's
 record: `denied_targets` counts what was refused, and a request outside the list shows as
-`GET api.anthropic.com <other>`. With an expired login, Claude Code also asks for
-`GET /api/oauth/profile` and one more `/api/` path, which the list refuses. So check your Claude
-login first.
+`GET api.anthropic.com <other>`. So does one for a listed address whose path is not in the
+normalised form; `denied_causes` counts those as `path_form`. With an expired login, Claude Code
+also asks for `GET /api/oauth/profile` and one more `/api/` path, which the list refuses. So check
+your Claude login first.
 
 **When a `print` review fails**, it names the cause that Claude Code states: a used-up limit
 (`claude_seat_login_rate_limited`, or `claude_seat_token_rate_limited` with the seat token), with
 the reset time when it is given; a rejected credential (`claude_seat_login_rejected`,
 `claude_seat_token_rejected`, or `claude_print_auth_drift` when Claude Code reports it as a
-retry); a login token that expired during the run (`claude_seat_login_token_expired`); or a hang
-(`claude_print_stalled`). A review that runs out of time ends as `TIMEOUT`. Any other failed run
+retry); a login token that expired during the run (`claude_seat_login_token_expired`); a server
+that limits requests for a while, which is not your limit (`claude_seat_provider_api_error`, try
+again later); or a hang (`claude_print_stalled`). A review that runs out of time ends as `TIMEOUT`. Any other failed run
 ends as `claude_seat_result_unproven`: check your plan's usage and your Claude login, then run the
 seat again. To compare, select `tui`.
 

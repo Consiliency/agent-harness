@@ -241,13 +241,13 @@ reports `evaluator_sandbox_launch_failed` if it cannot start the evaluator.
 
 [claude-callback]: ../../phase-loop-runtime/src/phase_loop_runtime/seat_profiles.py#L294
 [gemini-callback]: ../../phase-loop-runtime/src/phase_loop_runtime/seat_profiles.py#L305
-[claude-builder]: ../../phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py#L13872
-[gemini-builder]: ../../phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py#L11913
+[claude-builder]: ../../phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py#L13913
+[gemini-builder]: ../../phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py#L11954
 [codex-callback]: ../../phase-loop-runtime/src/phase_loop_runtime/seat_profile_codex.py#L31
-[codex-dispatch]: ../../phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py#L21233
+[codex-dispatch]: ../../phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py#L21360
 [grok-callback]: ../../phase-loop-runtime/src/phase_loop_runtime/seat_profile_grok.py#L209
-[grok-staged]: ../../phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py#L12008
-[grok-dispatch]: ../../phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py#L21658
+[grok-staged]: ../../phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py#L12049
+[grok-dispatch]: ../../phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py#L21785
 
 Candidate code computes the fixed profiles, target filters, allowlist references
 and argv results and can misreport them. A successful reproduction cannot

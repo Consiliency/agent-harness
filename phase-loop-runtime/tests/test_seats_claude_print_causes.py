@@ -36,6 +36,8 @@ RESETS_AT = 1790877600  # 2026-10-01T18:00:00Z
 LIMITED = "claude_seat_usage_limited: usage_limit (resets 18:00, Oct 1 2026)"
 LOGIN, OVERRIDE = seat_credentials.SOURCE_LOGIN, seat_credentials.SOURCE_OVERRIDE
 LEAK = "sk-ant-oat01-" + "TESTSECRETTOKENVALUE1234567890"  # the made-up token of _FakeSeat
+THROTTLE = ("API Error: Server is temporarily limiting requests (not your usage limit) · "
+            "Rate limited")
 TALK = ("Usage limit reached. You've hit your usage limit. Not logged in, please run /login. "
         "401 unauthorized, rate limit exceeded")
 
@@ -215,6 +217,31 @@ def test_a_limit_on_stderr_before_any_turn_is_named(monkeypatch, tmp_path):
         monkeypatch, tmp_path, INIT, stderr="Usage limit reached\n"))
 
 
+LIMIT_PHRASES = [("usage limit reached", "usage_limit"), ("Usage limit exceeded", "usage_limit"),
+                 ("Rate limit exceeded", "claude_seat_rate_limited")]
+
+
+@pytest.mark.parametrize("text, code", LIMIT_PHRASES)
+@pytest.mark.parametrize("source, notice", [
+    (LOGIN, "claude_seat_login_rate_limited"), (OVERRIDE, "claude_seat_token_rate_limited")])
+def test_a_limit_without_a_status_is_no_rejected_login(monkeypatch, tmp_path, text, code, source,
+                                                       notice):
+    failed_as(code, notice)(review(monkeypatch, tmp_path, INIT, failed(text), source=source))
+
+
+@pytest.mark.parametrize("window, code, notices", [
+    (None, "claude_seat_provider_api_error", ()),
+    (REJECTED_WINDOW, LIMITED, ("claude_seat_login_rate_limited",))], ids=["plain", "used-up"])
+@pytest.mark.parametrize("before, fields", [
+    ((), {"api_error_status": 429}), ((retry("rate_limit"),), {})], ids=["status", "retry"])
+def test_a_throttle_of_the_server_is_not_the_users_limit(monkeypatch, tmp_path, window, code,
+                                                         notices, before, fields):
+    """Unless the plan's own window is used up, which is a field and not a text."""
+    events = [] if window is None else [window]
+    failed_as(code, *notices)(review(
+        monkeypatch, tmp_path, INIT, *events, *before, failed(THROTTLE, **fields)))
+
+
 # -- a rejected or expired credential ----------------------------------------------------
 
 @pytest.mark.parametrize("source, code", [
@@ -255,14 +282,61 @@ def test_a_hang_is_named(monkeypatch, tmp_path):
         monkeypatch, tmp_path, INIT, said("reading"), hang=True, stall_s=1.0))
 
 
+CUT = '{"type":"assistant","mess'
+
+
+@pytest.mark.parametrize("tail", [CUT, '{"type":"assistant","message":"\u20ac'])
+def test_a_hang_in_the_middle_of_a_line_is_a_hang(monkeypatch, tmp_path, tail):
+    failed_as(cp.STALLED)(review(
+        monkeypatch, tmp_path, INIT, said("reading"), hang=True, stall_s=1.0, tail=tail))
+
+
+def test_a_line_that_the_cli_itself_left_unfinished_stays_unsafe(monkeypatch, tmp_path):
+    failed_as(cp.STREAM_UNSAFE, cp.STREAM_UNSAFE)(review(
+        monkeypatch, tmp_path, INIT, said("reading"), tail=CUT))
+
+
+@pytest.mark.parametrize("code, last", [
+    (cp.TOKEN_IN_OUTPUT, '{"type":"assistant","mess' + LEAK),
+    (cp.TOKEN_IN_OUTPUT, json.dumps(failed("".join(f"\\u{ord(c):04x}" for c in LEAK))).replace(
+        "\\\\u", "\\u")),
+    (cp.API_KEY_SOURCE, json.dumps({**INIT, "apiKeySource": "user"})),
+    (cp.STREAM_UNSAFE, json.dumps({**GOOD, "result": "\ud800"})),
+    (cp.STREAM_UNSAFE, '{"a":' + "[" * 70),
+    (cp.STREAM_UNSAFE, "note " + json.dumps(GOOD)),
+], ids=["token", "escaped-token", "key-source", "bad-text", "nesting", "embedded"])
+def test_a_security_ending_in_the_last_line_wins_over_a_hang(monkeypatch, tmp_path, code, last):
+    """The line has no line end, but all that is wrong with it is there."""
+    frames = () if code == cp.API_KEY_SOURCE else (INIT,)
+    failed_as(code, code)(review(
+        monkeypatch, tmp_path, *frames, hang=True, stall_s=1.0, tail=last))
+
+
+def test_a_rejected_login_that_then_hangs_is_named(monkeypatch, tmp_path):
+    code = "claude_seat_login_rejected"
+    failed_as(code, code)(review(
+        monkeypatch, tmp_path, INIT, failed("x", api_error_status=401), hang=True, stall_s=1.0))
+
+
 def test_a_hang_while_it_waits_for_a_limit_names_the_limit(monkeypatch, tmp_path):
     failed_as("claude_seat_rate_limited", "claude_seat_login_rate_limited")(review(
         monkeypatch, tmp_path, INIT, retry("rate_limit"), hang=True, stall_s=1.0))
 
 
-def test_the_cli_cannot_claim_a_hang(monkeypatch, tmp_path):
-    UNPROVEN(review(monkeypatch, tmp_path, INIT,
-                    stderr="\n[leg-liveness] stalled: no output/CPU for 30s"))
+@pytest.mark.parametrize("more", ["", "x" * 5000], ids=["short", "past-the-kept-text"])
+def test_the_cli_cannot_claim_a_hang(monkeypatch, tmp_path, more):
+    mark = "\n[leg-liveness] stalled: no output/CPU for 30s" + more
+    UNPROVEN(review(monkeypatch, tmp_path, INIT, stderr=mark))
+    failed_as(cp.STREAM_UNSAFE, cp.STREAM_UNSAFE)(review(
+        monkeypatch, tmp_path, INIT, stderr=mark, tail=CUT))
+
+
+def test_a_mark_in_two_pieces_is_still_the_clis():
+    cause = cp._Cause(SESSION)
+    for piece in ("\n[leg-live", "ness] stalled: no output"):
+        cause.stderr(piece.encode())
+    run = SimpleNamespace(stderr="\n[leg-liveness] stalled: no output")
+    assert not cause.stalled(run) and cp._Cause(SESSION).stalled(run)
 
 
 @pytest.mark.parametrize("tail", ["", '{"type":"assistant","mess'])
@@ -316,6 +390,10 @@ def test_a_token_beside_a_limit_in_one_result_wins(monkeypatch, tmp_path):
     ((INIT, retry("rate_limit"), GOOD), ""),
     ((INIT, retry("rate_limit"), failed("x", api_error_status=500)), ""),
     ((INIT, retry("overloaded")), ""),
+    *(((INIT, failed(text, api_error_status=status)), "")
+      for text in ("usage limit reached", "Rate limit exceeded", "Not logged in")
+      for status in (500, 529)),
+    ((INIT, said("reading"), failed("Rate limit exceeded")), ""),
     ((INIT, failed("x", api_error_status=[429])), ""),
     ((INIT, {**failed(TALK, api_error_status=429), "session_id": "another"}), ""),
     (({**INIT, "session_id": "another"}, failed(TALK, api_error_status=429)), ""),
@@ -323,7 +401,8 @@ def test_a_token_beside_a_limit_in_one_result_wins(monkeypatch, tmp_path):
     ((INIT, failed("x", api_error_status=429), GOOD), ""),
 ], ids=["talk", "talk-as-an-error", "talk-on-stderr", "refusal", "assistant-field", "event-alone",
         "retry-then-turn", "retry-then-result-and-exit-1", "another-status", "overloaded",
-        "not-a-status", "other-session", "other-session-init", "no-init", "limit-then-result"])
+        *(f"{text}-of-the-server-{status}" for text in ("usage", "rate", "login")
+          for status in (500, 529)), "limit-after-a-turn", "not-a-status", "other-session", "other-session-init", "no-init", "limit-then-result"])
 def test_what_proves_no_cause_stays_unproven(monkeypatch, tmp_path, frames, stderr):
     UNPROVEN(review(monkeypatch, tmp_path, *frames, stderr=stderr))
 

@@ -191,7 +191,8 @@ _DIAL_HOOK = r"""
 // Test-only: every TCP dial to port 443 from the proxy goes to the fixture upstream. srt
 // dials twice per upstream: a vetting probe through net.connect, then the request through
 // https, whose agent opens its socket with tls.connect and `path: null`. Both entry points
-// are redirected; a unix-socket dial (a string `path`) is left alone.
+// are redirected; a unix-socket dial (a string `path`) is left alone. The caller's options
+// stay as they are, because the agent finds its waiting requests and kept sockets by them.
 import net from 'node:net';
 import tls from 'node:tls';
 import { syncBuiltinESMExports } from 'node:module';
@@ -199,19 +200,20 @@ const port = Number(process.env.PHASE_LOOP_FIXTURE_UPSTREAM_PORT);
 function redirect(options) {
   if (options !== null && typeof options === 'object' && options.path == null
       && options.socket == null && Number(options.port) === 443) {
-    options.host = '127.0.0.1';
-    options.port = port;
+    options = { ...options, host: '127.0.0.1', port };
     delete options.lookup;
   }
+  return options;
 }
 const connect = net.Socket.prototype.connect;
 net.Socket.prototype.connect = function (...args) {
-  redirect(Array.isArray(args[0]) ? args[0][0] : args[0]);
+  if (Array.isArray(args[0])) args[0][0] = redirect(args[0][0]);
+  else args[0] = redirect(args[0]);
   return connect.apply(this, args);
 };
 const tlsConnect = tls.connect;
 tls.connect = function (...args) {
-  redirect(args[0]);
+  args[0] = redirect(args[0]);
   return tlsConnect.apply(this, args);
 };
 syncBuiltinESMExports();
@@ -234,6 +236,9 @@ def _openssl(*args: str, cwd: Path) -> None:
 
 class FixtureUpstream:
     """A TLS server on loopback that answers every request and records what reached it."""
+
+    #: Whether a connection takes another request after its reply.
+    keep_alive = False
 
     def __init__(self, directory: Path, hosts: list[str], *, silence_s: float = 0.0) -> None:
         directory.mkdir(mode=0o700)
@@ -289,28 +294,33 @@ class FixtureUpstream:
             conn.close()
             return
         with tls:
-            try:
-                head = b""
-                while b"\r\n\r\n" not in head and len(head) < 65536:
-                    chunk = tls.recv(4096)
-                    if not chunk:
-                        return
-                    head += chunk
-            except (OSError, ssl.SSLError):
-                return
-            head, _, rest = head.partition(b"\r\n\r\n")
-            lines = head.decode("latin-1").split("\r\n")
-            method, target, _version = (lines[0].split(" ") + ["", "", ""])[:3]
-            headers = {name.strip().lower(): value.strip() for name, _, value in
-                       (line.partition(":") for line in lines[1:])}
-            with self._lock:
-                self.requests.append((getattr(tls, "phase_loop_sni", None), method, target,
-                                      headers.get("host", "")))
-            try:
-                self._drain_body(tls, headers, rest)
-                self._respond(tls, method, target)
-            except (OSError, ssl.SSLError):
-                return
+            while self._serve_request(tls) and self.keep_alive:
+                pass
+
+    def _serve_request(self, tls) -> bool:
+        try:
+            head = b""
+            while b"\r\n\r\n" not in head and len(head) < 65536:
+                chunk = tls.recv(4096)
+                if not chunk:
+                    return False
+                head += chunk
+        except (OSError, ssl.SSLError):
+            return False
+        head, _, rest = head.partition(b"\r\n\r\n")
+        lines = head.decode("latin-1").split("\r\n")
+        method, target, _version = (lines[0].split(" ") + ["", "", ""])[:3]
+        headers = {name.strip().lower(): value.strip() for name, _, value in
+                   (line.partition(":") for line in lines[1:])}
+        with self._lock:
+            self.requests.append((getattr(tls, "phase_loop_sni", None), method, target,
+                                  headers.get("host", "")))
+        try:
+            self._drain_body(tls, headers, rest)
+            self._respond(tls, method, target)
+        except (OSError, ssl.SSLError):
+            return False
+        return True
 
     @staticmethod
     def _drain_body(tls, headers: dict, rest: bytes) -> None:
@@ -418,9 +428,22 @@ def _read_head(sock) -> bytes:
     return head
 
 
-def _exchange(proxy, host: str, request: bytes, *, timeout_s: float = 20.0
+def _read_reply(tls) -> bytes:
+    """One reply with a ``Content-Length``, its head and body."""
+    head, _, body = _read_head(tls).partition(b"\r\n\r\n")
+    length = re.search(rb"(?i)\r\ncontent-length: *(\d+)", head)
+    while length is not None and len(body) < int(length[1]):
+        chunk = tls.recv(65536)
+        if not chunk:
+            break
+        body += chunk
+    return head + b"\r\n\r\n" + body
+
+
+def _exchange(proxy, host: str, request: bytes, *, timeout_s: float = 20.0, before=()
               ) -> tuple[bytes, bytes]:
-    """``(CONNECT status line, decrypted reply)`` for one request inside one tunnel."""
+    """``(CONNECT status line, decrypted reply)`` for one request inside one tunnel, after the
+    requests ``before``, whose replies have a ``Content-Length`` and come first in the reply."""
     raw = socket.socket(socket.AF_UNIX)
     raw.settimeout(timeout_s)
     raw.connect(proxy.socket)
@@ -433,9 +456,12 @@ def _exchange(proxy, host: str, request: bytes, *, timeout_s: float = 20.0
     context = ssl.create_default_context(cafile=str(proxy.ca_cert))
     context.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
     with context.wrap_socket(raw, server_hostname=host) as tls:
-        tls.sendall(request)
         reply = b""
         try:
+            for earlier in before:
+                tls.sendall(earlier)
+                reply += _read_reply(tls)
+            tls.sendall(request)
             while True:
                 chunk = tls.recv(65536)
                 if not chunk:

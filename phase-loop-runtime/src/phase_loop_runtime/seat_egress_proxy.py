@@ -139,8 +139,12 @@ TOKEN_ENDPOINT_HOSTS = frozenset({"oauth2.googleapis.com", "accounts.google.com"
 _EVENT_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS",
                             "CONNECT", "<other>"})
 _CANARY_HOST = re.compile(r"[0-9a-f]{32}\.invalid")
+#: The ``cause`` of a refused request for a listed address whose path has another form than the
+#: one that the proxy takes. Every proxy writes it.
+PATH_FORM_CAUSE = "path_form"
 #: The closed vocabulary of a budgeted proxy's ``cause`` field.
-EVENT_CAUSES = frozenset({"allowed", "budget", "shutdown", "rules", "inner_host", "front"})
+EVENT_CAUSES = frozenset({"allowed", "budget", "shutdown", "rules", PATH_FORM_CAUSE,
+                          "inner_host", "front"})
 #: Closed-vocabulary pre-request front/splice counters emitted on orderly shutdown
 #: only when ``front_summary=True`` is opted in (Consiliency/agent-harness#2473).
 FRONT_SUMMARY_FIELDS = (
@@ -503,12 +507,32 @@ def _private_file_problem(path: Path, *, key: bool) -> str | None:
     return None
 
 
+#: No start still works on its own CA after this time; its generator gets two minutes.
+_CA_LEFTOVER_AGE_S = 3600.0
+
+
+def _remove_ca_leftovers(directory: Path) -> None:
+    """Remove the private directories in which a first start that was killed made its CA. A
+    start never fails on this."""
+    name = re.compile(rf"\.{re.escape(directory.name)}-[a-z0-9_]{{8}}")
+    try:
+        with os.scandir(directory.parent) as entries:
+            left = [entry.path for entry in entries if name.fullmatch(entry.name)]
+        for path in left:
+            info = os.lstat(path)
+            if info.st_uid == os.geteuid() and time.time() - info.st_mtime > _CA_LEFTOVER_AGE_S:
+                shutil.rmtree(path, ignore_errors=True)  # never through a link
+    except OSError:
+        pass
+
+
 def ensure_ca(srt_index: Path, node: str) -> tuple[Path, Path]:
     """This host's CA, generated on first use with srt's own generator. Its directory must
     be the operator's alone (0700), its key 0600; anything else refuses. Of several first
-    starts at once, one CA stays, and all of them use it."""
+    starts at once, one CA stays, and all of them use it. What a killed one left goes later."""
     directory = ca_dir()
     cert, key = ca_paths()
+    _remove_ca_leftovers(directory)
     if _private_dir_problem(directory) in (None, "missing") and not (
             os.path.lexists(cert) or os.path.lexists(key)):
         try:
@@ -560,7 +584,8 @@ def _require_layer() -> None:
 
 def unavailable_reason() -> str | None:
     """``None`` when this host can run the seat's egress layer, else the one reason. Read
-    only, except that it creates this host's CA on first use."""
+    only, except that it creates this host's CA on first use and removes old leftovers of
+    that."""
     try:
         _require_layer()
     except EgressLayerUnavailable as exc:
@@ -1222,12 +1247,13 @@ def _path_templates(rules, host: str) -> set:
 def _valid_request_event(item, rules, named=(), *, budgeted: bool = False) -> bool:
     """The five-field request event, in the proxy's closed vocabulary, and nothing else. An
     entry of ``named`` (erratum 3) is in the vocabulary too, exactly as named. A budgeted
-    proxy also writes ``cause``, from :data:`EVENT_CAUSES`; only it may."""
+    proxy also writes ``cause``, from :data:`EVENT_CAUSES`; any other proxy may write only
+    :data:`PATH_FORM_CAUSE`."""
     fields = {"event", "method", "host", "path", "decision"}
     if not isinstance(item, dict):
         return False
     if set(item) == fields | {"cause"}:
-        if not budgeted or item["cause"] not in EVENT_CAUSES:
+        if item["cause"] not in (EVENT_CAUSES if budgeted else {PATH_FORM_CAUSE}):
             return False
     elif set(item) != fields:
         return False
