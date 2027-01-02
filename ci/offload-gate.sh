@@ -151,6 +151,7 @@ offload_lock_acquire() {
       echo "offload lock: could not take $OFFLOAD_LOCK on $host (another offloaded suite is running there); refusing to run unlocked" >&2
       echo "offload lock: waited ${waited}s of the ${OFFLOAD_LOCK_WAIT_SECONDS}s wait budget; the suite needs ~${OFFLOAD_SUITE_SECONDS}s and ~${remaining}s of the ${OFFLOAD_JOB_BUDGET_SECONDS}s job budget remains" >&2
       echo "offload lock: that remaining figure is a script-relative estimate -- this step cannot read the job's start, so it charges a measured ${OFFLOAD_SETUP_SECONDS}s for the checkout, tailnet and CLI steps that ran before it" >&2
+      echo "offload lock: any reports in ./junit-offload are from an earlier run, not this one" >&2
       cat "$_lock_out" >&2
       exec 3>&-
       rm -f "$_lock_fifo" "$_lock_out"
@@ -227,11 +228,13 @@ echo "chronology node: $([ "$CHRONOLOGY" = true ] && echo retained || echo desel
 # defined above; a queue longer than the wait is a scheduling problem the run
 # cannot solve by waiting through its own timeout.
 JUNIT_DIR=./junit-offload
-rm -rf "$JUNIT_DIR"
 offload_lock_acquire
+# Only after the lock: a refused run must leave the previous reports in place.
+rm -rf "$JUNIT_DIR"
 offload_lock_supervise dagger -m "$MODULE" call all --source="$SOURCE" --chronology="$CHRONOLOGY" export --path="$JUNIT_DIR"
-offload_lock_release
 
 # `all`'s per-stage verdict roll-up used to be its stdout; it travels in the
-# evidence directory now, so print it to keep the job log self-describing.
+# evidence directory now, so print it to keep the job log self-describing. Print it
+# under the lock: a run queued in this directory clears the reports once it is free.
 cat "$JUNIT_DIR/verdicts.txt"
+offload_lock_release
