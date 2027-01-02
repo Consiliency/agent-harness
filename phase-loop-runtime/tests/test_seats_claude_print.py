@@ -601,7 +601,8 @@ def test_a_failing_receiver_stops_the_stream_with_the_policy_code():
 # --------------------------------------------------------------------------------------
 
 def test_live_jail_print_admits_one_result_from_the_jailed_subject(monkeypatch, tmp_path):
-    from test_seats_claude_transport import _argv_shape, live_call_site, require_live_jail
+    from test_seats_claude_transport import (_argv_shape, live_call_site, require_live_jail,
+                                             without_the_tuis_setting)
 
     require_live_jail()
     with monkeypatch.context() as m:
@@ -616,7 +617,7 @@ def test_live_jail_print_admits_one_result_from_the_jailed_subject(monkeypatch, 
     assert (status, text) == ("OK", "observed\n\nAGREE")
     leg = observed["seat:leg"]
     assert leg["token_sha256"] == hashlib.sha256(token).hexdigest()
-    tui_shape = _argv_shape(tui_observed["seat:leg"]["argv"])
+    tui_shape = _argv_shape(without_the_tuis_setting(tui_observed["seat:leg"]["argv"]))
     print_shape = _argv_shape(leg["argv"])
     assert print_shape == [*cp.CLI_DELTA, *tui_shape]
     assert evidence["claude_admission"] == {"outcome": "admitted", "code": "none"}
