@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import os
+import re
 import subprocess
 from pathlib import Path
 from time import sleep
@@ -332,6 +333,73 @@ class _GuardedEffectHandle:
     def revalidate_before_effect(self) -> None:
         if self._revalidate is not None:
             self._revalidate()
+
+
+# agent-harness#910, agent-harness#1228: ordered (class, line pattern) pairs for a failed
+# `git push` / `gh pr create`. The class name is the only thing derived from the command
+# output that is ever reported. Patterns are anchored to the line shapes git, ssh and gh
+# write, so a branch name or URL inside such a line cannot select a class. A local
+# ``pre-push`` hook shares that stderr and can print the same shapes, so the class is a
+# hint for a person and never evidence that a push did or did not land.
+_PUBLICATION_FAILURE_PATTERNS = tuple(
+    (name, re.compile(pattern))
+    for name, pattern in (
+        ("workflow_scope_missing",
+         r"^ ! \[remote rejected\] .* \(refusing to allow [\w ]+ to create or update workflow "
+         r"`[^`]*` without `workflows?` (?:scope|permission)\)$"),
+        ("non_fast_forward", r"^ ! \[(?:remote )?rejected\] .* \((?:non-fast-forward|fetch first)\)$"),
+        ("rule_or_hook_declined",
+         r"^ ! \[remote rejected\] .* \((?:[\w -]*hook declined|push declined due to [^()]*)\)$"),
+        ("existing_pr_unreconciled", r'^a pull request for branch "'),
+        # Credentials missing or refused, or valid ones without access to the repository.
+        ("access_denied",
+         r"^fatal: (?:Authentication failed for |could not read (?:Username|Password) for )"
+         r"|^fatal: unable to access '[^']*': The requested URL returned error: 40[13]\b"
+         r"|^error: RPC failed; HTTP 40[13]\b"
+         r"|^\S+: Permission denied \(publickey"
+         r"|^ERROR: Permission to \S+ denied to "
+         r"|^(?:pull request create failed: |error checking for existing pull request: )?HTTP 401\b"
+         r"|^(?:pull request create failed: |error checking for existing pull request: )?(?:GraphQL|HTTP 403): Resource (?:not accessible by|protected by organization SAML) "
+         r"|^To get started with GitHub CLI, please run: +gh auth login"),
+        ("network",
+         r"^fatal: unable to access '[^']*': (?:Could not resolve (?:host|proxy)|Failed to connect to "
+         r"|(?:Connection|Operation) timed out|Recv failure|Send failure|Empty reply from server"
+         r"|OpenSSL SSL_|gnutls_handshake\(\) failed|The requested URL returned error: 50[234]\b)"
+         r"|^error: RPC failed; (?:HTTP 50[234]\b|curl (?!22 )\d+ )"
+         r"|^ssh: (?:Could not resolve hostname|connect to host) "
+         r"|^kex_exchange_identification: "
+         r"|^error connecting to "
+         r"|^(?:pull request create failed: |error checking for existing pull request: )?HTTP 50[234]\b"
+         r'|^(?:pull request create failed: |error checking for existing pull request: )?(?:Get|Post) "[^"]*": (?:dial tcp|read tcp|net/http: TLS handshake timeout)'),
+        # A rejection for any other reason; stop here instead of trusting an earlier line.
+        ("unknown", r"^ ! \[(?:remote )?rejected\] "),
+    )
+)
+
+
+def classify_publication_failure(stderr: object) -> str:
+    """Name the kind of publication failure; the text itself is never returned.
+
+    ``remote:`` lines are skipped because their content is chosen by server-side hooks.
+    The last recognized line wins: a local hook runs before the transfer, so the real
+    failure comes later. Anything unrecognized, including localized output, is ``unknown``.
+    """
+    if not isinstance(stderr, str):
+        return "unknown"
+    for line in reversed(re.split(r"[\r\n]+", stderr)):
+        if line.startswith("remote:"):
+            continue
+        for name, pattern in _PUBLICATION_FAILURE_PATTERNS:
+            if pattern.search(line):
+                return name
+    return "unknown"
+
+
+def _log_publication_failure(stage: str, completed) -> None:
+    logging.getLogger(__name__).warning(
+        "publication-failure stage=%s exit=%d classification=%s",
+        stage, completed.returncode, classify_publication_failure(getattr(completed, "stderr", None)),
+    )
 
 
 class GitHubBrokerAdapter:
@@ -742,7 +810,9 @@ class GitHubBrokerAdapter:
                 self.run, "push", origin_url, f"{request.head_sha}:{ref}"
             )
             pushed = self.run(push_argv, capture_output=True, text=True, **push_bind, **effect_kwargs)
-            if pushed.returncode: return self._ambiguous(request, "push-unconfirmed")
+            if pushed.returncode:
+                _log_publication_failure("push", pushed)
+                return self._ambiguous(request, "push-unconfirmed")
             # `gh pr create` REQUIRES --title (+ --body) when non-interactive; the bare
             # `--draft`/`--fill` form aborts headless ("must provide --title and --body").
             # Derive a deterministic title from the branch HEAD's commit subject and pass
@@ -770,6 +840,7 @@ class GitHubBrokerAdapter:
         if created.returncode:
             diagnostic_pr_url = self._create_reports_existing_pr(created, request, origin_repo)
             if diagnostic_pr_url is None:
+                _log_publication_failure("pr-create", created)
                 return self._ambiguous(request, "pr-unconfirmed")
         # agent-harness#789: only valid empty or identity-validated differing-head
         # observations may wait before terminalization. These shapes establish no
