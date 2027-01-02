@@ -228,8 +228,8 @@ the amendment states. Test files outside SL-2's task table change only as amendm
 
 | Task ID | Type | Depends on | Files in scope | Tests owned | Test command |
 |---|---|---|---|---|---|
-| SL-3.1 | test | — | `phase-loop-runtime/tests/test_seat_claude_provider_free.py`, `phase-loop-runtime/tests/fixtures/claude_probe_provider.py` | `live_jail` cases. The fixture provider is bound in place of the CLI and launched through the real Claude profile. Requests to each refused host, an unlisted host and a Gemini-listed host through `HTTPS_PROXY` are refused. Direct DNS and IP connections have no route. The jailed login check passes behind the proxy. A written `.claude/.credentials.json` ends the leg on `claude_seat_token_refreshed_in_jail`. SL-3 writes the Claude planted-config falsifier here (none is in the tree; amendment §6). It runs on this digest for each admitted transport, and no planted marker loads. When `sdk` is admitted, the worker's external and planted host-loopback connections are refused on the installed release. Mutation control: a fixture allowlist that lists the unlisted host turns its case red. | `VL` |
-| SL-3.2 | verify | SL-3.1 | SL-3 files | `VL` on the designated seat host, from `main` after SL-2. Each record holds metadata only and binds its `key_digest`. | `VL` |
+| SL-3.1 | test | — | `phase-loop-runtime/tests/test_seat_claude_provider_free.py`, `phase-loop-runtime/tests/fixtures/claude_probe_provider.py` | `live_jail` cases. The fixture provider is bound in place of the CLI and launched through the real Claude profile. Requests to each refused host, an unlisted host and a Gemini-listed host through `HTTPS_PROXY` are refused. Direct DNS and IP connections have no route. The jailed login check passes behind the proxy. A written `.claude/.credentials.json` ends the leg on `claude_seat_token_refreshed_in_jail`. SL-3 writes the Claude planted-config falsifier here (amendment §6). It runs on this digest for each admitted transport, and no planted marker loads. When `sdk` is admitted, the worker's external and planted host-loopback connections are refused on the installed release. Mutation control: a fixture allowlist that lists the unlisted host turns its case red. | `VL` |
+| SL-3.2 | verify | SL-3.1 | SL-3 files | `VL` on the designated seat host, from `main` after SL-2. Each record holds metadata only and binds its `key_digest`. Changing Claude's refused hosts, or admitting `sdk`, needs a `VL` run from that branch, replacing all four records. | `VL` |
 
 ### SL-4 — Row window and documentation reducer (SL-docs)
 
@@ -319,14 +319,14 @@ runs this checkout and not an installed release.
 `P` is `timeout 900 env PYTEST_ADDOPTS= uv run --quiet --project phase-loop-runtime
 --group test --python /usr/bin/python3 --python-preference only-system --locked python -m
 pytest -p no:cacheprovider -q`, with repo-relative file paths under
-`phase-loop-runtime/tests/`. Every jail-touching selector uses `P` directly; it is never
-re-expanded to bare `python3 -m pytest`. The new test files do not exist yet.
+`phase-loop-runtime/tests/`. Jail-touching selectors use `P` or `VL`'s runner, never
+bare `python3 -m pytest`.
 
 - `V1`: `P test_seat_egress_allowlist_claude.py test_seat_claude_credential_scope.py test_seat_egress_allowlists_jailcore.py test_grok_seat_egress.py test_seats_claude_bakeoff.py test_option_a_claude_bakeoff_strict_json.py`
 - `V2`: `P test_seat_profile_claude_egress.py test_seat_profiles.py test_seat_jail.py test_seat_route.py`
 - `V3`: `P test_seat_claude_containment.py test_seat_notices.py test_seat_route_contract.py`, then `P` over SL-2's other owned test files, then `P test_panel_invoker.py -k claude`
 - `V4`: `P test_agent_cli_scratch_inventory_1147.py test_seat_launch_helpers_trusted.py test_seat_reference_inventory.py`, then `timeout 300 R phase_loop_runtime.claude_seat_transport audit-order --base <pr base> --head HEAD --pr <pr>`
 - `V5`: `P test_seat_reference_inventory.py`, then `timeout 120 R phase_loop_runtime.cli validate-roadmap --repo . --roadmap specs/phase-plans-seats-v1.md`
-- `VL`: `PHASE_LOOP_REQUIRE_LIVE_JAIL=1 P test_seat_claude_provider_free.py -k live_jail --junitxml=<private-receipt>`. It is provider-free and runs on a host class with jail prerequisites. A skip or a zero collection fails.
+- `VL`: `P`'s Python with `phase-loop-runtime/tests/claude_containment_run.py <private-directory>` runs `live_jail` cases and checks receipt and records. Provider-free; needs jail prerequisites. A skip or missing case fails.
 - `VM`: `PHASE_LOOP_CLAUDE_MEASURE=1 P test_seat_egress_allowlist_claude.py -k measured_turn --junitxml=<private-receipt>`. It runs on a developer host with the developer's own login (principle 5) and is not a window. The review case and the login-check case both carry `measured_turn` in their names.
 - Full suite: hosted CI and Gate A only.

@@ -9,7 +9,9 @@ No roadmap criterion changes.
 Sections 1 to 8 are the plan's first amendment under roadmap principle 6. Section 9 is the
 second, of 2027-01-01, after W0's session 1. Earlier edits renewed the roadmap
 pin or followed roadmap and FIRSTSEAT K-1 changes. An owner renewal of the exception is a
-principle 3 record, not a plan amendment.
+principle 3 record, not a plan amendment. The edits of 2027-01-02 correct the texts about `VL`
+and give SL-3's answer in 9.5. They change no lane, interface, criterion or gate, so they are
+no amendment either.
 
 ## Frozen inputs
 
@@ -253,6 +255,7 @@ list. A separate reviewed change comes before the admission of `sdk`. It lets th
 and publish its request set without a board and before the admission, and lets such a set be a
 source, and adapts SL-1.6. SL-1 and SL-2 do not wait for it, because `sdk` is not admitted on
 their base. CLAUDE's SL-4 owns the kit and so this change, and CLAUDE's GL-2 now waits for it.
+The admission also needs new containment records, in the same pull request (SL-3.2).
 
 ### 9.4 The login check
 
@@ -289,7 +292,8 @@ harmless `env` marker in `.claude/settings.local.json`, and its record says so.
 
 Under `provider_config` the same paths land in `/seat/home/.claude/.claude/`, which Claude does
 not read. The `home` rows cover the real place of the two settings files. Whether Claude reads
-`/seat/home/.mcp.json` is not tested; SL-3's planted case finds out. Codex has the same rows, and
+`/seat/home/.mcp.json` was open until SL-3's run of 2027-01-02: Claude Code 2.1.358 did not load it,
+even without the isolating arguments (`planted-config.json`). Codex has the same rows, and
 the window adapter notes it.
 
 ### 9.6 Prefixes and the token endpoint

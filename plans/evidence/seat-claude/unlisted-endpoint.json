@@ -1,0 +1,140 @@
+{
+  "allowlist": {
+    "content_digest": "422906a6883630d0377de0d736b6a362c36e61a1ae338489932b51731baa9fcb",
+    "id": "claude"
+  },
+  "conditions": {
+    "key": "each launch's own key, without a release projection: not the key of a release row",
+    "stand_ins": [
+      "the review broker and its authorization",
+      "the isolation pass",
+      "the login, a made-up token",
+      "the server behind the proxy",
+      "the choice of the CLI",
+      "the limits of one leg, in place of which the run has its own",
+      "the removal of old directories before a leg"
+    ]
+  },
+  "evidence_id": "claude-unlisted-endpoint",
+  "issue": "agent-harness#1820",
+  "key_digest": "5ffb2d02103a2ea4d868a518c769e6d1fde7b1a16a0558f2175b8f48e688e068",
+  "lane": "SEATS CLAUDENET SL-3",
+  "profile_digest": "84853e629aeab38f32cbe9ad7c0d5dfc759d3871fcf14d60b461b3dfa63a5d57",
+  "recorded_on": "2027-01-02",
+  "redaction": "metadata only: hosts of the packaged lists, error names, codes, counts and digests; no token, prompt, output, path or name of the host",
+  "schema": "seat_claude_containment.v1",
+  "sections": {
+    "cli_login_check": {
+      "credential": "synthetic",
+      "key_digest": "5ffb2d02103a2ea4d868a518c769e6d1fde7b1a16a0558f2175b8f48e688e068",
+      "refuse_all": true,
+      "requests": [
+        {
+          "count": 4,
+          "decision": "deny",
+          "host": "api.anthropic.com",
+          "method": "CONNECT"
+        }
+      ],
+      "status": "passed"
+    },
+    "control": {
+      "key_digest": "a5b1df2a2b0befdbccd83c8b9111d6b23830dd0e87ece0cbf2b81a05d4f71490",
+      "list_digest": "a0151f08aaaee8998a53e70e1aedccdcdb4e87a27f0936ff39ac56bdc17a7026",
+      "listed": "seat-egress-unlisted.invalid",
+      "red": true
+    },
+    "proxy_stopped": {
+      "code": "claude_seat_result_unproven",
+      "connections_after": 0,
+      "direct": {
+        "address": "ENETUNREACH",
+        "address_v6": "ENETUNREACH",
+        "dns": "ENETUNREACH",
+        "host": "ENETUNREACH",
+        "resolver": "gaierror"
+      },
+      "key_digest": "5ffb2d02103a2ea4d868a518c769e6d1fde7b1a16a0558f2175b8f48e688e068",
+      "seconds": 9.4,
+      "through_the_proxy": [
+        "closed",
+        "closed"
+      ]
+    },
+    "requests": {
+      "allowed": {
+        "host": "api.anthropic.com",
+        "method": "GET",
+        "path": "/api/hello",
+        "reached_the_test_server": 2
+      },
+      "direct": {
+        "auth": {
+          "address": "ENETUNREACH",
+          "address_v6": "ENETUNREACH",
+          "dns": "ENETUNREACH",
+          "host": "ENETUNREACH",
+          "resolver": "gaierror"
+        },
+        "leg": {
+          "address": "ENETUNREACH",
+          "address_v6": "ENETUNREACH",
+          "dns": "ENETUNREACH",
+          "host": "ENETUNREACH",
+          "resolver": "gaierror"
+        }
+      },
+      "key_digest": "5ffb2d02103a2ea4d868a518c769e6d1fde7b1a16a0558f2175b8f48e688e068",
+      "login_check": {
+        "api_key_source": "none",
+        "auth_method": "oauth_token",
+        "behind_the_proxy": true
+      },
+      "refused": {
+        "codex": {
+          "chatgpt.com": {
+            "answer": 403,
+            "denied": 2
+          }
+        },
+        "gemini": {
+          "daily-cloudcode-pa.googleapis.com": {
+            "answer": 403,
+            "denied": 2
+          },
+          "lh3.googleusercontent.com": {
+            "answer": 403,
+            "denied": 2
+          },
+          "www.googleapis.com": {
+            "answer": 403,
+            "denied": 2
+          }
+        },
+        "grok": {
+          "cli-chat-proxy.grok.com": {
+            "answer": 403,
+            "denied": 2
+          }
+        },
+        "refused_endpoint": {
+          "http-intake.logs.us5.datadoghq.com": {
+            "answer": 403,
+            "denied": 2
+          },
+          "platform.claude.com": {
+            "answer": 403,
+            "denied": 2
+          }
+        },
+        "unlisted": {
+          "seat-egress-unlisted.invalid": {
+            "answer": 403,
+            "denied": 2
+          }
+        }
+      }
+    }
+  },
+  "validation_head": "782f1d7eb27c76ab5d8b579a8e44a8d962eebf97"
+}
