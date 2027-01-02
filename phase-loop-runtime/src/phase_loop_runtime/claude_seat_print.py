@@ -17,6 +17,8 @@ reads every frame as it arrives and admits exactly one result:
   ``claude_seat_result_unproven``. Nothing may follow that result: a further line, valid,
   malformed, partial or oversized, stops the run with the same code. No transcript, output
   file or assistant turn is salvaged;
+  The leg's reason can still name the cause of such a failure (:class:`_Cause`): a used-up
+  limit, a rejected or expired credential, or a hang. What is admitted does not depend on it;
 * a stream past :data:`STREAM_CAP_BYTES`, a line past :data:`LINE_CAP_BYTES`, stderr past
   :data:`STDERR_CAP_BYTES`, invalid UTF-8, a line that opens a JSON value but does not parse,
   a duplicate key or nesting past :data:`NESTING_BOUND` in any ``system`` or ``result``
@@ -81,6 +83,16 @@ STREAM_UNSAFE = "claude_seat_stream_unsafe"
 TOKEN_IN_OUTPUT = "claude_seat_token_in_output"
 #: The retry categories that mean the credential stopped being a working subscription.
 AUTH_DRIFT = "claude_print_auth_drift"
+#: The CLI said and did nothing for the silence limit, and the runner ended it.
+STALLED = "claude_print_stalled"
+#: How the runner marks that, as the last line it adds to the CLI's stderr.
+_STALL_MARK = "[leg-liveness] stalled: "
+#: The causes of a failed run that `_outcome` names, beside a limit and :data:`STALLED`.
+_CREDENTIAL_CAUSES = frozenset({
+    "claude_seat_login_token_expired", "claude_seat_login_rejected", "claude_seat_token_rejected"})
+#: The HTTP status of an error result whose cause is certain, as the CLI's own category.
+_STATUS_ERRORS = {401: "authentication_failed", 429: "rate_limit"}
+_CAUSE_TEXT_CAP = 4096
 _AUTH_DRIFT_ERRORS = frozenset({"authentication_failed", "billing_error", "oauth_org_not_allowed"})
 
 
@@ -205,6 +217,7 @@ class StreamAdmission:
         self.result_text: str | None = None
         self.result_sha256: str | None = None
         self.result_success = False
+        self.drift_error: str | None = None
 
     # -- the raw channel -------------------------------------------------------------
 
@@ -384,6 +397,7 @@ class StreamAdmission:
             if error is not None and not isinstance(error, str):
                 raise _Unsafe("retry error")  # a retry category is text; anything else is hostile
             if error in _AUTH_DRIFT_ERRORS:
+                self.drift_error = error
                 self.violation = AUTH_DRIFT
             return
         if kind == "result":
@@ -425,6 +439,92 @@ class StreamAdmission:
             "claude_stream_bytes": self.bytes,
             "claude_stream_frames": self.frames,
         }
+
+
+class _Cause:
+    """What the CLI itself says about why a run failed. It names a failure's reason and never
+    decides an outcome, so a frame it cannot read says nothing.
+
+    Evidence is an error ``result``, a ``system``/``api_retry`` and stderr. An ``assistant``
+    frame only ends an earlier retry and marks that a model turn ran: from then on, text may
+    quote the reviewed tree, and only a typed field counts. A ``rate_limit_event`` tells of a
+    limit that one of these frames named whether the plan's window is used up, and its reset
+    time; alone it names nothing."""
+
+    def __init__(self, session_id: str) -> None:
+        self._session_id = session_id
+        self._stderr = b""
+        self.model_turn = False
+        self.errored = False
+        self.error: str | None = None
+        self.quota: object = None
+        self.text = ""
+
+    def frame(self, event: dict) -> None:
+        try:
+            self._read(event)
+        except Exception:  # the cause never changes admission
+            pass
+
+    def stderr(self, chunk: bytes) -> None:
+        self._stderr = (self._stderr + chunk)[-_CAUSE_TEXT_CAP:]
+
+    @property
+    def stderr_text(self) -> str:
+        return self._stderr.decode("utf-8", errors="replace")
+
+    def _read(self, event: dict) -> None:
+        kind = event.get("type")
+        if kind == "assistant":
+            message = event.get("message")
+            # The CLI's own error message stands in for a turn; it is not one.
+            if not (isinstance(message, dict) and message.get("model") == "<synthetic>"):
+                self.model_turn, self.error = True, None
+            return
+        if event.get("session_id") != self._session_id:
+            return
+        if kind == "rate_limit_event":
+            self.quota = event.get("rate_limit_info")
+        elif kind == "system" and event.get("subtype") == "api_retry":
+            self.error = event.get("error")
+        elif kind == "result" and event.get("subtype") == "success" and event.get(
+                "is_error") is False:
+            self.model_turn, self.error = True, None
+        elif kind == "result":
+            self.errored = True
+            status = event.get("api_error_status")
+            if status is not None:
+                self.error = _STATUS_ERRORS.get(status)
+            if event.get("stop_reason") != "refusal":  # a refusal's text is the model's
+                errors = event.get("errors")
+                parts = [event.get("result"), *(errors if isinstance(errors, list) else ())]
+                self.text = "\n".join(
+                    part for part in parts if isinstance(part, str))[-_CAUSE_TEXT_CAP:]
+
+    def failure(self, pi: ModuleType, stream: StreamAdmission, seat: object, *,
+                returncode: int, stalled: bool) -> object | None:
+        """The run's named cause, from the classifier the TUI leg uses, or ``None``. It also
+        adds the credential's notice to the seat, as there."""
+        proven = stream.init_seen and stream.session_matches  # on the seat's own subscription
+        error = self.error if proven else None
+        tail, quotable = self.stderr_text, self.model_turn
+        if error in _STATUS_ERRORS.values():
+            # A typed category is the CLI's own word, so nothing in it can be a quote.
+            log = pi._claude_give_up_code({"error": error, "quotaLimits": self.quota})
+            tail, quotable = ("401 unauthorized" if error == "authentication_failed" else ""), False
+        elif stalled:
+            log, returncode = STALLED, 1  # the signal was the runner's, not the cause
+        else:
+            log = "claude_tui_pty_eof_no_output"  # the CLI ended itself; never reported as such
+            tail = "\n".join((tail, self.text if proven else ""))
+        failure = pi._classify_jailed_claude_failure(
+            "DEGRADED", returncode or int(self.errored), "", pi._HarnessCode(log), tail,
+            model_turn=quotable, seat=seat, stall_diagnostic=())
+        template = getattr(failure, "template", None)
+        if template == STALLED or template in _CREDENTIAL_CAUSES or _seat_jail.is_limit_detail(
+                template):
+            return failure
+        return None
 
 
 def print_command(jail: "_seat_jail.SeatJail", *, model: str | None, effort: str | None,
@@ -473,6 +573,7 @@ def run_jailed(
     requested = model or pi.HARDEN_SUPPORTED_SUBSCRIPTION_ROUTES["claude"]
     session_id = str(uuid.uuid4())
     stream: StreamAdmission | None = None
+    cause = _Cause(session_id)
     run = None
     timed_out = False
     try:
@@ -525,13 +626,18 @@ def run_jailed(
         observations = ClaudePrintObservations(
             session_id, requested, lambda text: _classify_error(pi, text))
         stream = StreamAdmission(token=seat.token, session_id=session_id,  # type: ignore[attr-defined]
-                                 observations=observations)
+                                 observations=observations, on_frame=cause.frame)
+
+        def read_stderr(chunk: bytes) -> bool:
+            cause.stderr(chunk)
+            return stream.feed_stderr(chunk)
+
         try:
             run = pi._run_leg_with_liveness(
                 command, cwd=Path(_seat_jail.SEAT_TREE), env=dict(jail.env),
                 deadline_s=float(max(1, int(backstop_s))), stall_threshold_s=stall_s,
                 input_text=transport, stdout_guard=stream.feed,
-                stderr_guard=stream.feed_stderr,
+                stderr_guard=read_stderr,
                 seat_jail=jail, probe_jail=seat.probe_jail,  # type: ignore[attr-defined]
                 **({"quiescence_latch": quiescence_latch} if quiescence_latch is not None else {}),
                 **({"review_monitor": review_monitor} if review_monitor is not None else {}),
@@ -540,14 +646,20 @@ def run_jailed(
             raise
         except subprocess.TimeoutExpired:
             timed_out = True
-        stream.finish()
+        except pi._ReviewOperationCancelled:
+            # The broker's clock or a cancel ended the run. What the stream had proven before
+            # is still its outcome; otherwise the caller names which of the two it was.
+            if stream.violation is None:
+                raise
+        if run is not None:  # otherwise the kill may have cut the last line
+            stream.finish()
     finally:
         if stream is not None and stream.violation is not None:
             # Kept with the evidence here, because an exception skips `_outcome`.
             _admission(broker_evidence, "refused", stream.violation)
         pi._cleanup_jailed_seat(seat, primary=sys.exception())
     return _outcome(pi, stream, run, timed_out, broker_evidence, failure_detail_sink,
-                    seat=seat, review_monitor=review_monitor)
+                    seat=seat, review_monitor=review_monitor, cause=cause)
 
 
 def _classify_error(pi: ModuleType, text: str) -> str:
@@ -558,10 +670,12 @@ def _classify_error(pi: ModuleType, text: str) -> str:
 
 
 def _outcome(pi, stream, run, timed_out, broker_evidence, sink, *, seat,
-             review_monitor=None) -> tuple[str, str]:
-    def fail(code: str, status: str = "DEGRADED") -> tuple[str, str]:
+             review_monitor=None, cause=None) -> tuple[str, str]:
+    """The run's ``(status, text)``. The admission evidence keeps its own code; only the
+    leg's reason (``sink``) names a cause."""
+    def fail(code: object, status: str = "DEGRADED") -> tuple[str, str]:
         if sink is not None:
-            sink.append(pi._LegFailure(template=code))
+            sink.append(code if isinstance(code, pi._LegFailure) else pi._LegFailure(template=code))
         return status, ""
 
     if stream is None:
@@ -578,17 +692,27 @@ def _outcome(pi, stream, run, timed_out, broker_evidence, sink, *, seat,
         return fail(TOKEN_IN_OUTPUT)
     if stream.violation is not None:
         _admission(broker_evidence, "refused", stream.violation)
+        if stream.violation == AUTH_DRIFT and stream.drift_error == "authentication_failed":
+            # A login past its expiry is the more exact reason, as on the TUI.
+            return fail(pi._classify_jailed_claude_failure(
+                "DEGRADED", 1, "", pi._HarnessCode(AUTH_DRIFT), "", model_turn=False, seat=seat,
+                stall_diagnostic=()))
         return fail(stream.violation)
     if timed_out:
         _admission(broker_evidence, "timed_out", RESULT_UNPROVEN)
-        return fail(RESULT_UNPROVEN, "TIMEOUT")
+        return fail(pi._HarnessCode("timeout"), "TIMEOUT")
     # The monitor's own cancel event, never text the CLI could write, means cancelled.
     if review_monitor is not None and review_monitor.cancel.is_set():
         return "UNAVAILABLE", "review_operation_cancelled"
     returncode = int(getattr(run, "returncode", 1))
     if not stream.admitted(returncode):
         _admission(broker_evidence, "absent", RESULT_UNPROVEN)
-        return fail(RESULT_UNPROVEN)
+        # The runner's own last line, never text the CLI could write, means a hang.
+        stalled = (cause is not None and stderr.rpartition("\n")[2].startswith(_STALL_MARK)
+                   and _STALL_MARK not in cause.stderr_text)
+        named = None if cause is None else cause.failure(
+            pi, stream, seat, returncode=returncode, stalled=stalled)
+        return fail(named or RESULT_UNPROVEN)
     text = (stream.result_text or "").strip()
     if _seat_jail.contains_secret(text.encode("utf-8", errors="surrogatepass"), seat.token):
         _admission(broker_evidence, "refused", TOKEN_IN_OUTPUT)

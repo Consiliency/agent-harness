@@ -1975,16 +1975,15 @@ are recorded on agent-harness#1132.
     expires on its own.
   - **Gemini:** the D7 access-token-only copy, which the parent builds for the jailed tooled
     route.
-- **Credential outcomes by source (`tui`).** `print` ends as `claude_seat_result_unproven` for
-  each of these outcomes during a run. For the override: `claude_seat_token_rate_limited` and
-  `claude_seat_token_rejected`. For the login: `claude_seat_login_rate_limited` and
-  `claude_seat_login_rejected`. A login token at or past its launch-time expiry fails as
-  `claude_seat_login_token_expired`, in both the detail and the notice, and is safe to
-  relaunch. None of these is a `seat_sandbox_refused:*` code. On both the sealed and the
-  jailed route, an authentication failure in the PTY tail takes priority over the generic
-  journaled give-up (`claude_seat_provider_api_error`), so a credential outcome is never
-  hidden behind it; every typed give-up (limits, output budget, rejected transcript) keeps
-  its priority.
+- **Credential outcomes by source (`tui` and `print`).** For the override:
+  `claude_seat_token_rate_limited` and `claude_seat_token_rejected`. For the login:
+  `claude_seat_login_rate_limited` and `claude_seat_login_rejected`. A login token at or past
+  its launch-time expiry fails as `claude_seat_login_token_expired`, in both the detail and the
+  notice, and is safe to relaunch. None of these is a `seat_sandbox_refused:*` code. On both the
+  sealed and the jailed route, an authentication failure in the PTY tail takes priority over the
+  generic journaled give-up (`claude_seat_provider_api_error`), so a credential outcome is never
+  hidden behind it; every typed give-up (limits, output budget, rejected transcript) keeps its
+  priority.
 - **First-use qualification (plan amendment A2; folds in agent-harness#1186 option C).** A
   jailed route with no recorded pass for this host's isolation boundary runs the jail
   qualification once, before launch. It is serialized by an exclusive lock per boundary
@@ -2104,13 +2103,12 @@ are recorded on agent-harness#1132.
   - **By hand:** a token file replaced by hand is ignored.
   The token is per-launch input only: neither the jail profile digest nor an EC-EXECFIND-2
   pass binds it, so replacing it trips no qualification check.
-- **A rate-limited seat token is not a jail fault (`tui`; `print` reports only
-  `claude_seat_result_unproven`).** When the provider refuses the seat
-  token's subscription for a rate or usage limit (the shared leg-failure classifier's
-  `usage_limit` class, with the provider's reset time when it gives one), the leg ends with
-  that detail and the notice `claude_seat_token_rate_limited`: rotate or replace the seat
-  token, or wait for the reset. It is never a `seat_sandbox_refused:*` code. A token the provider
-  rejects (the classifier's `auth_failure`, measured in P2) carries
+- **A rate-limited seat token is not a jail fault (`tui` and `print`).** When the provider
+  refuses the seat token's subscription for a rate or usage limit (the shared leg-failure
+  classifier's `usage_limit` class, with the provider's reset time when it gives one), the leg
+  ends with that detail and the notice `claude_seat_token_rate_limited`: rotate or replace the
+  seat token, or wait for the reset. It is never a `seat_sandbox_refused:*` code. A token the
+  provider rejects (the classifier's `auth_failure`, measured in P2) carries
   `claude_seat_token_rejected`.
 - **Pointer-brief preflight.** On a `--pointer-brief` board, a seat whose launch takes the
   jailed route (the same J7 decision and EC-EXECFIND-2 gate the launch applies) has file
@@ -2141,6 +2139,15 @@ are recorded on agent-harness#1132.
   `apiKeySource: "none"` init for its session; anything after that result does not admit. It
   refuses a stream past its byte or line cap, stderr past its cap, invalid UTF-8, a frame it
   cannot read, a duplicate key or nesting past its bound (`claude_seat_stream_unsafe`).
+  A run without an admitted result names its cause through the TUI leg's classifier, read only
+  from an error `result`, a `system`/`api_retry` frame and stderr, never from assistant text (a
+  `rate_limit_event` adds only the reset time and whether the plan's window is used up): a
+  limit or a credential outcome (above), `claude_print_stalled` for a hang, and otherwise
+  `claude_seat_result_unproven`. An `authentication_failed` retry stays `claude_print_auth_drift`
+  unless the login token is past its expiry. The deadline is `TIMEOUT`, and a board cancel
+  reaches the leg as it does on `tui`. `claude_seat_stream_unsafe`, a token in the output and the
+  credential-source codes win over each of these. The evidence field `claude_admission` keeps
+  `claude_seat_result_unproven`, so the cause never decides what is admitted.
   `claude_seat_transport.CODES` carries each code's OD-10 class; the mode line accepts
   `seat_jail.NOTICE_CODES | CODES`. The ratification order (EC-CLAUDE-4) is checked by
   `python -m phase_loop_runtime.claude_seat_transport audit-order`, a step of the required lint

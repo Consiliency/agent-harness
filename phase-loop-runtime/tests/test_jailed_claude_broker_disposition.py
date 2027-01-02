@@ -2677,11 +2677,11 @@ def test_failed_quiescence_closes_leader_pidfd_on_abandon_and_gc(monkeypatch, tm
         _cleanup_unreaped_group(proc_b, pi.os.killpg)
 
 
-def test_claude_print_route_does_not_wire_board_cancel_into_frozen_print_runner(monkeypatch, tmp_path):
-    """R13-1 & R13-2: Bounded-board cancellation and TUI broker-disposition unwinding are
-    scoped to claude_transport == 'tui' so the frozen claude_seat_print.py route is not
-    wired to _BOARD_CANCEL (preventing recycled-PGID teardown in frozen _run_leg_with_liveness
-    and preventing cancellation from skipping StreamAdmission token-leak publication)."""
+@pytest.mark.parametrize("transport", ["tui", "print", "sdk"])
+def test_a_bounded_board_cancel_reaches_the_cli_transports(monkeypatch, tmp_path, transport):
+    """The broker gets the board's cancel event for ``tui`` and ``print``; ``sdk``, which is not
+    admitted, keeps its ending. What ``print`` had proven before a cancel stays its outcome
+    (``test_seats_claude_print_causes.py``)."""
     seen_cancel_events: list[object] = []
 
     class InspectPrintBroker:
@@ -2702,8 +2702,9 @@ def test_claude_print_route_does_not_wire_board_cancel_into_frozen_print_runner(
     monkeypatch.setattr(
         pi._claude_seat_transport,
         "resolve_jailed_claude_transport",
-        lambda env=None: ("print", None),
+        lambda env=None: (transport, None),
     )
+    monkeypatch.setattr(pi, "_claude_sdk_preflight", lambda *a, **k: None)
     monkeypatch.setattr(
         pi._claude_seat_transport,
         "launch_jailed",
@@ -2717,7 +2718,7 @@ def test_claude_print_route_does_not_wire_board_cancel_into_frozen_print_runner(
             review_authorization=SimpleNamespace(staged_tree_sha256="a" * 64),
             canonical_repo_authority=tmp_path,
         )
-        assert seen_cancel_events == [None], f"board cancel was wired into frozen print route: {seen_cancel_events}"
+        assert seen_cancel_events == [None if transport == "sdk" else board_cancel]
         assert spawned[0] == "DEGRADED"
     finally:
         pi._BOARD_CANCEL.reset(tok)
@@ -6158,11 +6159,24 @@ def test_the_leg_keeps_its_own_result_when_the_broker_ends_first(
 
 @pytest.mark.parametrize("disposition", ["deadline_exceeded", "operation_cancelled"])
 @pytest.mark.parametrize("detail", [None, "claude_seat_rate_limited"])
-@pytest.mark.parametrize("transport", ["print", "sdk"])
-def test_an_ordinary_leg_still_ends_as_the_broker_does(
-        monkeypatch, tmp_path, transport, detail, disposition):
+def test_an_ordinary_sdk_leg_still_ends_as_the_broker_does(
+        monkeypatch, tmp_path, detail, disposition):
     assert _spawn_ended_by_the_broker(
-        monkeypatch, tmp_path, transport, detail, disposition) == _BROKER_FAILED
+        monkeypatch, tmp_path, "sdk", detail, disposition) == _BROKER_FAILED
+
+
+@pytest.mark.parametrize("detail, disposition, expected", [
+    (None, "deadline_exceeded", ("TIMEOUT", "", "claude leg deadline exceeded")),
+    ("claude_seat_rate_limited", "deadline_exceeded", ("DEGRADED", "", "claude_seat_rate_limited")),
+    (None, "operation_cancelled", ("UNAVAILABLE", "", "review_operation_cancelled")),
+    ("claude_seat_rate_limited", "operation_cancelled",
+     ("UNAVAILABLE", "", "review_operation_cancelled")),
+])
+@pytest.mark.parametrize("transport", ["tui", "print"])
+def test_the_brokers_deadline_or_cancel_ends_print_as_it_ends_the_tui(
+        monkeypatch, tmp_path, transport, detail, disposition, expected):
+    assert _spawn_ended_by_the_broker(
+        monkeypatch, tmp_path, transport, detail, disposition) == expected
 
 
 @pytest.mark.parametrize("transport", ["tui", "print", "sdk"])

@@ -1160,7 +1160,8 @@ def test_jailed_claude_cancellation_preserves_versioned_exec_record(tmp_path, mo
     assert leg._leg_exec_metadata["attempt_id"] == stored["attempt_id"]
 
 
-def test_jailed_claude_early_refusals_record_version_or_unknown(tmp_path, monkeypatch):
+@pytest.mark.parametrize("transport", ["tui", "print"])
+def test_jailed_claude_early_refusals_record_version_or_unknown(tmp_path, monkeypatch, transport):
     from types import SimpleNamespace
 
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
@@ -1173,7 +1174,7 @@ def test_jailed_claude_early_refusals_record_version_or_unknown(tmp_path, monkey
     ))
     monkeypatch.setattr(pi, "_release_seat_route", lambda *a, **k: None)
     monkeypatch.setattr(pi, "_republish_jailed_claude_mode", lambda *a, **k: None)
-    monkeypatch.setattr(pi._claude_seat_transport, "resolve_jailed_claude_transport", lambda: ("tui", None))
+    monkeypatch.setattr(pi._claude_seat_transport, "resolve_jailed_claude_transport", lambda: (transport, None))
     monkeypatch.setattr(
         pi, "_await_claude_login",
         lambda *a, **k: SimpleNamespace(outcome=pi._seat_credentials.LOGIN_MISSING, waited_s=0.0),
@@ -1204,7 +1205,7 @@ def test_jailed_claude_early_refusals_record_version_or_unknown(tmp_path, monkey
         with pytest.raises(pi._seat_jail.SeatSandboxRefused) as exc_info:
             pi._prepare_jailed_claude(
                 review_dir, tmp_path / "seat-prep", auth, 1, os.getpid(), ("a", "b"),
-                transport="tui",
+                transport=transport,
             )
         return "DEGRADED", "", pi._HarnessCode(exc_info.value.code)
 

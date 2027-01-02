@@ -127,7 +127,8 @@ CODES: Mapping[str, tuple[str, str, str, str]] = {
     "claude_seat_result_unproven": (
         ORDINARY, "leg ended",
         "the seat's stream did not end in exactly one admitted result",
-        "re-run the seat; to compare, select `tui` explicitly"),
+        "check your plan's usage and your Claude login, then re-run the seat; to compare, "
+        "select `tui` explicitly"),
     "claude_seat_stream_unsafe": (
         ORDINARY, "leg rejected",
         "the seat's output stream broke a parser bound and was not read further",
