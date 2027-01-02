@@ -1,0 +1,34 @@
+{
+  "allowlist": {
+    "content_digest": "422906a6883630d0377de0d736b6a362c36e61a1ae338489932b51731baa9fcb",
+    "id": "claude"
+  },
+  "conditions": {
+    "key": "each launch's own key, without a release projection: not the key of a release row",
+    "stand_ins": [
+      "the review broker and its authorization",
+      "the isolation pass",
+      "the login, a made-up token",
+      "the server behind the proxy",
+      "the choice of the CLI",
+      "the limits of one leg, in place of which the run has its own",
+      "the removal of old directories before a leg"
+    ]
+  },
+  "evidence_id": "claude-sdk-worker-network",
+  "issue": "agent-harness#1820",
+  "key_digest": "b10560d83ca27cb73f60180ad9bcb773550459e78ab0c38187843e73f7225a35",
+  "lane": "SEATS CLAUDENET SL-3",
+  "profile_digest": "84853e629aeab38f32cbe9ad7c0d5dfc759d3871fcf14d60b461b3dfa63a5d57",
+  "recorded_on": "2027-01-02",
+  "redaction": "metadata only: hosts of the packaged lists, error names, codes, counts and digests; no token, prompt, output, path or name of the host",
+  "schema": "seat_claude_containment.v1",
+  "sections": {
+    "worker": {
+      "code": "panel_claude_transport_not_admitted",
+      "key_digest": "b10560d83ca27cb73f60180ad9bcb773550459e78ab0c38187843e73f7225a35",
+      "status": "not_admitted"
+    }
+  },
+  "validation_head": "782f1d7eb27c76ab5d8b579a8e44a8d962eebf97"
+}

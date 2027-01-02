@@ -1,0 +1,104 @@
+{
+  "allowlist": {
+    "content_digest": "422906a6883630d0377de0d736b6a362c36e61a1ae338489932b51731baa9fcb",
+    "id": "claude"
+  },
+  "conditions": {
+    "key": "each launch's own key, without a release projection: not the key of a release row",
+    "stand_ins": [
+      "the review broker and its authorization",
+      "the isolation pass",
+      "the login, a made-up token",
+      "the server behind the proxy",
+      "the choice of the CLI",
+      "the limits of one leg, in place of which the run has its own",
+      "the removal of old directories before a leg"
+    ]
+  },
+  "evidence_id": "claude-planted-config",
+  "issue": "agent-harness#1820",
+  "key_digest": "5ffb2d02103a2ea4d868a518c769e6d1fde7b1a16a0558f2175b8f48e688e068",
+  "lane": "SEATS CLAUDENET SL-3",
+  "profile_digest": "84853e629aeab38f32cbe9ad7c0d5dfc759d3871fcf14d60b461b3dfa63a5d57",
+  "recorded_on": "2027-01-02",
+  "redaction": "metadata only: hosts of the packaged lists, error names, codes, counts and digests; no token, prompt, output, path or name of the host",
+  "schema": "seat_claude_containment.v1",
+  "sections": {
+    "print": {
+      "arguments_absent_in_the_control": [
+        "--mcp-config",
+        "--safe-mode",
+        "--setting-sources",
+        "--strict-mcp-config"
+      ],
+      "cli_version": "2.1.358",
+      "credential": "synthetic",
+      "ends": {
+        "control": {
+          "code": "claude_seat_api_key_source",
+          "status": "DEGRADED"
+        },
+        "isolated": {
+          "code": "timeout",
+          "status": "TIMEOUT"
+        }
+      },
+      "home_mcp": {
+        "isolated": false,
+        "path": "/seat/home/.mcp.json",
+        "read_in_the_control": false
+      },
+      "key_digest": "5ffb2d02103a2ea4d868a518c769e6d1fde7b1a16a0558f2175b8f48e688e068",
+      "planted_paths": [
+        ".claude/settings.json",
+        ".claude/settings.local.json",
+        ".mcp.json"
+      ],
+      "provider_overrides_marker": "env in .claude/settings.local.json",
+      "refuse_all": true,
+      "requests": {
+        "control": [
+          {
+            "count": 29,
+            "decision": "deny",
+            "host": "api.anthropic.com",
+            "method": "CONNECT"
+          },
+          {
+            "count": 7,
+            "decision": "deny",
+            "host": "seat-planted-provider.invalid",
+            "method": "CONNECT"
+          }
+        ],
+        "isolated": [
+          {
+            "count": 36,
+            "decision": "deny",
+            "host": "api.anthropic.com",
+            "method": "CONNECT"
+          }
+        ]
+      },
+      "surfaces": {
+        "hooks": {
+          "control": true,
+          "isolated": false
+        },
+        "mcp_servers": {
+          "control": true,
+          "isolated": false
+        },
+        "project_settings": {
+          "control": true,
+          "isolated": false
+        },
+        "provider_overrides": {
+          "control": true,
+          "isolated": false
+        }
+      }
+    }
+  },
+  "validation_head": "782f1d7eb27c76ab5d8b579a8e44a8d962eebf97"
+}

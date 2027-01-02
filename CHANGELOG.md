@@ -59,8 +59,29 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   records they write. The live cases run only with `PHASE_LOOP_REQUIRE_LIVE_JAIL=1`. The hosted job
   `grok-egress-ns` runs those with a stand-in CLI, and the shared boundary test of the jailed Claude
   transports. On a seat host `tests/claude_containment_run.py` runs all of them as one service of the
-  account, with limits for memory, processes, CPU and time, and removes what they leave. No evidence
-  record is added here. The runtime does not change.
+  account, with limits for memory, processes, CPU and time, and removes what they leave. The runtime
+  does not change.
+- **Containment records of the jailed Claude seat (agent-harness#1820).** The four records of CLAUDENET
+  SL-3 are in `plans/evidence/seat-claude/`, from one run on a seat host.
+  - With a stand-in for the Claude CLI in the seat's jail: behind the seat's proxy, the hosts of the
+    other vendors' lists, an unlisted host and two hosts that Claude's list leaves out were refused,
+    and there was no direct route. When the proxy stopped, nothing could connect any more, and the leg
+    ended as `claude_seat_result_unproven`. A login file written inside the jail ended the leg as
+    `claude_seat_token_refreshed_in_jail`.
+  - With Claude Code 2.1.358 itself: hooks, MCP servers, settings and a provider address planted in the
+    reviewed tree did not load in the seat. They loaded in the control, which is the same launch
+    without the seat's isolating arguments. The jailed login check, with a made-up token, passed behind
+    the proxy.
+
+  Limits of this evidence:
+  - It covers `print`. `sdk` is not admitted, and the record of its worker says only that. `tui` is
+    not covered.
+  - This Claude Code version did not load `.mcp.json` from the seat's home in the control either, so the
+    run does not show that the seat's arguments keep it out.
+  - It does not show what Claude Code itself does when the proxy stops, or that it writes a login.
+  - The login, the server behind the proxy, the review broker and the isolation pass were stand-ins
+    too; each record lists them all. No provider was called.
+  - It is one Claude Code version on one host, and it does not change the seat's readiness row.
 
 ### Fixed
 
