@@ -22528,17 +22528,21 @@ def _window_prepare_leg(
                 review_dir, seat_dir, authorization, seat_id, holder_pid, prompt_parts, egress,
                 credential_mode=credential_mode, copy_transform=copy_transform,
             )
-            # K-1 §10.B: the binding names the image the jail actually binds. The production
-            # prepare sets no image digest; Codex's admission path has no admission class.
-            return replace(seat, image_sha256=_window_bound_image_sha256(seat))
-        if leg == "claude":
+        elif leg == "claude":
             seat = _prepare_jailed_claude(
                 review_dir, seat_dir, authorization, seat_id, holder_pid, prompt_parts,
                 credential_mode=credential_mode, copy_transform=copy_transform, egress=egress,
             )
-            # The production prepare sets no image digest for Claude either.
+        else:
+            raise ValueError("contract_bug")
+        # K-1 §10.B: the binding names the image the jail actually binds. Neither production
+        # prepare sets an image digest; Codex's admission path has no admission class.
+        try:
             return replace(seat, image_sha256=_window_bound_image_sha256(seat))
-    raise ValueError("contract_bug")
+        except BaseException as exc:
+            # The caller does not hold this seat yet.
+            _cleanup_jailed_seat(seat, primary=exc)
+            raise
 
 
 #: A control launch's actual route: the window launcher always builds the subject's own
@@ -23545,6 +23549,10 @@ class _WindowBoardLegRuntime:
 
         self.proxy = proxy
         try:
+            # Only Gemini's prepare names its image. As on the control launches, the binding
+            # names the one that the jail binds; the containment reducers compare the two.
+            image_sha256 = (seat.image_sha256 if seat.image_sha256 is not None
+                            else _window_bound_image_sha256(seat))
             supplier, paths = self._paths(qualification, seat)
             self.watch_handle = supplier.arm_watch(
                 self.qualification_input.layout, paths, kind="board"
@@ -23559,7 +23567,7 @@ class _WindowBoardLegRuntime:
                 return False
             self.started_argv.append(tuple(command))
             self.binding = qualification.LaunchBinding(
-                image_sha256=str(seat.image_sha256),
+                image_sha256=str(image_sha256),
                 admission_class=str(seat.admission_class),
                 stage_manifest_sha256=str(authorization.staged_tree_sha256),
                 argv_sha256=_window_json_digest(tuple(command)),
@@ -28285,7 +28293,16 @@ def _default_spawn(
 
                         signals_token = _CLAUDE_BROKER_SIGNALS.set(claude_broker_signals)
                         try:
-                            with _window_call_site("claude_seat"):
+                            try:
+                                # K-1 §9.2: the board leg of Claude's own window is one of its
+                                # subject starts; as a co-seat it has the seat's own item.
+                                call_site = _window_call_site(
+                                    "claude_seat" if window_board is None else "subject")
+                            except BaseException as exc:
+                                # The launch that tears the prepared seat down is not reached.
+                                _cleanup_jailed_seat(seat, primary=exc)
+                                raise
+                            with call_site:
                                 claude_status, claude_text = _claude_seat_transport.launch_jailed(
                                     claude_transport, seat, prove_login=_prove,
                                     timeout_s=leg_timeout, backstop_s=int(leg_deadline),

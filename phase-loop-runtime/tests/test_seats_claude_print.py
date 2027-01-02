@@ -624,9 +624,9 @@ WATCH = "seat_sandbox_refused:watch_unavailable"
 class Observer:
     """Records the order of its calls; ``drive`` adds the CLI's start and the teardown."""
 
-    def __init__(self, *, starts=True, ends=None):
+    def __init__(self, *, starts=True, ends=None, counts=None):
         self.events: list = []
-        self.starts, self.ends = starts, ends
+        self.starts, self.ends, self.counts = starts, ends, counts
 
     def spawning(self, argv):
         self.events.append(("spawning", tuple(argv)))
@@ -641,6 +641,8 @@ class Observer:
 
     def tool_steps(self, count):
         self.events.append(("tool_steps", count))
+        if self.counts is not None:
+            raise self.counts
 
     @property
     def names(self):
@@ -738,6 +740,14 @@ def test_a_failing_end_hook_changes_no_review(monkeypatch):
     assert observer.names == ["spawning", "cli", "before_teardown", "cleanup", "tool_steps"]
 
 
+def test_a_failing_tool_count_changes_no_review(monkeypatch):
+    observer = Observer(counts=OSError("the hook failed"))
+    status, text, codes, _evidence, _seen = drive(monkeypatch, _review(_call(1)),
+                                                  observer=observer)
+    assert (status, text, codes) == ("OK", REVIEW, [])
+    assert observer.events[-1] == ("tool_steps", 1)
+
+
 def test_the_teardown_runs_even_if_the_end_hook_is_interrupted(monkeypatch):
     observer = Observer(ends=KeyboardInterrupt())
     with pytest.raises(KeyboardInterrupt):
@@ -763,6 +773,32 @@ def test_an_observer_changes_neither_the_result_nor_the_evidence(monkeypatch):
     plain = drive(monkeypatch, _review(_call(1)))
     observed = drive(monkeypatch, _review(_call(1)), observer=Observer())
     assert plain[:4] == observed[:4] and plain[4]["command"] == observed[4]["command"]
+
+
+SAID = {"type": "assistant", "message": {"role": "assistant", "model": "claude-opus-5-5",
+                                         "content": [{"type": "text", "text": "reading"}]}}
+
+
+@pytest.mark.parametrize("script, status, turn, verdict", [
+    (_review([SAID]), "OK", True, True),
+    (_review(), "OK", False, True),  # a result with no answer of a model before it
+    (_review([{**SAID, "message": {**SAID["message"], "model": "<synthetic>"}}]), "OK", False,
+     True),
+    (lambda session: _lines(_init(session), {**SAID, "session_id": session}), "DEGRADED", None,
+     None),
+], ids=["answered", "no-answer", "the-clis-own-message", "failed"])
+@pytest.mark.parametrize("observer", [None, Observer], ids=["ordinary", "window"])
+def test_an_admitted_review_records_its_model_turn_and_verdict(
+        monkeypatch, script, status, turn, verdict, observer):
+    """The leg's private record, which the window kit's verifier reads. A failed leg leaves
+    both open, as before."""
+    record: dict[str, object] = {"model_turn": None, "verdict": None}
+    token = pi._EXEC_OBSERVATION.set(record)
+    try:
+        assert drive(monkeypatch, script, observer=observer and observer())[0] == status
+    finally:
+        pi._EXEC_OBSERVATION.reset(token)
+    assert (record["model_turn"], record["verdict"]) == (turn, verdict)
 
 
 def test_an_argument_the_transport_does_not_know_is_refused():

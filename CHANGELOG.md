@@ -58,8 +58,16 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   calls the window's hooks just before the CLI starts and just before its seat is removed, and
   reports how many tool calls ended without an error. If the hook cannot start, nothing is launched
   and the leg ends as `seat_sandbox_refused:watch_unavailable`, as on the other seats. `tui` and
-  `sdk` have no such hooks and are refused in a window. Ordinary reviews do not change. No window
-  for Claude can run yet: its adapter and its grant are still missing.
+  `sdk` have no such hooks and are refused in a window.
+  - In Claude's own window its board leg counts as one of the window's subject starts. The record of
+    a control launch and of a board leg names the image that the jail binds, for Claude and Codex.
+  - When the image cannot be read or the window's budget is used up, the prepared seat is cleaned
+    up.
+  - The private record of every successful `print` review now says whether a model answered and
+    whether there was a verdict, as the records of the other seats do. Nothing else changes in an
+    ordinary review.
+  - No window for Claude can run yet. At least its adapter, with its window data, and the owner's
+    grant are missing.
 - **Live containment tests for the jailed Claude seat (agent-harness#1820).**
   `tests/test_seat_claude_provider_free.py` holds the cases of CLAUDENET SL-3 and a check of the
   records they write. The live cases run only with `PHASE_LOOP_REQUIRE_LIVE_JAIL=1`. The hosted job

@@ -397,7 +397,7 @@ class ClaudePrintObservations:
     def completed_tool_steps(self) -> int | None:
         """How many tool calls came back without an error; ``None`` when the stream leaves it
         unproven."""
-        if self.invalid or self.truncated:
+        if self.invalid:  # also set wherever the bounds cut something off
             return None
         return sum(tool["result"] == "success" for tool in self.tools.values())
 

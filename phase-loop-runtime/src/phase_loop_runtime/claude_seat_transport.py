@@ -312,15 +312,16 @@ def launch_jailed(
 ) -> tuple[str, str]:
     """Launch the ONE selected transport on a prepared seat.
 
-    ``prove_login`` is the jailed login proof (IF-0-CLAUDE-4); it runs first on every
-    transport and raises on failure. A refusal here, from the proof or from admission, tears
+    ``prove_login`` is the jailed login proof (IF-0-CLAUDE-4); it runs before every launch and
+    raises on failure. A refusal here, from the proof or from admission, tears
     the prepared seat down and launches nothing; whatever the selected transport returns or
     raises is the outcome, and no other transport is tried.
 
     ``observer`` is a window leg's hook (K-1 §5.4, ruling Q-C(b)): ``spawning(argv)`` directly
     before the spawn, where false launches nothing, ``before_teardown()`` once before the seat's
-    teardown, and ``tool_steps(count)`` after an admitted result. Only ``print`` calls it, so a
-    window leg on another transport is refused."""
+    teardown, and ``tool_steps(count)`` after an admitted result. An error in either of the last
+    two changes no outcome. Only ``print`` calls it, so a window leg on another transport is
+    refused, before the login proof."""
     pi = _panel_invoker()
     if observer is not None and transport != "print":
         try:

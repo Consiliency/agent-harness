@@ -40,6 +40,7 @@ and none is changed. This module never imports the Agent SDK.
 from __future__ import annotations
 
 import codecs
+import contextlib
 import importlib
 import json
 import re
@@ -502,6 +503,7 @@ class _Cause:
         self._stderr = b""
         self._claims_stall = False
         self.model_turn = False
+        self.answered = False  # a model's own frame, not only a result
         self.errored = False
         self.error: str | None = None
         self.quota: object = None
@@ -536,6 +538,7 @@ class _Cause:
             # The CLI's own error message stands in for a turn; it is not one.
             if not (isinstance(message, dict) and message.get("model") == "<synthetic>"):
                 self.model_turn, self.error = True, None
+                self.answered = True
             return
         if event.get("session_id") != self._session_id:
             return
@@ -750,8 +753,13 @@ def run_jailed(
         raise cancelled
     outcome = _outcome(pi, stream, run, timed_out, broker_evidence, failure_detail_sink,
                        seat=seat, review_monitor=review_monitor, cause=cause, refreshed=refreshed)
-    if observer is not None and outcome[0] == "OK":
-        observer.tool_steps(stream.observations.completed_tool_steps())  # type: ignore[attr-defined]
+    if outcome[0] == "OK":
+        # As the other jailed legs record them; the window kit's verifier reads both.
+        pi._note_exec_signals(model_turn=cause.answered,
+                              verdict=pi.terminal_verdict(outcome[1]) is not None)
+        if observer is not None:
+            with contextlib.suppress(Exception):  # as the end hook: no count, same review
+                observer.tool_steps(stream.observations.completed_tool_steps())  # type: ignore[attr-defined]
     return outcome
 
 

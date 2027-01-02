@@ -2047,14 +2047,24 @@ def test_k1_t8_the_hook_finishes_before_teardown_and_binds_the_spawned_argv(
         assert bound == spawned  # the argv the hook bound is the argv spawned
 
 
+def _bound_image(seat, tmp_path):
+    """Give ``seat`` what the production prepare gives it: a provider file in its jail and no
+    digest of it. Returns the digest that a launch binding must name."""
+    provider = tmp_path / "provider"
+    provider.write_bytes(b"the bound image")
+    seat.image_sha256 = seat.admission_class = None
+    seat.jail.provider_path = str(provider)
+    return hashlib.sha256(b"the bound image").hexdigest()
+
+
 def test_k1_t8_the_runtime_binding_digests_the_spawned_argv(tmp_path, monkeypatch,
                                                             fixture_vendor):
     """The real board runtime's ``start`` for a Codex window leg: its launch binding names
-    exactly the argv the leg then spawns."""
+    exactly the argv the leg then spawns and, as on a control launch, the image its jail binds."""
     from phase_loop_runtime import panel_invoker as panel
     events = []
     seat = _codex_leg_world(monkeypatch, tmp_path, events)
-    seat.image_sha256, seat.admission_class = "b" * 64, "release_qualified"
+    image = _bound_image(seat, tmp_path)
     monkeypatch.setattr(panel, "_jail_boundary", lambda _: _fixture_boundary())
     _watch_stub(fixture_vendor, monkeypatch)
     monkeypatch.setattr(panel._seat_egress_proxy, "fence",
@@ -2072,20 +2082,48 @@ def test_k1_t8_the_runtime_binding_digests_the_spawned_argv(tmp_path, monkeypatc
     spawned = [event[1] for event in events if isinstance(event, tuple)]
     assert runtime.started_argv == spawned
     assert runtime.binding.argv_sha256 == panel._window_json_digest(spawned[0])
+    assert runtime.binding.image_sha256 == image
     assert runtime.watch == "watch" and runtime.tool_steps == 1
 
 
+@pytest.mark.parametrize("image", ["named", "read", "missing"])
+def test_a_board_binding_names_the_image_of_its_jail(tmp_path, monkeypatch, fixture_vendor, image):
+    """A digest that the seat's preparation set is kept; without an image nothing starts."""
+    from phase_loop_runtime import panel_invoker as panel
+    seat = SimpleNamespace(jail=SimpleNamespace(profile_digest="7" * 64))
+    digest = _bound_image(seat, tmp_path)
+    if image == "named":
+        seat.image_sha256 = digest = "b" * 64
+    if image == "missing":
+        seat.jail.provider_path = str(tmp_path / "missing")
+    monkeypatch.setattr(panel, "_jail_boundary", lambda _: _fixture_boundary())
+    _watch_stub(fixture_vendor, monkeypatch)
+    monkeypatch.setattr(panel._seat_egress_proxy, "fence",
+                        lambda *a, **k: SimpleNamespace(acknowledged=True))
+    runtime = panel._WindowBoardLegRuntime(SimpleNamespace(layout=SimpleNamespace()), leg="codex")
+    proxy = SimpleNamespace(allowlist_sha256="6" * 64, allowlist_digest="6" * 64,
+                            allowlist_id=_fixture_boundary().boundary.allowlist_id)
+    started = runtime.start(seat, proxy, panel._ProviderQuiescenceLatch(), ["cli"], "prompt",
+                            SimpleNamespace(staged_tree_sha256="c" * 64))
+    if image == "missing":
+        assert started is False and runtime.binding is None and runtime.started_argv == []
+        return
+    assert started is True and runtime.binding.image_sha256 == digest
+    assert runtime.launch["binding"]["image_sha256"] == digest
+
+
 @pytest.mark.parametrize("sentinel", [True, False])
-def test_k1_t8_the_claude_order_through_the_print_observer(monkeypatch, sentinel):
+def test_k1_t8_the_claude_order_through_the_print_observer(tmp_path, monkeypatch, sentinel):
     """K1-T8's Claude part, which K-1 SL-7 starts from: the real board runtime behind the real
-    seam and the real ``print`` transport, with only the watch, the fence and the CLI doubled."""
+    seam and the real ``print`` transport. Stand-ins: the seat and its teardown, the login
+    check, the boundary check, the watch, the proxy's fence, the bridge's end and the CLI."""
     from claude_seat_fakes import without_login
     from phase_loop_runtime import claude_seat_transport as ct, panel_invoker as panel
     from phase_loop_runtime import seat_credentials, seat_window_supply
     from test_seats_claude_print import _call, _review, _seat
     events, sink = [], []
     seat = _seat()
-    seat.image_sha256, seat.admission_class = "b" * 64, None
+    image = _bound_image(seat, tmp_path)
     watch = SimpleNamespace(
         prove_sentinel=lambda run: events.append("sentinel") or sentinel,
         drain_and_close=lambda quiescent: events.append("drained") or "watch")
@@ -2132,6 +2170,7 @@ def test_k1_t8_the_claude_order_through_the_print_observer(monkeypatch, sentinel
     assert names == ["login", "armed:board", "sentinel", "fence:start", "cli", "fence:end",
                      "drained", "cleanup"]
     assert runtime.started_argv == spawned and len(spawned) == 1
+    assert runtime.binding.image_sha256 == image
     assert runtime.binding.argv_sha256 == panel._window_json_digest(spawned[0])
     assert runtime.watch == "watch" and runtime.tool_steps == 1
 

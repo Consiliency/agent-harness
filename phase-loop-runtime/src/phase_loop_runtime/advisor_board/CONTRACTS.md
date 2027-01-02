@@ -2133,7 +2133,10 @@ are recorded on agent-harness#1132.
   republishes the seat's row in `seat-modes.json`. `launch_jailed` runs the jailed login proof
   (`seat_credentials.jailed_login_proof`, IF-0-CLAUDE-4) and then exactly the selected
   transport; no refusal or terminal code launches another, and "TUI last" is operator
-  selection only. Every transport keeps the same `_JailedSeat`, teardown, profile digest, jail
+  selection only. In a qualification window Claude's own leg passes an observer, which `print`
+  calls before the spawn and before the teardown; `tui` and `sdk` do not call it and are refused
+  with `seat_sandbox_refused:watch_unavailable` before the login proof. Every transport keeps the
+  same `_JailedSeat`, teardown, profile digest, jail
   environment and the token pipe as its only provider-visible descriptor past stdio, and
   `--tools default` under `bypassPermissions`. `claude_transport` is recorded in the broker
   evidence. `print` (`claude_seat_print`, admitted citing §4a, agent-harness#1775) is the
